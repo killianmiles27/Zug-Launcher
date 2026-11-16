@@ -1,0 +1,53 @@
+# CORE-05 — Hide on focus loss (WA_INACTIVE)
+#
+# The runner cannot generate WM_ACTIVATE / WM_ACTIVATEAPP or move the
+# foreground window (lab windows are WS_EX_NOACTIVATE and never take
+# focus — AGENTS.md §2.2 — so the real deactivation never fires in lab
+# mode). The WA_INACTIVE -> ShowWindow(SW_HIDE) decision itself is
+# covered by unit tests:
+#   crates/zug-platform/src/focus.rs  (WM_ACTIVATE / WA_* classification,
+#     pinned-child vs external foreground tracking, hide_in_dry_run evidence)
+#   crates/zug-app/src/focus.rs       (FocusLossPolicy: pinned AI chat/notes
+#     window keeps open, keep-open-while-dragging-files-out, compact collapse
+#     on hide — Raycast parity — plus controller / PreWarmWindow integration)
+# This scenario proves the shell side on a live lab instance: the launcher
+# opens, searches, and then hides cleanly (the `close` step is the lab
+# proxy for the focus-loss hide — LabAppState.close() hides the launcher
+# exactly as the production hide does), staying lint-clean within budget.
+# Run: cargo xtask lab --filter core-05
+
+id = "core-05"
+title = "Hide on focus loss: launcher opens, searches, then hides cleanly"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "launcher-open"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+close = true
+
+[[step]]
+shot = "after-hide"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+query = "hdr"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
