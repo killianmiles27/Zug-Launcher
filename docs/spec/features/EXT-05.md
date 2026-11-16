@@ -4,7 +4,7 @@ title: Extension events/hooks
 area: Extensions
 priority: P3
 phase: 4
-status: in-review
+status: done
 depends_on: [EXT-01, EXT-03]
 crate: zug-ext (+ zug-ext-host)
 lane: muse

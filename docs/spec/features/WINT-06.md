@@ -4,7 +4,7 @@ title: "Browser integration (tabs, history, bookmarks)"
 area: Windows integration
 priority: P2
 phase: 4
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-win
 lane: terra

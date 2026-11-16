@@ -4,7 +4,7 @@ title: Automatically show taskbar while open
 area: Core shell
 priority: P2
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse

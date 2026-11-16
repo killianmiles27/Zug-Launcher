@@ -4,7 +4,7 @@ title: Replace Start Menu (bare Win key tap)
 area: Core shell
 priority: P1
 phase: 1
-status: in-review
+status: blocked
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review

@@ -4,7 +4,7 @@ title: Declarative UI primitives
 area: Extensions
 priority: P1
 phase: 4
-status: in-review
+status: done
 depends_on: [EXT-01]
 crate: zug-ext (+ zug-ext-host)
 lane: muse
