@@ -12,6 +12,7 @@
 
 use crate::error::ClipError;
 use crate::item::{build_item, FormatBlob, FORMAT_DIBV5, FORMAT_HDROP, FORMAT_UNICODE_TEXT};
+use crate::privacy::PrivacyFilter;
 use crate::store::{ClipboardStore, InsertOutcome};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,9 @@ pub enum CaptureOutcome {
     EmptyClipboard,
     /// Dry-run: the real clipboard was not touched.
     DryRunSkipped,
+    /// The privacy filter excluded the copy (CLIP-02): nothing written.
+    /// Ask `filter.exclusion_reason(..)` for the reason.
+    Filtered,
 }
 
 /// Result of starting / stopping the format listener.
@@ -77,6 +81,45 @@ pub fn capture_once(
         Err(err) => return Err(err),
     };
     capture_formats(store, formats, source_app, now_unix_ms())
+}
+
+/// Capture the current clipboard into `store`, honouring `filter`.
+///
+/// Unlike [`capture_once`] this stores nothing when the privacy filter
+/// (CLIP-02) excludes the copy: marker formats, denylisted apps and
+/// secret-like text are dropped before any SQLite write. Prefer this
+/// on the live path; [`capture_formats`] stays filter-free so storage
+/// tests can drive it directly.
+pub fn capture_once_checked(
+    store: &mut ClipboardStore,
+    source_app: &str,
+    filter: &PrivacyFilter,
+) -> Result<CaptureOutcome, ClipError> {
+    let formats = match read_clipboard_formats() {
+        Ok(formats) => formats,
+        Err(ClipError::DryRun(_)) => return Ok(CaptureOutcome::DryRunSkipped),
+        Err(ClipError::NoData) => return Ok(CaptureOutcome::EmptyClipboard),
+        Err(err) => return Err(err),
+    };
+    capture_checked(store, formats, source_app, now_unix_ms(), filter)
+}
+
+/// Group + dedupe + store already-read formats under `filter`.
+///
+/// When `filter.exclusion_reason` reports a reason, the copy is dropped
+/// whole ( [`CaptureOutcome::Filtered`] ) and the reason is not logged
+/// (it may be secret content). Pure, no Win32: unit-testable.
+pub fn capture_checked(
+    store: &mut ClipboardStore,
+    formats: Vec<FormatBlob>,
+    source_app: &str,
+    captured_at_ms: i64,
+    filter: &PrivacyFilter,
+) -> Result<CaptureOutcome, ClipError> {
+    if filter.should_ignore(&formats, source_app) {
+        return Ok(CaptureOutcome::Filtered);
+    }
+    capture_formats(store, formats, source_app, captured_at_ms)
 }
 
 /// Group + dedupe + store already-read formats (no Win32, no dry-run).
@@ -340,13 +383,11 @@ fn foreground_app_name_real() -> Option<String> {
 mod tests {
     use super::*;
     use crate::item::{build_item, FormatBlob, FORMAT_HTML, FORMAT_UNICODE_TEXT};
-    use std::sync::Mutex;
 
-    // Serializes the env-mutating dry-run tests below.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
+    // Serializes every zug-clip test that mutates the process-wide
+    // dry-run env / lab flag (see `crate::test_env_lock`).
     fn with_dry_run<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().expect("env lock poisoned");
+        let _guard = crate::test_env_lock();
         std::env::set_var("ZUG_DRY_RUN", "1");
         let out = f();
         std::env::remove_var("ZUG_DRY_RUN");
@@ -416,6 +457,35 @@ mod tests {
         // Cross-check against the pure builder used by capture_formats.
         let built = build_item(formats(), "Mail", 1000).expect("item");
         assert_eq!(item.id, built.id);
+    }
+
+    #[test]
+    fn capture_checked_drops_excluded_copies_before_writing() {
+        use crate::privacy::PrivacyFilter;
+        let filter = PrivacyFilter::with_defaults().expect("defaults");
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let text = |text: &str| {
+            vec![FormatBlob::new(
+                FORMAT_UNICODE_TEXT,
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )]
+        };
+        // Secret text and denylisted apps never reach SQLite.
+        assert_eq!(
+            capture_checked(&mut store, text("sk-abcdefgh123"), "Notepad++", 0, &filter),
+            Ok(CaptureOutcome::Filtered)
+        );
+        assert_eq!(
+            capture_checked(&mut store, text("hello"), "1Password", 0, &filter),
+            Ok(CaptureOutcome::Filtered)
+        );
+        assert_eq!(store.count(), Ok(0), "excluded copies write nothing");
+        // Ordinary copies flow through the normal capture path.
+        assert_eq!(
+            capture_checked(&mut store, text("hello"), "Notepad++", 0, &filter),
+            Ok(CaptureOutcome::Captured)
+        );
+        assert_eq!(store.count(), Ok(1));
     }
 
     #[test]

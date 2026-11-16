@@ -1,0 +1,45 @@
+# CLIP-02 — Respect password managers / sensitive data.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is zug-app's owned surface, outside this
+# task's owned paths). This scenario is therefore runnable as a shell
+# smoke shot — open asserts the lab instance starts clean with no
+# hotkey/hook and `lint = "clean"` on the shot — while every privacy
+# behaviour it stands for is asserted deterministically in
+# crates/zug-clip unit tests (no host clipboard is ever touched: every
+# OS call is dry-run gated, see privacy.rs):
+#
+#   * marker formats (ExcludeClipboardContentFromMonitorProcessing,
+#     Clipboard Viewer Ignore, CanIncludeInClipboardHistory="0")
+#     exclude the copy — privacy::tests::marker_formats_exclude_the_copy
+#   * denylisted apps (1Password / Bitwarden / KeePassXC, case-insensitive)
+#     — privacy::tests::denylisted_apps_match_case_insensitively
+#   * secret regexes (sk-…, ghp_…, AWS keys, PEM headers)
+#     — privacy::tests::secret_patterns_match_api_keys_and_tokens
+#   * excluded copies write nothing (capture_checked → Filtered)
+#     — capture::tests::capture_checked_drops_excluded_copies_before_writing
+#   * RegisterClipboardFormatW gated behind the dry-run log
+#     — privacy::tests::register_privacy_formats_is_dry_run_gated
+#
+# Run: cargo xtask lab --filter clip-02
+
+id = "clip-02"
+title = "Privacy smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "privacy-filter"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
