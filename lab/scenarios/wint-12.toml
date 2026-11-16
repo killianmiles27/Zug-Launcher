@@ -1,0 +1,53 @@
+# WINT-12 - Calendar (today's events)
+#
+# Executed end to end by `cargo xtask lab --filter wint-12`. The scenario id
+# is `srch-wint-12` (not `wint-12`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-12`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The calendar behaviours (Microsoft
+# Graph / Google Calendar JSON parsers, Teams/Zoom/Meet join-link
+# extractor, RFC 7636 PKCE S256 challenge + verifier, Graph/Google
+# authorization URLs and the root-search Command export) are proven
+# by the `zug-win` unit tests in `crates/zug-win/src/calendar.rs`
+# (`graph_and_google_json_parse_into_events`,
+# `meeting_link_extractor_finds_teams_zoom_and_meet`,
+# `search_items_carry_time_and_join_provider`,
+# `pkce_matches_the_rfc_7636_vector`,
+# `authorization_urls_encode_every_param`). This scenario proves the
+# shell side on a live instance: a `clock` query ranks the `Clock`
+# row first, lint-clean within budget.
+
+id = "srch-wint-12"
+title = "Calendar: clock query ranks the clock row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "clock"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clock-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Clock"
+query = "clock"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
