@@ -1,0 +1,53 @@
+# APP-08 — Quit / force quit / restart app
+#
+# Executed end to end by `cargo xtask lab --filter app-08`. The
+# quit decision lives in `crates/zug-apps/src/quit.rs`
+# (`plan_quit`: Quit All / Quit All Except Frontmost via
+# `PostMessageW` `WM_CLOSE`, Restart Frontmost closes then
+# reopens its image, Force Quit via `TerminateProcess` — every
+# plan hung-first, hung measured by `IsHungAppWindow` and exe
+# names via `sysinfo`) and is proven by unit tests
+# (`quit_all_posts_close_hung_first`,
+# `quit_all_except_frontmost_keeps_foreground`,
+# `restart_frontmost_closes_then_reopens`,
+# `force_quit_terminates_hung_first`,
+# `dry_run_records_intents_and_reaches_no_os`): all intents are
+# recorded through `skip_if_dry_run`, no window is closed and no
+# process is killed. This scenario proves the lab-visible half:
+# the selected app stays ranked on top and the actions overlay
+# opens (where Quit / Force Quit live) lint-clean in budget.
+
+id = "app-08"
+title = "Quit/restart: actions open on the selected app"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "arc"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "arc-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-open"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "arc"
+selection = 0
+visible = true
+actions_open = true
+event = { kind = "key", detail = "ctrl+k" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
