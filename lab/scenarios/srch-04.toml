@@ -11,14 +11,22 @@
 # `favorites_sections_prepend_one_favorites_header`): the ordered manager
 # (deduped, capped at 9 for Ctrl+1..9 like `window_mode`), Ctrl+Shift+↑/↓
 # reordering with clamping, the Favorites-first split, and the compact
-# strip export. The coordinator wires the Favorites section + Ctrl+F
-# toggle + compact strip into `LauncherView` after Batch 8; this
-# scenario proves the shell side on a live instance: the launcher opens,
-# the Ctrl+F chord routes (event log), ranking still answers `hdr`, and
-# the layout stays lint-clean within budget.
+# strip export.
+#
+# Shell wiring (shell-wire task): `LauncherView::sync_shell_state` sees the
+# `ctrl+f` key event, toggles the selected row in the process-wide
+# `FavoriteManager` (`search::toggle_favorite`) and re-registers the
+# evaluator, so the next snapshot carries a leading `Favorites` section
+# (`search::favorites_sections`) and the GPUI list renders the
+# `Favorites` header (see `faved-hdr.png` / the layout dump's first
+# section header). Only the selected row of the LIVE query is pinned, so
+# `hdr` ranks `Toggle HDR` first, pinned into Favorites. `favorite_ids`
+# also feeds the compact favorites strip (window_mode). The wiring test
+# `search::tests::favorites_split_out_front_after_toggle` proves the
+# split without a lab instance.
 
 id = "srch-04"
-title = "Favorites: Ctrl+F routes, hdr still ranks Toggle HDR"
+title = "Favorites: Ctrl+F pins Toggle HDR into a Favorites section"
 fixtures = ["apps:realistic-pc"]
 
 [[step]]
@@ -31,15 +39,6 @@ sleep_ms = 300
 shot = "empty-recents"
 
 [[step]]
-key = "ctrl+f"
-
-[[step]]
-sleep_ms = 300
-
-[[step]]
-shot = "after-ctrl-f"
-
-[[step]]
 type = "hdr"
 
 [[step]]
@@ -49,10 +48,20 @@ sleep_ms = 300
 shot = "hdr-query"
 
 [[step]]
+key = "ctrl+f"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "faved-hdr"
+
+[[step]]
 wait = true
 
 [[assert]]
 top = "Toggle HDR"
+row_count = 3
 query = "hdr"
 visible = true
 selection = 0

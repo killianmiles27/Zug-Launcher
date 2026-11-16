@@ -76,6 +76,13 @@ impl LabRuntime {
         perf::start_probe();
         let instance = LabInstance::start(config)?;
         crate::app_icons::set_lab_name(&instance.config().name);
+        // The instance name is known from the `--lab` arg alone (the
+        // harness sets no `ZUG_LAB` env), so pin it here: every
+        // `ConfigPaths::from_env` in this process — including the
+        // Settings window and the window-mode config — then resolves
+        // into this instance's isolated lab dir instead of the real
+        // user config. Lab isolation (AGENTS.md §2.3) depends on it.
+        std::env::set_var("ZUG_LAB", instance.config().name.clone());
         let tokens = Tokens::get();
         instance.set_font(LabFontPolicy::pinned(
             tokens.type_.family.clone(),

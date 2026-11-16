@@ -60,3 +60,20 @@ Ranking suite + lab scenario + golden shot
   (`favorites_sections`) and wire Ctrl+F toggle + Ctrl+Shift+↑/↓ + compact
   strip (`compact_strip` → `window_mode::favorites_strip`) into `LauncherView`;
   this module is the model only, no `zug-app` changes here.
+- 2026-11-16 shell-wire worker (feat/shell-wire): the wiring is done.
+  `search.rs` owns the process-wide `FavoriteManager`; `LauncherView`
+  toggles the selected row on `Ctrl+F` (guarded by
+  `has_search_evaluator`, so fixture labs/selftests never re-register
+  the evaluator) and re-registers it, so the next snapshot carries the
+  `Favorites` section. Two evaluator rules: injection pulls pinned
+  favorites that ranked below budget back in, and split-before-truncate
+  keeps them inside the 6-row budget (SRCH-04: empty query always shows
+  them). The view renders the `Favorites` header from the manager ids
+  (rows keep their kind tags), and `favorite_ids()` feeds the compact
+  strip (`Toggle HDR Ctrl+1` verified on a manual `compact_mode=true`
+  lab instance, `target/lab-manual/cmp4-compact.png`). Ctrl+Shift+↑/↓
+  reordering stays a follow-up: no lab chord exists for it and
+  `FavoriteManager` is only reachable through the evaluator.
+  Evidence: `srch-04.toml` (ctrl+f at `hdr`, `faved-hdr.png`,
+  `target/lab/run-2464/`), `search::tests::favorites_split_out_front_
+  after_toggle` (empty-query + below-budget pins).
