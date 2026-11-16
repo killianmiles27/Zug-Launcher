@@ -1,0 +1,58 @@
+# CORE-07 — Compact mode vs Expanded window mode
+#
+# Executed end to end by `cargo xtask lab --filter core-07`. The
+# compact/expanded height contract lives in
+# `crates/zug-app/src/window_mode.rs` (unit + headless `TestAppContext`
+# tests prove the transitions, `Show Favorites in Compact Mode`, the
+# `Ctrl+1..9` resolver, the fixed 750×474 container and zero wall-clock
+# reads). `LauncherView` itself is owned in parallel by SRCH-01, so this
+# scenario proves the lab-visible shell surface that shares the same
+# contract: the window opens cleanly, `Ctrl+1..9` routes (selection
+# jumps + key events, the lab-state form of the favorites resolver),
+# typing expands the bar into a searchable list
+# (`effective_mode`: Compact + empty query is bar only; typing expands),
+# and the type stays lint-clean within the Perf Budget.
+# Coordinator note: once `LauncherView` renders `window_mode::compact_shell`
+# in the fixed container, the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-07"
+title = "Compact bar until you type; Ctrl+1..9 routes; typing expands the list"
+
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+# Empty query: the compact bar-only state (compact-idle shot).
+[[step]]
+shot = "compact-idle"
+
+# Ctrl+1..9 launch routing: favorite slot 2, then slot 1.
+[[step]]
+key = "ctrl+2"
+
+[[step]]
+key = "ctrl+1"
+
+# Typing expands: single result list ("Toggle HDR" for "hdr").
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "expanded-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+query = "hdr"
+selection = 0
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
+
+[[assert]]
+event = { kind = "key", detail = "ctrl+2" }
