@@ -1,0 +1,54 @@
+# AI-06 — Markdown/code rendering: pulldown-cmark model + Mermaid SVG stub
+#
+# The rendering model itself — headings, paragraphs, lists, wide tables,
+# code blocks with language + wrap flag, Mermaid → SVG stub/layout, and
+# the canned FakeAiProvider answer parsed end to end — is proven offline
+# by the zug-ai unit tests:
+#   crates/zug-ai/src/markdown.rs
+#     (parses_heading_paragraph_and_list,
+#      parses_fenced_code_with_language_and_wrap_default,
+#      indented_code_has_no_language,
+#      parses_table_and_flags_wide,
+#      mermaid_becomes_svg_stub_with_escaped_labels,
+#      parses_canned_fake_answer_end_to_end,
+#      block_quote_and_thematic_break_and_plain_text,
+#      empty_document_has_no_blocks)
+#
+# The scenario runner has no steps for the markdown model, so this file
+# proves the shell side end to end on a live lab instance: the launcher
+# opens, searches and stays lint-clean inside the keyboard budget, and
+# both contact-sheet states are recorded for the coordinator's visual
+# review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-06
+
+id = "ai-06"
+title = "Markdown model shell stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-06-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-06-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

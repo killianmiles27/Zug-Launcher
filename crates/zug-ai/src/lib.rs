@@ -16,18 +16,28 @@
 //! * **AI-04** — Model picker and defaults: per-surface defaults, Auto
 //!   tiers, reasoning/temperature chips, and `/models` parsing through an
 //!   injectable transport ([`picker`]).
+//! * **AI-01 / AI-05 / AI-06 / AI-08 / AI-09 / AI-12** — Quick AI session
+//!   ([`quick_ai`]), AI Chat window store ([`chat_store`]), Markdown/Mermaid
+//!   model ([`markdown`]), AI Commands ([`commands`]), Quick Fix
+//!   ([`quick_fix`]) and the usage/cost meter ([`usage`]).
 //!
 //! [`AiError`] messages never include API key material; auth headers are
 //! redacted in `Debug` output; dry-run / applied log details carry only
 //! target names, request labels, and blob lengths.
 
 pub mod adapter;
+pub mod chat_store;
+pub mod commands;
 pub mod config;
 pub mod error;
+pub mod markdown;
 pub mod picker;
 pub mod presets;
+pub mod quick_ai;
+pub mod quick_fix;
 pub mod secret;
 pub mod transport;
+pub mod usage;
 
 pub use adapter::{
     adapter_for, join_deltas, request_label, sse_data_payloads, AdapterKind, AnthropicAdapter,
@@ -45,9 +55,24 @@ pub use picker::{
     EffortChip, ModelInfo, ModelListKind, ModelListTransport, ModelRef, Surface, TEMPERATURE_CHIPS,
 };
 pub use presets::{is_known_preset, preset, preset_ids, AuthStyle, ProviderPreset, PRESETS};
+pub use chat_store::{now_ms, ChatStore, Conversation, MessageRec, Project, SearchHit};
+pub use commands::{
+    builtin_by_id, builtin_commands, placeholders_in, render_command, render_template, resolve_model,
+    AiCommand, OutputMode, RenderedCommand, TemplateContext, PLACEHOLDERS,
+};
+pub use markdown::{
+    escape_xml, is_wide_table, parse_markdown, render_mermaid_svg, Block, MarkdownDoc,
+    WIDE_TABLE_THRESHOLD,
+};
+pub use quick_ai::{QuickAiSession, Turn, DEFAULT_INACTIVITY_TIMEOUT};
+pub use quick_fix::{apply_fix, build_prompt, cheapest_model, plan_quick_fix, QuickFixOutcome, QuickFixPlan, SelectionReplacer};
 pub use secret::{
     credential_target, zeroize_bytes, CredentialManagerStore, MemorySecretStore, SecretBuf,
     SecretStore, CREDENTIAL_TARGET_PREFIX,
+};
+pub use usage::{
+    budget_status_for_spend, month_bounds_ms, month_of, BudgetStatus, Totals, UsageRecord, UsageTracker,
+    OVER_AT, WARN_AT,
 };
 
 /// Test-only lock serializing environment-variable mutations (`ZUG_DRY_RUN`).

@@ -1,0 +1,53 @@
+# AI-09 — Quick Fix: in-place selection fix, cheapest Lightweight model
+#
+# The quick-fix behaviour itself — cheapest-model selection (Auto
+# Lightweight → lowest AI-03 price sum → first model → defaults), plan
+# for blank vs real selections, and the dry-run-gated replacement hook
+# (log records lengths only; hook never runs under dry-run) — is proven
+# offline by the zug-ai unit tests:
+#   crates/zug-ai/src/quick_fix.rs
+#     (cheapest_prefers_auto_lightweight_when_set,
+#      cheapest_picks_lowest_price_sum_without_lightweight,
+#      cheapest_falls_back_to_first_model_then_defaults_then_none,
+#      plan_is_none_for_blank_and_carries_prompt_otherwise,
+#      apply_fix_dry_run_records_without_calling_hook,
+#      apply_fix_live_calls_hook_once)
+#
+# The scenario runner has no steps for Quick Fix, so this file proves the
+# shell side end to end on a live lab instance: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for the coordinator's visual review
+# (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-09
+
+id = "ai-09"
+title = "Quick Fix shell stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-09-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-09-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

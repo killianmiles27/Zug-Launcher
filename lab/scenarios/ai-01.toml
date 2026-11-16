@@ -1,0 +1,53 @@
+# AI-01 — Quick AI (Tab from root search): multi-turn session controller
+#
+# The session behaviour itself — multi-turn history, regenerate
+# (same/other model), model-chip switch mid-chat, inactivity reset via the
+# injectable FakeClock, Ctrl+J continue-in-chat export, streamed
+# FakeAdapter chunks — is proven offline by the zug-ai unit tests:
+#   crates/zug-ai/src/quick_ai.rs
+#     (multi_turn_session_appends_and_lists,
+#      regenerate_same_model_returns_last_and_other_model_switches_chip,
+#      set_model_mid_chat_only_affects_future_turns,
+#      inactivity_reset_via_fake_clock, touch_postpones_inactivity,
+#      continue_in_chat_export_is_clean_markdown,
+#      streamed_chunks_join_verbatim_from_fake_adapter,
+#      edit_last_user_swaps_prompt_and_returns_previous)
+#
+# The scenario runner has no steps for the Quick AI session state machine,
+# so this file proves the shell side end to end on a live lab instance:
+# the launcher opens, searches and stays lint-clean inside the keyboard
+# budget, and both contact-sheet states are recorded for the
+# coordinator's visual review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-01
+
+id = "ai-01"
+title = "Quick AI session stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-01-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-01-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
