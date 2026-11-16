@@ -20,6 +20,7 @@
 //! is the small, testable pieces it is built from.
 
 pub mod clock;
+pub mod fixtures;
 pub mod instance;
 pub mod log;
 pub mod pipe;
@@ -30,6 +31,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use clock::{FakeClock, MotionClock, FRAME_STEP};
+pub use fixtures::{
+    catalog_by_id, catalog_by_title, catalog_titles, clipboard_history_public,
+    fake_clipboard_history, fake_foreground_window, fake_windows, fake_windows_on_monitor,
+    files_by_name_containing, find_file, fixture_clock, install_dry_run_recorder, is_known_fixture,
+    known_fixture_ids, most_frequent, realistic_pc_apps, realistic_pc_apps_with_frecency,
+    realistic_tree_files, record_dry_run_to, AiChunk, ClipboardEntry, ClipboardKind,
+    FakeAiProvider, FixtureFile, FixtureItem, FixtureSet, FixtureWindow, ItemKind, APPS_FIXTURE_ID,
+    FILES_FIXTURE_ID, FRECENCY_ARC_HEAVY, REALISTIC_PC_TARGET, REALISTIC_TREE_COUNT,
+    REQUIRED_RANKING_TITLES,
+};
 pub use instance::{ClockStatus, LabFontPolicy, LabInstance, LabState, LabStatus, WindowReport};
 pub use log::LabLog;
 pub use rpc::{
