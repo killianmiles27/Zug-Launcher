@@ -1,4 +1,4 @@
-//! Clipboard history crate (`zug-clip`, CLIP-01…06).
+//! Clipboard history crate (`zug-clip`, CLIP-01…11).
 //!
 //! Captures every format on the Windows clipboard (`CF_UNICODETEXT`,
 //! `HTML Format`, `Rich Text Format`, `CF_DIBV5`/`PNG`, `CF_HDROP`),
@@ -12,7 +12,18 @@
 //! - [`crypto`] + [`retention`] (CLIP-03) encrypt blobs at rest (DPAPI
 //!   user key) and prune by age (`1d`…`unlimited`);
 //! - [`paste`] (CLIP-05/06) restores focus, writes the clipboard and
-//!   injects the paste chord, full-format or plain-text only.
+//!   injects the paste chord, full-format or plain-text only;
+//! - [`view`] (CLIP-04) is the Clipboard History query/filter + detail
+//!   preview model;
+//! - [`sequence`] (CLIP-07) is the sequential paste queue with its
+//!   idle timeout;
+//! - [`edit`] (CLIP-08) owns pin/rename/edit/delete helpers, with the
+//!   SQLite writes in [`store`];
+//! - [`ocr`] (CLIP-09) recognises image text on-device and indexes it
+//!   for search;
+//! - [`qr`] (CLIP-10) extracts QR payloads from image blobs;
+//! - [`snippet_ai`] (CLIP-11) turns a clip into a snippet draft or an
+//!   AI-chat payload.
 //!
 //! The real Win32 paths ([`capture::ClipboardListener`],
 //! [`capture::read_clipboard_formats`], [`paste`], [`crypto`]) are
@@ -23,13 +34,19 @@
 
 pub mod capture;
 pub mod crypto;
+pub mod edit;
 pub mod error;
 pub mod item;
 pub mod kind;
+pub mod ocr;
 pub mod paste;
 pub mod privacy;
+pub mod qr;
 pub mod retention;
+pub mod sequence;
+pub mod snippet_ai;
 pub mod store;
+pub mod view;
 
 pub use error::ClipError;
 pub use item::{

@@ -38,6 +38,10 @@ impl FormatBlob {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardItem {
     /// Stable id derived from the content hash (`clip_<16 hex>`).
+    ///
+    /// The id is derived from [`content_hash`] at capture time and never
+    /// changes afterwards: an edit that changes the content hash keeps the
+    /// original id (CLIP-08).
     pub id: String,
     /// Content hash (lowercase hex) used for dedupe.
     pub hash: String,
@@ -49,6 +53,10 @@ pub struct ClipboardItem {
     pub source_app: String,
     /// Capture time in Unix milliseconds.
     pub captured_at_ms: i64,
+    /// Pinned entries float above unpinned ones in history lists (CLIP-08).
+    pub pinned: bool,
+    /// User rename (CLIP-08); `None` until the entry is renamed.
+    pub display_name: Option<String>,
 }
 
 impl ClipboardItem {
@@ -79,6 +87,33 @@ impl ClipboardItem {
             .map(|blob| blob.format.as_str())
             .collect::<Vec<_>>()
             .join(" + ")
+    }
+
+    /// Display title for history rows and detail headers (CLIP-04/08):
+    /// the rename wins, else the first non-empty line of [`Self::preview`]
+    /// truncated to 60 chars, else the kind label. Never empty.
+    pub fn display_title(&self) -> String {
+        if let Some(name) = &self.display_name {
+            let name = name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+        }
+        let preview = self.preview();
+        if let Some(first) = preview.lines().map(str::trim).find(|line| !line.is_empty()) {
+            return truncate(first, 60);
+        }
+        self.kind.label().to_owned()
+    }
+
+    /// Decoded `CF_UNICODETEXT` payload, or empty when the item has none.
+    /// This is what edit-before-paste (CLIP-08) lets the user change.
+    pub fn editable_text(&self) -> String {
+        self.formats
+            .iter()
+            .find(|blob| blob.format == FORMAT_UNICODE_TEXT)
+            .map(|blob| decode_unicode_text(&blob.data))
+            .unwrap_or_default()
     }
 }
 
@@ -136,7 +171,20 @@ pub fn build_item(
         formats: sorted,
         source_app: source_app.to_owned(),
         captured_at_ms,
+        pinned: false,
+        display_name: None,
     })
+}
+
+/// Truncate to at most `max` chars (never splits a char boundary or an
+/// emoji); appends `…` when truncation actually happened.
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() > max {
+        let cut: String = text.chars().take(max - 1).collect();
+        format!("{cut}…")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// Decode a `CF_UNICODETEXT` blob (UTF-16LE, usually NUL-terminated).

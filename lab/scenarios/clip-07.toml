@@ -1,0 +1,35 @@
+# CLIP-07 — Paste sequentially.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but it has no steps that can switch the OS
+# foreground HWND (only open/close/type/key/select/wait/shot are
+# runnable; see crates/zug-lab/src/scenario.rs), so this file proves the
+# shell side end to end on a live lab instance: the launcher opens and
+# stays lint-clean inside the keyboard budget. The sequential paste
+# queue itself — queue + cursor, idle timeout 30s/1m/3m, Reset Paste
+# Sequence — is covered by unit tests:
+#   crates/zug-clip/src/sequence.rs
+#     (in-order pasting, expiry clearing the queue,
+#      reset restarting the idle timer, FakeClock determinism)
+#
+# Run: cargo xtask lab --filter clip-07
+
+id = "clip-07"
+title = "Sequential paste smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "paste-sequence"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

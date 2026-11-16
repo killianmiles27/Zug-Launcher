@@ -1,0 +1,37 @@
+# CLIP-08 — Pin / rename / edit / delete entries.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shot — while every clipboard behaviour it stands for is asserted
+# deterministically in crates/zug-clip unit tests:
+#   crates/zug-clip/src/edit.rs
+#     (bulk window 5m/15m/30m/1h/24h, rename normalization)
+#   crates/zug-clip/src/store.rs
+#     (pin/rename/edit/delete + bulk delete within the window,
+#      pinned items excluded from bulk delete, edit keeps id/timestamp)
+#
+# Run: cargo xtask lab --filter clip-08
+
+id = "clip-08"
+title = "Pin/edit/delete smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-edit-delete"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
