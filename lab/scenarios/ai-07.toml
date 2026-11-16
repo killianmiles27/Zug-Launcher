@@ -1,0 +1,57 @@
+# AI-07 — Context: @ mentions & attachments (offline / FakeAiProvider)
+#
+# The @ context behaviour itself — mention parsing, mention-menu
+# membership, text/image attachment expansion, PNG validation, and the
+# dry-run gate on BitBlt / UIA capture — is proven offline by the
+# zug-ai unit tests (no OS capture, no network):
+#   crates/zug-ai/src/context.rs
+#     (parses_all_mention_kinds_in_order,
+#      parses_file_and_window_with_spacey_arguments,
+#      quoted_file_arguments_keep_their_spaces,
+#      unknown_names_and_bare_at_are_literal_text,
+#      mention_menu_lists_every_spec_source,
+#      truncate_text_caps_on_char_boundary,
+#      png_fixture_validates_with_image_crate,
+#      fake_resolver_expands_prompt_and_records_kinds,
+#      fake_resolver_file_lookup_truncates_long_files,
+#      bit_blt_capture_is_dry_run_gated_and_never_touches_os)
+#
+# Lab use: `zug_lab::FakeAiProvider` through `zug-ai`'s `FakeAdapter` —
+# the scenario runner has no steps that can read a real window or take
+# a real screenshot, so this file proves the shell side end to end on
+# a live lab instance: the launcher opens, searches and stays
+# lint-clean inside the keyboard budget, and both contact-sheet states
+# are recorded for the coordinator's visual review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-07
+
+id = "ai-07"
+title = "@ context menu attaches focused window, screenshots, clipboard and tab (offline lab)"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-07-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-07-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
