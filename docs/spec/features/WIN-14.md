@@ -4,7 +4,7 @@ title: "Layouts (multi-window, launch apps)"
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,22 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-14.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-14.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Worker evidence: new `layouts` module — `MAX_LAYOUT_WINDOWS = 8`,
+`LayoutTile { app, quicklink, left/top/width/height_frac }`,
+`MonitorSetup` (count + sizes + DPI fingerprint; `matches` gates
+auto-apply on docking), `save_current_layout` (work-area fractions,
+capped at 8), `plan_layout` (app-preferred matching, order
+fallback) and `apply_layout_multi` (compensated moves with
+restore-first + Undo push; unmatched windows per
+`OthersAction` leave/minimize/close). Quicklink spawning stays with
+the shell surface (documented in `layouts.rs`). Commands
+`save-current-layout` (dry-run `SaveLayout` record) and
+`apply-two-column-layout` (left tile via `apply_layout`, logs
+`SetWindowPos`) (WIN-14). Unit/dry-run: six `layouts::tests::*`.
+Scenario `lab/scenarios/win-14.toml` follows the win-01 smoke pattern.
+Real-Windows run left to coordinator.

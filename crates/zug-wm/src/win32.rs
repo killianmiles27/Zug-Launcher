@@ -368,6 +368,111 @@ pub fn destroy_window_gated(hwnd: isize) -> Result<ApplyOutcome, WmError> {
     }
 }
 
+/// Sets the always-on-top state (`SetWindowPos` with
+/// `HWND_TOPMOST` / `HWND_NOTOPMOST`, WIN-19), dry-run aware.
+///
+/// Records `SetWindowPos` with `insert_after=HWND_TOPMOST` (or
+/// `HWND_NOTOPMOST`) and `flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE`
+/// so the move never changes the position or takes focus. Like
+/// [`move_window_gated`], the dry-run branch returns before
+/// touching Win32.
+pub fn set_topmost_gated(hwnd: isize, enabled: bool) -> Result<ApplyOutcome, WmError> {
+    if hwnd == 0 {
+        return Err(WmError::InvalidHwnd);
+    }
+    let tag = if enabled {
+        "HWND_TOPMOST"
+    } else {
+        "HWND_NOTOPMOST"
+    };
+    let detail =
+        format!("hwnd=0x{hwnd:X} insert_after={tag} flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE");
+    if zug_platform::skip_if_dry_run("SetWindowPos", detail.clone()) {
+        return Ok(ApplyOutcome::dry_run("SetWindowPos", detail));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        // SAFETY: `hwnd` is caller-validated; coordinates/sizes are
+        // unused because SWP_NOMOVE | SWP_NOSIZE are set. `insert_after`
+        // is the well-known topmost sentinel, not an arbitrary handle.
+        let _ = unsafe {
+            SetWindowPos(
+                HWND(hwnd as *mut _),
+                Some(if enabled {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+        zug_platform::applied().record("SetWindowPos", detail.clone());
+        Ok(ApplyOutcome::applied("SetWindowPos", detail))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = detail;
+        Err(WmError::Unsupported)
+    }
+}
+
+/// Sets the window opacity via `SetLayeredWindowAttributes`
+/// (`alpha = opacity`, `LWA_ALPHA`, WIN-19), dry-run aware.
+///
+/// `opacity` is the Win32 alpha (`255` opaque, lower more
+/// transparent). The window must carry `WS_EX_LAYERED`; the live
+/// branch adds that style bit first when missing (the dry-run
+/// branch records only the `SetLayeredWindowAttributes` line,
+/// which is what lab assertions check). Once applied the window
+/// stays layered at the last alpha; `255` is fully visible.
+pub fn set_opacity_gated(hwnd: isize, opacity: u8) -> Result<ApplyOutcome, WmError> {
+    if hwnd == 0 {
+        return Err(WmError::InvalidHwnd);
+    }
+    let detail = format!(
+        "hwnd=0x{hwnd:X} opacity={opacity} alpha={opacity} flags=LWA_ALPHA structure=WS_EX_LAYERED"
+    );
+    if zug_platform::skip_if_dry_run("SetLayeredWindowAttributes", detail.clone()) {
+        return Ok(ApplyOutcome::dry_run("SetLayeredWindowAttributes", detail));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{COLORREF, HWND};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
+            LWA_ALPHA,
+        };
+        let handle = HWND(hwnd as *mut _);
+        // SAFETY: `handle` is caller-validated; `ex_style` is plain
+        // out-storage for one handle read.
+        let ex_style = unsafe { GetWindowLongPtrW(handle, GWL_EXSTYLE) as i64 };
+        let layered = crate::types::WS_EX_LAYERED;
+        if ex_style & layered != layered {
+            // SAFETY: setting the extended-style bit on a validated
+            // handle; the value is read-modify-write from this call.
+            unsafe { SetWindowLongPtrW(handle, GWL_EXSTYLE, (ex_style | layered) as isize) };
+        }
+        // SAFETY: `COLORREF(0)` is unused with LWA_ALPHA; `balpha` is
+        // the validated opacity byte.
+        let _ = unsafe { SetLayeredWindowAttributes(handle, COLORREF(0), opacity, LWA_ALPHA) };
+        zug_platform::applied().record("SetLayeredWindowAttributes", detail.clone());
+        Ok(ApplyOutcome::applied("SetLayeredWindowAttributes", detail))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = detail;
+        Err(WmError::Unsupported)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +509,63 @@ mod tests {
                 window.title
             );
         }
+    }
+
+    #[test]
+    fn topmost_and_opacity_writes_are_dry_run_gated() {
+        let _guard = crate::env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let hwnd: isize = 0x1001_A001;
+        assert!(set_topmost_gated(hwnd, true).unwrap().dry_run);
+        assert!(set_topmost_gated(hwnd, false).unwrap().dry_run);
+        assert!(set_opacity_gated(hwnd, 204).unwrap().dry_run);
+        assert!(set_opacity_gated(hwnd, 255).unwrap().dry_run);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].api, "SetWindowPos");
+        assert!(
+            entries[0].detail.contains("HWND_TOPMOST"),
+            "{:?}",
+            entries[0].detail
+        );
+        assert!(
+            entries[0].detail.contains("SWP_NOMOVE|SWP_NOSIZE"),
+            "{:?}",
+            entries[0].detail
+        );
+        assert_eq!(entries[1].api, "SetWindowPos");
+        assert!(
+            entries[1].detail.contains("HWND_NOTOPMOST"),
+            "{:?}",
+            entries[1].detail
+        );
+        assert_eq!(entries[2].api, "SetLayeredWindowAttributes");
+        assert!(
+            entries[2].detail.contains("opacity=204"),
+            "{:?}",
+            entries[2].detail
+        );
+        assert!(
+            entries[2].detail.contains("LWA_ALPHA"),
+            "{:?}",
+            entries[2].detail
+        );
+        assert!(
+            entries[3].detail.contains("opacity=255"),
+            "{:?}",
+            entries[3].detail
+        );
+        assert_eq!(
+            set_topmost_gated(0, true),
+            Err(crate::errors::WmError::InvalidHwnd)
+        );
+        assert_eq!(
+            set_opacity_gated(0, 204),
+            Err(crate::errors::WmError::InvalidHwnd)
+        );
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
     }
 }

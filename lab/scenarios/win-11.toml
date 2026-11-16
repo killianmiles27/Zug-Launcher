@@ -1,0 +1,31 @@
+# WIN-11 — Toggle Grid Overlay (keyboard cell grid, gap-aware selection).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * overlay toggle + pending cell — grid::tests::grid_state_toggles_overlay_and_clears_pending_cell
+#   * two-keypress cell pair — grid::tests::second_press_yields_the_cell_pair_and_resets
+#   * cell/range rects gap-aware — grid::tests::cell_and_range_rects_are_gap_aware
+#   * grid placement logs SetWindowPos — grid::tests::grid_placement_logs_the_compensated_setwindowpos
+#   * commands found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-11"
+title = "Grid overlay smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "grid"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

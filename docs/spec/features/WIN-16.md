@@ -4,7 +4,7 @@ title: Focus Next / Previous App Window
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,20 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-16.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-16.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Worker evidence: `display::same_app_windows` (real windows,
+case-insensitive app match with pid fallback, minimized kept so
+they can be restored), `next_focus_window` (cycle ±1 with
+wrap-around; unknown current cycles to first/last; empty set →
+`NoWindow`) and `apply_focus_cycle` (restore-first when minimized,
+then gated `SetForegroundWindow`). Commands
+`focus-next-app-window` / `focus-previous-app-window` (WIN-16).
+Unit/dry-run: `display::tests::focus_cycles_same_app_windows_with_wrap_around`,
+`display::tests::focus_restore_then_foregrounds_and_logs`,
+`commands::tests::minimize_focus_and_overlay_commands_log_the_expected_calls`.
+Scenario `lab/scenarios/win-16.toml` follows the win-01 smoke pattern.
+Real-Windows run left to coordinator.

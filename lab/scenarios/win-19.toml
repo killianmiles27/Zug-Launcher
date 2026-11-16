@@ -1,0 +1,31 @@
+# WIN-19 — Always on top / transparency toggles.
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * topmost toggle — overlays::tests::topmost_toggles_and_sets
+#   * opacity steps — overlays::tests::opacity_steps_clamp_between_ghost_and_opaque
+#   * topmost/opacity writes dry-run gated — win32::tests::topmost_and_opacity_writes_are_dry_run_gated
+#   * commands log HWND_TOPMOST + SetLayeredWindowAttributes — commands::tests::minimize_focus_and_overlay_commands_log_the_expected_calls
+#   * commands found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-19"
+title = "Always on top / opacity smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "overlays"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

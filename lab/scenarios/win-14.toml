@@ -1,0 +1,31 @@
+# WIN-14 — Layouts (multi-window up to 8/display, save, per-setup matching).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * layouts cap at 8 tiles — layouts::tests::layouts_hold_at_most_eight_tiles
+#   * setup matching — layouts::tests::setup_matching_fingerprints_count_size_and_dpi
+#   * save current layout fractions — layouts::tests::save_current_layout_stores_fractions_and_caps_at_eight
+#   * plan/apply with others leave/minimize/close — layouts::tests::applying_moves_matches_and_handles_others
+#   * save dry-run record — commands::tests::grid_gaps_and_save_return_dry_run_records_without_moving
+
+id = "win-14"
+title = "Layouts smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "layouts"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
