@@ -25,6 +25,12 @@ pub fn install_hook(instance: &Arc<LabInstance>) {
     }));
 }
 
+/// Mark the lab view as needing a newly presented frame.
+pub fn mark_dirty() {
+    #[cfg(windows)]
+    windows_capture::mark_dirty();
+}
+
 /// Record the lab window before its first frame.
 pub fn set_window_handle(hwnd: isize) {
     capture::set_window_handle(hwnd);
@@ -48,7 +54,7 @@ mod windows_capture {
         ffi::c_void,
         mem,
         sync::{
-            atomic::{AtomicPtr, Ordering},
+            atomic::{AtomicPtr, AtomicU64, Ordering},
             Condvar, Mutex, OnceLock,
         },
     };
@@ -67,10 +73,21 @@ mod windows_capture {
 
     type Present = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
     static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-    static FRAME: OnceLock<(Mutex<Option<RgbaImage>>, Condvar)> = OnceLock::new();
+    static TARGET_CHAIN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static DIRTY_GEN: AtomicU64 = AtomicU64::new(1);
+    #[derive(Default)]
+    struct Frame {
+        image: Option<RgbaImage>,
+        generation: u64,
+    }
+    static FRAME: OnceLock<(Mutex<Frame>, Condvar)> = OnceLock::new();
 
-    fn frame() -> &'static (Mutex<Option<RgbaImage>>, Condvar) {
-        FRAME.get_or_init(|| (Mutex::new(None), Condvar::new()))
+    fn frame() -> &'static (Mutex<Frame>, Condvar) {
+        FRAME.get_or_init(|| (Mutex::new(Frame::default()), Condvar::new()))
+    }
+
+    pub fn mark_dirty() {
+        DIRTY_GEN.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn install() -> Result<(), String> {
@@ -126,16 +143,22 @@ mod windows_capture {
                 &mut old,
             )
             .map_err(|e| e.to_string())?;
-            ORIGINAL.store(*slot, Ordering::Release);
+            let original = *slot;
+            ORIGINAL.store(original, Ordering::Release);
             *slot = present as *mut c_void;
             let mut ignored = PAGE_PROTECTION_FLAGS(0);
-            VirtualProtect(
+            if let Err(error) = VirtualProtect(
                 slot.cast(),
                 mem::size_of::<*mut c_void>(),
                 old,
                 &mut ignored,
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                // The page is still writable if restoring protection failed.
+                *slot = original;
+                return Err(error.to_string());
+            }
+            // Keep the vtable's owning DXGI objects alive as long as the hook.
+            mem::forget((device, factory, chain));
             Ok(())
         }
     }
@@ -145,9 +168,11 @@ mod windows_capture {
         let _ = std::panic::catch_unwind(|| {
             if capture::window_handle().is_some() {
                 if let Some(chain) = unsafe { IDXGISwapChain::from_raw_borrowed(&this) } {
-                    if let Ok(image) = unsafe { readback(chain) } {
+                    let generation = DIRTY_GEN.load(Ordering::Acquire);
+                    if let Ok(image) = unsafe { readback(chain, this) } {
                         if let Ok(mut cached) = frame().0.lock() {
-                            *cached = Some(image);
+                            cached.image = Some(image);
+                            cached.generation = generation;
                             frame().1.notify_all();
                         }
                     }
@@ -158,13 +183,36 @@ mod windows_capture {
         unsafe { original(this, sync, flags) }
     }
 
-    unsafe fn readback(chain: &IDXGISwapChain) -> Result<RgbaImage, String> {
+    unsafe fn readback(chain: &IDXGISwapChain, identity: *mut c_void) -> Result<RgbaImage, String> {
         unsafe {
             let texture: ID3D11Texture2D = chain.GetBuffer(0).map_err(|e| e.to_string())?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
             if desc.Width <= 1 || desc.Height <= 1 || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
                 return Err("not a lab frame".into());
+            }
+            let target = TARGET_CHAIN.load(Ordering::Acquire);
+            if target.is_null() {
+                let composition: IDXGISwapChain1 = chain.cast().map_err(|e| e.to_string())?;
+                let swap_desc = composition.GetDesc1().map_err(|e| e.to_string())?;
+                if swap_desc.AlphaMode != DXGI_ALPHA_MODE_PREMULTIPLIED {
+                    return Err("not a composition swapchain".into());
+                }
+                if TARGET_CHAIN
+                    .compare_exchange(
+                        std::ptr::null_mut(),
+                        identity,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    // Hold a COM reference so a destroyed window cannot recycle its address.
+                    mem::forget(chain.clone());
+                }
+            }
+            if TARGET_CHAIN.load(Ordering::Acquire) != identity {
+                return Err("not the lab swapchain".into());
             }
             let device: ID3D11Device = chain.GetDevice().map_err(|e| e.to_string())?;
             let context = device.GetImmediateContext().map_err(|e| e.to_string())?;
@@ -215,11 +263,18 @@ mod windows_capture {
         let cache = frame().0.lock().map_err(|_| "capture cache poisoned")?;
         let (cache, _) = frame()
             .1
-            .wait_timeout_while(cache, std::time::Duration::from_secs(5), |image| {
-                image.is_none()
+            .wait_timeout_while(cache, std::time::Duration::from_secs(5), |frame| {
+                frame.image.is_none()
             })
             .map_err(|_| "capture cache poisoned")?;
-        let image = cache.clone().ok_or("no presented frame available")?;
+        let requested_generation = DIRTY_GEN.load(Ordering::Acquire);
+        let (cache, _) = frame()
+            .1
+            .wait_timeout_while(cache, std::time::Duration::from_millis(250), |frame| {
+                frame.generation < requested_generation
+            })
+            .map_err(|_| "capture cache poisoned")?;
+        let image = cache.image.clone().ok_or("no presented frame available")?;
         let filter = if width >= image.width() && height >= image.height() {
             FilterType::Nearest
         } else {

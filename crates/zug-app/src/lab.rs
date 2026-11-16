@@ -359,6 +359,7 @@ pub fn attach_lab_window(
                 .error("status", &[("error", err.message().to_owned())]);
         }
     });
+    crate::capture::mark_dirty();
     window.refresh();
 }
 
