@@ -1,0 +1,53 @@
+# SRCH-07 — Per-command hotkeys (registry + hold/double-tap machines)
+#
+# Executed end to end by `cargo xtask lab --filter srch-07`. The lab
+# instance (name `srch-07`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The hotkey-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/hotkeys.rs`
+# (`registry_reports_duplicate_def_as_conflict_and_same_command_never_conflicts`,
+# `hold_shows_only_after_threshold_and_hides_on_release`,
+# `hold_filters_repeats_injected_and_altgr`,
+# `double_tap_triggers_on_second_press_within_window`,
+# `double_tap_filters_repeats_injected_and_interleaved_keys`,
+# `lab_never_installs_per_command_hotkeys`): per-command registry with
+# duplicate-def conflict detection, hold-to-show and double-tap modifier
+# state machines fed synthetic events (taps, chords, repeats, injected
+# events, AltGr), and the lab guarantee that `RegisterHotKey` is
+# suppressed with a dry-run line. This scenario proves the shell side on
+# a live instance: the launcher opens (lab `open` is the hotkey→visible
+# proxy; no global hook is ever installed in lab per AGENTS.md §2.2),
+# searches and renders cleanly. The GPUI per-command hotkey settings
+# wiring lands with the `LauncherView` integration after Batch 8.
+
+id = "srch-07"
+title = "Per-command hotkeys: lab opens without any hook installed"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

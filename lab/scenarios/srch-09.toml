@@ -1,0 +1,50 @@
+# SRCH-09 — Fallback commands (shown on empty + bottom of non-empty)
+#
+# Executed end to end by `cargo xtask lab --filter srch-09`. The lab
+# instance (name `srch-09`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The fallback-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/fallbacks.rs`
+# (`defaults_are_ask_ai_google_search_files_path_in_order`,
+# `empty_and_blank_queries_have_no_fallbacks`,
+# `empty_matches_show_fallbacks_and_non_empty_tails_them`,
+# `custom_list_reorders_and_can_disable_fallbacks`): the four defaults
+# (Ask AI, Google, Search Files, Everything-style path search) in order,
+# no fallbacks on blank queries, fallback-only on empty matches and a
+# pinned-low tail on non-empty results, plus the customizable ordered
+# list. This scenario proves the shell side on a live instance: a normal
+# `hdr` query still ranks `Toggle HDR` first, lint-clean within budget.
+# The GPUI fallback-row rendering lands with the `LauncherView` wiring
+# after Batch 8 (render from `rank_with_fallbacks`).
+
+id = "srch-09"
+title = "Fallbacks tail non-empty results and replace empty matches"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

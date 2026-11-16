@@ -39,7 +39,10 @@
 //! The crate is storage- and UI-free: callers pass [`SearchItem`] slices and
 //! get [`ScoredItem`]s back ordered best-first. The ranking test suite lives
 //! in `tests/ranking.rs` and runs every `tests/ranking.toml` case over the
-//! `zug-lab` fixture catalog.
+//! `zug-lab` fixture catalog. Beyond ranking, SRCH-07/08/09/13 add the
+//! per-command hotkey registry + hold/double-tap machines ([`hotkeys`]),
+//! inline command args ([`args`]), fallback commands ([`fallbacks`]) and
+//! URL detection ([`urls`]).
 //!
 //! [`frizbee`]: https://docs.rs/frizbee
 
@@ -50,9 +53,13 @@ pub mod store;
 
 pub mod actions;
 pub mod aliases;
+pub mod args;
+pub mod fallbacks;
 pub mod favorites;
+pub mod hotkeys;
 pub mod item;
 pub mod sections;
+pub mod urls;
 
 pub use actions::{
     all_action_ids, find_action, primary_action, rank_actions, ActionItem, ActionSlot, RankedAction,
@@ -61,11 +68,23 @@ pub use aliases::{
     alias_invocation, alias_tag, apply_alias_manager, matched_alias, with_manager_aliases,
     AliasInvocation, AliasManager,
 };
+pub use args::{
+    ArgKind, ArgsError, ArgsSession, CommandArg, Direction, Focus, TabOutcome, MAX_ARGS,
+};
+pub use fallbacks::{
+    append_fallbacks, build_fallbacks, rank_with_fallbacks, FallbackConfig, FallbackKind,
+    FALLBACK_ASK_AI_ID, FALLBACK_GOOGLE_ID, FALLBACK_PATH_SEARCH_ID, FALLBACK_SEARCH_FILES_ID,
+};
 pub use favorites::{
     favorites_sections, split_favorites, FavoriteManager, FavoriteSlot, FAVORITES_SECTION_ID,
     FAVORITES_SECTION_TITLE, MAX_FAVORITES,
 };
 
+pub use hotkeys::{
+    CommandHotkey, DoubleTapModifierStateMachine, DoubleTapOutcome, HoldOutcome,
+    HoldToShowStateMachine, HotkeyConflict, HotkeyMode, HotkeyRegistry,
+    DEFAULT_DOUBLE_TAP_WINDOW_MS, DEFAULT_HOLD_THRESHOLD_MS,
+};
 pub use item::{ItemKind, SearchItem};
 pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
 pub use score::{FieldKind, ScoreBreakdown, Sensitivity};
@@ -74,3 +93,14 @@ pub use store::{
     Store, StoreError, FRECENCY_CAP, FRECENCY_HALF_LIFE_DAYS, QUERY_LEARNING_CAP,
     QUERY_LEARNING_HALF_LIFE_DAYS,
 };
+pub use urls::{
+    detect_url, is_url_query, open_url, open_url_in_profile, prepend_url_actions, url_actions,
+    BrowserProfile, DetectedUrl, URL_OPEN_ID, URL_OPEN_IN_PREFIX,
+};
+
+/// Test-only lock serializing updates of process-wide lab mode.
+///
+/// `lab_mode()` is process-wide, so tests that toggle it must take this
+/// lock (see `hotkeys::tests` and `urls::tests`).
+#[cfg(test)]
+pub(crate) static SEARCH_LAB_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
