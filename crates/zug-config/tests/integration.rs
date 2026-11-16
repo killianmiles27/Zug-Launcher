@@ -1,0 +1,295 @@
+//! Integration tests for `zug-config` (DATA-01).
+//!
+//! Every test uses its own temp dir so parallel runs never share state.
+//! Temp dirs are left for the OS temp cleaner (they are small; this keeps
+//! the tests free of any deletion logic).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use zug_config::{ConfigFile, ConfigStore, ConfigWatcher, ReloadEvent};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh temp dir for one test.
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "zug-config-{tag}-{}-{n}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_file(dir: &Path, name: &str, contents: &str) {
+    fs::write(dir.join(name), contents).unwrap();
+}
+
+fn read_file(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(name)).unwrap()
+}
+
+/// Receives the next event, skipping any unrelated burst by looping until a
+/// matching predicate holds. Panics on timeout so flakes are obvious.
+fn recv_until(
+    watcher: &ConfigWatcher,
+    mut matches: impl FnMut(&ReloadEvent) -> bool,
+    label: &str,
+) -> ReloadEvent {
+    let deadline = Duration::from_secs(5);
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = deadline
+            .checked_sub(start.elapsed())
+            .unwrap_or(Duration::from_millis(1));
+        match watcher.recv_timeout(remaining) {
+            Ok(ev) if matches(&ev) => return ev,
+            Ok(_) => {
+                if start.elapsed() >= deadline {
+                    panic!("timed out waiting for {label}");
+                }
+            }
+            Err(_) => panic!("timed out waiting for {label}"),
+        }
+    }
+}
+
+#[test]
+fn missing_files_yield_defaults() {
+    let dir = temp_dir("defaults");
+    let store = ConfigStore::new(&dir);
+    let snap = store.snapshot();
+    assert_eq!(snap.app.hotkey, "Alt+Space");
+    assert_eq!(snap.app.theme, "system");
+    assert!(snap.snippets.is_empty());
+    assert!(snap.quicklinks.is_empty());
+    assert!(snap.providers.is_empty());
+    // Explicit reload agrees.
+    let reloaded = store.reload().unwrap();
+    assert_eq!(reloaded, snap);
+}
+
+#[test]
+fn ensure_defaults_creates_templates_without_overwriting() {
+    let dir = temp_dir("ensure");
+    let store = ConfigStore::new(&dir);
+    store.ensure_defaults().unwrap();
+    for f in ConfigFile::all() {
+        assert!(dir.join(f.filename()).exists(), "missing {}", f.filename());
+    }
+    // Templates are commented.
+    assert!(read_file(&dir, "config.toml").contains("# Zug Launcher"));
+    // Customise one file, call again, assert untouched.
+    write_file(&dir, "config.toml", "hotkey = \"Ctrl+Space\"\n");
+    store.ensure_defaults().unwrap();
+    assert_eq!(read_file(&dir, "config.toml"), "hotkey = \"Ctrl+Space\"\n");
+    assert_eq!(store.reload().unwrap().app.hotkey, "Ctrl+Space");
+}
+
+#[test]
+fn programmatic_save_preserves_comments_and_unknown_keys() {
+    let dir = temp_dir("preserve");
+    write_file(
+        &dir,
+        "config.toml",
+        "# My header comment\n# Second line\n\nhotkey = \"Alt+Space\"\nunknown_future_key = 42\n",
+    );
+    let store = ConfigStore::new(&dir);
+    let snap = store
+        .save_app(&zug_config::AppConfig {
+            hotkey: "Ctrl+Space".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(snap.app.hotkey, "Ctrl+Space");
+    let text = read_file(&dir, "config.toml");
+    assert!(text.contains("# My header comment"), "{text}");
+    assert!(text.contains("# Second line"), "{text}");
+    assert!(text.contains("unknown_future_key = 42"), "{text}");
+    assert!(text.contains("Ctrl+Space"), "{text}");
+}
+
+#[test]
+fn snippet_save_preserves_header_comment() {
+    let dir = temp_dir("snip-preserve");
+    write_file(
+        &dir,
+        "snippets.toml",
+        "# Keep me\n\n[[snippets]]\nkeyword = \"old\"\ntext = \"Old\"\n",
+    );
+    let store = ConfigStore::new(&dir);
+    let snap = store
+        .save_snippets(&[zug_config::Snippet {
+            keyword: "new".to_string(),
+            text: "New text".to_string(),
+            description: "d".to_string(),
+        }])
+        .unwrap();
+    assert_eq!(snap.snippets.len(), 1);
+    assert_eq!(snap.snippets[0].keyword, "new");
+    let text = read_file(&dir, "snippets.toml");
+    assert!(text.contains("# Keep me"), "{text}");
+    assert!(text.contains("keyword = \"new\""), "{text}");
+    assert!(!text.contains("keyword = \"old\""), "{text}");
+}
+
+#[test]
+fn quicklink_and_provider_saves_round_trip() {
+    let dir = temp_dir("roundtrip");
+    let store = ConfigStore::new(&dir);
+    let snap = store
+        .save_quicklinks(&[zug_config::Quicklink {
+            name: "Docs".to_string(),
+            url: "https://example.com/{argument}".to_string(),
+            description: "".to_string(),
+        }])
+        .unwrap();
+    assert_eq!(snap.quicklinks.len(), 1);
+    assert_eq!(snap.quicklinks[0].name, "Docs");
+
+    let snap = store
+        .save_providers(&[zug_config::Provider {
+            name: "OpenAI".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            models: vec!["gpt-x".to_string()],
+        }])
+        .unwrap();
+    assert_eq!(snap.providers.len(), 1);
+    assert_eq!(snap.providers[0].base_url, "https://api.openai.com/v1");
+    assert_eq!(snap.providers[0].models, vec!["gpt-x".to_string()]);
+}
+
+#[test]
+fn saves_leave_no_temp_files() {
+    let dir = temp_dir("atomic");
+    let store = ConfigStore::new(&dir);
+    store.ensure_defaults().unwrap();
+    store
+        .save_app(&zug_config::AppConfig {
+            hotkey: "Ctrl+Space".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    for n in &names {
+        assert!(!n.contains(".tmp"), "leftover temp file {n}");
+    }
+    // Exactly the four config files (plus nothing else).
+    assert_eq!(names.len(), 4, "{names:?}");
+}
+
+#[test]
+fn update_document_generic_mutation_preserves_formatting() {
+    use toml_edit::value;
+    let dir = temp_dir("doc-mutate");
+    write_file(
+        &dir,
+        "config.toml",
+        "# Header\n\n# Inline comment\nhotkey = \"Alt+Space\" # keep this\n",
+    );
+    let store = ConfigStore::new(&dir);
+    let snap = store
+        .update_document(ConfigFile::Config, |doc| {
+            doc["hotkey"] = value("Alt+Shift+Space");
+        })
+        .unwrap();
+    assert_eq!(snap.app.hotkey, "Alt+Shift+Space");
+    let text = read_file(&dir, "config.toml");
+    assert!(text.contains("# Header"), "{text}");
+    assert!(text.contains("# Inline comment"), "{text}");
+}
+
+#[test]
+fn reload_picks_up_external_edits() {
+    let dir = temp_dir("reload");
+    write_file(&dir, "config.toml", "hotkey = \"Alt+Space\"\n");
+    let store = Arc::new(ConfigStore::new(&dir));
+    assert_eq!(store.snapshot().app.hotkey, "Alt+Space");
+    // Simulated external edit (editor / dotfiles tool).
+    write_file(&dir, "config.toml", "hotkey = \"Ctrl+Space\"\n");
+    let snap = store.reload().unwrap();
+    assert_eq!(snap.app.hotkey, "Ctrl+Space");
+    assert_eq!(store.snapshot().app.hotkey, "Ctrl+Space");
+}
+
+#[test]
+fn invalid_toml_keeps_last_valid_and_surfaces_parse_error() {
+    let dir = temp_dir("invalid");
+    write_file(&dir, "config.toml", "hotkey = \"Alt+Space\"\n");
+    let store = ConfigStore::new(&dir);
+    assert_eq!(store.snapshot().app.hotkey, "Alt+Space");
+    write_file(&dir, "config.toml", "not = = valid\n[[[oops\n");
+    let err = store.reload().unwrap_err();
+    assert_eq!(err.file(), Some("config.toml"));
+    // Last valid snapshot retained.
+    assert_eq!(store.snapshot().app.hotkey, "Alt+Space");
+}
+
+#[test]
+fn watcher_reloads_external_edits() {
+    let dir = temp_dir("watch-reload");
+    write_file(&dir, "config.toml", "hotkey = \"Alt+Space\"\n");
+    let store = Arc::new(ConfigStore::new(&dir));
+    let watcher = ConfigWatcher::start(Arc::clone(&store)).unwrap();
+    // External edit.
+    write_file(&dir, "config.toml", "hotkey = \"Ctrl+Space\"\n");
+    let ev = recv_until(
+        &watcher,
+        |e| matches!(e, ReloadEvent::Updated(s) if s.app.hotkey == "Ctrl+Space"),
+        "Updated with new hotkey",
+    );
+    match ev {
+        ReloadEvent::Updated(s) => assert_eq!(s.app.hotkey, "Ctrl+Space"),
+        other => panic!("unexpected event {other:?}"),
+    }
+    // Shared snapshot updated in place.
+    assert_eq!(store.snapshot().app.hotkey, "Ctrl+Space");
+}
+
+#[test]
+fn watcher_error_then_recovery() {
+    let dir = temp_dir("watch-error");
+    write_file(&dir, "config.toml", "hotkey = \"Alt+Space\"\n");
+    let store = Arc::new(ConfigStore::new(&dir));
+    let watcher = ConfigWatcher::start(Arc::clone(&store)).unwrap();
+
+    write_file(&dir, "config.toml", "not = = valid\n[[[oops\n");
+    let ev = recv_until(
+        &watcher,
+        |e| matches!(e, ReloadEvent::Error { .. }),
+        "Error on invalid TOML",
+    );
+    match ev {
+        ReloadEvent::Error { file, message } => {
+            assert_eq!(file, "config.toml");
+            assert!(!message.is_empty());
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    // Invalid edit must not clobber good state.
+    assert_eq!(store.snapshot().app.hotkey, "Alt+Space");
+
+    // Fix the file: watcher recovers.
+    write_file(&dir, "config.toml", "hotkey = \"Alt+Shift+Space\"\n");
+    let ev = recv_until(
+        &watcher,
+        |e| matches!(e, ReloadEvent::Updated(s) if s.app.hotkey == "Alt+Shift+Space"),
+        "Updated after fixing TOML",
+    );
+    match ev {
+        ReloadEvent::Updated(s) => assert_eq!(s.app.hotkey, "Alt+Shift+Space"),
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert_eq!(store.snapshot().app.hotkey, "Alt+Shift+Space");
+}

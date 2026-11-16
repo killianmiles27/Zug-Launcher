@@ -6,6 +6,7 @@ members = [
     "crates/zug-app",
     "crates/zug-platform",
     "crates/zug-lab",
+    "crates/zug-config",
 ]
 
 [workspace.package]
@@ -16,6 +17,10 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# DATA-01: config files + live reload (docs/spec/stack.md). toml_edit 0.22 is
+# the version toml 0.8 already pulls in, so the tree stays single-versioned.
+toml_edit = "0.22"
+notify = "8"
 
 # GPUI: Zed's GPU-accelerated UI framework, using the published crates.io release
 # 0.2.2 (same upstream as the git dependency named in docs/spec/stack.md). The
