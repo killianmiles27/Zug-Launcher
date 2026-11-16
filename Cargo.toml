@@ -15,6 +15,7 @@ members = [
     "crates/zug-sys",
     "crates/zug-win",
     "crates/zug-wm",
+    "crates/zug-ai",
     "crates/zugctl",
 ]
 

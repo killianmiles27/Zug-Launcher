@@ -66,3 +66,10 @@
 - Marked 18 more features `done`: `CLIP-01/02/03/05/06`, `CORE-09/10/11/13/20/23`, `SRCH-05/11/12/14/15/16/17` (**53 features done**).
 - Pre-wired `rqrr 0.8` + `Media_Ocr`/`Graphics_Imaging`/`Storage_Streams` (`zug-clip`) and `serde_json` (`zug-apps`) on `main` and verified `cargo check --workspace` green.
 - Next: dispatch Batch 12 (`[CLIP-04,07,08,09,10,11]`, `[APP-10]`, `[CALC-05]`) alongside `shell-wire` finishing `cargo xtask check`.
+
+
+## Batch 10–13 Closeout & Batch 14 Dispatch (2026-11-16 21:21)
+- Closed `shell-wire` (`CORE-12`, `CORE-22`, `SRCH-04/06/08/09/10/13`), `[APP-10]`, `[CALC-05]` (wired `travel::is_travel_query` trigger), and `[CLIP-04,07,08,09,10,11]` (`6` modules + 59 `zug-clip` tests, zero `unsafe` outside existing audited `capture`/`crypto`/`paste`/`privacy`).
+- Reviewed contact sheets and merged Batch 13: `[WINT-01,02,04,09]` (Settings catalog, Run/RunMRU, Hyper Key state machine, Emoji picker) and `[WIN-01..07,17]` (`zug-wm` planner/switcher/dry-run Win32, 41 tests).
+- Marked `APP-10`, `CALC-05`, `CLIP-04/07/08/09/10/11`, `WINT-01`, `WINT-02`, `WINT-09` `done` (**73 features done**); logged `WINT-04` as `blocked` in `NEEDS-USER.md` for human Raycast-closed verification; kept `WIN-01..07,17` `in-review` pending real-Windows check.
+- Pre-wired `zug-sys`, `zug-links`, `zug-config` (`serde_json`), and `zug-ai` (`eventsource-stream`, `serde_yaml`, `reqwest`, `Win32_Security_Credentials`); dispatched `sys-core` (`[SYS-01..08]`) + `links-core` (`[QL-01..03]`) in `run_ca4836e4eb42`.
