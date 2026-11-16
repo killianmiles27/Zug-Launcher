@@ -11,10 +11,12 @@
 //!   lab --selftest                  real `zug.exe --lab` instances, isolated and focus-safe
 //!   perf [--smoke] [--lab <name>]   budget probe (LAB-08): ephemeral instance, graded vs perf-budgets.toml
 //!   ui-lint                         9-rule lint over a layout dump (LAB-04)
+//!   golden [candidate]              perceptual golden-screenshot diff (LAB-06)
 //!
-//! Golden screenshots and scenario runner are added by LAB-03/LAB-05/LAB-06/LAB-07.
+//! The scenario runner arrives with LAB-05; golden screenshots ship here (LAB-06).
 
 mod check;
+mod golden;
 mod lab;
 mod perf;
 mod ui_lint;
@@ -497,8 +499,9 @@ fn main() -> ExitCode {
         Some("perf") => perf::main(&args[1..]),
         Some("check") => check::main(),
         Some("ui-lint") => ui_lint::main(&args[1..]),
+        Some("golden") => golden::main(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <spec|check|lab|perf|ui-lint> ...");
+            eprintln!("usage: cargo xtask <spec|check|lab|perf|ui-lint|golden> ...");
             eprintln!("  spec <check|ready|status|show|index> ...");
             eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest, perf --smoke, ui-lint");
             eprintln!(
@@ -509,6 +512,9 @@ fn main() -> ExitCode {
             );
             eprintln!(
                 "  ui-lint [file] [--lab <name>]  layout lint over design-tokens.toml (LAB-04)"
+            );
+            eprintln!(
+                "  golden [candidate]           golden-screenshot diffs, --bless accepts (LAB-06)"
             );
             ExitCode::from(2)
         }
