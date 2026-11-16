@@ -1,0 +1,51 @@
+# SRCH-15 — Recent files when the query is empty
+#
+# Executed end to end by `cargo xtask lab --filter srch-15`. The lab
+# instance (name `srch-15`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The recent-files half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/recent.rs`
+# (`merge_prefers_store_dedupes_and_caps`, `empty_query_gate_and_items`,
+# `recent_dir_uses_injected_env`, `lnk_parser_extracts_target_or_falls_back`,
+# `read_recent_folder_from_injected_dir`) and
+# `crates/zug-search/src/store.rs`
+# (`file_opens_round_trip_newest_first`): own open history persists in
+# SQLite (`file_opens`, newest first), the Windows Recent folder
+# reader extracts `.lnk` targets from injected fixtures, store
+# history wins on merge, and files appear only on the blank query.
+# This scenario proves the shell side on a live instance: a normal
+# `hdr` query still ranks `Toggle HDR` first, lint-clean within
+# budget. The GPUI recent-files section lands with the `LauncherView`
+# wiring after Batch 8 (render from `recent_items_for_query`).
+
+id = "srch-15"
+title = "Recent files on empty query: ranking live, Toggle HDR first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

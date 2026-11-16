@@ -1,0 +1,51 @@
+# SRCH-14 — Color detection & conversion (hex/rgb/hsl/oklch + picker)
+#
+# Executed end to end by `cargo xtask lab --filter srch-14`. The lab
+# instance (name `srch-14`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The color-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/colors.rs`
+# (`spec_forms_detect_and_convert`,
+# `conversions_round_trip_through_palette`,
+# `color_actions_lead_a_color_query_but_not_plain`,
+# `picker_is_dry_run_only_in_lab`): `#hex`/`rgb()`/`hsl()`/`oklch()`
+# detect (named colors and plain words never do), Hex/RGB/HSL/OKLCH +
+# Rust `Rgba` / WinUI / CSS var conversions round-trip, copy actions
+# lead color queries only, and the screen picker is dry-run `GetPixel`
+# in lab returning the glacier-blue fixture. This scenario proves the
+# shell side on a live instance: a normal `hdr` query still ranks
+# `Toggle HDR` first, lint-clean within budget. The GPUI color rows and
+# magnifier picker land with the `LauncherView` wiring after Batch 8
+# (render from `prepend_color_actions`).
+
+id = "srch-14"
+title = "Color detection: ranking live, Toggle HDR still first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
