@@ -4,7 +4,7 @@ title: Custom window commands
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,21 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-13.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-13.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Worker evidence: new `custom` module — `Dimension::Points` /
+`Percent`, `CustomSpec { x, y, width, height }::resolve`
+(sizes clamped to the work area), `parse_wm_deeplink`
+(`zug://wm/move?x=100&y=100&w=800&h=600`, percent form and
+`pos=/size=` shorthand, strict failure on unknown params) plus
+`is_wm_deeplink`. Negative offsets are origin-relative points
+(`-100` on the primary lands at `-100`, `-800` on a monitor at 1920
+lands at 1120 — documented in `custom.rs`). Command
+`place-window-custom` (centred-half preset 25/25/50/50%) logs
+compensated `SetWindowPos` (WIN-13). Unit/dry-run: four
+`custom::tests::*` plus `commands::tests::edge_exact_custom_and_layout_moves_log_setwindowpos`.
+Scenario `lab/scenarios/win-13.toml` follows the win-01 smoke pattern.
+Real-Windows run left to coordinator.

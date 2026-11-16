@@ -1,0 +1,30 @@
+# WIN-16 — Focus Next / Previous App Window (SetForegroundWindow cycle).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * same-app cycle with wrap-around — display::tests::focus_cycles_same_app_windows_with_wrap_around
+#   * restore + foreground log — display::tests::focus_restore_then_foregrounds_and_logs
+#   * command logs SetForegroundWindow — commands::tests::minimize_focus_and_overlay_commands_log_the_expected_calls
+#   * commands found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-16"
+title = "Focus next app window smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "focus"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

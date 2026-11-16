@@ -16,7 +16,7 @@
 //!   rect at the work origin instead of dividing by zero.
 
 use crate::config::WmConfig;
-use crate::types::{MonitorWorkArea, WindowRect};
+use crate::types::{MonitorWorkArea, WindowRect, WmGaps};
 
 /// Floor for "visible on screen": moves keep at least this many pixels
 /// of the window inside the work area.
@@ -506,6 +506,12 @@ pub fn map_rect_with_dpi(
 /// `current_index` is the monitor the window is on; returns the
 /// `(target_index, target)` pair, or `None` when there is only one
 /// monitor (or none).
+///
+/// WIN-09: the map is DPI-aware ([`map_rect_with_dpi`]): a window
+/// that kept its proportional size on a 200%-DPI panel shrinks when
+/// it lands on a 100%-DPI panel, and vice versa. With equal DPI this
+/// is exactly the proportional map, so WIN-05 behaviour is
+/// unchanged.
 pub fn next_display(
     current: &WindowRect,
     monitors: &[MonitorWorkArea],
@@ -535,12 +541,214 @@ fn step_display(
     let len = monitors.len() as i32;
     let index = current_index as i32;
     let target = (index + direction).rem_euclid(len) as usize;
-    let mapped = map_to_monitor(
+    let mapped = map_rect_with_dpi(
         current,
         &monitors[current_index.min(monitors.len() - 1)],
         &monitors[target],
     );
     Some((target, mapped))
+}
+
+/// Insets `rect` by the gaps for its situation on `monitor`
+/// (WIN-12): outer sides (flush with the work-area edge) are
+/// inset by `screen_gap`, inner sides (facing a neighbour) by
+/// `window_gap / 2`, so two adjacent tiles share exactly
+/// `window_gap` pixels and the outer edge sits `screen_gap`
+/// from the edge. Zero gaps are the identity. The result never
+/// goes negative in size.
+pub fn apply_gaps(rect: &WindowRect, monitor: &MonitorWorkArea, gaps: &WmGaps) -> WindowRect {
+    let gaps = gaps.clamped();
+    if gaps.is_zero() {
+        return *rect;
+    }
+    let outer = gaps.screen_gap;
+    let inner = gaps.window_gap / 2;
+    let left = if rect.left <= monitor.left {
+        outer
+    } else {
+        inner
+    };
+    let right = if rect.right() >= monitor.right() {
+        outer
+    } else {
+        inner
+    };
+    let top = if rect.top <= monitor.top {
+        outer
+    } else {
+        inner
+    };
+    let bottom = if rect.bottom() >= monitor.bottom() {
+        outer
+    } else {
+        inner
+    };
+    WindowRect::new(
+        rect.left + left,
+        rect.top + top,
+        (rect.width - left - right).max(0),
+        (rect.height - top - bottom).max(0),
+    )
+}
+
+/// The inner work area after the screen gap (WIN-12): the
+/// `rcWork` rect pulled in by `screen_gap` on every side. Uses the
+/// clamped screen gap only (the window gap separates tiles, it
+/// does not shrink the usable area).
+pub fn inset_work_area(monitor: &MonitorWorkArea, gaps: &WmGaps) -> WindowRect {
+    let gap = gaps.clamped().screen_gap;
+    if gap <= 0 {
+        return monitor.rect();
+    }
+    WindowRect::new(
+        monitor.left + gap,
+        monitor.top + gap,
+        (monitor.width - gap * 2).max(0),
+        (monitor.height - gap * 2).max(0),
+    )
+}
+
+/// Clamps one axis coordinate so a window of `size` stays inside
+/// `[origin + gap, origin + span - gap - size]` (or sits at the
+/// inner origin when it does not fit).
+fn clamp_axis(position: i32, origin: i32, span: i32, gap: i32, size: i32) -> i32 {
+    let low = origin + gap;
+    let high = origin + span - gap - size;
+    if high < low {
+        low
+    } else {
+        position.clamp(low, high)
+    }
+}
+
+/// Move to the screen edge in `direction`, preserving size
+/// (WIN-08).
+///
+/// The moving edge lands `screen_gap` from the work-area edge;
+/// the other axis is clamped inside the gapped area so a window
+/// pushed to the edge never slides off screen. A window larger
+/// than the gapped area is first shrunk to fit (its size is
+/// otherwise preserved exactly). Zero gaps land exactly on the
+/// edge. This is distinct from WIN-06 nudging
+/// ([`move_rect`]): it is a jump to the edge, not a step.
+pub fn move_to_edge_rect(
+    current: &WindowRect,
+    direction: MoveDirection,
+    monitor: &MonitorWorkArea,
+    gaps: &WmGaps,
+) -> WindowRect {
+    let gap = gaps.clamped().screen_gap;
+    let inner_w = (monitor.width - gap * 2).max(1);
+    let inner_h = (monitor.height - gap * 2).max(1);
+    let width = current.width.clamp(1, inner_w);
+    let height = current.height.clamp(1, inner_h);
+    match direction {
+        MoveDirection::Left => WindowRect::new(
+            monitor.left + gap,
+            clamp_axis(current.top, monitor.top, monitor.height, gap, height),
+            width,
+            height,
+        ),
+        MoveDirection::Right => WindowRect::new(
+            monitor.right() - gap - width,
+            clamp_axis(current.top, monitor.top, monitor.height, gap, height),
+            width,
+            height,
+        ),
+        MoveDirection::Up => WindowRect::new(
+            clamp_axis(current.left, monitor.left, monitor.width, gap, width),
+            monitor.top + gap,
+            width,
+            height,
+        ),
+        MoveDirection::Down => WindowRect::new(
+            clamp_axis(current.left, monitor.left, monitor.width, gap, width),
+            monitor.bottom() - gap - height,
+            width,
+            height,
+        ),
+    }
+}
+
+/// Moves to an exact position `(x, y)`, preserving size (WIN-10
+/// "Move Window, e.g. 100,100"). No clamping: the caller may
+/// intentionally place a window partially off the primary
+/// monitor (negative coordinates are legal for monitors left of
+/// the primary), so the exact values win verbatim.
+pub fn move_to_position(current: &WindowRect, x: i32, y: i32) -> WindowRect {
+    WindowRect::new(x, y, current.width, current.height)
+}
+
+/// Resizes to exact dimensions `(w, h)`, preserving position
+/// (WIN-10 "Resize Window"). Sizes are clamped to
+/// `1..=work-area` so a typo (or a huge parsed value) cannot
+/// create an off-screen giant window.
+pub fn resize_to(
+    current: &WindowRect,
+    width: i32,
+    height: i32,
+    monitor: &MonitorWorkArea,
+) -> WindowRect {
+    WindowRect::new(
+        current.left,
+        current.top,
+        width.clamp(1, monitor.width.max(1)),
+        height.clamp(1, monitor.height.max(1)),
+    )
+}
+
+/// One gap-aware grid cell (WIN-11 primitive): column/row inside
+/// a `cols` x `rows` overlay on `monitor`, inset by `gaps`.
+pub fn grid_cell_rect(
+    monitor: &MonitorWorkArea,
+    col: usize,
+    row: usize,
+    cols: usize,
+    rows: usize,
+    gaps: &WmGaps,
+) -> WindowRect {
+    if cols == 0 || rows == 0 {
+        return WindowRect::new(monitor.left, monitor.top, 0, 0);
+    }
+    apply_gaps(
+        &grid_rect(monitor, col.min(cols - 1), row.min(rows - 1), cols, rows),
+        monitor,
+        gaps,
+    )
+}
+
+/// The union of grid cells from `(col1, row1)` to `(col2, row2)`
+/// inclusive (WIN-11 two-keypress selection), gap-aware. The
+/// corners may be given in either order.
+#[allow(clippy::too_many_arguments)] // grid range needs both corners plus monitor/spec/gaps
+pub fn grid_range_rect(
+    monitor: &MonitorWorkArea,
+    col1: usize,
+    row1: usize,
+    col2: usize,
+    row2: usize,
+    cols: usize,
+    rows: usize,
+    gaps: &WmGaps,
+) -> WindowRect {
+    if cols == 0 || rows == 0 {
+        return WindowRect::new(monitor.left, monitor.top, 0, 0);
+    }
+    let (c1, c2) = (col1.min(col2), col1.max(col2));
+    let (r1, r2) = (row1.min(row2), row1.max(row2));
+    let (left, width) = span_range(
+        monitor.left,
+        monitor.width,
+        c1 as f64 / cols as f64,
+        (c2 + 1) as f64 / cols as f64,
+    );
+    let (top, height) = span_range(
+        monitor.top,
+        monitor.height,
+        r1 as f64 / rows as f64,
+        (r2 + 1) as f64 / rows as f64,
+    );
+    apply_gaps(&WindowRect::new(left, top, width, height), monitor, gaps)
 }
 
 #[cfg(test)]
@@ -818,5 +1026,125 @@ mod tests {
         assert_eq!(index, 1, "prev before the first wraps to the last");
         assert_eq!(next_display(&current, &monitors[..1], 0), None);
         assert_eq!(next_display(&current, &[], 0), None);
+    }
+
+    #[test]
+    fn next_display_scales_for_dpi_across_monitors() {
+        // Same-resolution panels, different DPI (WIN-09): the
+        // proportional rect is reproduced, then the size is
+        // scaled by dst.dpi / src.dpi.
+        let hi = MonitorWorkArea::with_dpi(0, 0, 1920, 1040, 192);
+        let lo = MonitorWorkArea::with_dpi(1920, 0, 1920, 1040, 96);
+        let monitors = [hi, lo];
+        let current = WindowRect::new(0, 0, 960, 1040);
+        let (index, rect) = next_display(&current, &monitors, 0).expect("two monitors");
+        assert_eq!(index, 1);
+        // Proportional left-half is 1920,0 960x1040, then halved
+        // by DPI and re-centred: 480x520 at (2160, 260).
+        assert_eq!(rect, WindowRect::new(2160, 260, 480, 520));
+        // Back to the hi-DPI panel doubles the size again.
+        let (index, back) = next_display(&rect, &monitors, 1).expect("wraps");
+        assert_eq!(index, 0);
+        assert_eq!(back.width, 960);
+        assert_eq!(back.height, 1040);
+    }
+
+    #[test]
+    fn move_to_edge_preserves_size_and_respects_screen_gap() {
+        let monitor = MonitorWorkArea::new(0, 0, 1920, 1040);
+        let current = WindowRect::new(100, 100, 800, 600);
+        let no_gaps = WmGaps::zero();
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Left, &monitor, &no_gaps),
+            WindowRect::new(0, 100, 800, 600)
+        );
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Right, &monitor, &no_gaps),
+            WindowRect::new(1120, 100, 800, 600)
+        );
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Up, &monitor, &no_gaps),
+            WindowRect::new(100, 0, 800, 600)
+        );
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Down, &monitor, &no_gaps),
+            WindowRect::new(100, 440, 800, 600)
+        );
+        // With an 8 px screen gap the moving edge stops 8 px short.
+        let gaps = WmGaps::new(8, 0);
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Left, &monitor, &gaps),
+            WindowRect::new(8, 100, 800, 600)
+        );
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Right, &monitor, &gaps),
+            WindowRect::new(1112, 100, 800, 600)
+        );
+        // Secondary monitor with a negative origin works the same.
+        let shifted = MonitorWorkArea::new(-1440, 0, 1440, 900);
+        assert_eq!(
+            move_to_edge_rect(&current, MoveDirection::Left, &shifted, &no_gaps),
+            WindowRect::new(-1440, 100, 800, 600)
+        );
+        // Oversized windows shrink to the gapped area instead of
+        // being placed off-screen.
+        let huge = WindowRect::new(0, 0, 5000, 5000);
+        let fitted = move_to_edge_rect(&huge, MoveDirection::Left, &monitor, &gaps);
+        assert_eq!(fitted, WindowRect::new(8, 8, 1904, 1024));
+    }
+
+    #[test]
+    fn exact_move_and_resize_keep_the_other_axis() {
+        let monitor = monitor();
+        let current = WindowRect::new(100, 100, 800, 600);
+        // Move preserves size; negative coords are kept verbatim.
+        assert_eq!(
+            move_to_position(&current, 100, 100),
+            WindowRect::new(100, 100, 800, 600)
+        );
+        assert_eq!(
+            move_to_position(&current, -800, -50),
+            WindowRect::new(-800, -50, 800, 600)
+        );
+        // Resize preserves position and clamps to the work area.
+        assert_eq!(
+            resize_to(&current, 640, 480, &monitor),
+            WindowRect::new(100, 100, 640, 480)
+        );
+        assert_eq!(
+            resize_to(&current, 99999, 0, &monitor),
+            WindowRect::new(100, 100, 1920, 1)
+        );
+    }
+
+    #[test]
+    fn gaps_inset_outer_by_screen_gap_and_inner_by_half_window_gap() {
+        let gaps = WmGaps::new(8, 8);
+        let monitor = MonitorWorkArea::new(0, 0, 1920, 1040);
+        // Left half: outer sides (left/top/bottom) inset by the
+        // screen gap 8, the inner side (right) by window_gap/2 = 4.
+        let tiled = apply_gaps(&WindowRect::new(0, 0, 960, 1040), &monitor, &gaps);
+        assert_eq!(tiled, WindowRect::new(8, 8, 948, 1024));
+        // Zero gaps are the identity.
+        assert_eq!(
+            apply_gaps(&WindowRect::new(5, 6, 100, 50), &monitor, &WmGaps::zero()),
+            WindowRect::new(5, 6, 100, 50)
+        );
+        // Two neighbours share exactly window_gap pixels.
+        let left = apply_gaps(&WindowRect::new(0, 0, 960, 1040), &monitor, &gaps);
+        let right = apply_gaps(&WindowRect::new(960, 0, 960, 1040), &monitor, &gaps);
+        assert_eq!(right.left - left.right(), 8);
+        assert_eq!(left.left - monitor.left, 8, "outer = screen_gap");
+        assert_eq!(monitor.right() - right.right(), 8, "outer = screen_gap");
+        // Inset work area and oversized-gap clamping.
+        assert_eq!(
+            inset_work_area(&monitor, &WmGaps::new(8, 16)),
+            WindowRect::new(8, 8, 1904, 1024)
+        );
+        assert_eq!(inset_work_area(&monitor, &WmGaps::zero()), monitor.rect());
+        assert_eq!(
+            apply_gaps(&WindowRect::new(0, 0, 10, 10), &monitor, &gaps).width,
+            0
+        );
     }
 }

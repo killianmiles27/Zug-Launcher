@@ -1,5 +1,5 @@
 //! Window commands: catalogue + search + dry-run-aware executor
-//! (WIN-01…07, WIN-17).
+//! (WIN-01…07, WIN-08…16, WIN-17, WIN-19).
 //!
 //! [`all_wm_commands`] is the single source of truth for every command
 //! the task names. Each entry pairs a stable id and a Verb+Object
@@ -18,11 +18,14 @@
 use zug_search::{rank, ItemKind, ScoredItem, SearchItem};
 
 use crate::config::WmConfig;
+use crate::custom::CustomSpec;
 use crate::errors::{check_uipi, WmError};
 use crate::planner::{self, Fourth, HalfSide, HalfStep, MoveDirection, Quarter, Sixth, ThirdKind};
 use crate::restore::{FullscreenTracker, RestoreStack};
-use crate::types::{compensate, ApplyOutcome, FrameInset, MonitorWorkArea, WindowRect};
-use crate::win32;
+use crate::types::{
+    compensate, ApplyOutcome, DesktopWindow, FrameInset, MonitorWorkArea, WindowRect, WmGaps,
+};
+use crate::{display, layouts, overlays, win32};
 
 /// One layout/switcher action a command performs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,14 +68,61 @@ pub enum WmAction {
     IncreaseHeight,
     /// Decrease height step (WIN-06).
     DecreaseHeight,
-    /// Move to the next display, keeping proportional rect (WIN-05).
+    /// Move to the next display, keeping proportional rect (WIN-05);
+    /// DPI-scaled per WIN-09 (equal DPI is the plain proportional map).
     NextDisplay,
-    /// Move to the previous display (WIN-05).
+    /// Move to the previous display (WIN-05 + WIN-09 DPI-scaled).
     PrevDisplay,
     /// Undo: restore the previous size & position (WIN-07).
     Undo,
     /// Open the WIN-17 fuzzy window switcher (no layout target).
     OpenSwitcher,
+    /// Move to the screen edge in `MoveDirection`, preserving size
+    /// (WIN-08, gap-aware via the screen gap).
+    MoveToEdge(MoveDirection),
+    /// Move to exact position `(x, y)`, preserving size (WIN-10).
+    MoveToPosition {
+        /// Left edge in virtual-desktop pixels.
+        x: i32,
+        /// Top edge in virtual-desktop pixels.
+        y: i32,
+    },
+    /// Resize to exact size `(width, height)`, preserving position (WIN-10).
+    ResizeTo {
+        /// Width in physical pixels.
+        width: i32,
+        /// Height in physical pixels.
+        height: i32,
+    },
+    /// Toggle the keyboard grid overlay (WIN-11; state model in
+    /// [`crate::grid::GridState`], no layout target here).
+    ToggleGridOverlay,
+    /// Set screen/window gaps (WIN-12; settings write, no Win32 call).
+    SetWindowGaps {
+        /// Screen gap in pixels.
+        screen_gap: i32,
+        /// Window gap in pixels.
+        window_gap: i32,
+    },
+    /// Place per a custom spec: points/percentages, negative
+    /// offsets allowed (WIN-13; see [`crate::custom::CustomSpec`]).
+    CustomPlace(CustomSpec),
+    /// Save the current windows as a named layout (WIN-14).
+    SaveCurrentLayout,
+    /// Apply the two-column demo layout (WIN-14).
+    ApplyDemoLayout,
+    /// Minimize every visible window on this display (WIN-15).
+    MinimizeOnDisplay,
+    /// Focus the next window of the same app (WIN-16).
+    FocusNextApp,
+    /// Focus the previous window of the same app (WIN-16).
+    FocusPrevApp,
+    /// Toggle always-on-top (WIN-19).
+    ToggleTopmost,
+    /// One opacity step toward opaque (WIN-19).
+    IncreaseOpacity,
+    /// One opacity step toward transparent (WIN-19).
+    DecreaseOpacity,
 }
 
 /// One command in the catalogue.
@@ -94,10 +144,9 @@ pub struct WmCommand {
     pub feature: &'static str,
 }
 
-/// Every window command (WIN-01…07 + WIN-17 switcher opener).
+/// Every window command (WIN-01…07, WIN-08…16, WIN-17, WIN-19).
 ///
-/// 21 layout commands plus the switcher opener; ids are stable slugs
-/// used by settings and shortcuts.
+/// Ids are stable slugs used by settings and shortcuts.
 pub fn all_wm_commands() -> Vec<WmCommand> {
     vec![
         // WIN-01 — Halves (repeat cycles 1/2 → 2/3 → 1/3).
@@ -540,6 +589,186 @@ pub fn all_wm_commands() -> Vec<WmCommand> {
             action: WmAction::OpenSwitcher,
             feature: "WIN-17",
         },
+        // WIN-08 — Move to screen edge (size preserved, gap-aware).
+        WmCommand {
+            id: "move-window-to-top-edge",
+            title: "Move Window to Top Edge",
+            subtitle: "Move to the top edge, keeping size",
+            keywords: &["window", "snap", "tile", "resize", "edge", "top"],
+            aliases: &["top edge", "move to top edge"],
+            action: WmAction::MoveToEdge(MoveDirection::Up),
+            feature: "WIN-08",
+        },
+        WmCommand {
+            id: "move-window-to-bottom-edge",
+            title: "Move Window to Bottom Edge",
+            subtitle: "Move to the bottom edge, keeping size",
+            keywords: &["window", "snap", "tile", "resize", "edge", "bottom"],
+            aliases: &["bottom edge", "move to bottom edge"],
+            action: WmAction::MoveToEdge(MoveDirection::Down),
+            feature: "WIN-08",
+        },
+        WmCommand {
+            id: "move-window-to-left-edge",
+            title: "Move Window to Left Edge",
+            subtitle: "Move to the left edge, keeping size",
+            keywords: &["window", "snap", "tile", "resize", "edge", "left"],
+            aliases: &["left edge", "move to left edge"],
+            action: WmAction::MoveToEdge(MoveDirection::Left),
+            feature: "WIN-08",
+        },
+        WmCommand {
+            id: "move-window-to-right-edge",
+            title: "Move Window to Right Edge",
+            subtitle: "Move to the right edge, keeping size",
+            keywords: &["window", "snap", "tile", "resize", "edge", "right"],
+            aliases: &["right edge", "move to right edge"],
+            action: WmAction::MoveToEdge(MoveDirection::Right),
+            feature: "WIN-08",
+        },
+        // WIN-10 — Exact position / size.
+        WmCommand {
+            id: "move-window-to-position",
+            title: "Move Window to Position",
+            subtitle: "Move to exact x,y (e.g. 100,100)",
+            keywords: &[
+                "window", "snap", "tile", "resize", "move", "exact", "position",
+            ],
+            aliases: &["move to position", "exact position"],
+            action: WmAction::MoveToPosition { x: 100, y: 100 },
+            feature: "WIN-10",
+        },
+        WmCommand {
+            id: "resize-window-to-size",
+            title: "Resize Window to Size",
+            subtitle: "Resize to exact w,h (e.g. 800,600)",
+            keywords: &["window", "snap", "tile", "resize", "exact", "size"],
+            aliases: &["resize to size", "exact size"],
+            action: WmAction::ResizeTo {
+                width: 800,
+                height: 600,
+            },
+            feature: "WIN-10",
+        },
+        // WIN-11 — Keyboard grid overlay.
+        WmCommand {
+            id: "toggle-grid-overlay",
+            title: "Toggle Grid Overlay",
+            subtitle: "Keyboard grid: type cell letters to place",
+            keywords: &["window", "snap", "tile", "resize", "grid", "overlay"],
+            aliases: &["grid overlay", "grid", "overlay"],
+            action: WmAction::ToggleGridOverlay,
+            feature: "WIN-11",
+        },
+        // WIN-12 — Window & screen gaps.
+        WmCommand {
+            id: "set-window-gaps",
+            title: "Set Window Gaps",
+            subtitle: "Screen gap 8, window gap 8",
+            keywords: &["window", "snap", "tile", "resize", "gaps", "screen"],
+            aliases: &["window gaps", "screen gap", "gaps"],
+            action: WmAction::SetWindowGaps {
+                screen_gap: 8,
+                window_gap: 8,
+            },
+            feature: "WIN-12",
+        },
+        // WIN-13 — Custom placement (points/percent, deeplinks).
+        WmCommand {
+            id: "place-window-custom",
+            title: "Place Window Custom",
+            subtitle: "Custom x,y,w,h in points or percent; zug://wm/…",
+            keywords: &[
+                "window", "snap", "tile", "resize", "custom", "position", "size",
+            ],
+            aliases: &["custom window", "place custom", "custom placement"],
+            action: WmAction::CustomPlace(CustomSpec::centred_half()),
+            feature: "WIN-13",
+        },
+        // WIN-14 — Layouts.
+        WmCommand {
+            id: "save-current-layout",
+            title: "Save Current Layout",
+            subtitle: "Save the current windows as a named layout",
+            keywords: &[
+                "window", "snap", "tile", "resize", "layout", "save", "current",
+            ],
+            aliases: &["save layout", "save current"],
+            action: WmAction::SaveCurrentLayout,
+            feature: "WIN-14",
+        },
+        WmCommand {
+            id: "apply-two-column-layout",
+            title: "Apply Two Column Layout",
+            subtitle: "Place windows as left/right columns",
+            keywords: &[
+                "window", "snap", "tile", "resize", "layout", "columns", "two",
+            ],
+            aliases: &["two column layout", "apply layout"],
+            action: WmAction::ApplyDemoLayout,
+            feature: "WIN-14",
+        },
+        // WIN-15 — Minimize on this display.
+        WmCommand {
+            id: "minimize-windows-on-display",
+            title: "Minimize Windows on This Display",
+            subtitle: "Minimize visible windows on the current monitor",
+            keywords: &[
+                "window", "snap", "tile", "resize", "minimize", "display", "monitor",
+            ],
+            aliases: &["minimize on display", "minimize this display"],
+            action: WmAction::MinimizeOnDisplay,
+            feature: "WIN-15",
+        },
+        // WIN-16 — Focus next/previous app window.
+        WmCommand {
+            id: "focus-next-app-window",
+            title: "Focus Next App Window",
+            subtitle: "Cycle to the next window of this app",
+            keywords: &["window", "snap", "tile", "resize", "focus", "next", "app"],
+            aliases: &["next app window", "focus next"],
+            action: WmAction::FocusNextApp,
+            feature: "WIN-16",
+        },
+        WmCommand {
+            id: "focus-previous-app-window",
+            title: "Focus Previous App Window",
+            subtitle: "Cycle to the previous window of this app",
+            keywords: &[
+                "window", "snap", "tile", "resize", "focus", "previous", "app",
+            ],
+            aliases: &["previous app window", "focus previous"],
+            action: WmAction::FocusPrevApp,
+            feature: "WIN-16",
+        },
+        // WIN-19 — Always on top / transparency.
+        WmCommand {
+            id: "toggle-always-on-top",
+            title: "Toggle Always on Top",
+            subtitle: "Pin or unpin the window above others",
+            keywords: &["pin", "window", "topmost", "always", "top"],
+            aliases: &["always on top", "pin window", "topmost"],
+            action: WmAction::ToggleTopmost,
+            feature: "WIN-19",
+        },
+        WmCommand {
+            id: "increase-window-opacity",
+            title: "Increase Window Opacity",
+            subtitle: "More opaque (Win32 alpha up)",
+            keywords: &["window", "opacity", "transparent", "alpha"],
+            aliases: &["opacity up", "more opaque"],
+            action: WmAction::IncreaseOpacity,
+            feature: "WIN-19",
+        },
+        WmCommand {
+            id: "decrease-window-opacity",
+            title: "Decrease Window Opacity",
+            subtitle: "More transparent (Win32 alpha down)",
+            keywords: &["window", "opacity", "transparent", "alpha"],
+            aliases: &["opacity down", "more transparent", "transparency"],
+            action: WmAction::DecreaseOpacity,
+            feature: "WIN-19",
+        },
     ]
 }
 
@@ -643,6 +872,15 @@ pub struct ExecContext {
     pub self_elevated: bool,
     /// Layout tunables.
     pub config: WmConfig,
+    /// Screen/window gaps (WIN-12; zero by default = pre-gap layout).
+    pub gaps: WmGaps,
+    /// Whether the window is currently always-on-top (WIN-19).
+    pub is_topmost: bool,
+    /// Current Win32 alpha for opacity steps (WIN-19; `255` = opaque).
+    pub opacity: u8,
+    /// Every window known to the session (WIN-15/16; may be empty
+    /// for single-window commands).
+    pub windows: Vec<DesktopWindow>,
 }
 
 impl ExecContext {
@@ -665,6 +903,10 @@ impl ExecContext {
             window_elevated: false,
             self_elevated: false,
             config: WmConfig::default(),
+            gaps: WmGaps::zero(),
+            is_topmost: false,
+            opacity: overlays::OpacityState::OPAQUE,
+            windows: Vec::new(),
         }
     }
 }
@@ -691,6 +933,10 @@ pub fn plan_command(
     let monitor = &ctx.monitor;
     let current = &ctx.current;
     let restore_first = planner::needs_restore(ctx.is_maximized);
+    // Snap-family plans are gap-aware (WIN-12); zero gaps = identity,
+    // so default contexts plan exactly the pre-gap rects. Nudge/resize
+    // steps, exact values and fullscreen are intentionally verbatim.
+    let gapped = |rect: WindowRect| planner::apply_gaps(&rect, monitor, &ctx.gaps);
     match action {
         WmAction::Half(side) => {
             let (target, _) = if half_cycle.is_some() {
@@ -703,53 +949,53 @@ pub fn plan_command(
                 planner::plan_half_cyclic(current, monitor, side)
             };
             Ok(LayoutOutcome {
-                target,
+                target: gapped(target),
                 restore_first,
                 monitor_index: ctx.monitor_index,
             })
         }
         WmAction::Third(kind) => Ok(LayoutOutcome {
-            target: planner::third_rect(monitor, kind),
+            target: gapped(planner::third_rect(monitor, kind)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::Quarter(quarter) => Ok(LayoutOutcome {
-            target: planner::quarter_rect(monitor, quarter),
+            target: gapped(planner::quarter_rect(monitor, quarter)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::Fourth(fourth) => Ok(LayoutOutcome {
-            target: planner::fourth_rect(monitor, fourth),
+            target: gapped(planner::fourth_rect(monitor, fourth)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::Sixth(sixth) => Ok(LayoutOutcome {
-            target: planner::sixth_rect(monitor, sixth),
+            target: gapped(planner::sixth_rect(monitor, sixth)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::Center => Ok(LayoutOutcome {
-            target: planner::center_rect(current, monitor),
+            target: gapped(planner::center_rect(current, monitor)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::Maximize => Ok(LayoutOutcome {
-            target: planner::maximize_rect(monitor),
+            target: gapped(planner::maximize_rect(monitor)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::MaximizeWidth => Ok(LayoutOutcome {
-            target: planner::maximize_width_rect(current, monitor),
+            target: gapped(planner::maximize_width_rect(current, monitor)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::MaximizeHeight => Ok(LayoutOutcome {
-            target: planner::maximize_height_rect(current, monitor),
+            target: gapped(planner::maximize_height_rect(current, monitor)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
         WmAction::AlmostMaximize => Ok(LayoutOutcome {
-            target: planner::almost_maximize_rect(monitor, &ctx.config),
+            target: gapped(planner::almost_maximize_rect(monitor, &ctx.config)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
@@ -759,7 +1005,7 @@ pub fn plan_command(
             monitor_index: ctx.monitor_index,
         }),
         WmAction::ReasonableSize => Ok(LayoutOutcome {
-            target: planner::reasonable_rect(monitor, &ctx.config),
+            target: gapped(planner::reasonable_rect(monitor, &ctx.config)),
             restore_first,
             monitor_index: ctx.monitor_index,
         }),
@@ -802,7 +1048,7 @@ pub fn plan_command(
             let (index, target) = planner::next_display(current, &ctx.monitors, ctx.monitor_index)
                 .ok_or(WmError::NoMonitor)?;
             Ok(LayoutOutcome {
-                target,
+                target: gapped(target),
                 restore_first,
                 monitor_index: index,
             })
@@ -811,13 +1057,50 @@ pub fn plan_command(
             let (index, target) = planner::prev_display(current, &ctx.monitors, ctx.monitor_index)
                 .ok_or(WmError::NoMonitor)?;
             Ok(LayoutOutcome {
-                target,
+                target: gapped(target),
                 restore_first,
                 monitor_index: index,
             })
         }
-        // Undo / OpenSwitcher have no planner target; `execute` handles them.
-        WmAction::Undo | WmAction::OpenSwitcher => Err(WmError::Unsupported),
+        // WIN-08: jump to the screen edge, size preserved; the
+        // planner already honours the screen gap (no extra inset).
+        WmAction::MoveToEdge(direction) => Ok(LayoutOutcome {
+            target: planner::move_to_edge_rect(current, direction, monitor, &ctx.gaps),
+            restore_first,
+            monitor_index: ctx.monitor_index,
+        }),
+        // WIN-10: exact values, verbatim.
+        WmAction::MoveToPosition { x, y } => Ok(LayoutOutcome {
+            target: planner::move_to_position(current, x, y),
+            restore_first,
+            monitor_index: ctx.monitor_index,
+        }),
+        WmAction::ResizeTo { width, height } => Ok(LayoutOutcome {
+            target: planner::resize_to(current, width, height, monitor),
+            restore_first,
+            monitor_index: ctx.monitor_index,
+        }),
+        // WIN-13: custom points/percent placement, verbatim.
+        WmAction::CustomPlace(spec) => Ok(LayoutOutcome {
+            target: spec.resolve(monitor),
+            restore_first,
+            monitor_index: ctx.monitor_index,
+        }),
+        // These have no single-window planner target; `execute`
+        // handles them (Undo / OpenSwitcher / grid / gaps / layouts
+        // / display minimize / focus / topmost / opacity).
+        WmAction::Undo
+        | WmAction::OpenSwitcher
+        | WmAction::ToggleGridOverlay
+        | WmAction::SetWindowGaps { .. }
+        | WmAction::SaveCurrentLayout
+        | WmAction::ApplyDemoLayout
+        | WmAction::MinimizeOnDisplay
+        | WmAction::FocusNextApp
+        | WmAction::FocusPrevApp
+        | WmAction::ToggleTopmost
+        | WmAction::IncreaseOpacity
+        | WmAction::DecreaseOpacity => Err(WmError::Unsupported),
     }
 }
 
@@ -848,7 +1131,9 @@ pub fn apply_layout(
 ///
 /// Undo pops the restore stack (multi-level); FullscreenToggle toggles
 /// through the tracker; OpenSwitcher returns a dry-run record and
-/// moves nothing.
+/// moves nothing. WIN-11/12/14 (save side) also return dry-run
+/// records (overlay/settings state lives in their own modules);
+/// WIN-15/16/19 perform their gated Win32 writes directly.
 pub fn execute(
     command: &WmCommand,
     ctx: &ExecContext,
@@ -897,6 +1182,76 @@ pub fn execute(
             let placement = compensate(outcome.target, ctx.frame_inset);
             win32::move_window_gated(ctx.hwnd, placement).map(|outcome| outcome.with_target(target))
         }
+        WmAction::ToggleGridOverlay => Ok(ApplyOutcome::dry_run(
+            "ToggleGridOverlay",
+            "grid=3x3 visible=toggled",
+        )),
+        WmAction::SetWindowGaps {
+            screen_gap,
+            window_gap,
+        } => Ok(ApplyOutcome::dry_run(
+            "SetWindowGaps",
+            format!("screen_gap={screen_gap} window_gap={window_gap}"),
+        )),
+        WmAction::SaveCurrentLayout => Ok(ApplyOutcome::dry_run("SaveLayout", "name=Current")),
+        WmAction::ApplyDemoLayout => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            // Single-window executor: place the target window in the
+            // first tile of the two-column layout. The multi-window
+            // apply lives in `layouts::apply_layout_multi`.
+            let layout = layouts::two_column_layout("Two Columns", "Left", "Right");
+            let target = layout
+                .rects_on(&ctx.monitor, &ctx.gaps)
+                .into_iter()
+                .next()
+                .ok_or(WmError::NoMonitor)?;
+            let outcome = LayoutOutcome {
+                target,
+                restore_first: planner::needs_restore(ctx.is_maximized),
+                monitor_index: ctx.monitor_index,
+            };
+            apply_layout(&outcome, ctx, stack)
+        }
+        WmAction::MinimizeOnDisplay => {
+            let outcomes = display::minimize_on_display(&ctx.windows, ctx.monitor_index)?;
+            match outcomes.last() {
+                Some(last) => Ok(ApplyOutcome {
+                    api: last.api.clone(),
+                    detail: format!("count={} {}", outcomes.len(), last.detail),
+                    dry_run: last.dry_run,
+                    target: None,
+                }),
+                None => Ok(ApplyOutcome::dry_run(
+                    "ShowWindow",
+                    format!("count=0 monitor={}", ctx.monitor_index),
+                )),
+            }
+        }
+        WmAction::FocusNextApp => display::apply_focus_cycle(&ctx.windows, ctx.hwnd, true),
+        WmAction::FocusPrevApp => display::apply_focus_cycle(&ctx.windows, ctx.hwnd, false),
+        WmAction::ToggleTopmost => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            overlays::TopmostState {
+                enabled: !ctx.is_topmost,
+            }
+            .apply(ctx.hwnd)
+        }
+        WmAction::IncreaseOpacity | WmAction::DecreaseOpacity => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            let up = command.action == WmAction::IncreaseOpacity;
+            let mut state = overlays::OpacityState::new(ctx.opacity);
+            state.step(up);
+            state.apply(ctx.hwnd)
+        }
         action => {
             let outcome = plan_command(action, ctx, half_cycle)?;
             apply_layout(&outcome, ctx, stack)
@@ -931,15 +1286,17 @@ mod tests {
     #[test]
     fn catalogue_covers_every_command_and_ids_are_unique() {
         let commands = all_wm_commands();
-        // 21 layout groups + switcher opener; one entry per task bullet.
-        assert_eq!(commands.len(), 44);
+        // WIN-01…07 (44) + WIN-08…16,19 (17 new).
+        assert_eq!(commands.len(), 61);
         let mut ids: Vec<_> = commands.iter().map(|command| command.id).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), commands.len(), "command ids must be unique");
         // Every feature is represented.
         for feature in [
-            "WIN-01", "WIN-02", "WIN-03", "WIN-04", "WIN-05", "WIN-06", "WIN-07", "WIN-17",
+            "WIN-01", "WIN-02", "WIN-03", "WIN-04", "WIN-05", "WIN-06", "WIN-07", "WIN-08",
+            "WIN-10", "WIN-11", "WIN-12", "WIN-13", "WIN-14", "WIN-15", "WIN-16", "WIN-17",
+            "WIN-19",
         ] {
             assert!(
                 commands.iter().any(|command| command.feature == feature),
@@ -979,6 +1336,23 @@ mod tests {
             ("next display", "window-next-display"),
             ("undo", "restore-window-position"),
             ("switch windows", "switch-windows"),
+            ("top edge", "move-window-to-top-edge"),
+            ("move window to position", "move-window-to-position"),
+            ("resize window to size", "resize-window-to-size"),
+            ("toggle grid overlay", "toggle-grid-overlay"),
+            ("set window gaps", "set-window-gaps"),
+            ("place window custom", "place-window-custom"),
+            ("save current layout", "save-current-layout"),
+            ("apply two column layout", "apply-two-column-layout"),
+            (
+                "minimize windows on this display",
+                "minimize-windows-on-display",
+            ),
+            ("focus next app window", "focus-next-app-window"),
+            ("focus previous app window", "focus-previous-app-window"),
+            ("toggle always on top", "toggle-always-on-top"),
+            ("increase window opacity", "increase-window-opacity"),
+            ("decrease window opacity", "decrease-window-opacity"),
         ] {
             let hits = find_commands(query);
             assert_eq!(
@@ -1155,5 +1529,254 @@ mod tests {
             plan_command(WmAction::NextDisplay, &single, None),
             Err(WmError::NoMonitor)
         );
+    }
+
+    #[test]
+    fn next_display_scales_for_dpi_across_monitors() {
+        // WIN-09: hi-DPI primary -> lo-DPI secondary shrinks the size.
+        let monitors = vec![
+            MonitorWorkArea::with_dpi(0, 0, 1920, 1040, 192),
+            MonitorWorkArea::with_dpi(1920, 0, 1920, 1040, 96),
+        ];
+        let ctx = ExecContext::new(
+            0x1001_A001,
+            WindowRect::new(0, 0, 960, 1040),
+            monitors[0],
+            monitors.clone(),
+            0,
+        );
+        let outcome = plan_command(WmAction::NextDisplay, &ctx, None).unwrap();
+        assert_eq!(outcome.monitor_index, 1);
+        assert_eq!(outcome.target, WindowRect::new(2160, 260, 480, 520));
+        // Prev returns toward the hi-DPI panel and doubles again.
+        let back = ExecContext::new(0x1001_A001, outcome.target, monitors[1], monitors, 1);
+        let prev = plan_command(WmAction::PrevDisplay, &back, None).unwrap();
+        assert_eq!(prev.monitor_index, 0);
+        assert_eq!(prev.target.width, 960);
+        assert_eq!(prev.target.height, 1040);
+    }
+
+    #[test]
+    fn edge_exact_custom_and_demo_plans_are_expected_rects() {
+        let ctx = fixture_ctx();
+        // WIN-08: size preserved, screen-gap-aware (ctx has zero gaps).
+        let edge = plan_command(WmAction::MoveToEdge(MoveDirection::Right), &ctx, None).unwrap();
+        assert_eq!(edge.target, WindowRect::new(1120, 40, 800, 600));
+        let mut gapped = fixture_ctx();
+        gapped.gaps = WmGaps::new(8, 8);
+        let gapped_edge =
+            plan_command(WmAction::MoveToEdge(MoveDirection::Right), &gapped, None).unwrap();
+        assert_eq!(gapped_edge.target, WindowRect::new(1112, 40, 800, 600));
+        // WIN-12: gaps inset the snap plans.
+        let half = plan_command(WmAction::Half(HalfSide::Left), &gapped, None).unwrap();
+        assert_eq!(half.target, WindowRect::new(8, 8, 948, 1024));
+        let plain_half = plan_command(WmAction::Half(HalfSide::Left), &ctx, None).unwrap();
+        assert_eq!(plain_half.target, WindowRect::new(0, 0, 960, 1040));
+        // WIN-10: exact values verbatim.
+        let moved = plan_command(WmAction::MoveToPosition { x: 100, y: 100 }, &ctx, None).unwrap();
+        assert_eq!(moved.target, WindowRect::new(100, 100, 800, 600));
+        let resized = plan_command(
+            WmAction::ResizeTo {
+                width: 640,
+                height: 480,
+            },
+            &ctx,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resized.target, WindowRect::new(40, 40, 640, 480));
+        // WIN-13: centred-half custom preset.
+        let custom = plan_command(
+            WmAction::CustomPlace(CustomSpec::centred_half()),
+            &ctx,
+            None,
+        )
+        .unwrap();
+        assert_eq!(custom.target, WindowRect::new(480, 260, 960, 520));
+        // Execute-only actions have no planner target.
+        for action in [
+            WmAction::ToggleGridOverlay,
+            WmAction::SetWindowGaps {
+                screen_gap: 8,
+                window_gap: 8,
+            },
+            WmAction::SaveCurrentLayout,
+            WmAction::MinimizeOnDisplay,
+            WmAction::FocusNextApp,
+            WmAction::ToggleTopmost,
+        ] {
+            assert_eq!(plan_command(action, &ctx, None), Err(WmError::Unsupported));
+        }
+    }
+
+    fn fs_window(hwnd: isize, app: &str, monitor_index: usize) -> DesktopWindow {
+        let mut window = DesktopWindow::fixture(
+            hwnd,
+            format!("{app} doc"),
+            app,
+            WindowRect::new(0, 0, 800, 600),
+        );
+        window.monitor_index = monitor_index;
+        window
+    }
+
+    #[test]
+    fn edge_exact_custom_and_layout_moves_log_setwindowpos() {
+        let _guard = env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let ctx = fixture_ctx();
+        let mut stack = RestoreStack::new();
+        let mut tracker = FullscreenTracker::new();
+        let cases = [
+            (
+                "move-window-to-right-edge",
+                WindowRect::new(1120, 40, 800, 600),
+            ),
+            (
+                "move-window-to-position",
+                WindowRect::new(100, 100, 800, 600),
+            ),
+            ("resize-window-to-size", WindowRect::new(40, 40, 800, 600)),
+            ("place-window-custom", WindowRect::new(480, 260, 960, 520)),
+            ("apply-two-column-layout", WindowRect::new(0, 0, 960, 1040)),
+        ];
+        for (id, want) in cases {
+            zug_platform::log().clear();
+            let cmd = command_by_id(id).unwrap();
+            let outcome = execute(&cmd, &ctx, &mut stack, &mut tracker, None).unwrap();
+            assert!(outcome.dry_run, "{id}");
+            assert_eq!(outcome.target, Some(want), "{id}");
+            let entries = zug_platform::log().entries();
+            assert_eq!(entries.len(), 1, "{id}: {entries:?}");
+            assert_eq!(entries[0].api, "SetWindowPos", "{id}");
+            assert!(
+                entries[0].detail.contains(&format!("x={}", want.left)),
+                "{id}: {:?}",
+                entries[0].detail
+            );
+        }
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
+    }
+
+    #[test]
+    fn grid_gaps_and_save_return_dry_run_records_without_moving() {
+        let _guard = env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let ctx = fixture_ctx();
+        let mut stack = RestoreStack::new();
+        let mut tracker = FullscreenTracker::new();
+        let grid = command_by_id("toggle-grid-overlay").unwrap();
+        let outcome = execute(&grid, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(outcome.api, "ToggleGridOverlay");
+        let gaps = command_by_id("set-window-gaps").unwrap();
+        let outcome = execute(&gaps, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(outcome.api, "SetWindowGaps");
+        assert!(outcome.detail.contains("screen_gap=8"));
+        assert!(outcome.detail.contains("window_gap=8"));
+        let save = command_by_id("save-current-layout").unwrap();
+        let outcome = execute(&save, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(outcome.api, "SaveLayout");
+        assert!(
+            zug_platform::log().is_empty(),
+            "no Win32 write for state-only commands"
+        );
+        assert_eq!(
+            stack.depth(ctx.hwnd),
+            0,
+            "state-only commands are not Undo-pushed"
+        );
+        zug_platform::set_lab_mode(prior);
+    }
+
+    #[test]
+    fn minimize_focus_and_overlay_commands_log_the_expected_calls() {
+        let _guard = env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let mut ctx = fixture_ctx();
+        ctx.windows = vec![
+            fs_window(0x1001_A001, "Arc", 0),
+            fs_window(2, "Arc", 0),
+            fs_window(3, "Arc", 1),
+        ];
+        let mut stack = RestoreStack::new();
+        let mut tracker = FullscreenTracker::new();
+        // WIN-15: two visible windows on monitor 0 minimize.
+        let minimize = command_by_id("minimize-windows-on-display").unwrap();
+        let outcome = execute(&minimize, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert!(outcome.dry_run);
+        assert!(outcome.detail.contains("count=2"), "{}", outcome.detail);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().all(|e| e.api == "ShowWindow"));
+        assert!(entries.iter().all(|e| e.detail.contains("SW_MINIMIZE")));
+        // WIN-16: focus next Arc window.
+        zug_platform::log().clear();
+        let next = command_by_id("focus-next-app-window").unwrap();
+        let outcome = execute(&next, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert!(outcome.dry_run);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].api, "SetForegroundWindow");
+        // Previous wraps back the other way.
+        zug_platform::log().clear();
+        let prev = command_by_id("focus-previous-app-window").unwrap();
+        execute(&prev, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].api, "SetForegroundWindow");
+        // Missing same-app windows refuse honestly.
+        let mut lonely = fixture_ctx();
+        lonely.windows = vec![fs_window(0x1001_A001, "Arc", 0)];
+        lonely.hwnd = 99;
+        assert_eq!(
+            execute(&next, &lonely, &mut stack, &mut tracker, None),
+            Err(WmError::NoWindow)
+        );
+        // WIN-19: topmost + opacity steps.
+        zug_platform::log().clear();
+        let topmost = command_by_id("toggle-always-on-top").unwrap();
+        execute(&topmost, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let mut clear = fixture_ctx();
+        clear.is_topmost = true;
+        execute(&topmost, &clear, &mut stack, &mut tracker, None).unwrap();
+        let dim = command_by_id("decrease-window-opacity").unwrap();
+        execute(&dim, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let mut translucent = fixture_ctx();
+        translucent.opacity = 230;
+        let brighten = command_by_id("increase-window-opacity").unwrap();
+        execute(&brighten, &translucent, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 4, "{entries:?}");
+        assert!(
+            entries[0].detail.contains("HWND_TOPMOST"),
+            "{:?}",
+            entries[0].detail
+        );
+        assert!(
+            entries[1].detail.contains("HWND_NOTOPMOST"),
+            "{:?}",
+            entries[1].detail
+        );
+        assert_eq!(entries[2].api, "SetLayeredWindowAttributes");
+        assert!(
+            entries[2].detail.contains("opacity=230"),
+            "{:?}",
+            entries[2].detail
+        );
+        assert_eq!(entries[3].api, "SetLayeredWindowAttributes");
+        assert!(
+            entries[3].detail.contains("opacity=255"),
+            "{:?}",
+            entries[3].detail
+        );
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
     }
 }

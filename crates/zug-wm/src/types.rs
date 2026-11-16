@@ -253,6 +253,89 @@ pub fn compensate(target: WindowRect, inset: FrameInset) -> Placement {
     }
 }
 
+/// Screen and window gaps (WIN-12).
+///
+/// * `screen_gap` is the distance between a window edge and the
+///   work-area edge (taskbar-aware: measured from `rcWork`, never
+///   `rcMonitor`).
+/// * `window_gap` is the distance between two adjacent tiled
+///   windows; a tile is inset by `window_gap / 2` on each side so
+///   two neighbours share exactly `window_gap` pixels (see
+///   `crate::planner::apply_gaps`).
+///
+/// Both are clamped to `0..=WmGaps::MAX` by [`WmGaps::clamped`];
+/// negative values never shrink a rect. The default is zero gaps
+/// (the pre-WIN-12 behaviour), so existing plans are unchanged
+/// until settings are configured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WmGaps {
+    /// Distance from the work-area edge to the window edge (px).
+    pub screen_gap: i32,
+    /// Distance between two adjacent tiled windows (px).
+    pub window_gap: i32,
+}
+
+impl WmGaps {
+    /// Largest gap kept before clamping (px). Arbitrary absurd
+    /// values (e.g. a corrupt settings file) must not collapse a
+    /// tile to nothing.
+    pub const MAX: i32 = 64;
+
+    /// Builds gaps from raw pixel values.
+    pub fn new(screen_gap: i32, window_gap: i32) -> Self {
+        Self {
+            screen_gap,
+            window_gap,
+        }
+    }
+
+    /// Zero gaps: the layout fills the work area edge to edge.
+    pub fn zero() -> Self {
+        Self::default()
+    }
+
+    /// Whether both gaps are zero.
+    pub fn is_zero(&self) -> bool {
+        self.screen_gap == 0 && self.window_gap == 0
+    }
+
+    /// Clamps both gaps into `0..=MAX`.
+    pub fn clamped(&self) -> Self {
+        Self {
+            screen_gap: self.screen_gap.clamp(0, Self::MAX),
+            window_gap: self.window_gap.clamp(0, Self::MAX),
+        }
+    }
+
+    /// Half of `window_gap` per tile side (integer, rounds down).
+    /// Two adjacent tiles share exactly `window_gap` pixels
+    /// because each contributes one half on the shared edge.
+    pub fn window_half(&self) -> i32 {
+        self.clamped().window_gap / 2
+    }
+
+    /// Inset on the side facing the screen edge (outer):
+    /// `screen_gap`.
+    pub fn outer_inset(&self) -> i32 {
+        self.clamped().screen_gap
+    }
+
+    /// Inset on a side facing a neighbour (inner):
+    /// `window_gap / 2`.
+    pub fn inner_inset(&self) -> i32 {
+        self.window_half()
+    }
+
+    /// Legacy single inset (outer edge): same as
+    /// [`WmGaps::outer_inset`]. Prefer the monitor-aware
+    /// [`crate::planner::apply_gaps`], which insets the outer
+    /// sides by `screen_gap` and the inner sides by
+    /// `window_gap / 2`.
+    pub fn tile_inset(&self) -> i32 {
+        self.outer_inset()
+    }
+}
+
 /// One top-level window as the switcher and planner see it.
 ///
 /// Read-only snapshot: HWND facts plus every flag the filter needs.
@@ -340,6 +423,18 @@ pub const SW_MAXIMIZE: i32 = 3;
 pub const SW_HIDE: i32 = 0;
 /// `SW_SHOWMAXIMIZED` mirror.
 pub const SW_SHOWMAXIMIZED: i32 = 2;
+/// `WS_EX_LAYERED` mirror (WIN-19 transparency: windows that carry
+/// it accept `SetLayeredWindowAttributes`).
+pub const WS_EX_LAYERED: i64 = 0x0008_0000;
+/// `LWA_ALPHA` mirror (`SetLayeredWindowAttributes` flag: the
+/// alpha channel scales the window opacity).
+pub const LWA_ALPHA: u32 = 2;
+/// `HWND_TOPMOST` as an `isize` mirror (always-on-top insert-after).
+pub const HWND_TOPMOST_VAL: isize = -1;
+/// `HWND_NOTOPMOST` as an `isize` mirror.
+pub const HWND_NOTOPMOST_VAL: isize = -2;
+/// Opaque alpha for `SetLayeredWindowAttributes` (window fully visible).
+pub const ALPHA_OPAQUE: u8 = 255;
 
 /// A window action outcome shared by the layout and switcher executors.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -515,5 +610,28 @@ mod tests {
         assert_eq!(SW_MAXIMIZE, 3);
         assert_eq!(SW_HIDE, 0);
         assert_eq!(WS_EX_TOOLWINDOW, 0x80);
+    }
+
+    #[test]
+    fn gaps_default_to_zero_and_clamp_into_range() {
+        assert!(WmGaps::default().is_zero());
+        assert!(WmGaps::zero().is_zero());
+        assert_eq!(WmGaps::new(8, 12).tile_inset(), 8);
+        assert_eq!(WmGaps::new(8, 12).outer_inset(), 8);
+        assert_eq!(WmGaps::new(8, 12).inner_inset(), 6);
+        assert_eq!(WmGaps::new(8, 12).window_half(), 6);
+        assert_eq!(WmGaps::new(8, 13).window_half(), 6, "odd gaps round down");
+        assert_eq!(WmGaps::new(-4, 0).clamped().screen_gap, 0);
+        assert_eq!(WmGaps::new(0, 9999).clamped().window_gap, WmGaps::MAX);
+        assert!(!WmGaps::new(0, 1).is_zero());
+    }
+
+    #[test]
+    fn layered_window_mirrors_match_win32() {
+        assert_eq!(WS_EX_LAYERED, 0x0008_0000);
+        assert_eq!(LWA_ALPHA, 2);
+        assert_eq!(HWND_TOPMOST_VAL, -1);
+        assert_eq!(HWND_NOTOPMOST_VAL, -2);
+        assert_eq!(ALPHA_OPAQUE, 255);
     }
 }

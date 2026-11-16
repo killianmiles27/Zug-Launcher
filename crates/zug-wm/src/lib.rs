@@ -26,10 +26,24 @@
 //!   before any call ([`errors::check_uipi`]).
 //! * [`config`] — planner tunables (Almost Maximize percent,
 //!   Reasonable Size cap, move/resize steps).
+//! * [`grid`] — WIN-11 keyboard grid overlay state + gap-aware
+//!   cell rects.
+//! * [`custom`] — WIN-13 custom dimensions + `zug://wm/...`
+//!   deeplinks, WIN-10 exact `(x, y)` / `(w, h)` parsers.
+//! * [`layouts`] — WIN-14 multi-window layouts (8/display,
+//!   per-setup fingerprinting, others leave/minimize/close).
+//! * [`display`] — WIN-15 minimize-on-display + WIN-16 focus
+//!   next/previous app window.
+//! * [`overlays`] — WIN-19 always-on-top + opacity state.
 
 pub mod commands;
 pub mod config;
+pub mod custom;
+pub mod display;
 pub mod errors;
+pub mod grid;
+pub mod layouts;
+pub mod overlays;
 pub mod planner;
 pub mod restore;
 pub mod switcher;
@@ -41,14 +55,25 @@ pub use commands::{
     ExecContext, LayoutOutcome, WmAction, WmCommand,
 };
 pub use config::WmConfig;
+pub use custom::{parse_pair, CustomSpec, Dimension, WmDeeplink};
+pub use display::{apply_focus_cycle, minimize_on_display, next_focus_window, windows_on_display};
 pub use errors::{check_uipi, WmError};
+pub use grid::{
+    apply_grid_rect, cell_rect, parse_grid_cell, range_rect, GridCell, GridSpec, GridState,
+};
+pub use layouts::{
+    apply_layout_multi, plan_layout, save_current_layout, two_column_layout, Layout, LayoutTile,
+    MonitorSetup, OthersAction, MAX_LAYOUT_WINDOWS,
+};
+pub use overlays::{OpacityState, TopmostState};
 pub use planner::{
-    almost_maximize_rect, center_rect, fullscreen_rect, half_fraction_rect, half_rect, make_larger,
-    make_smaller, map_rect_with_dpi, map_to_monitor, maximize_height_rect, maximize_rect,
-    maximize_width_rect, move_rect, needs_restore, next_display, next_half_step, plan_half_cyclic,
-    prev_display, quarter_rect, reasonable_rect, resize_height, resize_width, scale_rect,
-    sixth_rect, third_rect, Fourth, HalfSide, HalfStep, MoveDirection, Quarter, Sixth, ThirdKind,
-    HALF_CYCLE,
+    almost_maximize_rect, apply_gaps, center_rect, fullscreen_rect, grid_cell_rect,
+    grid_range_rect, half_fraction_rect, half_rect, inset_work_area, make_larger, make_smaller,
+    map_rect_with_dpi, map_to_monitor, maximize_height_rect, maximize_rect, maximize_width_rect,
+    move_rect, move_to_edge_rect, move_to_position, needs_restore, next_display, next_half_step,
+    plan_half_cyclic, prev_display, quarter_rect, reasonable_rect, resize_height, resize_to,
+    resize_width, scale_rect, sixth_rect, third_rect, Fourth, HalfSide, HalfStep, MoveDirection,
+    Quarter, Sixth, ThirdKind, HALF_CYCLE,
 };
 pub use restore::{FullscreenTracker, RestoreStack};
 pub use switcher::{
@@ -57,12 +82,13 @@ pub use switcher::{
 };
 pub use types::{
     compensate, frame_inset, ApplyOutcome, DesktopWindow, FrameInset, MonitorWorkArea, Placement,
-    WindowRect, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, WS_EX_TOOLWINDOW,
+    WindowRect, WmGaps, ALPHA_OPAQUE, LWA_ALPHA, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWMAXIMIZED, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 pub use win32::{
     check_uipi_elevation, destroy_window_gated, enumerate_windows, fixture_monitors,
     fixture_windows, frame_inset_for, move_window_gated, restore_window_gated,
-    set_foreground_gated, show_window_gated,
+    set_foreground_gated, set_opacity_gated, set_topmost_gated, show_window_gated,
 };
 
 // `zug_platform::lab_mode()` and `ZUG_DRY_RUN` are process-wide, so every

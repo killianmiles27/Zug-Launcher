@@ -13,6 +13,9 @@ pub enum WmError {
     NoMonitor,
     /// The window handle is invalid (`0`).
     InvalidHwnd,
+    /// No window is available to focus (e.g. Focus Next App with no
+    /// same-app peers).
+    NoWindow,
     /// The requested step has nothing to do (e.g. Undo with an empty
     /// restore stack).
     NothingToUndo,
@@ -28,6 +31,7 @@ impl fmt::Display for WmError {
             Self::UipiBlocked => f.write_str("window is elevated; launcher cannot move it (UIPI)"),
             Self::NoMonitor => f.write_str("no monitor available"),
             Self::InvalidHwnd => f.write_str("invalid window handle"),
+            Self::NoWindow => f.write_str("no window available"),
             Self::NothingToUndo => f.write_str("nothing to undo"),
             Self::Unsupported => f.write_str("Windows only"),
             Self::Win32(detail) => write!(f, "Win32 call failed: {detail}"),
@@ -72,6 +76,7 @@ mod tests {
         );
         assert_eq!(WmError::NoMonitor.to_string(), "no monitor available");
         assert_eq!(WmError::InvalidHwnd.to_string(), "invalid window handle");
+        assert_eq!(WmError::NoWindow.to_string(), "no window available");
         assert_eq!(WmError::NothingToUndo.to_string(), "nothing to undo");
         assert_eq!(WmError::Unsupported.to_string(), "Windows only");
     }

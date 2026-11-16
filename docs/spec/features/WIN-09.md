@@ -4,7 +4,7 @@ title: Move to Next / Previous Display
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,21 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-09.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-09.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Worker evidence (no duplicate commands by design): the existing
+WIN-05 commands `window-next-display` / `window-previous-display`
+are now DPI-aware — `planner::step_display` maps via
+`planner::map_rect_with_dpi` (proportional + `dst.dpi/src.dpi`
+scaling). Equal-DPI setups plan exactly the old proportional rect,
+so WIN-05 behaviour is unchanged; commands are shared with WIN-05
+(no second Next/Previous pair to keep in sync). Unit/dry-run:
+`planner::tests::next_display_scales_for_dpi_across_monitors`
+(192→96 DPI: 960×1040 → 480×520 re-centred),
+`commands::tests::next_display_scales_for_dpi_across_monitors`,
+`commands::tests::next_display_plans_the_proportional_rect` (regression).
+Scenario `lab/scenarios/win-09.toml` follows the win-01 smoke pattern.
+Real-Windows run left to coordinator.

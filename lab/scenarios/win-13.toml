@@ -1,0 +1,31 @@
+# WIN-13 — Custom window commands (points/percentages, negative offsets, deeplinks).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * dimensions parse/resolve, negatives — custom::tests::dimensions_parse_points_percent_and_negatives
+#   * positions/sizes resolve — custom::tests::positions_and_sizes_resolve_against_the_work_area
+#   * deeplinks parse — custom::tests::deeplinks_parse_commands_places_and_shorthand
+#   * custom Enter logs SetWindowPos — commands::tests::edge_exact_custom_and_layout_moves_log_setwindowpos
+#   * commands found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-13"
+title = "Custom placement smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "custom"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

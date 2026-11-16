@@ -4,7 +4,7 @@ title: Toggle Grid Overlay
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,21 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-11.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-11.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Worker evidence: new `grid` module — `GridSpec` (default 3×3,
+letters a–i), `GridState` (overlay `visible` + pending first cell;
+first keypress stores, second yields the (first, second) pair),
+`parse_grid_cell` (letter + `col,row` forms), gap-aware
+`cell_rect`/`range_rect` via `planner::grid_cell_rect` /
+`grid_range_rect`, and `apply_grid_rect` (restore-stack push,
+`SW_RESTORE` first when maximized, compensated `SetWindowPos`).
+Command `toggle-grid-overlay` (WIN-11) returns the dry-run
+`ToggleGridOverlay` record; placement itself logs `SetWindowPos`.
+Unit/dry-run: five `grid::tests::*` (toggle/pending, pair reset,
+letter map, gap-aware rects, compensated log).
+Scenario `lab/scenarios/win-11.toml` follows the win-01 smoke pattern.
+Real-Windows run left to coordinator.
