@@ -1,0 +1,11 @@
+# Checked by `cargo xtask perf`. Units in key names.
+hotkey_to_visible_ms_p95 = 16
+keystroke_to_results_ms_p95_10k = 8
+keystroke_to_results_ms_p95_1m_files = 20
+idle_ram_mb_total = 60
+idle_cpu_percent = 0.0
+cold_start_ms = 200
+initial_index_1m_files_s = 3
+indexer_ram_mb_1m_files = 120
+installer_mb = 25
+wasm_extension_idle_mb = 3

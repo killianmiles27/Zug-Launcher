@@ -1,0 +1,74 @@
+# Zug design tokens — the ONLY place colours, sizes and motion are defined.
+# Loaded by crates/zug-ui (include_str! + serde) and by `cargo xtask ui-lint` (token rule).
+# Colours: "#RRGGBB" or "#RRGGBBAA". Sizes: logical px at 100% scale. Durations: ms.
+
+[color]
+window_tint          = "#060A16B8"   # navy-black, 72% over DWM acrylic
+window_tint_compact  = "#060A16CC"   # 80%, bar-only mode reads denser
+glass_border         = "#7896DC29"   # outer 1px hairline, 16%
+glass_rim_top        = "#AAC8FF38"   # 1px inner rim, top-lit, 22% → fades to 0 at glass_rim_fade
+glass_sheen          = "#5A8CFF1A"   # 135° sheen in upper-left, 10% → transparent
+accent               = "#4C8DFF"     # glacier blue (replaces Raycast red)
+accent_strong        = "#2F6BFF"     # pressed / focus ring
+accent_soft          = "#4C8DFF2E"   # selected row background, 18%
+row_hover            = "#FFFFFF0D"
+text_primary         = "#E9EEF8"
+text_secondary       = "#9AA6BC"
+text_tertiary        = "#66728A"
+divider              = "#FFFFFF12"
+kbd_bg               = "#FFFFFF0F"
+kbd_border           = "#FFFFFF1F"
+tag_bg               = "#4C8DFF29"
+tag_text             = "#8FB5FF"
+danger               = "#FF5C6C"
+success              = "#3DDC97"
+warning              = "#FFB547"
+
+[glass]
+rim_fade_fraction    = 0.40          # rim highlight fades over top 40% of height
+sheen_angle_deg      = 135
+noise_opacity        = 0.02          # kills gradient banding
+shadow_outer         = { y = 24, blur = 64, color = "#0000008C" }
+shadow_inner         = { y = 2,  blur = 8,  color = "#00000059" }
+
+[type]
+family               = "Segoe UI Variable Text"
+family_fallback      = "Segoe UI"
+family_mono          = "Cascadia Code"
+search_input         = { size = 18, weight = 400, color = "text_primary" }
+row_title            = { size = 14, weight = 600, color = "text_primary" }
+row_subtitle         = { size = 13, weight = 400, color = "text_secondary" }
+section_header       = { size = 12, weight = 600, color = "text_tertiary" }
+type_tag             = { size = 12.5, weight = 400, color = "text_tertiary" }
+placeholder          = "Search for apps and commands…"
+
+[layout]
+window_width         = 750
+window_height        = 474
+compact_height       = 64
+favorites_strip      = 44
+window_radius        = 12
+search_bar_height    = 56
+logo_size            = 20
+row_height           = 40
+row_icon             = 20
+row_radius           = 8
+footer_height        = 40
+spacing              = [4, 8, 12, 16, 24]
+min_hit_target       = 24
+top_offset_fraction  = 0.22          # window top at 22% of work area height
+
+[motion]
+open_ms              = 110
+open_scale_from      = 0.98
+close_ms             = 80
+compact_expand_ms    = 180
+list_fade_delay_ms   = 60
+selection_spring     = { stiffness = 500, damping = 40 }
+rim_sweep_ms         = 450           # one-time specular sweep on open; off by default
+rim_sweep_opacity    = 0.06
+
+[lint]
+min_contrast_text    = 4.5
+min_contrast_icon    = 3.0
+grid                 = 4

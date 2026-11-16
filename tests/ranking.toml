@@ -1,0 +1,84 @@
+# Ranking suite — run by `cargo xtask check` against the lab fixture catalog (fixtures "apps:realistic-pc",
+# "files:realistic-tree"). Coordinator owns this file. Keys:
+#   top            = exact title(s) that must be ranked first, in order
+#   top_any        = at least one of these must be ranked #1
+#   in_top         = { n, titles } all titles appear within the first n results
+#   not_in_top     = { n, titles } none of these titles appear within the first n results
+#   kind_first     = result kind that must be #1 (calculator, folder, file, app, command, setting)
+#   frecency       = fixture frecency profile to load first
+
+[[case]]
+query = "a"
+frecency = "arc-heavy"
+top = ["Arc"]
+not_in_top = { n = 5, titles = ["Application Verifier (WOW)", "Application Verifier (X64)", "Authorization Manager", "Windows App Cert Kit"] }
+note = "Raycast put Application Verifier first. Single letters rank by frecency + popularity prior."
+
+[[case]]
+query = "vsc"
+top = ["Visual Studio Code"]
+note = "Acronym match."
+
+[[case]]
+query = "code"
+top = ["Visual Studio Code"]
+note = "Synonym / exe name."
+
+[[case]]
+query = "hdr"
+top = ["Toggle HDR"]
+in_top = { n = 3, titles = ["HDR Settings", "Windows HDR Calibration"] }
+not_in_top = { n = 3, titles = ["hdr_ui_spv.h"] }
+note = "Commands first; deep build/vendor paths down-ranked."
+
+[[case]]
+query = "sleep"
+top = ["Sleep"]
+in_top = { n = 3, titles = ["Sleep Displays", "Change When the Computer Sleeps"] }
+not_in_top = { n = 10, titles = ["Show or Hide File Extensions"] }
+note = "Scattered-letter matches must not appear."
+
+[[case]]
+query = "nex"
+top = ["Next Track"]
+note = "Word-prefix match."
+
+[[case]]
+query = "wifi"
+top_any = ["Wi-Fi", "Toggle Wi-Fi", "Wi-Fi Settings"]
+note = "Synonym 'wi-fi'."
+
+[[case]]
+query = "trash"
+in_top = { n = 2, titles = ["Open Recycle Bin", "Empty Recycle Bin"] }
+note = "Synonym trash ↔ recycle bin."
+
+[[case]]
+query = "teams"
+top = ["Microsoft Teams"]
+note = "Word-start on second word."
+
+[[case]]
+query = "tems"
+top = ["Microsoft Teams"]
+note = "One typo allowed at length 4."
+
+[[case]]
+query = "set dark"
+top_any = ["Toggle System Appearance", "Colors (Dark mode)"]
+note = "Multi-token AND across fields."
+
+[[case]]
+query = "100 usd in eur"
+kind_first = "calculator"
+note = "Calculator beats fuzzy noise."
+
+[[case]]
+query = "%appdata%"
+kind_first = "folder"
+note = "Path mode."
+
+[[case]]
+query = "ext:pdf invoice"
+kind_first = "file"
+note = "File filters; every result is a .pdf with 'invoice' in the name."

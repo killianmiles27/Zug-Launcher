@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
+  <!-- Zugspitze from the north: long Wetterstein ridge rising left→right to the
+       twin summit, steep north face dropping to the right. -->
+  <path transform="translate(0 -1.5)" d="M1 20.5 L5.2 15.4 L6.6 16.3 L9.4 12.2 L10.6 13 L13.2 8.6 L14.3 9.4 L15.6 6.9 L16.4 7.6 L17.1 6.6 L19.3 11.2 L20.6 12.4 L23 20.5 Z"/>
+</svg>
