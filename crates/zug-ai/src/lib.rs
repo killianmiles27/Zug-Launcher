@@ -21,21 +21,32 @@
 //!   model ([`markdown`]), AI Commands ([`commands`]), Quick Fix
 //!   ([`quick_fix`]) and the usage/cost meter ([`usage`]).
 //!
+//! * **AI-07** — `@` context mentions & attachments ([`context`]).
+//! * **AI-10** — Tools: web search, fetch/read page, MCP client, and
+//!   the extension tool bridge ([`tools`], [`mcp`]).
+//! * **AI-11** — Agent mode: the multi-step tool-calling loop with an
+//!   approval gate, retry, and the sandboxed code-runner abstraction
+//!   ([`agent`]).
+//!
 //! [`AiError`] messages never include API key material; auth headers are
 //! redacted in `Debug` output; dry-run / applied log details carry only
 //! target names, request labels, and blob lengths.
 
 pub mod adapter;
+pub mod agent;
 pub mod chat_store;
 pub mod commands;
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod markdown;
+pub mod mcp;
 pub mod picker;
 pub mod presets;
 pub mod quick_ai;
 pub mod quick_fix;
 pub mod secret;
+pub mod tools;
 pub mod transport;
 pub mod usage;
 
@@ -43,6 +54,11 @@ pub use adapter::{
     adapter_for, join_deltas, request_label, sse_data_payloads, AdapterKind, AnthropicAdapter,
     BuiltRequest, ChatRequest, ChatResponse, CompatAdapter, FakeAdapter, GeminiAdapter, LlmAdapter,
     Message, OllamaAdapter, OpenAiAdapter, OpenAiResponsesAdapter, Role, StreamDelta, Usage,
+};
+pub use agent::{
+    Agent, AgentAction, AgentPlanner, AgentResult, AgentStep, Approval, Approver, CodeOutput,
+    CodeRunner, DryRunCodeRunner, FakeApprover, FakeCodeRunner, FakePlanner, JobObjectDescriptor,
+    SandboxLimits, StepBudget,
 };
 pub use chat_store::{now_ms, ChatStore, Conversation, MessageRec, Project, SearchHit};
 pub use commands::{
@@ -54,10 +70,20 @@ pub use config::{
     ModelPricing, ProviderEntry, ProviderRegistry, ReasoningAbility, RegistryEvent,
     TemperatureAbility, PROVIDERS_TOML, PROVIDERS_YAML, WATCH_DEBOUNCE,
 };
+pub use context::{
+    expand_mentions, fixture_png, mention_menu, parse_mentions, png_info, truncate_text,
+    Attachment, BitBltCapture, ContextBundle, ContextResolver, FakeContextResolver, Mention,
+    MentionKind, ScreenCapture, WindowTextReader, MAX_ATTACHMENT_CHARS,
+};
 pub use error::AiError;
 pub use markdown::{
     escape_xml, is_wide_table, parse_markdown, render_mermaid_svg, Block, MarkdownDoc,
     WIDE_TABLE_THRESHOLD,
+};
+pub use mcp::{
+    decode_response, encode_request, flatten_text, mcp_tool_name, parse_sse_responses,
+    FakeMcpTransport, HttpMcpTransport, JsonRpcRequest, JsonRpcResponse, McpClient, McpConfig,
+    McpServerConfig, McpToolAdapter, McpToolDef, McpTransport, StdioMcpTransport,
 };
 pub use picker::{
     clamp_temperature, fetch_models, parse_models_body, AiDefaults, AutoDefaults, AutoTier,
@@ -72,6 +98,11 @@ pub use quick_fix::{
 pub use secret::{
     credential_target, zeroize_bytes, CredentialManagerStore, MemorySecretStore, SecretBuf,
     SecretStore, CREDENTIAL_TARGET_PREFIX,
+};
+pub use tools::{
+    collapse_ws, decode_entities, html_to_markdown, ExtensionTool, ExtensionToolBridge, FakeTool,
+    FetchPageTool, SearchProvider, SearchResult, Tool, ToolDescriptor, ToolOutcome, ToolRegistry,
+    WebSearchTool,
 };
 pub use usage::{
     budget_status_for_spend, month_bounds_ms, month_of, BudgetStatus, Totals, UsageRecord,

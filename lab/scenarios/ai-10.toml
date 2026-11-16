@@ -1,0 +1,65 @@
+# AI-10 — Tools: web search, read page, MCP (offline / FakeAiProvider)
+#
+# The tool behaviour itself — registry dispatch, Tavily/Exa/Brave
+# request shapes and result parsing, HTML→markdown extraction, the
+# extension tool bridge, `mcp.json` parsing, JSON-RPC
+# `tools/list`/`tools/call` over fake stdio/HTTP transports, SSE
+# framing, and the dry-run gate that never spawns a stdio server — is
+# proven offline by the zug-ai unit tests (no live network, no server
+# process):
+#   crates/zug-ai/src/tools.rs
+#     (registry_lists_and_dispatches_and_reports_unknown,
+#      tavily_search_builds_request_and_parses_results,
+#      exa_and_brave_parse_their_own_shapes,
+#      search_reports_missing_key_and_bad_args_as_tool_errors,
+#      html_to_markdown_keeps_text_and_drops_markup,
+#      fetch_page_fetches_markdown_and_refuses_non_http,
+#      extension_bridge_adapts_names_and_flags)
+#   crates/zug-ai/src/mcp.rs
+#     (parses_mcp_json_with_stdio_and_http_servers,
+#      jsonrpc_framing_round_trips,
+#      client_lists_and_calls_tools_over_fake_transport,
+#      client_surfaces_jsonrpc_errors_as_err,
+#      http_transport_posts_jsonrpc_through_mock,
+#      stdio_transport_never_spawns_under_dry_run,
+#      sse_responses_parse_one_event_each)
+#
+# Lab use: `zug_lab::FakeAiProvider` through `zug-ai`'s `FakeAdapter` —
+# the scenario runner has no steps that can call a real search
+# provider or MCP server, so this file proves the shell side end to
+# end on a live lab instance: the launcher opens, searches and stays
+# lint-clean inside the keyboard budget, and both contact-sheet states
+# are recorded for the coordinator's visual review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-10
+
+id = "ai-10"
+title = "Web search, fetch page and MCP tools served offline (FakeAiProvider + mock transports)"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-10-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-10-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

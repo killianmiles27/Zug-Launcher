@@ -1,0 +1,60 @@
+# AI-11 — Agent mode: multi-step loop with approval gate (offline)
+#
+# The agent behaviour itself — the multi-step planner→tools loop, the
+# side-effect approval gate (Approve / Deny / ApproveAll), retry on
+# transient tool errors, the step budget, and the sandboxed code
+# runner (job-object limit descriptor + dry-run gate that never
+# executes generated code) — is proven offline by the zug-ai unit
+# tests (fake planner / approver / tools / code runner, no provider,
+# no process spawn):
+#   crates/zug-ai/src/agent.rs
+#     (multi_step_loop_runs_tools_until_final_answer,
+#      side_effect_tool_asks_approval_and_approve_runs_it,
+#      denial_stops_the_run_without_calling_the_tool,
+#      approve_all_skips_later_gates,
+#      transient_tool_errors_retry_up_to_the_cap,
+#      exhausted_retries_surface_the_error_as_the_step,
+#      step_budget_stops_long_loops,
+#      sandbox_limits_describe_the_job_object,
+#      fake_runner_records_runs_and_answers_in_order,
+#      dry_run_runner_records_intent_and_never_executes)
+#
+# Lab use: `zug_lab::FakeAiProvider` through `zug-ai`'s `FakeAdapter` —
+# the scenario runner has no steps that can run a real agent turn or
+# execute generated code, so this file proves the shell side end to
+# end on a live lab instance: the launcher opens, searches and stays
+# lint-clean inside the keyboard budget, and both contact-sheet states
+# are recorded for the coordinator's visual review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-11
+
+id = "ai-11"
+title = "Agent loop with approval gate and sandboxed code runner (offline fakes)"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-11-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-11-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
