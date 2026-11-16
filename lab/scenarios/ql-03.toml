@@ -1,0 +1,41 @@
+# QL-03 — Prefer existing browser tab (smoke).
+#
+# Runner status: same shell-smoke contract as ql-01 (the unified search
+# does not surface tab/bridge state yet). URL normalization, exact + glob
+# matching, ranking, activation through BrowserTabBridge, and the
+# BrowserTabActivate dry-run record are asserted deterministically in
+# crates/zug-links/src/tabs.rs tests (`normalization_unifies_*`,
+# `prefer_existing_tab`, `bridge_activation_is_recorded_in_the_dry_run_log`,
+# `unavailable_bridges_tell_the_caller_to_launch_new`). No browser
+# extension is installed for the lab, so the stub bridge path (fall back
+# to launching a new tab) is the live behaviour until the coordinator
+# ships the Chromium extension.
+
+id = "ql-03"
+title = "Existing-tab smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "tabs-empty"
+
+[[step]]
+type = "github"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "tabs-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
