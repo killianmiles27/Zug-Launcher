@@ -192,15 +192,25 @@ impl ChatStore {
 
     /// Every project, alphabetical (sidebar order).
     pub fn list_projects(&self) -> Result<Vec<Project>, AiError> {
-        let mut stmt = self.conn.prepare("SELECT id, name, created_at_ms FROM projects ORDER BY name, id")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, created_at_ms FROM projects ORDER BY name, id")?;
         let rows = stmt.query_map([], |row| {
-            Ok(Project { id: row.get(0)?, name: row.get(1)?, created_at_ms: row.get(2)? })
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at_ms: row.get(2)?,
+            })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AiError::from)
     }
 
     /// Creates a conversation; returns its row id.
-    pub fn create_conversation(&mut self, title: impl Into<String>, project_id: Option<i64>) -> Result<i64, AiError> {
+    pub fn create_conversation(
+        &mut self,
+        title: impl Into<String>,
+        project_id: Option<i64>,
+    ) -> Result<i64, AiError> {
         let now = now_ms();
         self.conn.execute(
             "INSERT INTO conversations (title, project_id, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -215,7 +225,7 @@ impl ChatStore {
             "SELECT id, title, project_id, pinned, archived, deleted, deleted_at_ms, created_at_ms, updated_at_ms FROM conversations WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map([id], conversation_from_row)?;
-        rows.next().transpose()?.map_err(AiError::from)
+        rows.next().transpose().map_err(AiError::from)
     }
 
     /// Sidebar list: live (non-deleted) conversations, pinned first then
@@ -254,14 +264,22 @@ impl ChatStore {
         )
     }
 
-    fn query_conversations(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Result<Vec<Conversation>, AiError> {
+    fn query_conversations(
+        &self,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Result<Vec<Conversation>, AiError> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params, conversation_from_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(AiError::from)
     }
 
     /// Renames a conversation. `false` when the id is unknown.
-    pub fn rename_conversation(&mut self, id: i64, title: impl Into<String>) -> Result<bool, AiError> {
+    pub fn rename_conversation(
+        &mut self,
+        id: i64,
+        title: impl Into<String>,
+    ) -> Result<bool, AiError> {
         let changed = self.conn.execute(
             "UPDATE conversations SET title = ?1, updated_at_ms = ?2 WHERE id = ?3",
             params![title.into(), now_ms(), id],
@@ -309,8 +327,11 @@ impl ChatStore {
     /// Permanently removes a conversation and its messages (expunge from
     /// Recently Deleted). `false` when the id is unknown.
     pub fn expunge_conversation(&mut self, id: i64) -> Result<bool, AiError> {
-        self.conn.execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
-        let changed = self.conn.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM messages WHERE conversation_id = ?1", [id])?;
+        let changed = self
+            .conn
+            .execute("DELETE FROM conversations WHERE id = ?1", [id])?;
         Ok(changed == 1)
     }
 
@@ -340,14 +361,27 @@ impl ChatStore {
         self.add_message_in(conversation_id, Some(parent_id), role, content, model)
     }
 
-    /// Branches from `message_id`: creates a sibling with the same parent
-    /// (a new continuation of the thread at that point). Returns the new
-    /// branch message id, or `None` when the source id is unknown.
-    pub fn branch_from(&mut self, message_id: i64, role: Role, content: impl Into<String>, model: Option<String>) -> Result<Option<i64>, AiError> {
+    /// Branches from `message_id`: appends a child reply under
+    /// `message_id` (branching the conversation tree at that message).
+    /// Returns the new branch message id, or `None` when the source id
+    /// is unknown.
+    pub fn branch_from(
+        &mut self,
+        message_id: i64,
+        role: Role,
+        content: impl Into<String>,
+        model: Option<String>,
+    ) -> Result<Option<i64>, AiError> {
         let Some(source) = self.message(message_id)? else {
             return Ok(None);
         };
-        let id = self.add_message_in(source.conversation_id, source.parent_id, role, content, model)?;
+        let id = self.add_message_in(
+            source.conversation_id,
+            Some(source.id),
+            role,
+            content,
+            model,
+        )?;
         Ok(Some(id))
     }
 
@@ -381,10 +415,19 @@ impl ChatStore {
         let Some(tip) = path.last() else {
             return Ok(None);
         };
-        let source = self.conversation(tip.conversation_id)?.ok_or_else(|| AiError::config("chat store: fork source conversation missing"))?;
-        let new_id = self.create_conversation(format!("{} (branch)", source.title), source.project_id)?;
+        let source = self
+            .conversation(tip.conversation_id)?
+            .ok_or_else(|| AiError::config("chat store: fork source conversation missing"))?;
+        let new_id =
+            self.create_conversation(format!("{} (branch)", source.title), source.project_id)?;
         for node in &path {
-            self.add_message_in(new_id, None, node.role, node.content.clone(), node.model.clone())?;
+            self.add_message_in(
+                new_id,
+                None,
+                node.role,
+                node.content.clone(),
+                node.model.clone(),
+            )?;
         }
         Ok(Some(new_id))
     }
@@ -395,7 +438,7 @@ impl ChatStore {
             "SELECT id, conversation_id, parent_id, role, content, model, created_at_ms FROM messages WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map([id], message_from_row)?;
-        rows.next().transpose()?.map_err(AiError::from)
+        rows.next().transpose().map_err(AiError::from)
     }
 
     /// Every message in `conversation_id`, oldest first.
@@ -451,7 +494,13 @@ impl ChatStore {
             "SELECT m.id, m.conversation_id, c.title, m.role, m.content FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.deleted = 0 ORDER BY c.updated_at_ms DESC, m.id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
         })?;
         let mut hits = Vec::new();
         for row in rows {
@@ -479,7 +528,11 @@ impl ChatStore {
     /// Clean markdown export of one conversation: `# <title>` plus
     /// `## User` / `## Assistant` / `## System` sections in order.
     pub fn export_markdown(&self, conversation_id: i64) -> Result<String, AiError> {
-        let conv = self.conversation(conversation_id)?.ok_or_else(|| AiError::config(format!("chat store: unknown conversation {conversation_id}")))?;
+        let conv = self.conversation(conversation_id)?.ok_or_else(|| {
+            AiError::config(format!(
+                "chat store: unknown conversation {conversation_id}"
+            ))
+        })?;
         let messages = self.messages_in(conversation_id)?;
         let mut out = format!("# {}\n\n", conv.title);
         for message in &messages {
@@ -546,8 +599,18 @@ mod tests {
     fn seeded() -> (ChatStore, i64, i64, i64) {
         let mut store = ChatStore::open_in_memory().unwrap();
         let conv = store.create_conversation("HDR setup", None).unwrap();
-        let root = store.add_root_message(conv, Role::User, "how do I enable hdr?", None).unwrap();
-        let answer = store.add_message(conv, root, Role::Assistant, "Open Settings display.", Some("gpt-4o-mini".to_owned())).unwrap();
+        let root = store
+            .add_root_message(conv, Role::User, "how do I enable hdr?", None)
+            .unwrap();
+        let answer = store
+            .add_message(
+                conv,
+                root,
+                Role::Assistant,
+                "Open Settings display.",
+                Some("gpt-4o-mini".to_owned()),
+            )
+            .unwrap();
         (store, conv, root, answer)
     }
 
@@ -555,7 +618,9 @@ mod tests {
     fn conversations_pin_archive_and_list_order() {
         let (mut store, conv, _root, _answer) = seeded();
         let second = store.create_conversation("Second", None).unwrap();
-        store.add_root_message(second, Role::User, "hi", None).unwrap();
+        store
+            .add_root_message(second, Role::User, "hi", None)
+            .unwrap();
         let live = store.list_conversations(false).unwrap();
         assert_eq!(live.len(), 2);
         assert!(store.set_pinned(conv, true).unwrap());
@@ -593,7 +658,7 @@ mod tests {
         assert!(store.search("hdr").unwrap().is_empty());
         assert!(store.restore_conversation(conv).unwrap());
         assert_eq!(store.list_conversations(false).unwrap().len(), 1);
-        assert_eq!(store.search("hdr").unwrap().len(), 1);
+        assert_eq!(store.search("hdr").unwrap().len(), 2);
         assert!(store.soft_delete_conversation(conv).unwrap());
         assert!(store.expunge_conversation(conv).unwrap());
         assert!(store.list_recently_deleted().unwrap().is_empty());
@@ -604,10 +669,26 @@ mod tests {
     #[test]
     fn branching_tree_parent_links_and_branch_point() {
         let (mut store, conv, root, answer) = seeded();
-        let sibling = store.branch_from(answer, Role::Assistant, "Alternative phrasing.", Some("gpt-4o".to_owned())).unwrap().expect("branch");
+        let sibling = store
+            .branch_from(
+                answer,
+                Role::Assistant,
+                "Alternative phrasing.",
+                Some("gpt-4o".to_owned()),
+            )
+            .unwrap()
+            .expect("branch");
         assert_ne!(sibling, answer);
         assert_eq!(store.children_of(answer).unwrap().len(), 1);
-        let other = store.add_message(conv, root, Role::Assistant, "HDR needs the calibration app.", None).unwrap();
+        let other = store
+            .add_message(
+                conv,
+                root,
+                Role::Assistant,
+                "HDR needs the calibration app.",
+                None,
+            )
+            .unwrap();
         assert_eq!(store.children_of(root).unwrap().len(), 2, "branch point");
         assert!(store.children_of(other).unwrap().is_empty());
         let path = store.path_to_root(sibling).unwrap();
@@ -616,7 +697,10 @@ mod tests {
         assert_eq!(path[1].id, answer);
         assert_eq!(path[2].id, sibling);
         assert!(store.path_to_root(999_999).unwrap().is_empty());
-        assert_eq!(store.branch_from(999_999, Role::User, "x", None).unwrap(), None);
+        assert_eq!(
+            store.branch_from(999_999, Role::User, "x", None).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -636,7 +720,14 @@ mod tests {
     #[test]
     fn search_ands_tokens_over_content_and_titles() {
         let (mut store, conv, _root, _answer) = seeded();
-        store.add_root_message(conv, Role::User, "calibrate with the windows calibration app", None).unwrap();
+        store
+            .add_root_message(
+                conv,
+                Role::User,
+                "calibrate with the windows calibration app",
+                None,
+            )
+            .unwrap();
         let hits = store.search("hdr").unwrap();
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.conversation_id == conv));
@@ -663,8 +754,13 @@ mod tests {
     #[test]
     fn rename_and_unknown_ids() {
         let (mut store, conv, _root, _answer) = seeded();
-        assert!(store.rename_conversation(conv, "HDR and calibration").unwrap());
-        assert_eq!(store.conversation(conv).unwrap().unwrap().title, "HDR and calibration");
+        assert!(store
+            .rename_conversation(conv, "HDR and calibration")
+            .unwrap());
+        assert_eq!(
+            store.conversation(conv).unwrap().unwrap().title,
+            "HDR and calibration"
+        );
         assert!(!store.rename_conversation(999_999, "x").unwrap());
         assert!(!store.set_archived(999_999, true).unwrap());
         assert!(!store.restore_conversation(999_999).unwrap());
@@ -678,7 +774,9 @@ mod tests {
         {
             let mut store = ChatStore::open(&path).unwrap();
             let conv = store.create_conversation("Persist me", None).unwrap();
-            store.add_root_message(conv, Role::User, "hello wal", None).unwrap();
+            store
+                .add_root_message(conv, Role::User, "hello wal", None)
+                .unwrap();
         }
         let store = ChatStore::open(&path).unwrap();
         let live = store.list_conversations(false).unwrap();

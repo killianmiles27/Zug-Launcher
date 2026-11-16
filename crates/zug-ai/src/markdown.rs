@@ -103,7 +103,11 @@ impl MarkdownDoc {
         self.blocks
             .iter()
             .filter_map(|block| match block {
-                Block::Code { language, code, wrap } => Some((language.clone(), code.as_str(), *wrap)),
+                Block::Code {
+                    language,
+                    code,
+                    wrap,
+                } => Some((language.clone(), code.as_str(), *wrap)),
                 _ => None,
             })
             .collect()
@@ -132,7 +136,9 @@ impl MarkdownDoc {
         self.blocks
             .iter()
             .filter_map(|block| match block {
-                Block::Table { headers, rows } if headers.len() > threshold => Some((headers, rows)),
+                Block::Table { headers, rows } if headers.len() > threshold => {
+                    Some((headers, rows))
+                }
                 _ => None,
             })
             .collect()
@@ -225,7 +231,10 @@ pub fn escape_xml(text: &str) -> String {
 /// gaps at `x = 20`; the canvas is 640 wide and grows with line count.
 /// Output is byte-stable for goldens (pure function of `source`).
 pub fn render_mermaid_svg(source: &str) -> String {
-    let lines: Vec<&str> = source.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let count = lines.len().max(1);
     let height = 32 + count * 44;
     let mut svg = String::with_capacity(64 + lines.len() * 160);
@@ -309,13 +318,17 @@ fn code_language(kind: &CodeBlockKind<'_>) -> Option<String> {
     match kind {
         CodeBlockKind::Fenced(info) => {
             let language = info.split_whitespace().next().unwrap_or("").trim();
-            if language.is_empty() { None } else { Some(language.to_owned()) }
+            if language.is_empty() {
+                None
+            } else {
+                Some(language.to_owned())
+            }
         }
         CodeBlockKind::Indented => None,
     }
 }
 
-fn append_to_top(stack: &mut Vec<Frame>, text: &str) {
+fn append_to_top(stack: &mut [Frame], text: &str) {
     if let Some(top) = stack.last_mut() {
         top.push_text(text);
     }
@@ -339,10 +352,15 @@ pub fn parse_markdown(source: &str) -> MarkdownDoc {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => stack.push(Frame::Paragraph(String::new())),
-                Tag::Heading { level, .. } => stack.push(Frame::Heading(heading_level(level), String::new())),
+                Tag::Heading { level, .. } => {
+                    stack.push(Frame::Heading(heading_level(level), String::new()))
+                }
                 Tag::CodeBlock(kind) => {
                     let language = code_language(&kind);
-                    stack.push(Frame::Code { language, code: String::new() });
+                    stack.push(Frame::Code {
+                        language,
+                        code: String::new(),
+                    });
                 }
                 Tag::BlockQuote(_) => stack.push(Frame::BlockQuote(String::new())),
                 Tag::List(start) => stack.push(Frame::List {
@@ -397,7 +415,10 @@ pub fn parse_markdown(source: &str) -> MarkdownDoc {
                 }
                 TagEnd::Heading(_) => {
                     if let Some(Frame::Heading(level, text)) = stack.pop() {
-                        blocks.push(Block::Heading { level, text: text.trim().to_owned() });
+                        blocks.push(Block::Heading {
+                            level,
+                            text: text.trim().to_owned(),
+                        });
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -407,7 +428,11 @@ pub fn parse_markdown(source: &str) -> MarkdownDoc {
                             let svg = render_mermaid_svg(&code);
                             blocks.push(Block::Mermaid { source: code, svg });
                         } else {
-                            blocks.push(Block::Code { language, code, wrap: true });
+                            blocks.push(Block::Code {
+                                language,
+                                code,
+                                wrap: true,
+                            });
                         }
                     }
                 }
@@ -428,8 +453,8 @@ pub fn parse_markdown(source: &str) -> MarkdownDoc {
                         }
                     }
                 }
-                TagEnd::List(ordered) => {
-                    if let Some(Frame::List { items, .. }) = stack.pop() {
+                TagEnd::List(_) => {
+                    if let Some(Frame::List { ordered, items }) = stack.pop() {
                         blocks.push(Block::List { ordered, items });
                     }
                 }
@@ -465,7 +490,10 @@ pub fn parse_markdown(source: &str) -> MarkdownDoc {
                 }
                 TagEnd::Table => {
                     if let Some(Frame::Table(builder)) = stack.pop() {
-                        blocks.push(Block::Table { headers: builder.headers, rows: builder.rows });
+                        blocks.push(Block::Table {
+                            headers: builder.headers,
+                            rows: builder.rows,
+                        });
                     }
                 }
                 // Inline starts (Emphasis / Strong / Link / Image / ...) have
@@ -504,11 +532,21 @@ mod tests {
 
     #[test]
     fn parses_heading_paragraph_and_list() {
-        let doc = parse_markdown("## Summary\n\nHello **world**.\n\n- one\n- two\n\n1. first\n2. second\n");
+        let doc = parse_markdown(
+            "## Summary\n\nHello **world**.\n\n- one\n- two\n\n1. first\n2. second\n",
+        );
         assert_eq!(doc.headings(), vec![(2, "Summary".to_owned())]);
-        assert!(doc.blocks.contains(&Block::Paragraph("Hello world.".to_owned())));
-        assert!(doc.blocks.contains(&Block::List { ordered: false, items: vec!["one".to_owned(), "two".to_owned()] }));
-        assert!(doc.blocks.contains(&Block::List { ordered: true, items: vec!["first".to_owned(), "second".to_owned()] }));
+        assert!(doc
+            .blocks
+            .contains(&Block::Paragraph("Hello world.".to_owned())));
+        assert!(doc.blocks.contains(&Block::List {
+            ordered: false,
+            items: vec!["one".to_owned(), "two".to_owned()]
+        }));
+        assert!(doc.blocks.contains(&Block::List {
+            ordered: true,
+            items: vec!["first".to_owned(), "second".to_owned()]
+        }));
     }
 
     #[test]
