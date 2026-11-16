@@ -1,0 +1,46 @@
+﻿# FILE-06 â€” Content search (full-text over scoped folders + Windows Search seam)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-06`. The lab
+# instance (name `srch-file-06`, not `file-06`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `file-02..10` / `ext-02`).
+#
+# The content index is tested separately in zug-index content::tests.
+# This scenario verifies Search Files command ranking, lint, and latency.
+
+id = "srch-file-06"
+title = "Content search: search files query ranks Search Files first, full-text proven by unit tests"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "search files"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "content-search-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Search Files"
+query = "search files"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
+
