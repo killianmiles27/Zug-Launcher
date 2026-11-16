@@ -268,6 +268,7 @@ mod tests {
 
     #[test]
     fn cold_window_is_not_warm_and_toggle_shows_it() {
+        let _guard = crate::lab::lab_test_guard();
         let prior = force_dry_run();
         zug_platform::log().clear();
         let mut warm = PreWarmWindow::new(0x1234);
@@ -333,6 +334,7 @@ mod tests {
 
     #[test]
     fn warm_up_parks_hidden_and_marks_stats() {
+        let _guard = crate::lab::lab_test_guard();
         let prior = force_dry_run();
         let mut warm = PreWarmWindow::new(0x1234);
         warm.mark_painted();
@@ -353,6 +355,7 @@ mod tests {
 
     #[test]
     fn null_hwnd_toggles_state_without_os_calls() {
+        let _guard = crate::lab::lab_test_guard();
         let prior = force_dry_run();
         let mut warm = PreWarmWindow::new(0);
         warm.mark_painted();

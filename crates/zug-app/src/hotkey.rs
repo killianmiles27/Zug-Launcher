@@ -118,6 +118,7 @@ mod tests {
 
     #[test]
     fn lab_try_install_is_suppressed() {
+        let _guard = crate::lab::lab_test_guard();
         // Force lab mode so the suppressed branch is exercised even in a
         // non-lab test binary. Restore the flag afterwards; a `ZUG_LAB`
         // environment still keeps the process in lab regardless of the flag.

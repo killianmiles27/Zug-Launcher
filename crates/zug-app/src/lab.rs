@@ -151,18 +151,28 @@ impl LabRuntime {
             }
         };
 
+        // Defer placement + attach to the first UI-thread task (`cx.spawn`):
+        // `Application::run` holds `&mut App`, so any synchronous `SetWindowPos`
+        // inside `run()` causes GPUI's `on_resize` `AsyncApp::update` to fail
+        // re-borrowing `App`, leaving `viewport_size` at `CW_USEDEFAULT`.
         let instance = self.instance.clone();
-        let attached = handle
-            .update(cx, move |_view, window, _cx| {
-                attach_lab_window(&instance, window, foreground_before, desired);
-            })
-            .is_ok();
-        if !attached {
-            self.instance
-                .log()
-                .error("attach_window", &[("error", "window update failed".into())]);
-            return false;
-        }
+        cx.spawn(move |cx: &mut gpui::AsyncApp| {
+            let mut cx = cx.clone();
+            async move {
+                if let Some(bounds) = desired {
+                    place_lab_window(bounds);
+                }
+                let attached = handle
+                    .update(&mut cx, move |_view, window, _cx| {
+                        attach_lab_window(&instance, window, foreground_before, None);
+                    })
+                    .is_ok();
+                if !attached {
+                    eprintln!("zug: attach_window failed in deferred spawn");
+                }
+            }
+        })
+        .detach();
 
         LabInstance::spawn_quit_watcher(self.instance.clone());
         true
@@ -174,10 +184,47 @@ impl LabRuntime {
     }
 }
 
+/// Applies `WS_EX_NOACTIVATE` and sizes the lab window before `Window` is
+/// borrowed by `handle.update`, so GPUI's synchronous `WM_SIZE` -> `bounds_changed`
+/// updates `viewport_size` and `content_mask`.
+fn place_lab_window(bounds: Bounds<Pixels>) {
+    let hwnds = zug_platform::process_windows(std::process::id());
+    let mut main = None;
+    for hwnd in &hwnds {
+        let _ = zug_platform::apply_no_activate(*hwnd);
+        if main.is_none()
+            && zug_platform::window_title(*hwnd).as_deref() == Some(crate::WINDOW_TITLE)
+        {
+            main = Some(*hwnd);
+        }
+    }
+    let Some(hwnd) = main.or_else(|| hwnds.first().copied()) else {
+        return;
+    };
+    let (x, y, width, height) = (
+        f32::from(bounds.origin.x).round() as i32,
+        f32::from(bounds.origin.y).round() as i32,
+        f32::from(bounds.size.width).round() as i32,
+        f32::from(bounds.size.height).round() as i32,
+    );
+    zug_platform::place_no_activate(hwnd, x, y, width, height);
+    if let Some((frame_width, frame_height)) = zug_platform::frame_delta(hwnd) {
+        if frame_width != 0 || frame_height != 0 {
+            zug_platform::place_no_activate(
+                hwnd,
+                x - frame_width / 2,
+                y - frame_height / 2,
+                width + frame_width,
+                height + frame_height,
+            );
+        }
+    }
+}
+
 /// Applies the lab window guarantees and records the result.
 ///
 /// Order matters: `WS_EX_NOACTIVATE` first, then `ShowWindow(SW_SHOWNOACTIVATE)`
-/// and `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)`. Nothing here can move the
+/// and `SetWindowPos(SW_NOACTIVATE | SWP_SHOWWINDOW)`. Nothing here can move the
 /// foreground window away from the user.
 pub fn attach_lab_window(
     instance: &Arc<LabInstance>,
@@ -417,6 +464,12 @@ pub fn root_view(window: &Window) -> impl IntoElement {
 }
 
 #[cfg(test)]
+pub(crate) fn lab_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui::TestAppContext;
@@ -447,6 +500,7 @@ mod tests {
 
     #[test]
     fn start_pins_the_token_font_and_scale() {
+        let _guard = lab_test_guard();
         let config = scratch("font");
         let runtime = LabRuntime::start(config.clone()).expect("lab starts");
         let status = read_status(&config);
@@ -466,6 +520,7 @@ mod tests {
 
     #[test]
     fn attach_records_a_window_report_and_ready_state() {
+        let _guard = lab_test_guard();
         let config = scratch("attach");
         let runtime = LabRuntime::start(config.clone()).expect("lab starts");
 

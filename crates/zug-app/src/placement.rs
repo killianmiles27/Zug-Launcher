@@ -499,6 +499,7 @@ mod tests {
 
     #[test]
     fn dry_run_placement_records_set_window_pos() {
+        let _guard = crate::lab::lab_test_guard();
         // `zug_platform::LAB_SWITCH` is crate-private, so this test serializes
         // only against its own process: no other placement test toggles lab
         // mode, and the flag is restored before returning.
