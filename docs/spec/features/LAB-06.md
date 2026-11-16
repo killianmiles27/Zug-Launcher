@@ -4,7 +4,7 @@ title: Golden screenshot diffs
 area: "Lab & testing"
 priority: P1
 phase: 1
-status: not-started
+status: done
 depends_on: [LAB-03]
 crate: "zug-lab, xtask"
 lane: muse
