@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 description = "Safe wrappers over Win32, with dry-run support"
+
+[target.'cfg(windows)'.dependencies]
+# windows-rs is the Win32 binding named by docs/spec/stack.md. LAB-01 only needs
+# window styles/geometry (WS_EX_NOACTIVATE, SetWindowPos, EnumWindows) so lab
+# windows can never steal focus; the feature list stays minimal on purpose.
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

@@ -4,3 +4,11 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 description = "Lab mode and automation plumbing for Zug Launcher"
+
+[dependencies]
+# lab mode is the one place allowed to flip zug-platform into dry-run and to
+# inspect/apply the WS_EX_NOACTIVATE window guarantees.
+zug-platform = { workspace = true }
+# status.json is the contract between zug.exe --lab and `cargo xtask lab`.
+serde = { workspace = true }
+serde_json = "1"

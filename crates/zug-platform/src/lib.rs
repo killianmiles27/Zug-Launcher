@@ -1,11 +1,18 @@
 //! `zug-platform` — thin safe wrappers over Win32 (hooks, clipboard, input, DWM).
 //!
-//! **Bootstrap stub.** The only contract implemented here is the dry-run rule
-//! from AGENTS.md §2.4 / LAB-09: every side effect added by later features must
-//! ask [`skip_if_dry_run`] first and record its intent through [`DryRunLog`].
-//! The Win32 wrappers themselves (with `windows-rs`) land with CORE-*/LAB-*.
+//! Two contracts live here today:
+//!
+//! 1. **Dry-run** (AGENTS.md §2.4 / LAB-09): every side effect added by later
+//!    features asks [`skip_if_dry_run`] first and records its intent through
+//!    [`DryRunLog`]. Lab mode (`ZUG_LAB` / `--lab`, LAB-01) is always dry-run.
+//! 2. **Lab window safety** (LAB-01): lab windows are created with
+//!    `WS_EX_NOACTIVATE`, shown without activation, and never registered as a
+//!    hotkey owner or keyboard-hook owner. Those calls are *not* suppressed —
+//!    they are the safety guarantee itself — so they are recorded through
+//!    [`applied`] instead of the dry-run log.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Environment variable that forces dry-run mode (`ZUG_DRY_RUN=1`).
@@ -38,13 +45,31 @@ impl fmt::Display for SideEffect {
     }
 }
 
+/// Process-wide lab-mode switch.
+///
+/// `ZUG_LAB` in the environment is the documented trigger (AGENTS.md §4), but
+/// `zug.exe --lab <name>` also has to turn lab mode on before the environment
+/// is consulted by early platform code. The binary calls [`set_lab_mode`] as
+/// soon as it has parsed `--lab`.
+static LAB_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as a lab instance (idempotent).
+pub fn set_lab_mode(enabled: bool) {
+    LAB_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether this process is a lab instance (flag set, or `ZUG_LAB` present).
+pub fn lab_mode() -> bool {
+    LAB_MODE.load(Ordering::Relaxed)
+        || std::env::var_os(LAB_ENV).is_some_and(|value| !value.is_empty())
+}
+
 /// Whether side effects must be logged instead of executed.
 ///
-/// `ZUG_DRY_RUN=1` always wins, and lab mode (`ZUG_LAB` set) is always dry-run.
+/// `ZUG_DRY_RUN=1` always wins, and lab mode is always dry-run.
 pub fn dry_run_enabled() -> bool {
     let dry_run = std::env::var(DRY_RUN_ENV).ok();
-    let lab = std::env::var_os(LAB_ENV).is_some_and(|value| !value.is_empty());
-    dry_run_from_env(dry_run.as_deref(), lab)
+    dry_run_from_env(dry_run.as_deref(), lab_mode())
 }
 
 /// Pure form of [`dry_run_enabled`], so the rule can be unit-tested without
@@ -136,6 +161,295 @@ pub fn skip_if_dry_run(api: impl Into<String>, detail: impl Into<String>) -> boo
     }
 }
 
+/// Side effects that are *executed* (never suppressed) but still recorded, so
+/// lab evidence can prove what actually happened to the window.
+#[derive(Debug, Default)]
+pub struct AppliedLog {
+    entries: Mutex<Vec<SideEffect>>,
+}
+
+impl AppliedLog {
+    pub const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn record(&self, api: impl Into<String>, detail: impl Into<String>) {
+        self.entries
+            .lock()
+            .expect("applied log mutex poisoned")
+            .push(SideEffect::new(api, detail));
+    }
+
+    pub fn entries(&self) -> Vec<SideEffect> {
+        self.entries
+            .lock()
+            .expect("applied log mutex poisoned")
+            .clone()
+    }
+
+    pub fn take(&self) -> Vec<SideEffect> {
+        std::mem::take(&mut *self.entries.lock().expect("applied log mutex poisoned"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries
+            .lock()
+            .expect("applied log mutex poisoned")
+            .is_empty()
+    }
+}
+
+/// The process-wide log of executed (non-dry-run) platform actions.
+pub fn applied() -> &'static AppliedLog {
+    static LOG: OnceLock<AppliedLog> = OnceLock::new();
+    LOG.get_or_init(AppliedLog::new)
+}
+
+/// Lab instances never own a global hotkey (AGENTS.md §2.2).
+pub fn hotkeys_allowed() -> bool {
+    !lab_mode()
+}
+
+/// Lab instances never install a keyboard hook (AGENTS.md §2.2).
+pub fn keyboard_hooks_allowed() -> bool {
+    !lab_mode()
+}
+
+/// What a lab window asked for, and what it got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoActivateOutcome {
+    /// Window handle (as `HWND as isize`, so it is `Send`/`Debug` everywhere).
+    pub hwnd: isize,
+    /// Extended style before the change.
+    pub previous_ex_style: i64,
+    /// Extended style after the change.
+    pub ex_style: i64,
+}
+
+impl NoActivateOutcome {
+    /// Whether `WS_EX_NOACTIVATE` is set on the window afterwards.
+    pub fn is_no_activate(&self) -> bool {
+        self.ex_style & windows_ext::WS_EX_NOACTIVATE == windows_ext::WS_EX_NOACTIVATE
+    }
+}
+
+/// The Win32 part of the crate. Split into a module so the non-Windows build of
+/// the workspace (docs tooling, `cargo check --target` experiments) still links.
+#[cfg(windows)]
+pub use win::{
+    apply_no_activate, client_rect, foreground_window, frame_delta, is_visible, place_no_activate,
+    process_windows, restore_foreground, show_no_activate, window_ex_style, window_rect,
+    window_title, WindowRect,
+};
+
+/// Constants mirrored from `windows::Win32::UI::WindowsAndMessaging`, kept
+/// available on every host so tests can assert on the bit patterns.
+pub mod windows_ext {
+    /// `WS_EX_NOACTIVATE`: the window never becomes the foreground window.
+    pub const WS_EX_NOACTIVATE: i64 = 0x0800_0000;
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{applied, windows_ext::WS_EX_NOACTIVATE, NoActivateOutcome};
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    };
+
+    /// Desktop rectangle of a window, in physical pixels.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct WindowRect {
+        pub left: i32,
+        pub top: i32,
+        pub width: i32,
+        pub height: i32,
+    }
+
+    fn hwnd_of(raw: isize) -> HWND {
+        HWND(raw as *mut core::ffi::c_void)
+    }
+
+    fn as_isize(raw: HWND) -> isize {
+        raw.0 as isize
+    }
+
+    /// Collector handed to `EnumWindows` through `lParam`.
+    struct Collect {
+        pid: u32,
+        windows: Vec<isize>,
+    }
+
+    /// `EnumWindows` callback: keeps every top-level window owned by `pid`.
+    extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` points at the `Collect` owned by `process_windows`
+        // for the duration of the `EnumWindows` call.
+        let collector = unsafe { &mut *(lparam.0 as *mut Collect) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner as *mut u32)) };
+        if owner == collector.pid {
+            collector.windows.push(as_isize(hwnd));
+        }
+        true.into()
+    }
+
+    /// Every top-level window owned by `pid`, in z-order.
+    pub fn process_windows(pid: u32) -> Vec<isize> {
+        let mut collector = Collect {
+            pid,
+            windows: Vec::new(),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_window),
+                LPARAM(&mut collector as *mut Collect as isize),
+            );
+        }
+        collector.windows
+    }
+
+    /// The current foreground window, or `None` when nothing has focus.
+    pub fn foreground_window() -> Option<isize> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        (hwnd.0 as isize != 0).then(|| as_isize(hwnd))
+    }
+
+    /// Restores `hwnd` as the foreground window (used after a lab window opened).
+    pub fn restore_foreground(hwnd: isize) -> bool {
+        unsafe { SetForegroundWindow(hwnd_of(hwnd)).as_bool() }
+    }
+
+    /// Reads `GWL_EXSTYLE`.
+    pub fn window_ex_style(hwnd: isize) -> i64 {
+        unsafe { GetWindowLongPtrW(hwnd_of(hwnd), GWL_EXSTYLE) as i64 }
+    }
+
+    /// Whether the window is currently visible.
+    pub fn is_visible(hwnd: isize) -> bool {
+        unsafe { IsWindowVisible(hwnd_of(hwnd)).as_bool() }
+    }
+
+    /// Desktop bounds in physical pixels, or `None` if the handle is stale.
+    pub fn window_rect(hwnd: isize) -> Option<WindowRect> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd_of(hwnd), &mut rect) }.ok()?;
+        Some(WindowRect {
+            left: rect.left,
+            top: rect.top,
+            width: rect.right - rect.left,
+            height: rect.bottom - rect.top,
+        })
+    }
+
+    /// How much bigger the window is than its client area, in physical pixels
+    /// `(width, height)`. GPUI lays out and renders the client area, so lab mode
+    /// sizes the frame out of the token geometry before placing the window.
+    pub fn frame_delta(hwnd: isize) -> Option<(i32, i32)> {
+        let outer = window_rect(hwnd)?;
+        let (client_width, client_height) = client_rect(hwnd)?;
+        Some((outer.width - client_width, outer.height - client_height))
+    }
+
+    /// Client area size in physical pixels (excludes any native frame).
+    pub fn client_rect(hwnd: isize) -> Option<(i32, i32)> {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(hwnd_of(hwnd), &mut rect) }.ok()?;
+        Some((rect.right - rect.left, rect.bottom - rect.top))
+    }
+
+    /// Adds `WS_EX_NOACTIVATE` to the window and records the exact call.
+    ///
+    /// Executed for real even in dry-run: this is the lab guarantee that the
+    /// window never takes focus, not an automation side effect.
+    pub fn apply_no_activate(hwnd: isize) -> NoActivateOutcome {
+        let previous = window_ex_style(hwnd);
+        let wanted = previous | WS_EX_NOACTIVATE;
+        let mut actual = previous;
+        if wanted != previous {
+            unsafe { SetWindowLongPtrW(hwnd_of(hwnd), GWL_EXSTYLE, wanted as isize) };
+            actual = window_ex_style(hwnd);
+        }
+        applied().record(
+            "SetWindowLongPtrW",
+            format!(
+                "hwnd=0x{hwnd:X} index=GWL_EXSTYLE value=0x{actual:X} \
+                 (WS_EX_NOACTIVATE, was 0x{previous:X})"
+            ),
+        );
+        NoActivateOutcome {
+            hwnd,
+            previous_ex_style: previous,
+            ex_style: actual,
+        }
+    }
+
+    /// Shows an existing (still hidden) window without activating it and without
+    /// moving or resizing it. Used by lab mode, where `show: false` keeps GPUI
+    /// from activating the window during creation.
+    pub fn show_no_activate(hwnd: isize) {
+        let _ = unsafe { ShowWindow(hwnd_of(hwnd), SW_SHOWNOACTIVATE) };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd_of(hwnd),
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        applied().record(
+            "ShowWindow",
+            format!(
+                "hwnd=0x{hwnd:X} cmd=SW_SHOWNOACTIVATE; SetWindowPos SWP_SHOWWINDOW|SWP_NOACTIVATE"
+            ),
+        );
+    }
+
+    /// Moves, sizes and shows a hidden window without activating it.
+    ///
+    /// Lab mode creates the window with `show: false` (so GPUI never activates
+    /// it), which also skips GPUI's own placement call. This applies the
+    /// requested token geometry exactly, in physical pixels, with
+    /// `SWP_NOACTIVATE`.
+    pub fn place_no_activate(hwnd: isize, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd_of(hwnd),
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        applied().record(
+            "SetWindowPos",
+            format!(
+                "hwnd=0x{hwnd:X} x={x} y={y} cx={width} cy={height} \
+                 flags=SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW"
+            ),
+        );
+    }
+
+    /// Window text (`GetWindowTextW`), or `None` when the window has no title.
+    pub fn window_title(hwnd: isize) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd_of(hwnd), &mut buffer) };
+        if len <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..len as usize]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +506,64 @@ mod tests {
         assert_eq!(log().len(), 1);
         log().clear();
         assert!(log().is_empty());
+    }
+
+    #[test]
+    fn applied_log_is_separate_from_the_dry_run_log() {
+        applied().take();
+        log().clear();
+        applied().record("SetWindowLongPtrW", "hwnd=0x1 value=0x08000000");
+        assert!(!applied().is_empty());
+        assert!(log().is_empty(), "executed actions are not dry-run entries");
+        assert_eq!(applied().take().len(), 1);
+    }
+
+    // `lab_mode()` is process-wide, so the tests that toggle it run one at a
+    // time instead of racing each other.
+    static LAB_SWITCH: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn lab_mode_is_dry_run_and_refuses_hotkeys_and_hooks() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch mutex");
+
+        // Not a lab instance in this test binary.
+        set_lab_mode(false);
+        if std::env::var_os(LAB_ENV).is_none() {
+            assert!(hotkeys_allowed());
+            assert!(keyboard_hooks_allowed());
+            assert!(!lab_mode());
+        }
+
+        set_lab_mode(true);
+        assert!(lab_mode());
+        assert!(!hotkeys_allowed(), "lab never owns a global hotkey");
+        assert!(!keyboard_hooks_allowed(), "lab never owns a keyboard hook");
+        assert!(dry_run_enabled(), "lab is always dry-run");
+
+        // ...which is exactly the condition `skip_if_dry_run` reacts to.
+        log().clear();
+        assert!(skip_if_dry_run("RegisterHotKey", "id=1 VK_SPACE"));
+        assert_eq!(log().len(), 1);
+        log().clear();
+
+        set_lab_mode(false);
+    }
+
+    #[test]
+    fn no_activate_outcome_reports_the_extended_style() {
+        let plain = NoActivateOutcome {
+            hwnd: 0x1,
+            previous_ex_style: 0x0000_0100,
+            ex_style: 0x0000_0100,
+        };
+        assert!(!plain.is_no_activate());
+
+        let applied = NoActivateOutcome {
+            hwnd: 0x1,
+            previous_ex_style: 0x0000_0100,
+            ex_style: 0x0000_0100 | windows_ext::WS_EX_NOACTIVATE,
+        };
+        assert!(applied.is_no_activate());
+        assert_eq!(windows_ext::WS_EX_NOACTIVATE, 0x0800_0000);
     }
 }

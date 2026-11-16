@@ -1,0 +1,428 @@
+//! Lab mode wiring for `zug.exe` (LAB-01).
+//!
+//! `zug.exe --lab <name>` (or `ZUG_LAB=<name>`) starts an instance that is safe
+//! to run next to the real launcher:
+//!
+//! * isolated data dir (`%LOCALAPPDATA%\ZugLab\<name>`), own transcript and own
+//!   `status.json`;
+//! * dry-run forced on, no global hotkey, no keyboard hook;
+//! * the window is created hidden and then shown with `SW_SHOWNOACTIVATE` after
+//!   `WS_EX_NOACTIVATE` is applied, so it never takes focus;
+//! * the layout is the token geometry at a fixed 100% scale;
+//! * the font family is pinned to the design token, no enumerated fallback;
+//! * a [`FakeClock`](zug_lab::FakeClock) owns animation time;
+//! * `status.json` is written on every state change, and `<data_dir>\quit` ends
+//!   the instance so `cargo xtask lab --selftest` never has to kill it.
+
+use std::sync::Arc;
+
+use gpui::{div, App, AppContext, Bounds, IntoElement, Pixels, Styled, Window, WindowOptions};
+use zug_lab::{LabConfig, LabError, LabFontPolicy, LabInstance, WindowReport};
+use zug_platform::windows_ext::WS_EX_NOACTIVATE;
+use zug_ui::Tokens;
+
+use crate::{gpui_color, window_options, LauncherView};
+
+/// A running lab instance plus the app-side handles it needs.
+#[derive(Debug)]
+pub struct LabRuntime {
+    instance: Arc<LabInstance>,
+}
+
+impl LabRuntime {
+    /// Starts lab mode when the process was launched with `--lab`/`ZUG_LAB`.
+    ///
+    /// `Ok(None)` means "normal launcher run"; an invalid `--lab` argument is an
+    /// error, never a silent fall back to the hotkey-owning app.
+    pub fn detect() -> Result<Option<Self>, LabError> {
+        let config = match LabConfig::from_args(std::env::args())? {
+            Some(config) => Some(config),
+            None => LabConfig::from_env()?,
+        };
+        match config {
+            Some(config) => Self::start(config).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Starts an instance for `config`.
+    pub fn start(config: LabConfig) -> Result<Self, LabError> {
+        let instance = LabInstance::start(config)?;
+        let tokens = Tokens::get();
+        instance.set_font(LabFontPolicy::pinned(
+            tokens.type_.family.clone(),
+            tokens.type_.family_fallback.clone(),
+        ))?;
+        instance.log().info(
+            "layout",
+            &[
+                (
+                    "logical",
+                    format!(
+                        "{}x{}",
+                        tokens.layout.window_width, tokens.layout.window_height
+                    ),
+                ),
+                ("scale", "1.00".to_owned()),
+                ("source", "design-tokens.toml".to_owned()),
+            ],
+        );
+        Ok(Self {
+            instance: Arc::new(instance),
+        })
+    }
+
+    /// The underlying instance (paths, log, clock).
+    pub fn instance(&self) -> &Arc<LabInstance> {
+        &self.instance
+    }
+
+    /// Window options for lab mode.
+    ///
+    /// Same token geometry as the real launcher, but created *hidden*
+    /// (`show: false`): GPUI's show path activates the window, and lab mode has
+    /// to apply `WS_EX_NOACTIVATE` before anything can become visible.
+    pub fn window_options(cx: &App) -> WindowOptions {
+        WindowOptions {
+            show: false,
+            focus: false,
+            ..window_options(cx)
+        }
+    }
+
+    /// Creates the lab window, applies the no-activate guarantees and publishes
+    /// `status.json`.
+    ///
+    /// Returns `false` when the window could not be created (the instance keeps
+    /// running; `status.json` stays `starting`).
+    pub fn open_window(&self, cx: &mut App) -> bool {
+        // Read before the window exists so `status.json` can prove that the
+        // user's foreground window never changed.
+        let foreground_before = zug_platform::foreground_window();
+        let options = Self::window_options(cx);
+        // `show: false` skips GPUI's own placement call, so lab mode applies the
+        // token bounds itself (without activation) once the window exists.
+        let desired = options
+            .window_bounds
+            .as_ref()
+            .map(|bounds| bounds.get_bounds());
+        let handle = match cx.open_window(options, |_, cx| cx.new(|_| LauncherView::new())) {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.instance
+                    .log()
+                    .error("open_window", &[("error", format!("{err:#}"))]);
+                return false;
+            }
+        };
+
+        let instance = self.instance.clone();
+        let attached = handle
+            .update(cx, move |_view, window, _cx| {
+                attach_lab_window(&instance, window, foreground_before, desired);
+            })
+            .is_ok();
+        if !attached {
+            self.instance
+                .log()
+                .error("attach_window", &[("error", "window update failed".into())]);
+            return false;
+        }
+
+        LabInstance::spawn_quit_watcher(self.instance.clone());
+        true
+    }
+
+    /// Ends the instance: final status write and transcript footer.
+    pub fn finish(&self) {
+        self.instance.finish();
+    }
+}
+
+/// Applies the lab window guarantees and records the result.
+///
+/// Order matters: `WS_EX_NOACTIVATE` first, then `ShowWindow(SW_SHOWNOACTIVATE)`
+/// and `SetWindowPos(SWP_NOACTIVATE | SWP_SHOWWINDOW)`. Nothing here can move the
+/// foreground window away from the user.
+pub fn attach_lab_window(
+    instance: &Arc<LabInstance>,
+    window: &mut Window,
+    foreground_before: Option<isize>,
+    desired: Option<Bounds<Pixels>>,
+) {
+    let scale = window.scale_factor();
+    // Logical `(x, y, width, height)` requested by the token geometry.
+    let requested = desired.map(|bounds| {
+        (
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        )
+    });
+    instance.log().info(
+        "window_create",
+        &[
+            (
+                "requested",
+                requested
+                    .map(|(_, _, width, height)| format!("{width}x{height}"))
+                    .unwrap_or_else(|| "unset".to_owned()),
+            ),
+            ("scale", format!("{scale:.2}")),
+        ],
+    );
+
+    // Every top-level window of this process stops being a focus candidate.
+    let hwnds = zug_platform::process_windows(std::process::id());
+    let mut main = None;
+    for hwnd in &hwnds {
+        let outcome = zug_platform::apply_no_activate(*hwnd);
+        if main.is_none()
+            && zug_platform::window_title(*hwnd).as_deref() == Some(crate::WINDOW_TITLE)
+        {
+            main = Some((*hwnd, outcome));
+        }
+    }
+    // Fall back to the first window when no title matched (caption-less window).
+    let main = main.or_else(|| {
+        hwnds
+            .first()
+            .map(|hwnd| (*hwnd, zug_platform::apply_no_activate(*hwnd)))
+    });
+
+    if let (Some((hwnd, _)), Some((x, y, width, height))) = (main, requested) {
+        let (left, top) = ((x * scale).round() as i32, (y * scale).round() as i32);
+        let (client_width, client_height) = (
+            (width * scale).round() as i32,
+            (height * scale).round() as i32,
+        );
+        // First place at the token geometry, then grow by the native frame:
+        // GPUI renders the *client* area, so 750x474 must be the client size,
+        // exactly like the real launcher.
+        zug_platform::place_no_activate(hwnd, left, top, client_width, client_height);
+        if let Some((frame_width, frame_height)) = zug_platform::frame_delta(hwnd) {
+            if frame_width != 0 || frame_height != 0 {
+                zug_platform::place_no_activate(
+                    hwnd,
+                    left - frame_width / 2,
+                    top - frame_height / 2,
+                    client_width + frame_width,
+                    client_height + frame_height,
+                );
+            }
+        }
+    }
+
+    // What GPUI itself believes after the placement calls: if the WM_SIZE from
+    // `SetWindowPos` reached the view layer, this matches the measured size.
+    let gpui_bounds = window.bounds();
+    instance.log().info(
+        "gpui_bounds",
+        &[
+            (
+                "logical",
+                format!(
+                    "{}x{}",
+                    f32::from(gpui_bounds.size.width),
+                    f32::from(gpui_bounds.size.height)
+                ),
+            ),
+            (
+                "origin",
+                format!(
+                    "{},{}",
+                    f32::from(gpui_bounds.origin.x),
+                    f32::from(gpui_bounds.origin.y)
+                ),
+            ),
+        ],
+    );
+
+    // Measured truth: the client area in physical pixels, back in logical px.
+    let measured = main
+        .and_then(|(hwnd, _)| zug_platform::client_rect(hwnd))
+        .map(|(width, height)| (width as f32 / scale, height as f32 / scale))
+        .filter(|(width, height)| *width > 0.0 && *height > 0.0)
+        .unwrap_or_else(|| {
+            let bounds = window.bounds();
+            (f32::from(bounds.size.width), f32::from(bounds.size.height))
+        });
+
+    let report = match main {
+        Some((hwnd, outcome)) => WindowReport {
+            hwnd: format!("0x{hwnd:X}"),
+            logical_width: measured.0,
+            logical_height: measured.1,
+            scale,
+            no_activate: outcome.is_no_activate()
+                || outcome.ex_style & WS_EX_NOACTIVATE == WS_EX_NOACTIVATE,
+            ex_style: outcome.ex_style as u64,
+            visible: zug_platform::is_visible(hwnd),
+            rect: zug_platform::window_rect(hwnd)
+                .map(|rect| (rect.left, rect.top, rect.width, rect.height)),
+        },
+        None => {
+            // Headless `TestAppContext` windows have no `HWND`, so there is
+            // nothing to style. The real guarantee is asserted on a real window
+            // by `cargo xtask lab --selftest`.
+            instance.log().warn(
+                "window_create",
+                &[(
+                    "note",
+                    "headless: this process owns no top-level window".to_owned(),
+                )],
+            );
+            WindowReport {
+                hwnd: "headless".to_owned(),
+                logical_width: measured.0,
+                logical_height: measured.1,
+                scale,
+                no_activate: false,
+                ex_style: 0,
+                visible: false,
+                rect: None,
+            }
+        }
+    };
+
+    let foreground_after = zug_platform::foreground_window();
+    let mut preserved = foreground_before == foreground_after;
+    if !preserved {
+        // Last resort: give focus back to whatever the user was using. Lab
+        // windows are never foreground candidates, so this only runs when the
+        // initial show raced the user switching windows.
+        if let Some(previous) = foreground_before {
+            preserved = zug_platform::restore_foreground(previous);
+        }
+        instance.log().warn(
+            "focus",
+            &[
+                ("foreground_before", format!("{foreground_before:?}")),
+                ("foreground_after", format!("{foreground_after:?}")),
+                ("restored", preserved.to_string()),
+            ],
+        );
+    }
+
+    if let Err(err) = instance.window_ready(report, preserved) {
+        instance
+            .log()
+            .error("status", &[("error", err.message().to_owned())]);
+    }
+
+    // One deterministic clock step: lab animations never read wall time.
+    instance.clock().advance_frame();
+    if let Err(err) = instance.touch() {
+        instance
+            .log()
+            .error("status", &[("error", err.message().to_owned())]);
+    }
+
+    // Proof that the render loop ran and presented a frame: `xtask` waits for
+    // this line before it trusts the window (LAB-03 replaces it with a capture).
+    let frame_instance = instance.clone();
+    window.on_next_frame(move |_window, _cx| {
+        frame_instance.log().info(
+            "first_frame",
+            &[("note", "GPUI presented the lab window".to_owned())],
+        );
+        if let Err(err) = frame_instance.touch() {
+            frame_instance
+                .log()
+                .error("status", &[("error", err.message().to_owned())]);
+        }
+    });
+    window.refresh();
+}
+
+/// The shell's root fill, used while the search UI is being built (SRCH-*).
+///
+/// Kept here so lab mode and the real app render the exact same root view.
+pub fn root_view(window: &Window) -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .w(window.bounds().size.width)
+        .h(window.bounds().size.height)
+        .bg(gpui_color(tokens.color.window_tint))
+        .border_1()
+        .border_color(gpui_color(tokens.color.glass_border))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    fn scratch(name: &str) -> LabConfig {
+        let root = std::env::temp_dir().join(format!("zug-app-lab-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("scratch root");
+        LabConfig::with_data_dir(name, root.join("ZugLab").join(name)).expect("valid name")
+    }
+
+    fn read_status(config: &LabConfig) -> serde_json::Value {
+        let raw = std::fs::read_to_string(config.status_path()).expect("status.json exists");
+        serde_json::from_str(&raw).expect("status.json parses")
+    }
+
+    #[test]
+    fn lab_window_options_are_hidden_but_keep_the_token_geometry() {
+        let cx = TestAppContext::single();
+        let normal = cx.update(|cx| window_options(cx));
+        let lab = cx.update(|cx| LabRuntime::window_options(cx));
+
+        assert!(normal.show);
+        assert!(!lab.show, "lab windows must be created hidden");
+        assert!(!lab.focus, "lab windows must never ask for focus");
+        assert_eq!(lab.window_bounds, normal.window_bounds);
+        assert!(!lab.is_resizable);
+    }
+
+    #[test]
+    fn start_pins_the_token_font_and_scale() {
+        let config = scratch("font");
+        let runtime = LabRuntime::start(config.clone()).expect("lab starts");
+        let status = read_status(&config);
+
+        assert_eq!(status["scale"], 1.0);
+        assert_eq!(status["font"]["family"], Tokens::get().type_.family);
+        assert_eq!(
+            status["font"]["fallback"],
+            Tokens::get().type_.family_fallback
+        );
+        assert_eq!(status["clock"]["fake"], true);
+
+        let log = std::fs::read_to_string(config.log_path()).expect("log");
+        assert!(log.contains("source=design-tokens.toml"), "{log}");
+        runtime.finish();
+    }
+
+    #[test]
+    fn attach_records_a_window_report_and_ready_state() {
+        let config = scratch("attach");
+        let runtime = LabRuntime::start(config.clone()).expect("lab starts");
+
+        let mut cx = TestAppContext::single();
+        let opened = cx.update(|cx| {
+            let options = LabRuntime::window_options(cx);
+            cx.open_window(options, |_, cx| cx.new(|_| LauncherView::new()))
+        });
+        let handle = opened.expect("headless window");
+        let instance = runtime.instance().clone();
+        handle
+            .update(&mut cx, move |_view, window, _cx| {
+                attach_lab_window(&instance, window, None, None);
+            })
+            .expect("window updated");
+
+        let status = read_status(&config);
+        assert_eq!(status["state"], "ready");
+        assert_eq!(status["window"]["logical_width"], 750.0);
+        assert_eq!(status["window"]["logical_height"], 474.0);
+        // Headless test windows are not real HWNDs; the `WS_EX_NOACTIVATE`
+        // guarantee is proven on a real window by `cargo xtask lab --selftest`.
+        assert!(status["window"]["hwnd"].is_string());
+
+        runtime.finish();
+    }
+}

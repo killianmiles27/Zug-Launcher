@@ -14,8 +14,14 @@ path = "src/main.rs"
 # published crate is pinned instead of the git dependency in docs/spec/stack.md).
 gpui = { workspace = true }
 zug-ui = { workspace = true }
+# LAB-01: `--lab <name>` runs through zug-lab (isolated dirs, dry-run, fake
+# clock) and applies its window guarantees through zug-platform.
+zug-lab = { workspace = true }
+zug-platform = { workspace = true }
 
 [dev-dependencies]
 # `test-support` provides the headless TestAppContext used by the window tests.
 # Feature unification only affects test builds; the binary keeps the lean set.
 gpui = { workspace = true, features = ["test-support"] }
+# The lab tests read back status.json, the contract with `cargo xtask lab`.
+serde_json = "1"

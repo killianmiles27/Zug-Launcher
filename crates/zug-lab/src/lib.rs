@@ -1,13 +1,31 @@
 //! `zug-lab` — lab mode plumbing for isolated, automation-driven instances.
 //!
-//! **Bootstrap stub.** This crate parses `--lab <name>` / `ZUG_LAB`, derives the
-//! isolated data dir and named-pipe name, and states the lab guarantees (no
-//! global hotkeys, no keyboard hooks, no focus stealing). The automation pipe,
-//! frame capture, layout dump and fake clock are added by LAB-01; `zugctl` and
-//! the scenario runner by LAB-02+.
+//! `zug.exe --lab <name>` (or `ZUG_LAB=<name>`) starts an instance that is safe
+//! to run next to the real launcher (AGENTS.md §4):
+//!
+//! * every instance owns `%LOCALAPPDATA%\ZugLab\<name>` (data + config dirs and
+//!   `lab.log`), so parallel worktrees never share state;
+//! * its own named-pipe name (`\\.\pipe\zug-lab-<name>`) for `zugctl` (LAB-02);
+//! * dry-run is forced on ([`zug_platform::set_lab_mode`]);
+//! * no global hotkey and no keyboard hook ([`zug_platform::hotkeys_allowed`]);
+//! * the window is created with `WS_EX_NOACTIVATE` and never takes focus;
+//! * animations are stepped by a [`FakeClock`], never by wall time;
+//! * lifecycle is observable from outside through `status.json` + `lab.log`,
+//!   which is what `cargo xtask lab --selftest` asserts on.
+//!
+//! [`LabInstance`] is the entry point used by `zug.exe`; the rest of the crate
+//! is the small, testable pieces it is built from.
+
+pub mod clock;
+pub mod instance;
+pub mod log;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+pub use clock::{FakeClock, MotionClock, FRAME_STEP};
+pub use instance::{ClockStatus, LabFontPolicy, LabInstance, LabState, LabStatus, WindowReport};
+pub use log::LabLog;
 
 /// Environment variable naming the lab instance (workers set it to their worktree).
 pub const LAB_ENV: &str = "ZUG_LAB";
@@ -17,14 +35,17 @@ pub const LAB_FLAG: &str = "--lab";
 /// Longest accepted instance name, so pipe names stay well below Windows limits.
 const MAX_NAME_LEN: usize = 64;
 
+/// Lab mode renders at a fixed 100% layout scale (AGENTS.md §4.2).
+pub const LAB_SCALE_FACTOR: f32 = 1.0;
+
 /// Everything a lab instance needs to stay isolated from the real launcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabConfig {
-    /// Instance name, e.g. `bootstrap-skeleton`.
+    /// Instance name, e.g. `srch-02`.
     pub name: String,
     /// `%LOCALAPPDATA%\ZugLab\<name>` — config, SQLite and captures live here.
     pub data_dir: PathBuf,
-    /// `\\.\pipe\zug-lab-<name>` — the `zugctl` automation endpoint (LAB-01).
+    /// `\\.\pipe\zug-lab-<name>` — the `zugctl` automation endpoint (LAB-02).
     pub pipe_name: String,
 }
 
@@ -36,6 +57,20 @@ impl LabConfig {
         Ok(Self {
             name: name.to_owned(),
             data_dir: data_dir_for(name),
+            pipe_name: pipe_name_for(name),
+        })
+    }
+
+    /// Instance with an explicit data dir instead of `%LOCALAPPDATA%\ZugLab`.
+    ///
+    /// Used by unit tests and by `xtask`, which gives every selftest run its own
+    /// `LOCALAPPDATA` scratch root (so runs never share state or logs).
+    pub fn with_data_dir(name: &str, data_dir: impl Into<PathBuf>) -> Result<Self, LabError> {
+        let name = name.trim();
+        validate_name(name)?;
+        Ok(Self {
+            name: name.to_owned(),
+            data_dir: data_dir.into(),
             pipe_name: pipe_name_for(name),
         })
     }
@@ -75,9 +110,47 @@ impl LabConfig {
         Ok(None)
     }
 
+    /// `--lab <name>` first, then `ZUG_LAB`. Used by `zug.exe` at startup.
+    pub fn detect() -> Result<Self, LabError> {
+        match Self::from_args(std::env::args())? {
+            Some(config) => Ok(config),
+            None => match Self::from_env()? {
+                Some(config) => Ok(config),
+                None => Err(LabError::new(format!(
+                    "no lab instance: pass {LAB_FLAG} <name> or set {LAB_ENV}"
+                ))),
+            },
+        }
+    }
+
+    /// `<data_dir>\config` — settings and any live-reload TOML.
+    pub fn config_dir(&self) -> PathBuf {
+        self.data_dir.join("config")
+    }
+
+    /// `<data_dir>\lab.log` — the human-readable lab transcript.
+    pub fn log_path(&self) -> PathBuf {
+        self.data_dir.join("lab.log")
+    }
+
+    /// `<data_dir>\status.json` — machine-readable instance state.
+    pub fn status_path(&self) -> PathBuf {
+        self.data_dir.join("status.json")
+    }
+
+    /// `<data_dir>\quit` — create this file to ask a lab instance to exit.
+    pub fn quit_path(&self) -> PathBuf {
+        self.data_dir.join("quit")
+    }
+
     /// What a lab instance is allowed to do. All guarantees are off by design.
     pub fn capabilities(&self) -> LabCapabilities {
         LabCapabilities::LAB
+    }
+
+    /// Layout scale every lab instance uses (fixed 100%).
+    pub fn scale_factor(&self) -> f32 {
+        LAB_SCALE_FACTOR
     }
 }
 
@@ -101,7 +174,7 @@ impl LabCapabilities {
     };
 }
 
-/// Whether this process looks like a lab instance (`ZUG_LAB` is set).
+/// Whether this process looks like a lab instance (`ZUG_LAB` is set or `--lab`).
 pub fn is_lab() -> bool {
     std::env::var_os(LAB_ENV).is_some_and(|value| !value.is_empty())
 }
@@ -175,6 +248,12 @@ impl fmt::Display for LabError {
 
 impl std::error::Error for LabError {}
 
+impl From<std::io::Error> for LabError {
+    fn from(err: std::io::Error) -> Self {
+        Self::new(err.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +306,27 @@ mod tests {
     }
 
     #[test]
+    fn instance_paths_live_inside_the_data_dir() {
+        let config = LabConfig::new("srch-02").expect("valid name");
+        for path in [
+            config.config_dir(),
+            config.log_path(),
+            config.status_path(),
+            config.quit_path(),
+        ] {
+            assert!(
+                path.starts_with(&config.data_dir),
+                "{path:?} must stay inside {:?}",
+                config.data_dir
+            );
+        }
+        assert_eq!(config.config_dir(), config.data_dir.join("config"));
+        assert_eq!(config.log_path(), config.data_dir.join("lab.log"));
+        assert_eq!(config.status_path(), config.data_dir.join("status.json"));
+        assert_eq!(config.quit_path(), config.data_dir.join("quit"));
+    }
+
+    #[test]
     fn parses_the_lab_flag_from_args() {
         let config = LabConfig::from_args(["zug.exe", "--lab", "srch-02"])
             .expect("valid args")
@@ -260,5 +360,12 @@ mod tests {
         assert!(!capabilities.keyboard_hooks);
         assert!(!capabilities.steals_focus);
         assert_eq!(LabCapabilities::default(), LabCapabilities::LAB);
+    }
+
+    #[test]
+    fn lab_layout_scale_is_fixed_at_one() {
+        let config = LabConfig::new("srch-02").expect("valid name");
+        assert_eq!(config.scale_factor(), 1.0);
+        assert_eq!(LAB_SCALE_FACTOR, 1.0);
     }
 }

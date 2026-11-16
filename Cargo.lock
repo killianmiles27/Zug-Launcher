@@ -6901,6 +6901,8 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "toml 0.8.23",
+ "zug-lab",
+ "zug-platform",
 ]
 
 [[package]]
@@ -7261,16 +7263,27 @@ name = "zug-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "serde_json",
+ "zug-lab",
+ "zug-platform",
  "zug-ui",
 ]
 
 [[package]]
 name = "zug-lab"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zug-platform",
+]
 
 [[package]]
 name = "zug-platform"
 version = "0.1.0"
+dependencies = [
+ "windows 0.61.3",
+]
 
 [[package]]
 name = "zug-ui"

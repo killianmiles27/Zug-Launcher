@@ -9,3 +9,8 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_json = "1"
 toml = "0.8"
+# `lab --selftest` starts real `zug.exe --lab` instances and reads their
+# status.json through the same types the app writes (no duplicated contract),
+# and inspects the real HWND via the same safe Win32 wrappers.
+zug-lab = { workspace = true }
+zug-platform = { workspace = true }

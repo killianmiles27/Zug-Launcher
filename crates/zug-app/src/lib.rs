@@ -6,13 +6,15 @@
 //! keyboard hook, so running `zug` during development cannot fight the user's
 //! real launcher (AGENTS.md §2.2).
 
+pub mod lab;
+
 use gpui::{
     div, px, size, App, Bounds, Context, IntoElement, Render, SharedString, Styled,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_ui::{Rgba, Tokens};
 
-/// Window title, also used by the lab layout dump in LAB-01.
+/// Window title, also used by the lab layout dump in LAB-02.
 pub const WINDOW_TITLE: &str = "Zug";
 
 /// Converts a design-token colour to the `0xRRGGBBAA` form GPUI accepts.

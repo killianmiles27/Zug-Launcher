@@ -7,7 +7,13 @@
 //!   spec show <ID>                  print one feature file
 //!   spec index                      regenerate docs/spec/INDEX.md
 //!
-//! Other xtask commands (check, lab, golden, perf, ui-lint) are added by the LAB-* features.
+//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest
+//!   lab --selftest                  real `zug.exe --lab` instances, isolated and focus-safe
+//!
+//! Golden screenshots, perf and ui-lint are added by LAB-04…LAB-08.
+
+mod check;
+mod lab;
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -481,13 +487,25 @@ fn cmd_index(feats: &[Feature]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let usage = "usage: cargo xtask spec <check|ready|status|show|index> ...";
-    if args.first().map(String::as_str) != Some("spec") {
-        eprintln!("{usage}");
-        return ExitCode::from(2);
+    match args.first().map(String::as_str) {
+        Some("spec") => spec_main(&args[1..]),
+        Some("lab") => lab::main(&args[1..]),
+        Some("check") => check::main(),
+        _ => {
+            eprintln!("usage: cargo xtask <spec|check|lab> ...");
+            eprintln!("  spec <check|ready|status|show|index> ...");
+            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest");
+            eprintln!(
+                "  lab --selftest           lab-mode self-test (real zug.exe --lab instances)"
+            );
+            ExitCode::from(2)
+        }
     }
-    let sub = args.get(1).map(String::as_str).unwrap_or("");
-    let rest = &args[args.len().min(2)..];
+}
+
+fn spec_main(args: &[String]) -> ExitCode {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = &args[1..];
     let feats = match load() {
         Ok(f) => f,
         Err(errs) => {
@@ -528,7 +546,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("{usage}");
+            eprintln!("usage: cargo xtask spec <check|ready|status|show|index> ...");
             ExitCode::from(2)
         }
     }
