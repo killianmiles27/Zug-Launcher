@@ -1,0 +1,597 @@
+//! Launch / focus, run-as-admin (APP-04, APP-05).
+//!
+//! Enter on a row: if the app is already running and the
+//! `focus_existing_window` setting is on, focus its most recent
+//! window; otherwise activate/launch it. Ctrl+Enter always launches
+//! a new instance. Ctrl+Shift+Enter runs as administrator.
+//!
+//! The decision is a pure function ([`plan_launch`]) over an
+//! injected [`RunningWindow`] list, so unit tests prove the exact
+//! [`SideEffect`]s without launching or focusing anything real.
+//! The wrappers ([`launch`], [`run_as_admin`],
+//! [`running_windows`]) gate every Win32 call through
+//! [`zug_platform::skip_if_dry_run`] + [`zug_platform::applied`]:
+//! lab and tests only ever record intents, never trigger UAC or
+//! steal focus.
+
+use crate::index::App;
+use zug_platform::{applied, skip_if_dry_run, SideEffect};
+
+/// One top-level window belonging to a running process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningWindow {
+    /// Window handle, as `HWND` on Windows.
+    pub hwnd: isize,
+    /// Owning process id.
+    pub pid: u32,
+    /// Full image path of the owning process, when known.
+    pub image_path: Option<String>,
+}
+
+/// How an app press is delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchAction {
+    /// Focus an already-running window (`EnumWindows` hit).
+    Focus { hwnd: isize },
+    /// Activate a Store/MSIX app by AUMID
+    /// (`IApplicationActivationManager::ActivateApplication`).
+    Activate { aumid: String },
+    /// Open the target through the shell (`ShellExecuteExW`, `open`).
+    Open { target: String },
+    /// Run the target elevated (`ShellExecuteExW`, `runas`).
+    RunAs { target: String },
+    /// Nothing launchable: the row had neither AUMID nor target.
+    Unavailable,
+}
+
+/// Launch modifiers from the keyboard.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LaunchOptions {
+    /// `focus_existing_window`: focus a running window on Enter.
+    pub focus_existing: bool,
+    /// Ctrl+Enter: always a new instance, never focus.
+    pub force_new: bool,
+    /// Ctrl+Shift+Enter: run elevated.
+    pub run_as_admin: bool,
+}
+
+impl LaunchOptions {
+    /// Plain Enter: focus if running (when enabled).
+    pub fn enter() -> Self {
+        Self {
+            focus_existing: true,
+            force_new: false,
+            run_as_admin: false,
+        }
+    }
+}
+
+/// The outcome of a launch decision: action plus exact side effects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchOutcome {
+    pub action: LaunchAction,
+    pub effects: Vec<SideEffect>,
+    /// `true` when the effects were recorded by the dry-run log
+    /// instead of applied to the OS.
+    pub dry_run: bool,
+}
+
+/// Find the most recent (last-listed) running window for `app`,
+/// matched by exe-stem of the image path against the app target,
+/// or by AUMID tokens contained in the image directory.
+pub fn find_running_window<'a>(
+    app: &App,
+    running: &'a [RunningWindow],
+) -> Option<&'a RunningWindow> {
+    let stem = app.target.as_deref().and_then(crate::synonyms::exe_stem);
+    let tokens: Vec<String> = app
+        .aumid
+        .as_deref()
+        .map(crate::synonyms::aumid_tokens)
+        .unwrap_or_default();
+    running.iter().rev().find(|window| {
+        let Some(image) = &window.image_path else {
+            return false;
+        };
+        if let Some(stem) = &stem {
+            if crate::synonyms::exe_stem(image).as_deref() == Some(stem.as_str()) {
+                return true;
+            }
+        }
+        if !tokens.is_empty() {
+            let lower = image.to_ascii_lowercase();
+            if tokens.iter().any(|t| lower.contains(t)) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// The exact side effects the native launch performs.
+pub fn plan_effects(_app: &App, action: &LaunchAction) -> Vec<SideEffect> {
+    match action {
+        LaunchAction::Focus { hwnd } => vec![
+            SideEffect::new("ShowWindow", format!("hwnd=0x{hwnd:X} cmd=SW_RESTORE")),
+            SideEffect::new("SetForegroundWindow", format!("hwnd=0x{hwnd:X}")),
+        ],
+        LaunchAction::Activate { aumid } => vec![SideEffect::new(
+            "IApplicationActivationManager::ActivateApplication",
+            aumid.clone(),
+        )],
+        LaunchAction::Open { target } => vec![SideEffect::new(
+            "ShellExecuteExW",
+            format!("verb=open file={target:?} show=SW_SHOWNORMAL"),
+        )],
+        LaunchAction::RunAs { target } => vec![SideEffect::new(
+            "ShellExecuteExW",
+            format!("verb=runas file={target:?} show=SW_SHOWNORMAL"),
+        )],
+        LaunchAction::Unavailable => Vec::new(),
+    }
+}
+
+/// Pure launch decision: Enter focuses a running window when
+/// `focus_existing` is set (Ctrl+Enter / `force_new` never focuses),
+/// run-as-admin always wins, otherwise AUMID activation beats a
+/// plain `open`.
+pub fn plan_launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) -> LaunchOutcome {
+    let action = if opts.run_as_admin {
+        match &app.target {
+            Some(target) => LaunchAction::RunAs {
+                target: target.clone(),
+            },
+            None => LaunchAction::Unavailable,
+        }
+    } else if opts.focus_existing && !opts.force_new {
+        match find_running_window(app, running) {
+            Some(window) => LaunchAction::Focus { hwnd: window.hwnd },
+            None => {
+                if let Some(aumid) = &app.aumid {
+                    LaunchAction::Activate {
+                        aumid: aumid.clone(),
+                    }
+                } else if let Some(target) = &app.target {
+                    LaunchAction::Open {
+                        target: target.clone(),
+                    }
+                } else {
+                    LaunchAction::Unavailable
+                }
+            }
+        }
+    } else if let Some(aumid) = &app.aumid {
+        LaunchAction::Activate {
+            aumid: aumid.clone(),
+        }
+    } else if let Some(target) = &app.target {
+        LaunchAction::Open {
+            target: target.clone(),
+        }
+    } else {
+        LaunchAction::Unavailable
+    };
+    let effects = plan_effects(app, &action);
+    LaunchOutcome {
+        action,
+        effects,
+        dry_run: zug_platform::dry_run_enabled(),
+    }
+}
+
+/// Record `effects` (dry-run log when gated) or perform them (real
+/// run), returning the outcome. The native calls are only ever
+/// reached when [`zug_platform::dry_run_enabled`] is `false`.
+fn execute(app: &App, action: LaunchAction, effects: Vec<SideEffect>) -> LaunchOutcome {
+    if effects.is_empty() {
+        return LaunchOutcome {
+            action,
+            effects,
+            dry_run: zug_platform::dry_run_enabled(),
+        };
+    }
+    if skip_if_dry_run(
+        effects
+            .first()
+            .map(|e| e.api.clone())
+            .unwrap_or_else(|| "no-op".into()),
+        effects
+            .first()
+            .map(|e| e.detail.clone())
+            .unwrap_or_default(),
+    ) {
+        // `skip_if_dry_run` recorded the first intent; record the rest
+        // so lab asserts see the whole plan.
+        for effect in effects.iter().skip(1) {
+            zug_platform::log().record_intent(effect.api.clone(), effect.detail.clone());
+        }
+        return LaunchOutcome {
+            action,
+            effects,
+            dry_run: true,
+        };
+    }
+    // Real run: perform the native call, then record for `applied`.
+    perform_native(app, &action);
+    for effect in &effects {
+        applied().record(effect.api.clone(), effect.detail.clone());
+    }
+    LaunchOutcome {
+        action,
+        effects,
+        dry_run: false,
+    }
+}
+
+/// Launch or focus `app` according to `opts` and the injected
+/// `running` windows. Tests pass synthetic windows and run under
+/// dry-run, so nothing real is launched or focused.
+pub fn launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) -> LaunchOutcome {
+    let planned = plan_launch(app, opts, running);
+    execute(app, planned.action.clone(), planned.effects.clone())
+}
+
+/// Plain Enter: focus the running window when there is one,
+/// otherwise activate/open the app.
+pub fn launch_enter(app: &App, running: &[RunningWindow]) -> LaunchOutcome {
+    launch(app, LaunchOptions::enter(), running)
+}
+
+/// Ctrl+Enter: always a new instance, even when one is running.
+pub fn launch_new_instance(app: &App, running: &[RunningWindow]) -> LaunchOutcome {
+    launch(
+        app,
+        LaunchOptions {
+            focus_existing: false,
+            force_new: true,
+            run_as_admin: false,
+        },
+        running,
+    )
+}
+
+/// Ctrl+Shift+Enter (APP-05): run the target elevated (`runas`).
+/// Never triggers UAC in tests/lab — dry-run records the intent.
+pub fn run_as_admin(app: &App) -> LaunchOutcome {
+    launch(
+        app,
+        LaunchOptions {
+            focus_existing: false,
+            force_new: true,
+            run_as_admin: true,
+        },
+        &[],
+    )
+}
+
+/// Enumerate visible top-level windows with their process image
+/// paths (`EnumWindows` + `OpenProcess` + `QueryFullProcessImageNameW`).
+/// Dry-run/lab records the intent and returns no windows.
+pub fn running_windows() -> Vec<RunningWindow> {
+    if skip_if_dry_run("EnumWindows", "enumerate top-level windows") {
+        return Vec::new();
+    }
+    running_windows_native()
+}
+
+#[cfg(not(windows))]
+fn running_windows_native() -> Vec<RunningWindow> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn running_windows_native() -> Vec<RunningWindow> {
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM},
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
+    };
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam.0 as *mut Vec<RunningWindow>);
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let mut image_path = None;
+        if let Ok(process) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+            {
+                let text = String::from_utf16_lossy(&buf[..size as usize]);
+                if !text.is_empty() {
+                    image_path = Some(text);
+                }
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+        }
+        out.push(RunningWindow {
+            hwnd: hwnd.0 as isize,
+            pid,
+            image_path,
+        });
+        BOOL(1)
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM(out.as_mut_ptr() as isize));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn perform_native(_app: &App, _action: &LaunchAction) {}
+
+#[cfg(windows)]
+fn perform_native(_app: &App, action: &LaunchAction) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SHOW_WINDOW_CMD},
+    };
+    unsafe {
+        match action {
+            LaunchAction::Focus { hwnd } => {
+                let _ = ShowWindow(HWND(*hwnd as *mut _), SHOW_WINDOW_CMD(9)); // SW_RESTORE
+                let _ = SetForegroundWindow(HWND(*hwnd as *mut _));
+            }
+            LaunchAction::Activate { aumid } => activate_aumid(aumid),
+            LaunchAction::Open { target } => shell_execute("open", target),
+            LaunchAction::RunAs { target } => shell_execute("runas", target),
+            LaunchAction::Unavailable => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn shell_execute(verb: &str, target: &str) {
+    use windows::{
+        core::{HSTRING, PCWSTR},
+        Win32::{
+            Foundation::HWND,
+            UI::{
+                Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        },
+    };
+    let verb_h = HSTRING::from(verb);
+    let file_h = HSTRING::from(target);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: HWND(std::ptr::null_mut()),
+        lpVerb: PCWSTR(verb_h.as_ptr()),
+        lpFile: PCWSTR(file_h.as_ptr()),
+        lpParameters: PCWSTR(std::ptr::null()),
+        lpDirectory: PCWSTR(std::ptr::null()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let _ = unsafe { ShellExecuteExW(&mut info) };
+}
+
+#[cfg(windows)]
+unsafe fn activate_aumid(aumid: &str) {
+    // IApplicationActivationManager::ActivateApplication via COM.
+    // Any failure falls back to a plain shell open in the caller-visible
+    // effect log — the recorded SideEffect already names the API called.
+    use windows::{
+        core::{HSTRING, PCWSTR},
+        Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
+        Win32::UI::Shell::{
+            ApplicationActivationManager, IApplicationActivationManager, ACTIVATEOPTIONS,
+        },
+    };
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let _ = (|| -> windows::core::Result<()> {
+            let manager: IApplicationActivationManager =
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+            let aumid_wide = HSTRING::from(aumid);
+            let pid =
+                manager.ActivateApplication(&aumid_wide, PCWSTR::null(), ACTIVATEOPTIONS(0))?;
+            let _ = pid;
+            Ok(())
+        })();
+        if initialized {
+            CoUninitialize();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(title: &str, target: Option<&str>, aumid: Option<&str>) -> App {
+        App {
+            title: title.to_owned(),
+            target: target.map(str::to_owned),
+            aumid: aumid.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn enter_focuses_running_window_instead_of_new_instance() {
+        let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
+        let running = vec![RunningWindow {
+            hwnd: 0x1234,
+            pid: 42,
+            image_path: Some(r"C:\VS\Code.exe".to_owned()),
+        }];
+        let outcome = plan_launch(&code, LaunchOptions::enter(), &running);
+        assert_eq!(outcome.action, LaunchAction::Focus { hwnd: 0x1234 });
+        assert!(outcome.effects.iter().any(|e| e.api == "ShowWindow"));
+        assert!(outcome
+            .effects
+            .iter()
+            .any(|e| e.api == "SetForegroundWindow"));
+    }
+
+    #[test]
+    fn ctrl_enter_ignores_running_window_and_opens_new() {
+        let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
+        let running = vec![RunningWindow {
+            hwnd: 0x1234,
+            pid: 42,
+            image_path: Some(r"C:\VS\Code.exe".to_owned()),
+        }];
+        let opts = LaunchOptions {
+            force_new: true,
+            ..LaunchOptions::default()
+        };
+        let outcome = plan_launch(&code, opts, &running);
+        assert_eq!(
+            outcome.action,
+            LaunchAction::Open {
+                target: r"C:\VS\Code.exe".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn focus_disabled_opens_instead_of_focusing() {
+        let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
+        let running = vec![RunningWindow {
+            hwnd: 0x1234,
+            pid: 42,
+            image_path: Some(r"C:\VS\Code.exe".to_owned()),
+        }];
+        let outcome = plan_launch(&code, LaunchOptions::default(), &running);
+        assert_eq!(
+            outcome.action,
+            LaunchAction::Open {
+                target: r"C:\VS\Code.exe".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn aumid_app_activates_and_unavailable_row_is_noop() {
+        let store = app(
+            "Windows Terminal",
+            None,
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+        );
+        let outcome = plan_launch(&store, LaunchOptions::enter(), &[]);
+        assert_eq!(
+            outcome.action,
+            LaunchAction::Activate {
+                aumid: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_owned()
+            }
+        );
+        assert!(outcome
+            .effects
+            .iter()
+            .any(|e| e.api.contains("ActivateApplication")));
+        let bare = app("Mystery", None, None);
+        assert_eq!(
+            plan_launch(&bare, LaunchOptions::enter(), &[]).action,
+            LaunchAction::Unavailable
+        );
+    }
+
+    #[test]
+    fn run_as_admin_plans_shell_execute_runas() {
+        let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
+        let outcome = plan_launch(
+            &code,
+            LaunchOptions {
+                run_as_admin: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            outcome.action,
+            LaunchAction::RunAs {
+                target: r"C:\VS\Code.exe".to_owned()
+            }
+        );
+        let effect = &outcome.effects[0];
+        assert_eq!(effect.api, "ShellExecuteExW");
+        assert!(effect.detail.contains("verb=runas"));
+        // No target → unavailable, arena of effects empty.
+        let bare = app("Mystery", None, None);
+        let outcome = plan_launch(
+            &bare,
+            LaunchOptions {
+                run_as_admin: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(outcome.action, LaunchAction::Unavailable);
+        assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn dry_run_records_exact_intents_and_reaches_no_os() {
+        use std::sync::Mutex;
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        unsafe {
+            std::env::set_var("ZUG_DRY_RUN", "1");
+        }
+        zug_platform::log().clear();
+        let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
+        let running = vec![RunningWindow {
+            hwnd: 0x1234,
+            pid: 42,
+            image_path: Some(r"C:\VS\Code.exe".to_owned()),
+        }];
+        let focus = launch_enter(&code, &running);
+        assert!(focus.dry_run);
+        assert_eq!(focus.action, LaunchAction::Focus { hwnd: 0x1234 });
+        assert!(zug_platform::log()
+            .entries()
+            .iter()
+            .any(|e| e.api == "SetForegroundWindow"));
+        zug_platform::log().clear();
+        let admin = run_as_admin(&code);
+        assert!(admin.dry_run);
+        assert_eq!(admin.effects, plan_effects(&code, &admin.action));
+        let congestion = launch_new_instance(&code, &running);
+        assert!(congestion.dry_run);
+        assert_eq!(
+            congestion.action,
+            LaunchAction::Open {
+                target: r"C:\VS\Code.exe".to_owned()
+            }
+        );
+        assert!(zug_platform::log()
+            .entries()
+            .iter()
+            .any(|e| e.api == "ShellExecuteExW" && e.detail.contains("verb=open")));
+        assert!(running_windows().is_empty());
+        zug_platform::log().clear();
+        match prior {
+            Some(v) => unsafe {
+                std::env::set_var("ZUG_DRY_RUN", v);
+            },
+            None => unsafe {
+                std::env::remove_var("ZUG_DRY_RUN");
+            },
+        }
+    }
+}

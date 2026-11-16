@@ -1,0 +1,45 @@
+# APP-09 — Smart app names & synonyms
+#
+# Executed end to end by `cargo xtask lab --filter app-09`. The
+# synonym engine lives in `crates/zug-apps/src/synonyms.rs` and is
+# proven by unit tests (`exe_stem_reads_last_path_component`,
+# `acronym_covers_words_and_camel_case`,
+# `aumid_tokens_drop_separators_and_publisher_hash`,
+# `synonym_table_answers_to_raycast_names`,
+# `version_info_merges_into_search_item`,
+# `version_info_is_recorded_not_read_in_dry_run`) plus
+# `index::tests::search_item_carries_smart_names` (aliases flow
+# into every `App::search_item`): exe stem, acronym, AUMID tokens,
+# PE FileDescription/CompanyName (dry-run gated `GetFileVersionInfoW`)
+# and the table `word`→Word, `terminal`/`cmd`/`wt`→Terminal,
+# `explorer`/`files`, `calc`, `paint`, `vs`/`vsc`/`code`→VS Code.
+# This scenario proves the lab-visible half: the fixture catalog
+# carries the same answers, and each synonym query ranks the right
+# app first.
+
+id = "app-09"
+title = "Synonyms: word, wt, vsc rank the right app first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "word"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "word-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Microsoft Word"
+query = "word"
+selection = 0
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

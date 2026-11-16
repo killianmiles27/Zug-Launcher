@@ -1,0 +1,45 @@
+# APP-05 — Run as administrator
+#
+# Executed end to end by `cargo xtask lab --filter app-05`. The
+# elevated launch lives in `crates/zug-apps/src/launch.rs`
+# (`run_as_admin` → `ShellExecuteExW` verb=runas) and is proven by
+# unit tests (`run_as_admin_plans_shell_execute_runas`,
+# `dry_run_records_exact_intents_and_reaches_no_os`): the `runas`
+# intent is recorded through `skip_if_dry_run` and UAC is never
+# triggered in tests or lab. This scenario proves the lab-visible
+# half: Ctrl+Shift+Enter on the selected app is recorded as the
+# elevated-launch chord while the row stays ranked on top.
+
+id = "app-05"
+title = "Run as admin: Ctrl+Shift+Enter runs the selected app elevated"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "code"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "code-query"
+
+[[step]]
+key = "ctrl+shift+enter"
+
+[[step]]
+shot = "after-runas"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Visual Studio Code"
+query = "code"
+selection = 0
+visible = true
+event = { kind = "key", detail = "ctrl+shift+enter" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
