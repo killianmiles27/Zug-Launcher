@@ -247,6 +247,7 @@ mod tests {
             title: title.to_owned(),
             target: target.map(str::to_owned),
             aumid: None,
+            launch_args: Vec::new(),
         }
     }
 

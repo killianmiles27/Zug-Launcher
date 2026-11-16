@@ -157,6 +157,18 @@ pub fn search_terms(app: &App) -> Vec<String> {
     if let Some(stem) = app.target.as_deref().and_then(exe_stem) {
         push(stem);
     }
+    // Browser-profile entries (`Chrome — Work`): the browser and
+    // profile name are the terms users type (`chrome`, `work`), so
+    // every title word becomes an alias.
+    if !app.launch_args.is_empty() {
+        for word in app
+            .title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+        {
+            push(word.to_ascii_lowercase());
+        }
+    }
     if let Some(acronym) = acronym(&app.title) {
         push(acronym);
     }
@@ -281,6 +293,7 @@ mod tests {
             title: title.to_owned(),
             target: target.map(str::to_owned),
             aumid: aumid.map(str::to_owned),
+            launch_args: Vec::new(),
         }
     }
 
@@ -333,6 +346,20 @@ mod tests {
         let code = app("Visual Studio Code", Some(r"C:\VS\Code.exe"), None);
         for term in ["vs", "vsc", "code"] {
             assert!(search_terms(&code).contains(&term.to_owned()), "{term}");
+        }
+    }
+
+    #[test]
+    fn profile_title_words_become_search_terms() {
+        let work = crate::profiles::app_for_profile(
+            "Chrome",
+            r"C:\Chrome\chrome.exe",
+            "Profile 1",
+            "Work",
+        );
+        let terms = search_terms(&work);
+        for term in ["chrome", "work"] {
+            assert!(terms.contains(&term.to_owned()), "{term} in {terms:?}");
         }
     }
 

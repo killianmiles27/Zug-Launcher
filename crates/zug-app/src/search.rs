@@ -31,6 +31,7 @@ pub fn search_catalog() -> Vec<SearchItem> {
             title: item.title.clone(),
             target: Some(format!("fixture:{}", item.id)),
             aumid: None,
+            launch_args: Vec::new(),
         })
         .collect();
     let discovered = if cfg!(test) {

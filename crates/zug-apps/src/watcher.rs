@@ -143,6 +143,7 @@ fn scan_dir(root: &Path, apps: &mut Vec<App>) {
                         title: title.to_owned(),
                         target: Some(target),
                         aumid: None,
+                        launch_args: Vec::new(),
                     });
                 }
             } else if ext == "exe" {
@@ -151,6 +152,7 @@ fn scan_dir(root: &Path, apps: &mut Vec<App>) {
                         title: title.to_owned(),
                         target: Some(path.to_string_lossy().into_owned()),
                         aumid: None,
+                        launch_args: Vec::new(),
                     });
                 }
             }
