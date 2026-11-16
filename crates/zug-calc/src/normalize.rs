@@ -106,6 +106,12 @@ pub fn prepare_with(
     rates: Option<&ExchangeRates>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> PreparedQuery {
+    if let Some(result) = crate::travel::convert_travel_query(query) {
+        return PreparedQuery::Direct {
+            normalized: query.trim().to_owned(),
+            result,
+        };
+    }
     if let Some(rates) = rates {
         if let Some(result) = convert_query(query, rates) {
             return PreparedQuery::Direct {

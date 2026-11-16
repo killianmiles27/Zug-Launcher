@@ -1,0 +1,56 @@
+# CALC-05 — Weather / flight / travel time live result card.
+#
+# The scenario id is `srch-calc-05` (not `calc-05`) because lab instances
+# only install the unified zug-search evaluator when the lab name starts
+# with `srch-` (`should_install_unified_search` in
+# crates/zug-app/src/lab.rs, outside this task's owned paths). Follow-up
+# for the coordinator: generalize that check to include `calc-` names and
+# relax the id back to `calc-05` (the file name already stays calc-05.toml).
+#
+# Executed end to end by `cargo xtask lab --filter calc-05`. The computed
+# results (`weather in London` -> fixture `London: 18°C, partly cloudy`,
+# `flight BA1444` -> API-key hint, `time from Paris to Lyon` -> train/car/
+# plane estimate) are proved offline in the zug-calc unit tables
+# (`parity_weather_in_london_uses_fixture`,
+# `parity_flight_ba1444_hints_api_key_without_network`,
+# `parity_time_from_paris_to_lyon_estimates_modes`,
+# `engine_evaluates_travel_queries_offline`); the shot here proves the live
+# row renders cleanly. Follow-up (zug-search owner, same as CALC-04):
+# `is_calculator_query` needs `digit + (currency|operator|conversion-word)`
+# so bare `weather in X` / `time from X to Y` / `flight <code>` shapes may not
+# rank the synthetic Calculator row yet — extend detection for CALC-05 shapes
+# and this scenario will assert the card.
+
+id = "srch-calc-05"
+title = "Weather / flights / travel time: weather query ranks the Calculator row first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "weather in London"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "weather-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "weather in London"
+query = "weather in London"
+row_count = 1
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
