@@ -121,3 +121,6 @@ blocked-sites half is inactive; apps are still blocked through the guard above.
    `Win32_ProcessStartTrace`) to `focus_session::guard_tick`; that hook belongs to the host
    (same split as WINT-07 `auto_quit::install_foreground_hook`).
 3. Re-request the blocked `hosts_block` module (see above).
+
+
+2026-11-17: Added marker-scoped, validated hosts staging transforms. Writes are restricted to canonical temporary-directory targets, including ZUG_FOCUS_HOSTS; real system hosts integration and an elevated helper remain outstanding.

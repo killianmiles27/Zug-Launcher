@@ -174,6 +174,7 @@ mod system_random_windows {
     // needs no `windows` feature beyond what the crate already has.
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        #[link_name = "SystemFunction036"]
         fn RtlGenRandom(buffer: *mut u8, length: u32) -> u8;
     }
 
@@ -1544,6 +1545,14 @@ fn validate_callback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_random_fills_buffer() {
+        use super::{RandomBytes, SystemRandom};
+        let mut buf = [0u8; 32];
+        SystemRandom::new().fill(&mut buf);
+        assert!(buf.iter().any(|&byte| byte != 0));
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
