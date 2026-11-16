@@ -44,7 +44,9 @@ mod rank;
 mod score;
 
 pub mod item;
+pub mod sections;
 
 pub use item::{ItemKind, SearchItem};
 pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
 pub use score::{FieldKind, ScoreBreakdown, Sensitivity};
+pub use sections::{flatten_sections, group_into_sections, SearchSection, MAX_DISPLAY_ROWS};

@@ -7,7 +7,7 @@
 //! same [`LabAppState`], so what `zugctl state --json` reports is what the
 //! user would see.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,27 @@ pub struct LabEvent {
     /// The chord (for keys) or action id (for actions).
     pub detail: String,
 }
+
+/// Rows + sections one [`SearchEvaluator`] call returns for a query.
+///
+/// The section-splitting and scoring live in the evaluator (SRCH-01
+/// wires `zug-search` here); the lab only stores what it returns. When
+/// no evaluator is installed the snapshot keeps the 6-fixture shape
+/// above, so lab-02/04/05/08 behaviour is unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResults {
+    /// Section headers in display order.
+    pub sections: Vec<Section>,
+    /// Rows in display order (flat across the sections).
+    pub rows: Vec<Row>,
+}
+
+/// Replaces the fixture ranking for a query (see [`SearchResults`]).
+///
+/// Installed once by the app (`LabAppState::set_search_evaluator`) and
+/// shared with the pipe; the evaluator must not call back into the
+/// state (the pipe lock is held while it runs).
+pub type SearchEvaluator = Arc<dyn Fn(&str) -> SearchResults + Send + Sync>;
 
 /// Everything `zugctl state --json` reports about the launcher.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -138,7 +159,6 @@ pub struct LabAppState {
     inner: Mutex<InnerState>,
 }
 
-#[derive(Debug)]
 struct InnerState {
     visible: bool,
     query: String,
@@ -146,6 +166,23 @@ struct InnerState {
     actions_open: bool,
     toasts: Vec<Toast>,
     events: Vec<LabEvent>,
+    evaluator: Option<SearchEvaluator>,
+    version: u64,
+}
+
+impl std::fmt::Debug for InnerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InnerState")
+            .field("visible", &self.visible)
+            .field("query", &self.query)
+            .field("selection", &self.selection)
+            .field("actions_open", &self.actions_open)
+            .field("toasts", &self.toasts)
+            .field("events", &self.events)
+            .field("evaluator_set", &self.evaluator.is_some())
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 impl LabAppState {
@@ -160,8 +197,44 @@ impl LabAppState {
                 actions_open: false,
                 toasts: Vec::new(),
                 events: Vec::new(),
+                evaluator: None,
+                version: 0,
             }),
         }
+    }
+
+    /// Installs the search evaluator that replaces fixture ranking.
+    ///
+    /// Until one is installed every snapshot is computed from the 6
+    /// fixtures exactly as before. Installing clears no query or
+    /// selection; the next snapshot (and every mutating call) ranks
+    /// through the evaluator. Call before serving the pipe, so no
+    /// snapshot can race the swap.
+    pub fn set_search_evaluator(&self, evaluator: SearchEvaluator) {
+        let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
+        inner.evaluator = Some(evaluator);
+        inner.version += 1;
+    }
+
+    /// Whether an evaluator is installed (fixtures otherwise).
+    pub fn has_search_evaluator(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("lab app state mutex poisoned")
+            .evaluator
+            .is_some()
+    }
+
+    /// Monotonic mutation counter (`0` for a fresh state).
+    ///
+    /// The GPUI view polls this instead of snapshotting on every frame:
+    /// it only re-ranks when the counter moves, so idle frames never run
+    /// the evaluator.
+    pub fn version(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("lab app state mutex poisoned")
+            .version
     }
 
     /// Current state as `zugctl state --json` reports it.
@@ -182,6 +255,7 @@ impl LabAppState {
             inner.toasts.push(Toast {
                 message: "Zug opened".to_owned(),
             });
+            inner.version += 1;
         }
         snapshot_of(&inner)
     }
@@ -191,6 +265,7 @@ impl LabAppState {
         let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
         inner.visible = false;
         inner.actions_open = false;
+        inner.version += 1;
         snapshot_of(&inner)
     }
 
@@ -205,6 +280,7 @@ impl LabAppState {
         }
         inner.query.push_str(text);
         inner.selection = 0;
+        inner.version += 1;
         Ok(snapshot_of(&inner))
     }
 
@@ -241,7 +317,7 @@ impl LabAppState {
                 inner.actions_open = false;
             }
             "enter" | "return" => {
-                let rows = compute_rows(&inner.query);
+                let rows = evaluated_parts(&inner).1;
                 if let Some(row) = rows.get(inner.selection) {
                     inner.events.push(LabEvent {
                         kind: "action".to_owned(),
@@ -253,7 +329,7 @@ impl LabAppState {
                 }
             }
             "down" | "j" | "tab" => {
-                let count = compute_rows(&inner.query).len();
+                let count = evaluated_parts(&inner).1.len();
                 if count > 0 {
                     inner.selection = (inner.selection + 1).min(count - 1);
                 }
@@ -285,7 +361,7 @@ impl LabAppState {
                     }
                 }) {
                     if (1..=9).contains(&digit) {
-                        let count = compute_rows(&inner.query).len();
+                        let count = evaluated_parts(&inner).1.len();
                         if digit - 1 < count {
                             inner.selection = digit - 1;
                         }
@@ -293,6 +369,7 @@ impl LabAppState {
                 }
             }
         }
+        inner.version += 1;
         Ok(snapshot_of(&inner))
     }
 
@@ -302,13 +379,14 @@ impl LabAppState {
         if !inner.visible {
             return Err("launcher is not open".to_owned());
         }
-        let count = compute_rows(&inner.query).len();
+        let count = evaluated_parts(&inner).1.len();
         if index >= count {
             return Err(format!(
                 "selection index {index} is out of range ({count} rows)"
             ));
         }
         inner.selection = index;
+        inner.version += 1;
         Ok(snapshot_of(&inner))
     }
 
@@ -326,7 +404,8 @@ impl LabAppState {
             kind: "action".to_owned(),
             detail: id.to_owned(),
         });
-        let title = compute_rows(&inner.query)
+        let title = evaluated_parts(&inner)
+            .1
             .iter()
             .find(|row| row.id == id)
             .map(|row| row.title.clone());
@@ -336,6 +415,7 @@ impl LabAppState {
                 |title| format!("Launched: {title}"),
             ),
         });
+        inner.version += 1;
         Ok(snapshot_of(&inner))
     }
 }
@@ -347,6 +427,7 @@ impl Default for LabAppState {
 }
 
 fn snapshot_of(inner: &InnerState) -> StateSnapshot {
+    let (sections, rows) = evaluated_parts(inner);
     StateSnapshot {
         visible: inner.visible,
         query: inner.query.clone(),
@@ -357,14 +438,31 @@ fn snapshot_of(inner: &InnerState) -> StateSnapshot {
             "launcher".to_owned()
         },
         actions_open: inner.actions_open,
-        sections: vec![Section {
-            id: "commands".to_owned(),
-            title: "Commands".to_owned(),
-        }],
-        rows: compute_rows(&inner.query),
+        sections,
+        rows,
         toasts: inner.toasts.clone(),
         events: inner.events.clone(),
         idle: true,
+    }
+}
+
+/// Rows + sections for the current query: the installed evaluator, or
+/// the fixture shape (single `Commands` section) when none is set.
+///
+/// The default branch is byte-identical to the pre-SRCH-01 behaviour:
+/// same section, same rows, same scores, same order.
+fn evaluated_parts(inner: &InnerState) -> (Vec<Section>, Vec<Row>) {
+    if let Some(evaluator) = &inner.evaluator {
+        let evaluated = evaluator(&inner.query);
+        (evaluated.sections, evaluated.rows)
+    } else {
+        (
+            vec![Section {
+                id: "commands".to_owned(),
+                title: "Commands".to_owned(),
+            }],
+            compute_rows(&inner.query),
+        )
     }
 }
 
@@ -631,5 +729,49 @@ mod tests {
         let second = state.snapshot();
         assert_eq!(second.query, "");
         assert_eq!(second.rows.len(), FIXTURES.len());
+    }
+
+    #[test]
+    fn evaluator_replaces_fixture_ranking_and_bumps_version() {
+        let state = LabAppState::new();
+        assert!(!state.has_search_evaluator());
+        assert_eq!(state.version(), 0);
+        state.open();
+        assert_eq!(state.version(), 1, "open bumps the version");
+        state.set_search_evaluator(Arc::new(|query: &str| SearchResults {
+            sections: vec![Section {
+                id: "commands".to_owned(),
+                title: "Commands".to_owned(),
+            }],
+            rows: vec![Row {
+                id: "arc".to_owned(),
+                title: format!("Arc for {query}"),
+                subtitle: "Browser".to_owned(),
+                tag: "Application".to_owned(),
+                score: ScoreBreakdown {
+                    total: 0.99,
+                    match_score: 1.0,
+                    frecency: 1.0,
+                },
+            }],
+        }));
+        assert!(state.has_search_evaluator());
+        let snapshot = state.type_text("a").expect("type with evaluator");
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].title, "Arc for a");
+        assert_eq!(snapshot.rows[0].tag, "Application");
+        assert_eq!(snapshot.sections[0].title, "Commands");
+        assert!(state.version() > 1);
+        let version_before = state.version();
+        state.press_key("down").expect("down clamps to one row");
+        assert!(state.version() > version_before);
+        assert!(
+            state.select(1).is_err(),
+            "evaluator row count bounds select"
+        );
+        let snapshot = state
+            .press_key("enter")
+            .expect("enter launches evaluated row");
+        assert!(snapshot.events.iter().any(|event| event.detail == "arc"));
     }
 }

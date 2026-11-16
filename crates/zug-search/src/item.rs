@@ -51,6 +51,46 @@ impl ItemKind {
     pub fn is_file_tree(self) -> bool {
         matches!(self, Self::File | Self::Folder)
     }
+
+    /// Type tag shown on the right of the row (SRCH-01).
+    ///
+    /// `Command` / `Application` / `Windows Settings` match the Raycast
+    /// root shell; file-tree kinds show `File` / `Folder` and the
+    /// synthetic row shows `Calculator`.
+    pub fn type_tag(self) -> &'static str {
+        match self {
+            Self::App => "Application",
+            Self::Command => "Command",
+            Self::Setting => "Windows Settings",
+            Self::File => "File",
+            Self::Folder => "Folder",
+            Self::Calculator => "Calculator",
+        }
+    }
+
+    /// Stable section id for grouped display (see [`crate::sections`]).
+    pub fn section_id(self) -> &'static str {
+        match self {
+            Self::App => "applications",
+            Self::Command => "commands",
+            Self::Setting => "windows-settings",
+            Self::File => "files",
+            Self::Folder => "folders",
+            Self::Calculator => "calculator",
+        }
+    }
+
+    /// Section header shown above a group of rows (see [`crate::sections`]).
+    pub fn section_title(self) -> &'static str {
+        match self {
+            Self::App => "Applications",
+            Self::Command => "Commands",
+            Self::Setting => "Windows Settings",
+            Self::File => "Files",
+            Self::Folder => "Folders",
+            Self::Calculator => "Calculator",
+        }
+    }
 }
 
 impl fmt::Display for ItemKind {

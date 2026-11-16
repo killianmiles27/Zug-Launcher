@@ -21,6 +21,7 @@
 //! owned paths); the pipe already serves the same trees.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 #[path = "perf.rs"]
 pub mod perf;
@@ -36,6 +37,14 @@ use crate::{gpui_color, window_options, LauncherView};
 
 #[path = "layout.rs"]
 pub mod layout;
+
+/// Whether `name` gets the unified `zug-search` evaluator.
+///
+/// Search-family labs (`srch-01`, …) rank live; every other name keeps
+/// the 6-fixture shape so LAB-02/04/05/08 behaviour is unchanged.
+pub fn should_install_unified_search(name: &str) -> bool {
+    name.starts_with("srch-")
+}
 
 /// A running lab instance plus the app-side handles it needs.
 #[derive(Debug)]
@@ -90,6 +99,24 @@ impl LabRuntime {
         // and `cargo xtask lab` can drive it immediately. The state is
         // shared (Arc) so the GPUI view and the pipe read the same model.
         let app_state = Arc::new(LabAppState::new());
+        // SRCH-01: the unified catalog replaces fixture ranking only for
+        // the search-family lab instances, so the legacy fixture
+        // scenarios (`lab-05-smoke` expects `row_count = 1` for `hdr`)
+        // keep exact parity until they are migrated. The real window
+        // renders the unified catalog directly (no lab state needed).
+        if should_install_unified_search(&instance.config().name) {
+            app_state.set_search_evaluator(crate::search::evaluator());
+            instance.log().info(
+                "search",
+                &[
+                    ("evaluator", "zug-search".to_owned()),
+                    (
+                        "catalog",
+                        format!("{} items", crate::search::catalog_arc().len()),
+                    ),
+                ],
+            );
+        }
         let instance = Arc::new(instance);
         crate::capture::install_hook(&instance);
         let _pipe_thread = spawn_pipe_server(instance.clone(), app_state.clone());
@@ -141,7 +168,10 @@ impl LabRuntime {
             .window_bounds
             .as_ref()
             .map(|bounds| bounds.get_bounds());
-        let handle = match cx.open_window(options, |_, cx| cx.new(|_| LauncherView::new())) {
+        let view_state = self.app_state.clone();
+        let handle = match cx.open_window(options, move |_, cx| {
+            cx.new(|_| LauncherView::with_app_state(view_state))
+        }) {
             Ok(handle) => handle,
             Err(err) => {
                 self.instance
@@ -155,7 +185,11 @@ impl LabRuntime {
         // `Application::run` holds `&mut App`, so any synchronous `SetWindowPos`
         // inside `run()` causes GPUI's `on_resize` `AsyncApp::update` to fail
         // re-borrowing `App`, leaving `viewport_size` at `CW_USEDEFAULT`.
+        // After attaching, the same task polls the state version and
+        // refreshes the window on mutation, so pipe-driven typing and
+        // keys repaint live (the view only re-snapshots on change).
         let instance = self.instance.clone();
+        let watcher_state = self.app_state.clone();
         cx.spawn(move |cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
@@ -169,6 +203,25 @@ impl LabRuntime {
                     .is_ok();
                 if !attached {
                     eprintln!("zug: attach_window failed in deferred spawn");
+                }
+                let mut last_version = watcher_state.version();
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let version = watcher_state.version();
+                    if version != last_version {
+                        last_version = version;
+                        let refreshed = handle
+                            .update(&mut cx, |_view, window, _cx| {
+                                window.refresh();
+                            })
+                            .is_ok();
+                        if !refreshed {
+                            eprintln!("zug: window refresh failed (window gone)");
+                            break;
+                        }
+                    }
                 }
             }
         })
