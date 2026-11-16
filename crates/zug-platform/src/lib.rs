@@ -15,6 +15,15 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub mod hotkey;
+
+/// Test-only lock serializing updates of process-wide lab mode.
+///
+/// `lab_mode()` is process-wide, so tests that toggle it must take this
+/// lock (see `hotkey::tests` and `tests` below).
+#[cfg(test)]
+pub(crate) static LAB_SWITCH: Mutex<()> = Mutex::new(());
+
 /// Environment variable that forces dry-run mode (`ZUG_DRY_RUN=1`).
 pub const DRY_RUN_ENV: &str = "ZUG_DRY_RUN";
 /// Environment variable that starts a lab instance; lab is always dry-run.
@@ -803,8 +812,7 @@ mod tests {
     }
 
     // `lab_mode()` is process-wide, so the tests that toggle it run one at a
-    // time instead of racing each other.
-    static LAB_SWITCH: Mutex<()> = Mutex::new(());
+    // time instead of racing each other (see `crate::LAB_SWITCH`).
 
     #[test]
     fn lab_mode_is_dry_run_and_refuses_hotkeys_and_hooks() {

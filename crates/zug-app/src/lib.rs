@@ -2,11 +2,13 @@
 //!
 //! **Bootstrap:** one empty, fixed-size glass window whose geometry and colours
 //! come from [`zug_ui::Tokens`]. The search bar, result list and footer arrive
-//! with CORE-*/SRCH-* features. This crate installs no global hotkey and no
-//! keyboard hook, so running `zug` during development cannot fight the user's
-//! real launcher (AGENTS.md §2.2).
+//! with CORE-*/SRCH-* features. `hotkey` exposes the Alt+Space registration
+//! API but installs nothing on its own: lab mode never installs a hotkey or
+//! hook, so running `zug` during development cannot fight the user's real
+//! launcher (AGENTS.md §2.2).
 
 pub mod capture;
+pub mod hotkey;
 pub mod lab;
 
 use gpui::{
