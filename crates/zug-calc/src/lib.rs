@@ -1,6 +1,6 @@
 //! `zug-calc` — inline arbitrary-precision calculator (CALC-01), unit
-//! conversions (CALC-02), currency conversion (CALC-03) and time zones
-//! & dates (CALC-04) for the root search.
+//! conversions (CALC-02), currency conversion (CALC-03), time zones
+//! & dates (CALC-04) and weather/flight/travel time (CALC-05) for the root search.
 //!
 //! The engine wraps `fend-core` (arbitrary-precision math plus its unit
 //! database) behind a Raycast-ergonomic layer:
@@ -29,6 +29,7 @@ pub mod conversions;
 pub mod engine;
 pub mod history;
 pub mod normalize;
+pub mod travel;
 
 pub mod currency {
     use std::collections::BTreeMap;
