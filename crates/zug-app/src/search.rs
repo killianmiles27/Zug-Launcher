@@ -235,6 +235,7 @@ pub fn is_calculator_query(query: &str) -> bool {
     zug_search::is_calculator_query(query)
         || zug_calc::is_currency_query(query)
         || zug_calc::is_datetime_query(query)
+        || zug_calc::travel::is_travel_query(query)
         || has_amount_currency_signal(query)
 }
 

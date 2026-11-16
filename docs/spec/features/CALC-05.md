@@ -33,7 +33,7 @@ Unit tables + lab scenario
 
 ## Done when
 - [x] Every example query in the Raycast column returns the right result in unit tests
-- [ ] lab/scenarios/calc-05.toml shows the result card
+- [x] lab/scenarios/calc-05.toml shows the result card
 - [x] ui-lint clean
 
 ## Notes
