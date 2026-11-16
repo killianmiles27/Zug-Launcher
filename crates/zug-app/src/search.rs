@@ -79,6 +79,28 @@ pub fn search_catalog() -> Vec<SearchItem> {
             0.70,
         ));
     }
+    // CORE-15: Toggle Game Mode (pause hotkeys in games) — the fixture
+    // catalog already carries it, but the real window must offer it even
+    // when the fixture app list changes.
+    if !items.iter().any(|item| item.id == "toggle-game-mode") {
+        items.push(builtin_command(
+            "toggle-game-mode",
+            "Toggle Game Mode",
+            "Pause hotkeys in games",
+            &["toggle", "game mode", "gaming", "pause hotkeys"],
+            0.65,
+        ));
+    }
+    // CORE-19: Check for Updates (velopack) — same reasoning as above.
+    if !items.iter().any(|item| item.id == "check-updates") {
+        items.push(builtin_command(
+            "check-updates",
+            "Check for Updates",
+            "Update Zug via Velopack",
+            &["check", "updates", "update", "velopack", "upgrade"],
+            0.65,
+        ));
+    }
     items
 }
 

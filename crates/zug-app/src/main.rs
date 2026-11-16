@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Application, AsyncApp};
-use zug_app::{hotkey::AppHotkey, lab::LabRuntime, taskbar, window_lifecycle, LauncherView};
+use zug_app::{
+    game_mode, hotkey::AppHotkey, lab::LabRuntime, taskbar, update, window_lifecycle, LauncherView,
+};
 
 fn main() -> ExitCode {
     let lab = match LabRuntime::detect() {
@@ -23,6 +25,17 @@ fn main() -> ExitCode {
             eprintln!("zug: {err}");
             return ExitCode::from(2);
         }
+    };
+
+    // CORE-19: crash-at-start marker must bracket startup before GPUI/window creation.
+    let rollback_guard = if lab.is_none() {
+        let guard = update::RollbackGuard::with_default_path();
+        if guard.begin_startup() {
+            eprintln!("zug: previous start crashed at start; update rollback check wanted");
+        }
+        Some(guard)
+    } else {
+        None
     };
 
     let runner = lab.clone();
@@ -54,6 +67,14 @@ fn main() -> ExitCode {
             })
             .expect("failed to open the pre-warmed Zug launcher window");
         let hotkey = AppHotkey::try_install();
+        // CORE-15: foreground game detection. The WinEvent hook is installed
+        // here (non-lab only) and polled on foreground-change events in the
+        // loop below; the monitor itself is dry-run gated, so even a caller
+        // mistake in lab could not install it.
+        let mut game_monitor =
+            game_mode::ForegroundGameMonitor::new(game_mode::GameModeStateMachine::default());
+        game_monitor.install_foreground_hook();
+        game_monitor.poll();
         // CORE-14: auto-show the taskbar while the launcher is open
         // (Raycast parity). Non-lab only — lab returns before this branch
         // and the controller's queries are dry-run-aware regardless.
@@ -67,6 +88,9 @@ fn main() -> ExitCode {
         let _ = warm.warm_up();
         // Kept alive by the App registry; held here across the poll loop so
         // the handle outlives every toggle.
+        if let Some(guard) = rollback_guard.as_ref() {
+            guard.mark_healthy();
+        }
         let _handle = handle;
         cx.spawn(move |cx: &mut AsyncApp| {
             // Clone the async context so the future owns it ('static).
@@ -76,7 +100,10 @@ fn main() -> ExitCode {
                     cx.background_executor()
                         .timer(Duration::from_millis(5))
                         .await;
-                    if hotkey.try_recv().is_some() {
+                    if game_monitor.take_foreground_event() {
+                        game_monitor.poll();
+                    }
+                    if hotkey.try_recv().is_some() && !game_monitor.should_pause_hotkey(true) {
                         let report = warm.toggle();
                         if report.visible {
                             let _ = taskbar_controller.on_launcher_open();
