@@ -112,31 +112,59 @@ pub(crate) fn device_enumerator_for(
     unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }.map_err(std::io::Error::other)
 }
 
-/// Resolves the default endpoint volume for one flow.
+/// RAII COM apartment guard: balances `CoUninitialize` iff `CoInitializeEx`
+/// returned `S_OK` or `S_FALSE`, never on `RPC_E_CHANGED_MODE` or failure.
+#[cfg(windows)]
+pub(crate) struct ComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComGuard {
+    pub(crate) fn init() -> std::io::Result<Self> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+        // SAFETY: `CoInitializeEx` initializes COM on the calling thread;
+        // `S_OK`/`S_FALSE` increment the init count (balanced in `Drop`),
+        // `RPC_E_CHANGED_MODE` means COM is already initialized with another
+        // apartment model on this thread (so we must NOT uninitialize it).
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(std::io::Error::other(windows::core::Error::from(hr)))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: balanced with the `S_OK`/`S_FALSE` `CoInitializeEx` in
+            // `ComGuard::init` on the same thread.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Resolves the default endpoint volume for one flow. Caller must hold a
+/// [`ComGuard`] for the full lifetime of the returned COM interface.
 #[cfg(windows)]
 pub(crate) fn default_endpoint_volume(
     render: bool,
 ) -> std::io::Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = default_endpoint_volume_inner(render);
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
-}
-
-#[cfg(windows)]
-fn default_endpoint_volume_inner(
-    render: bool,
-) -> std::io::Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume> {
-    use windows::core::Interface;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::System::Com::CLSCTX_ALL;
 
     let enumerator = device_enumerator()?;
     let flow = if render { E_RENDER } else { E_CAPTURE };
@@ -144,18 +172,16 @@ fn default_endpoint_volume_inner(
     // reads the current default device for the flow + console role.
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(flow, E_CONSOLE) }
         .map_err(std::io::Error::other)?;
-    // `Activate` (gated behind StructuredStorage/Variant features we do
-    // not enable) is `QueryInterface(IID_IAudioEndpointVolume)` on the
-    // device; `Interface::cast` is that same QI. SAFETY: `device` is a
-    // live IMMDevice; cast returns an owned AddRef'd interface.
-    device
-        .cast::<IAudioEndpointVolume>()
+    // SAFETY: `device` is a live `IMMDevice`; `Activate` returns an owned
+    // AddRef'd `IAudioEndpointVolume` proxy for this endpoint.
+    unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
         .map_err(std::io::Error::other)
 }
 
 /// Current render-endpoint master volume as percent.
 #[cfg(windows)]
 pub fn render_volume_percent() -> std::io::Result<u8> {
+    let _com = ComGuard::init()?;
     let volume = default_endpoint_volume(true)?;
     // SAFETY: `volume` is a live IAudioEndpointVolume; the scalar read only
     // inspects endpoint state.
@@ -166,6 +192,7 @@ pub fn render_volume_percent() -> std::io::Result<u8> {
 /// Current capture-endpoint mute state.
 #[cfg(windows)]
 pub fn capture_muted() -> std::io::Result<bool> {
+    let _com = ComGuard::init()?;
     let volume = default_endpoint_volume(false)?;
     // SAFETY: `volume` is a live IAudioEndpointVolume on the capture side.
     let muted = unsafe { volume.GetMute() }.map_err(std::io::Error::other)?;
@@ -175,6 +202,7 @@ pub fn capture_muted() -> std::io::Result<bool> {
 /// Sets render volume from percent (`0..=100`).
 #[cfg(windows)]
 pub fn set_render_volume_percent(percent: u8) -> std::io::Result<()> {
+    let _com = ComGuard::init()?;
     let volume = default_endpoint_volume(true)?;
     let scalar = percent_to_scalar(percent);
     // SAFETY: `volume` is live; scalar is a finite `0.0..=1.0` level and a
@@ -193,6 +221,7 @@ pub fn adjust_render_volume(delta_percent: i32) -> std::io::Result<()> {
 /// Sets render-endpoint mute.
 #[cfg(windows)]
 pub fn set_render_muted(muted: bool) -> std::io::Result<()> {
+    let _com = ComGuard::init()?;
     let volume = default_endpoint_volume(true)?;
     // SAFETY: `volume` is live; the bool maps to the documented mute flag.
     unsafe { volume.SetMute(muted, std::ptr::null()) }.map_err(std::io::Error::other)
@@ -201,6 +230,7 @@ pub fn set_render_muted(muted: bool) -> std::io::Result<()> {
 /// Toggles capture-endpoint mute, returning the *new* state.
 #[cfg(windows)]
 pub fn toggle_capture_muted() -> std::io::Result<bool> {
+    let _com = ComGuard::init()?;
     let next = !capture_muted()?;
     let volume = default_endpoint_volume(false)?;
     // SAFETY: `volume` is live; `next` is the exact flag to apply.

@@ -101,22 +101,7 @@ pub fn validate_switch(
 
 #[cfg(windows)]
 pub fn enumerate_devices_native(kind: AudioDeviceKind) -> std::io::Result<Vec<AudioDevice>> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = enumerate_devices_inner(kind);
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
-}
-
-#[cfg(windows)]
-fn enumerate_devices_inner(kind: AudioDeviceKind) -> std::io::Result<Vec<AudioDevice>> {
+    let _com = crate::audio::ComGuard::init()?;
     enumerate_all(kind)
 }
 
@@ -198,22 +183,18 @@ pub fn id_tail(id: &str) -> String {
     }
 }
 
-// --- IPolicyConfig (undocumented; reverse-engineered, slot 3 only) ---------
+// --- IPolicyConfig (undocumented COM interface in policyconfigclient) ---
 //
-// `IPolicyConfig` lives in policyconfigclient.dll and is not in the Windows
-// SDK. The layout below follows the long-standing reverse-engineered
-// definition used by EndpointSwitcher (C#) and SoundVolumeView:
+// `IPolicyConfig` lives in AudioSes.dll / policyconfigclient and is not in
+// the Windows SDK. Standard COM vtable layout (zero-based indices):
+// * 0..2: `IUnknown` (`QueryInterface`, `AddRef`, `Release`)
+// * 3..12: `GetMixFormat`, `GetDeviceFormat`, `ResetDeviceFormat`,
+//   `SetDeviceFormat`, `GetProcessingPeriod`, `SetProcessingPeriod`,
+//   `GetShareMode`, `SetShareMode`, `GetPropertyValue`, `SetPropertyValue`
+// * 13: `HRESULT SetDefaultEndpoint(LPCWSTR wszDeviceId, ERole role)`
 //
-// * `CLSID {870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}` (policyconfigclient)
-// * `IID   {F8679F50-9274-4E8A-9CF9-70B7D115395C}` (IPolicyConfig)
-// * vtable slot 3 (first method after IUnknown) is
-//   `HRESULT SetDefaultEndpoint(LPCWSTR pwstrId, ERole role)`.
-//   Only slot 3 is ever bound here, so the offsets of slots 4+ do not
-//   matter; the IUnknown triple below is the standard COM prefix.
-//
-// Both GUIDs above were taken verbatim from the EndpointSwitcher /
-// SoundVolumeView sources (which target them as `CoCreateInstance` args);
-// `ERole` values are the documented `mmdeviceapi.h` enum (eConsole = 0).
+// * `CLSID_PolicyConfigClient` `{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}`
+// * `IID_IPolicyConfig`        `{F8679F50-850A-41CF-9C72-430F290290C8}`
 
 #[cfg(windows)]
 pub(crate) const POLICY_CONFIG_CLSID: windows::core::GUID = windows::core::GUID::from_values(
@@ -223,22 +204,19 @@ pub(crate) const POLICY_CONFIG_CLSID: windows::core::GUID = windows::core::GUID:
     [0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9],
 );
 #[cfg(windows)]
-#[allow(dead_code)] // documented raw-QI contract; native binds slot 3 only
-pub(crate) const POLICY_CONFIG_IID: windows::core::GUID =
-    // Referenced by documentation: the native switch binds only slot 3
-    // via the IUnknown identity pointer — so the IID keyword stays the
-    // visible contract for future raw-QI call sites.
-    windows::core::GUID::from_values(
-        0xf8679f50,
-        0x9274,
-        0x4e8a,
-        [0x9c, 0xf9, 0x70, 0xb7, 0xd1, 0x15, 0x39, 0x5c],
-    );
+pub(crate) const POLICY_CONFIG_IID: windows::core::GUID = windows::core::GUID::from_values(
+    0xf8679f50,
+    0x850a,
+    0x41cf,
+    [0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8],
+);
 
 #[cfg(windows)]
 #[repr(C)]
 struct PolicyConfigVtbl {
     base: windows::core::IUnknown_Vtbl,
+    // Slots 3..=12 (`GetMixFormat` .. `SetPropertyValue`) before slot 13.
+    _prior_methods: [usize; 10],
     set_default_endpoint: unsafe extern "system" fn(
         *mut std::ffi::c_void,
         windows::core::PCWSTR,
@@ -246,11 +224,17 @@ struct PolicyConfigVtbl {
     ) -> windows::core::HRESULT,
 }
 
+#[cfg(windows)]
+const _: () = {
+    assert!(
+        std::mem::offset_of!(PolicyConfigVtbl, set_default_endpoint)
+            == 13 * std::mem::size_of::<usize>()
+    );
+};
+
 /// Switches the default device via `IPolicyConfig::SetDefaultEndpoint`.
 #[cfg(windows)]
 pub fn set_default_device_native(device_id: &str, kind: AudioDeviceKind) -> std::io::Result<()> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
     if device_id.is_empty() || device_id.contains(0 as char) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -258,16 +242,8 @@ pub fn set_default_device_native(device_id: &str, kind: AudioDeviceKind) -> std:
         ));
     }
     let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = set_default_device_inner(windows::core::PCWSTR(wide.as_ptr()), kind);
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
+    let _com = crate::audio::ComGuard::init()?;
+    set_default_device_inner(windows::core::PCWSTR(wide.as_ptr()), kind)
 }
 
 #[cfg(windows)]
@@ -275,18 +251,11 @@ fn set_default_device_inner(
     id: windows::core::PCWSTR,
     _kind: AudioDeviceKind,
 ) -> std::io::Result<()> {
-    use windows::core::IUnknown;
-    use windows::core::Interface;
+    use windows::core::{IUnknown, Interface};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    // windows-rs 0.61 has no IPolicyConfig wrapper, so `CoCreateInstance`
-    // 5-arg (raw IID) doesn't exist; the generic 3-arg form with
-    // `IUnknown` creates the object and returns its IUnknown — and the
-    // object vtable at that pointer IS the IPolicyConfig vtable (the
-    // classic undocumented-policyconfigclient route used by
-    // EndpointSwitcher/SoundVolumeView; slot 3 is SetDefaultEndpoint).
-    //
+
     // SAFETY: CLSCTX_INPROC_SERVER matches policyconfigclient's in-proc
-    // class registration; the returned IUnknown is an owned AddRef.
+    // registration; `unknown` owns the returned reference.
     let unknown: IUnknown = unsafe {
         CoCreateInstance::<Option<&IUnknown>, IUnknown>(
             &POLICY_CONFIG_CLSID,
@@ -295,22 +264,35 @@ fn set_default_device_inner(
         )
     }
     .map_err(std::io::Error::other)?;
-    let ptr = unknown.as_raw();
-    if ptr.is_null() {
-        return Err(std::io::Error::other("IPolicyConfig: null interface"));
-    }
-    // SAFETY: `ptr` points at the object's vtable (IUnknown prefix +
-    // slot 3 = SetDefaultEndpoint per the header above). The wide id is
-    // NUL-terminated and outlives the call; ERole eConsole = 0.
-    let vtbl = unsafe { *(ptr as *const *const PolicyConfigVtbl) };
-    // SAFETY: see above; `unknown` keeps the reference alive for the call.
-    let call = unsafe { (*vtbl).set_default_endpoint };
-    // SAFETY: see above. `unknown` Releases on drop at scope end.
-    let status = unsafe { call(ptr, id, 0) };
-    if status.is_err() {
+
+    let mut raw_iface: *mut std::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `unknown` is live and `raw_iface` receives the AddRef'd
+    // `IPolicyConfig` interface pointer via `QueryInterface`.
+    let qi_hr = unsafe { unknown.query(&POLICY_CONFIG_IID, &mut raw_iface) };
+    if qi_hr.is_err() || raw_iface.is_null() {
         return Err(std::io::Error::other(format!(
-            "IPolicyConfig::SetDefaultEndpoint failed: {status:?}"
+            "QueryInterface(IPolicyConfig) failed: {qi_hr:?}"
         )));
+    }
+    // SAFETY: `qi_hr.is_ok()` and `raw_iface` is non-null; `from_raw` takes
+    // ownership of the AddRef from `query` and calls `Release` on drop.
+    let policy = unsafe { IUnknown::from_raw(raw_iface) };
+    let ptr = policy.as_raw();
+    // SAFETY: `ptr` points at the queried `IPolicyConfig` vtable whose
+    // slot 13 is `SetDefaultEndpoint(PCWSTR, ERole)`. `id` is NUL-terminated
+    // and outlives all three calls.
+    let vtbl = unsafe { *(ptr as *const *const PolicyConfigVtbl) };
+    let call = unsafe { (*vtbl).set_default_endpoint };
+    // Switch all three documented ERole values: eConsole (0),
+    // eMultimedia (1), eCommunications (2).
+    for role in [0i32, 1i32, 2i32] {
+        // SAFETY: `policy` stays alive across the call; `ptr` is valid.
+        let status = unsafe { call(ptr, id, role) };
+        if status.is_err() {
+            return Err(std::io::Error::other(format!(
+                "IPolicyConfig::SetDefaultEndpoint(role={role}) failed: {status:?}"
+            )));
+        }
     }
     Ok(())
 }

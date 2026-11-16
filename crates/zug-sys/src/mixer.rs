@@ -146,18 +146,8 @@ fn not_found(process: &str) -> std::io::Error {
 
 #[cfg(windows)]
 pub fn enumerate_sessions_native() -> std::io::Result<Vec<MixerSession>> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = enumerate_sessions_inner();
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
+    let _com = crate::audio::ComGuard::init()?;
+    enumerate_sessions_inner()
 }
 
 #[cfg(windows)]
@@ -166,14 +156,13 @@ fn enumerate_sessions_inner() -> std::io::Result<Vec<MixerSession>> {
     use windows::Win32::Media::Audio::{
         IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
     };
+    use windows::Win32::System::Com::CLSCTX_ALL;
 
     let device = default_render_device()?;
-    // `Activate` is feature-gated off in this workspace; `Interface::cast`
-    // is the same QueryInterface (`IID_IAudioSessionManager2`). SAFETY:
-    // `device` is a live IMMDevice; cast returns an owned AddRef'd manager.
-    let manager: IAudioSessionManager2 = device
-        .cast::<IAudioSessionManager2>()
-        .map_err(std::io::Error::other)?;
+    // SAFETY: `device` is a live `IMMDevice`; `Activate` returns an owned
+    // AddRef'd `IAudioSessionManager2` for this endpoint.
+    let manager: IAudioSessionManager2 =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(std::io::Error::other)?;
     // SAFETY: `manager` is live; enumerator is an owned AddRef'd interface.
     let enumerator = unsafe { manager.GetSessionEnumerator() }.map_err(std::io::Error::other)?;
     // SAFETY: `enumerator` is live; count is a small u32 read (i32 in COM).
@@ -255,8 +244,10 @@ fn process_name_for_pid(pid: u32) -> Option<String> {
 /// Applies one session's volume + mute to the live OS session.
 #[cfg(windows)]
 pub fn apply_session_native(session: &MixerSession) -> std::io::Result<()> {
-    // Re-resolve the live COM session for the same pid and push the levels.
-    let exerciser = live_session_com(session.process_id)?;
+    // Keep COM initialized for the full lifetime of `exerciser` and drop it
+    // before `ComGuard::drop` runs `CoUninitialize`.
+    let _com = crate::audio::ComGuard::init()?;
+    let exerciser = live_session_com_inner(session.process_id)?;
     // SAFETY: `exerciser` is a live ISimpleAudioVolume; percent is clamped.
     unsafe {
         exerciser.SetMasterVolume(percent_to_scalar(session.volume_percent), std::ptr::null())
@@ -268,35 +259,20 @@ pub fn apply_session_native(session: &MixerSession) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn live_session_com(
-    process_id: u32,
-) -> std::io::Result<windows::Win32::Media::Audio::ISimpleAudioVolume> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = live_session_com_inner(process_id);
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
-}
-
-#[cfg(windows)]
 fn live_session_com_inner(
     process_id: u32,
 ) -> std::io::Result<windows::Win32::Media::Audio::ISimpleAudioVolume> {
     use windows::core::Interface;
-    use windows::Win32::Media::Audio::{IAudioSessionControl2, ISimpleAudioVolume};
+    use windows::Win32::Media::Audio::{
+        IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume,
+    };
+    use windows::Win32::System::Com::CLSCTX_ALL;
 
     let device = default_render_device()?;
-    // SAFETY: see `enumerate_sessions_inner` — cast QIs the manager.
-    let manager: windows::Win32::Media::Audio::IAudioSessionManager2 = device
-        .cast::<windows::Win32::Media::Audio::IAudioSessionManager2>()
-        .map_err(std::io::Error::other)?;
+    // SAFETY: `device` is a live `IMMDevice`; `Activate` returns an owned
+    // AddRef'd `IAudioSessionManager2`.
+    let manager: IAudioSessionManager2 =
+        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(std::io::Error::other)?;
     // SAFETY: `manager` is live.
     let enumerator = unsafe { manager.GetSessionEnumerator() }.map_err(std::io::Error::other)?;
     // SAFETY: `enumerator` is live.
