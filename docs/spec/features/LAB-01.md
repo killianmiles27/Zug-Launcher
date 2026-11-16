@@ -33,8 +33,8 @@ Self-test (xtask lab --selftest)
 
 ## Done when
 - [x] Works from a fresh worktree with one command
-- [x] documented in AGENTS.md
-- [x] used by at least one other scenario
+- [x] Documented in AGENTS.md §4 (cited) and docs/spec/test-harness.md
+- [x] Exercised by two selftest scenarios (single-instance + concurrent-instances); lab/scenarios/*.toml arrives in LAB-05
 
 ## Notes
 

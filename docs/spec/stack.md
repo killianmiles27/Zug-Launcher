@@ -2,7 +2,7 @@
 
 | Layer | Choice | Crates | Why | Alternatives |
 |---|---|---|---|---|
-| UI framework | GPUI (Zed's GPU UI; DirectX 11 + DirectComposition on Windows) | gpui (git) + gpui-component | Zed-grade text & perf, retained GPU, IME, accessibility via AccessKit | Slint, iced, Freya, egui (egui looks less native) |
+| UI framework | GPUI (Zed's GPU UI; DirectX 11 + DirectComposition on Windows) | gpui 0.2.2 (`default-features = false`; `/MANIFEST:EMBED` Common-Controls v6 in `zug-app/build.rs`) + gpui-component | Zed-grade text & perf, retained GPU, IME, accessibility via AccessKit | Slint, iced, Freya, egui (egui looks less native) |
 | Win32 bindings | windows-rs | windows, windows-core | Official Microsoft bindings for all Win32 + WinRT | winapi (legacy) |
 | Async | tokio (background), GPUI executors (UI) | tokio |  |  |
 | Fuzzy | frizbee (SIMD Smith-Waterman, typo-resistant) | frizbee; nucleo-matcher as fallback | Benchmarks claim several× faster than nucleo/fzf; typo tolerance | nucleo only |

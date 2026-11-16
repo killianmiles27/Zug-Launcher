@@ -5,7 +5,7 @@ area: "Lab & testing"
 priority: P0
 phase: 1
 status: not-started
-depends_on: [LAB-01]
+depends_on: [LAB-01, LAB-10]
 crate: "zug-lab, xtask"
 lane: muse
 needs_admin: false

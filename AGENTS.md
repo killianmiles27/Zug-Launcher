@@ -151,19 +151,19 @@ Write the confirmed model IDs into `.orca/zug-lanes.json` (local-only, gitignore
 
 ### 6.2 The loop
 
-1. **Pick work.** Run `cargo xtask spec ready --json`. It already filters to features whose dependencies are all done, sorted by phase, priority and crate. Group 1–4 ready features that share a crate into one task, and skip `needs_admin` ones until the user is around. Set each picked one to `in-progress`.
+1. **Pick work.** Run `cargo xtask spec ready --json`. It already filters to features whose dependencies are all done, sorted by phase, priority and crate. Group 1–4 ready features that share a crate into one task, and skip `needs_admin` ones until the user is around. Leave `in-progress` / `in-review` status edits to the worker on its branch (§7.1) so `main` stays clean until merge.
 2. **Create a run and tasks.**
    ```powershell
    orca orchestration run-create --objective "Zug phase 1: lab + shell + search" --json
    orca orchestration task-create --task-title "[LAB-01,LAB-02] lab mode + zugctl" --spec "<task spec, 6.4>" --json
    ```
 3. **Spawn workers** (6.3), up to the concurrency limits below.
-4. **Wait for mail.** Handle every message, then acknowledge it.
+4. **Wait for mail.** Handle every message (PowerShell requires quoting comma-separated `--types`):
    ```powershell
-   orca orchestration check --wait --types worker_done,escalation,question --timeout-ms 900000 --json
-   orca orchestration check --ack <deliveryId> --wait --types worker_done,escalation,question --timeout-ms 900000 --json
+   orca orchestration check --wait --types "worker_done,escalation,question" --timeout-ms 900000 --json
+   orca orchestration check --ack <deliveryId> --wait --types "worker_done,escalation,question" --timeout-ms 900000 --json
    ```
-5. **Review** (6.7). On success, merge, then `worker-release`. On failure, retry (6.6).
+5. **Review** (6.7). On success, merge, then close the worker terminal and remove its merged worktree (`orca terminal close --terminal <handle>` + `orca worktree rm --worktree path:<path> --delete-branch`). For `worker-start`-managed workers, use `worker-release`. On failure, retry (6.6).
 6. **Close out.** Run `cargo xtask spec status <ID> done` for each accepted feature (it refuses if boxes are unticked or deps aren't done). Then run `cargo xtask spec index`, `cargo xtask spec check`, and commit `docs/spec/` to `main`.
 
 **Concurrency:** up to **4 Muse workers** at once. Overflow and rate-limit retries go to DeepSeek (up to 3 more). Run at most **1 Codex** at a time. Never give two workers overlapping owned paths.
@@ -184,8 +184,8 @@ Lanes, verbatim (use the exact strings from `.orca/zug-lanes.json`):
 |---|---|---|
 | **muse** (default) | `pi --model muse/muse-ember-1.0:max` | All implementation |
 | **deepseek** | `pi --model opencode-go/deepseek-v4.1-flash:max` | Muse 429/quota, or more than 4 Muse workers are busy. Use the **opencode-go** provider only. Never use `opencode/…` (Zen) or the `oc-sdk-go/…` bridge. |
-| **terra** | `codex exec --profile zug-terra "<task spec>"` | A pi worker reported a permission/sandbox block twice |
-| **oracle** | `codex exec --profile zug-oracle "<question>"` | Rare second opinion (6.5) |
+| **terra** | `"<task spec>" \| codex exec --profile zug-terra -` | A pi worker reported a permission/sandbox block twice |
+| **oracle** | `"<question>" \| codex exec --profile zug-oracle -` | Rare second opinion (6.5) |
 
 Each feature's `lane:` field is its default:
 
@@ -213,21 +213,25 @@ Report: orca orchestration send --type worker_done --task-id <taskId> --dispatch
 
 ### 6.5 Codex lanes
 
-The user's `~/.codex/config.toml` should contain these profiles (or reuse their existing Auto profile for terra):
+Codex CLI 0.169+ rejects `[profiles.*]` tables inside `~/.codex/config.toml`. Place each profile in its own file (`~/.codex/zug-oracle.config.toml` and `~/.codex/zug-terra.config.toml`):
 
+`~/.codex/zug-oracle.config.toml`:
 ```toml
-[profiles.zug-oracle]
 model = "gpt-6.1-sol"
 model_reasoning_effort = "medium"
 sandbox_mode = "read-only"
 approval_policy = "never"
+```
 
-[profiles.zug-terra]
+`~/.codex/zug-terra.config.toml`:
+```toml
 model = "gpt-6.1-terra"
 model_reasoning_effort = "medium"
 sandbox_mode = "workspace-write"
 approval_policy = "never"
 ```
+
+Pipe prompts via stdin (`"<question>" | codex exec --profile zug-oracle -`) so non-interactive shells do not block waiting on EOF.
 
 **Oracle (Sol), rarely.** Only for: (a) a task failed twice with different workers, (b) a diff touching `unsafe`, hooks, COM or DWM that you're not sure about, (c) an architecture choice that's expensive to undo. Give it the question, the file list and the relevant CSV rows, and ask for a verdict plus reasons in under 200 words. **You are smarter than the oracle and you decide.** Treat its answer as evidence, not orders.
 
@@ -237,7 +241,7 @@ approval_policy = "never"
 
 | Signal | Action |
 |---|---|
-| Worker hits 429 / quota / provider overloaded | `worker-start --task <id> --retry-of <dispatchId> …` on the **deepseek** lane (pass the placement again; retry doesn't inherit it) |
+| Worker hits 429 / quota / provider overloaded | Spawn on the **deepseek** lane (`pi --model opencode-go/deepseek-v4.1-flash:max`) via §6.3 low-level path (or `worker-start --task <id> --retry-of <dispatchId>` for non-pi agents) |
 | Permission/sandbox block | Retry on **terra** |
 | Failed twice, different lanes | Ask the **oracle** with both reports, then re-spec the task smaller |
 | Needs admin (FILE-01 indexer service, WINT-11 hosts file, elevated tests) | `orca orchestration gate-create --task <id> --question "Run as admin: <exact command>?" --options '["done","skip"]' --json` and wait for the user |
@@ -278,6 +282,7 @@ When finished, tick your **Done when** boxes, add evidence to **Notes**, and set
 
 ```
 IDs: SRCH-02, SRCH-03            Outcome: succeeded
+Model: muse/muse-ember-1.0:max (fallbacks: none | why)
 Changed: <3–6 bullet summary>
 Done-when: <each line → ✅ / ❌ + one-line evidence>
 Check: <last 15 lines of cargo xtask check>
@@ -296,3 +301,18 @@ Spec issues / follow-ups: <or "none">
 - Footer layout: the left side shows context or a toast. The right side shows the primary action `↵` | `Actions Ctrl K`. The search bar shows a `Quick AI  Tab` hint on the right.
 - Motion: open 110 ms fade+scale, selection slides, compact→expanded height spring 180 ms. All motion is off under reduced motion and in lab (fake clock).
 - Name commands as Verb + Object ("Toggle HDR", "Search Files"). Every command gets keywords and synonyms in its row.
+
+---
+
+## 9. Autonomy
+
+1. **Keep looping:** `spec ready` → dispatch → review → merge → mark `done` → repeat, phase after phase, until every feature is `done` or nothing is ready. Run up to **4 Muse workers** in parallel, with DeepSeek overflow as already defined.
+2. **Make every decision yourself:** spec ambiguities, design choices (use `docs/reference/` and `docs/spec/design-tokens.toml` as the taste guide), task splits, retries, oracle consults. Record each non-obvious decision in the feature's **Notes** and in `docs/progress/DECISIONS.md` (one line each: date, ID, decision, why).
+3. **Never wait on the user.** If something genuinely needs the user, add it to `docs/progress/NEEDS-USER.md`, mark the feature `blocked`, and move on to other work. That covers:
+   - admin/UAC steps (`needs_admin` features)
+   - real-Windows checks that would clash with the user's running Raycast (hotkey/hook features)
+   - missing keys, accounts or payments
+   - anything outside this repo that's destructive
+4. **Keep your state in files, not just your context.** After every batch, update `docs/progress/STATE.md` (current phase, what's in flight, what's blocked, next plan) and append a 5-line entry to `docs/progress/LOG.md`. If your context gets long or the session restarts, re-read `AGENTS.md` + `docs/progress/STATE.md` and continue from there.
+5. **Guardrails:** never force-push, never rewrite `main`'s history, never delete branches that haven't merged, never touch files outside this repo except your own Codex/pi configs. Run `cargo xtask check` on `main` after every merge; if `main` goes red, fixing it is the top priority before any new dispatch.
+6. **Same failure 3 times on one feature:** mark it `blocked`, write why in `docs/progress/NEEDS-USER.md`, move on.
