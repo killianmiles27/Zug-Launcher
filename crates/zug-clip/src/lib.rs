@@ -23,7 +23,9 @@
 //!   for search;
 //! - [`qr`] (CLIP-10) extracts QR payloads from image blobs;
 //! - [`snippet_ai`] (CLIP-11) turns a clip into a snippet draft or an
-//!   AI-chat payload.
+//!   AI-chat payload;
+//! - [`winv`] (CLIP-12) optionally replaces Win+V with Zug clipboard
+//!   history (pure hook state machine + dry-run-gated `WH_KEYBOARD_LL`).
 //!
 //! The real Win32 paths ([`capture::ClipboardListener`],
 //! [`capture::read_clipboard_formats`], [`paste`], [`crypto`]) are
@@ -47,6 +49,7 @@ pub mod sequence;
 pub mod snippet_ai;
 pub mod store;
 pub mod view;
+pub mod winv;
 
 pub use error::ClipError;
 pub use item::{

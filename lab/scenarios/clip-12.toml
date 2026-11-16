@@ -1,0 +1,33 @@
+# CLIP-12 — Replace Win+V (optional).
+#
+# The Win+V replacement itself (pure state machine + dry-run-gated
+# WH_KEYBOARD_LL install) is asserted deterministically in
+# crates/zug-clip unit tests (crates/zug-clip/src/winv.rs): taps,
+# chords, repeats, injected events, AltGr, disabled passthrough and
+# lab non-installation. Lab mode never installs the OS hook
+# (AGENTS.md §2.2), so this scenario proves the other half end to
+# end: the launcher shell the intercepted Win+V would open (same
+# token geometry, LauncherView::render) still opens and renders
+# cleanly in an isolated lab instance, with no hook owned.
+#
+# Run: cargo xtask lab --filter clip-12
+
+id = "clip-12"
+title = "Replace Win+V smoke: lab instance starts, shell renders clean, no hook installed"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-replace-winv"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
