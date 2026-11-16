@@ -25,6 +25,8 @@ Items that require human intervention (admin/UAC, real-Windows checks conflictin
 
 - **WINT-11 (Focus sessions — block apps & sites)**: State machine (`FocusSession`, Pomodoro presets, `BlockPolicy`, dry-run-gated `enforce_block`/`guard_tick`) + `lab/scenarios/wint-11.toml` + `browser.rs`/`dictation.rs` `RUN_SWITCH` race fix merged on `main` (`crates/zug-win/src/focus_session.rs`). Needs_admin (`hosts` file write): `hosts_block.rs` generator/staging still needs completion (blocked under Pi auto-mode; slated for Terra) plus elevated admin execution by user to write `%SystemRoot%\System32\drivers\etc\hosts`. Marked `blocked` pending elevated hosts-block helper completion and user admin run.
 
+- **CORE-15 (Game Mode — pause hotkeys while a game is foreground)**: Win32 adapter (`ForegroundGameMonitor` using dedicated Win32 message-pump thread for `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` / `UnhookWinEvent`, `SHQueryUserNotificationState`, foreground rect coverage check, HKCU `GameBar` / `GameConfigStore` probes behind `skip_if_dry_run`) + `247` `zug-app` unit tests + `core-15` scenario merged on `main`. Marked `blocked` pending one real-Windows verification pass with **Raycast closed** (verify hotkeys pause while a game/fullscreen window is foreground and resume afterward, then tick `one real run on Windows works with Raycast closed` in `docs/spec/features/CORE-15.md` and run `cargo xtask spec status CORE-15 done`).
+
 
 
 

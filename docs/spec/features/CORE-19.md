@@ -4,7 +4,7 @@ title: Auto-update
 area: Core shell
 priority: P1
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-01]
 crate: zug-app
 lane: terra

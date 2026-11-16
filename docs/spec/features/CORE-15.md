@@ -4,7 +4,7 @@ title: Game Mode (pause hotkeys in games)
 area: Core shell
 priority: P1
 phase: 2
-status: in-review
+status: blocked
 depends_on: [LAB-01]
 crate: zug-app
 lane: terra
