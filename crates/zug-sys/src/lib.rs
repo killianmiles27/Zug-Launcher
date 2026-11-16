@@ -25,6 +25,8 @@
 //! * [`notifications`]: SYS-26 dismiss/do-not-disturb.
 //! * [`maintenance`]: SYS-27 empty clipboard + clear temp.
 //! * [`sysmgr`]: SYS-28 task manager + Explorer restart.
+//! * [`com`]: COM apartment RAII guard (`CoInitializeEx`/`CoUninitialize`)
+//!   shared by the Radio natives.
 //! * [`confirm`]: the Enter-to-confirm guard ([`ConfirmationState`]) for
 //!   the destructive commands (SYS-04 trio, Empty Recycle Bin, Quit All Apps,
 //!   Empty Clipboard, Clear Temp Files, Restart Explorer).
@@ -45,6 +47,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod brightness;
 pub mod catalog;
+pub mod com;
 pub mod confirm;
 pub mod devices;
 pub mod display;

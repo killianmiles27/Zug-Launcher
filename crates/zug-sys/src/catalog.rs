@@ -1637,7 +1637,7 @@ pub fn plan_effects(command: SystemCommand) -> Vec<SideEffect> {
         )],
         SystemCommand::ClearTempFiles => vec![SideEffect::new(
             "DeleteFileW/RemoveDirectoryW",
-            "directory=GetTempPathW(%TEMP%) scope=entries-only recursive=false skip-on-error=true", 
+            "directory=GetTempPathW(%TEMP%) canonicalize=GetFullPathNameW validate=abs+non-root+non-system+non-profile scope=entries-only recursive=false skip-reparse=true skip-on-error=true",
         )],
         SystemCommand::OpenTaskManager => vec![SideEffect::new(
             "ShellExecuteW",
@@ -1646,11 +1646,11 @@ pub fn plan_effects(command: SystemCommand) -> Vec<SideEffect> {
         SystemCommand::RestartExplorer => vec![
             SideEffect::new(
                 "TerminateProcess",
-                "process=explorer.exe signal=TerminateProcess pid=enumerate(CreateToolhelp32Snapshot, Process32First/Next)",
+                "process=explorer.exe signal=TerminateProcess pid=enumerate(CreateToolhelp32Snapshot, Process32First/Next) validate=image(%SystemRoot%\\explorer.exe)+session wait=WaitForSingleObject",
             ),
             SideEffect::new(
                 "ShellExecuteW",
-                "hwnd=NULL operation=open file=explorer.exe parameters empty directory=NULL show=SW_SHOWNORMAL",
+                "hwnd=NULL operation=open file=%SystemRoot%\\explorer.exe parameters empty directory=NULL show=SW_SHOWNORMAL",
             ),
         ],
     }

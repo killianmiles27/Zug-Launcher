@@ -548,8 +548,16 @@ pub fn restart_explorer(state: &mut ConfirmationState) -> Outcome {
 ///
 /// `utc_offset_minutes` is the local offset east of UTC. Returns the
 /// applied `dark` flag. Dry-run records the intents, never writes.
+///
+/// The native clock is read only after the dry-run check: in dry-run
+/// the decision uses a fixed midday date so `GetLocalTime` (a native
+/// read) never runs when the guard would have recorded-and-returned.
 pub fn apply_auto_dark_mode(lat: f64, lon: f64, utc_offset_minutes: i32) -> std::io::Result<bool> {
-    let (year, month, day, local_minute) = local_date_and_minute();
+    let (year, month, day, local_minute) = if zug_platform::dry_run_enabled() {
+        (2024, 3, 20, 720.0)
+    } else {
+        local_date_and_minute()
+    };
     let dark = crate::sun::desired_dark_at_local(
         year,
         month,

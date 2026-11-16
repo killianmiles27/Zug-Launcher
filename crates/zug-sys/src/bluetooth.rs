@@ -74,23 +74,15 @@ fn open_settings(_action: &str) -> std::io::Result<()> {
 /// Gated by the caller in `exec`; gates again here.
 #[cfg(windows)]
 pub fn toggle_bluetooth_native() -> std::io::Result<bool> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     if zug_platform::skip_if_dry_run(
         "Radio::SetStateAsync",
         "kind=Bluetooth action=toggle state=toggle(GetState)",
     ) {
         return Ok(true);
     }
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = toggle_bluetooth_inner();
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
+    // RAII: only uninitializes the owned apartment (S_OK/S_FALSE).
+    let _guard = crate::com::ComGuard::enter()?;
+    toggle_bluetooth_inner()
 }
 
 #[cfg(windows)]

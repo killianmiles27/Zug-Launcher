@@ -28,23 +28,15 @@ pub fn airplane_on_after(any_radio_on: bool) -> bool {
 /// Gated by the caller in `exec`; gates again here.
 #[cfg(windows)]
 pub fn toggle_airplane_mode_native() -> std::io::Result<bool> {
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
     if zug_platform::skip_if_dry_run(
         "Radio::SetStateAsync",
         "kind=allRadios action=toggle_airplane airplaneMode=toggle(all radios Off/On)",
     ) {
         return Ok(true);
     }
-    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let result = toggle_airplane_mode_inner();
-    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
-    unsafe {
-        CoUninitialize();
-    }
-    result
+    // RAII: only uninitializes the owned apartment (S_OK/S_FALSE).
+    let _guard = crate::com::ComGuard::enter()?;
+    toggle_airplane_mode_inner()
 }
 
 #[cfg(windows)]
