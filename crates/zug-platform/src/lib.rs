@@ -15,6 +15,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub mod glass;
 pub mod hotkey;
 pub mod instance_lock;
 pub mod monitor;

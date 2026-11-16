@@ -9,14 +9,15 @@
 
 pub mod capture;
 pub mod deeplink;
+pub mod glass;
 pub mod hotkey;
 pub mod lab;
 pub mod placement;
 pub mod window_lifecycle;
 
 use gpui::{
-    div, px, size, App, Bounds, Context, IntoElement, Render, SharedString, Styled,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    px, size, App, Bounds, Context, IntoElement, Render, SharedString, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_ui::{Rgba, Tokens};
 
@@ -55,40 +56,70 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// Root view of the launcher window.
 ///
 /// It is intentionally empty for now: every colour and size below comes from
-/// [`Tokens`], so ui-lint can trust it once LAB-* adds the linter.
+/// [`Tokens`] through [`glass`], so ui-lint can trust it once LAB-* adds the
+/// linter. The view paints the CORE-08 glass surface ([`glass::glass_root`])
+/// and applies the DWM backdrop once per window ([`glass::try_apply_glass`]):
+/// it retries only while no HWND exists yet, and latches once an attempt
+/// succeeded or an HWND was present but failed, so DWM/WCA calls never
+/// spin on every render frame.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LauncherView;
+pub struct LauncherView {
+    glass_applied: bool,
+    glass_attempted: bool,
+}
 
 impl LauncherView {
     pub fn new() -> Self {
-        Self
+        Self {
+            glass_applied: false,
+            glass_attempted: false,
+        }
     }
 
     /// Navy-black window tint from `[color]`.
     pub fn background(&self) -> Rgba {
-        Tokens::get().color.window_tint
+        glass::window_tint()
     }
 
     /// Outer 1 px hairline from `[color]`.
     pub fn border(&self) -> Rgba {
-        Tokens::get().color.glass_border
+        glass::glass_border()
     }
 
     /// Corner radius from `[layout]`.
     pub fn radius(&self) -> f32 {
-        Tokens::get().layout.window_radius
+        glass::window_radius()
+    }
+
+    /// Whether the DWM backdrop has been applied (dry-run counts, so lab
+    /// proves the call was logged without touching the real window).
+    pub fn glass_applied(&self) -> bool {
+        self.glass_applied
+    }
+
+    /// Whether a glass attempt has been made and latched for this window:
+    /// either it succeeded, or an HWND was present but applying failed.
+    /// While no HWND exists yet the view keeps retrying, but a failed
+    /// attempt against a present HWND is never repeated.
+    pub fn glass_attempted(&self) -> bool {
+        self.glass_attempted
     }
 }
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(gpui_color(self.background()))
-            .border_1()
-            .border_color(gpui_color(self.border()))
-            .rounded(px(self.radius()))
-            .overflow_hidden()
+        if !self.glass_attempted {
+            if glass::try_apply_glass().is_some() {
+                self.glass_applied = true;
+                self.glass_attempted = true;
+            } else if glass::find_glass_window().is_some() {
+                // An HWND was present but the DWM calls failed: latch
+                // once per window instead of spinning on every frame.
+                self.glass_attempted = true;
+            }
+            // No HWND yet (headless / window not created): retry next frame.
+        }
+        glass::glass_root()
     }
 }
 
@@ -153,5 +184,20 @@ mod tests {
         assert_eq!(view.border(), tokens.color.glass_border);
         assert_eq!(view.radius(), tokens.layout.window_radius);
         assert_eq!(gpui_color(view.background()), gpui::rgba(0x060A_16B8));
+    }
+
+    #[test]
+    fn launcher_starts_without_the_glass_backdrop_applied() {
+        let view = LauncherView::new();
+        assert!(!view.glass_applied());
+        assert!(!view.glass_attempted());
+        assert_eq!(view.background(), glass::window_tint());
+        assert_eq!(view.border(), glass::glass_border());
+        assert_eq!(view.radius(), glass::window_radius());
+        // The hairline is token-derived: spacing[0] / lint.grid.
+        assert_eq!(
+            glass::hairline_thickness(),
+            Tokens::get().layout.spacing[0] / Tokens::get().lint.grid
+        );
     }
 }
