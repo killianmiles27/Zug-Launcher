@@ -367,6 +367,8 @@ fn request(cmd: &str) -> RpcRequest {
         id: None,
         since_ms: None,
         timeout_ms: None,
+        path: None,
+        scale: None,
     }
 }
 

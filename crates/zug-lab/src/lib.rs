@@ -20,6 +20,7 @@
 //! [`LabInstance`] is the entry point used by `zug.exe`; the rest of the crate
 //! is the small, testable pieces it is built from.
 
+pub mod capture;
 pub mod clock;
 pub mod fixtures;
 pub mod instance;
@@ -33,6 +34,7 @@ pub mod state;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use capture::{CaptureHook, ShotParams, ShotResult};
 pub use clock::{FakeClock, MotionClock, FRAME_STEP};
 pub use fixtures::{
     catalog_by_id, catalog_by_title, catalog_titles, clipboard_history_public,

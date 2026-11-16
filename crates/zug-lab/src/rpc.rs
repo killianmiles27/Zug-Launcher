@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capture::{self, ShotResult};
 use crate::instance::LabInstance;
 use crate::layout::{build_layout, LayoutNode};
 use crate::log::epoch_millis;
@@ -30,6 +31,13 @@ pub struct RpcRequest {
     pub since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Shot destination (`shot` only). The app writes the PNG itself; the
+    /// pipe carries only the request and a small [`ShotResult`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Shot scale, 1 or 2 (`shot` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<u8>,
 }
 
 /// The reply to an [`RpcRequest`].
@@ -48,6 +56,8 @@ pub struct RpcResponse {
     pub idle: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perf: Option<PerfSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<ShotResult>,
 }
 
 impl RpcResponse {
@@ -60,6 +70,7 @@ impl RpcResponse {
             logs: None,
             idle: None,
             perf: None,
+            shot: None,
         }
     }
 
@@ -72,6 +83,7 @@ impl RpcResponse {
             logs: None,
             idle: None,
             perf: None,
+            shot: None,
         }
     }
 
@@ -84,6 +96,7 @@ impl RpcResponse {
             logs: None,
             idle: None,
             perf: Some(perf),
+            shot: None,
         }
     }
 
@@ -96,6 +109,7 @@ impl RpcResponse {
             logs: None,
             idle: None,
             perf: None,
+            shot: None,
         }
     }
 }
@@ -213,6 +227,7 @@ fn handle_request_inner(request: &RpcRequest, state: &LabAppState, log_path: &Pa
                 logs: None,
                 idle: Some(true),
                 perf: None,
+                shot: None,
             }
         }
         "logs" => RpcResponse {
@@ -223,6 +238,23 @@ fn handle_request_inner(request: &RpcRequest, state: &LabAppState, log_path: &Pa
             logs: Some(read_logs_since(log_path, request.since_ms)),
             idle: None,
             perf: None,
+            shot: None,
+        },
+        "shot" => match request.path.as_deref() {
+            None => RpcResponse::error("shot requires path".to_owned()),
+            Some(path) => match capture::capture_shot(path, request.scale.unwrap_or(1)) {
+                Ok(shot) => RpcResponse {
+                    ok: true,
+                    error: None,
+                    state: None,
+                    layout: None,
+                    logs: None,
+                    idle: None,
+                    perf: None,
+                    shot: Some(shot),
+                },
+                Err(err) => RpcResponse::error(err),
+            },
         },
         "perf" => RpcResponse::ok_with_perf(perf::global().snapshot()),
         other => RpcResponse::error(format!("unknown command {other:?}")),
@@ -260,6 +292,8 @@ mod tests {
             id: None,
             since_ms: None,
             timeout_ms: None,
+            path: None,
+            scale: None,
         }
     }
 
@@ -483,5 +517,70 @@ mod tests {
         assert_eq!(fresh.len(), 1);
         assert!(fresh[0].contains("fresh"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shot_dispatches_to_the_capture_hook() {
+        let _guard = crate::capture::registry_test_lock()
+            .lock()
+            .expect("capture test lock");
+        let state = LabAppState::new();
+        let log_path = std::env::temp_dir().join("zug-lab-rpc-missing.log");
+
+        // Without a path, shot is a protocol error (never touches the hook).
+        let response = handle_request(&request("shot"), &state, &log_path);
+        assert!(!response.ok);
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("shot requires")));
+
+        // Fake hook, so the RPC layer can be tested without a GPU.
+        crate::capture::install_capture_hook(std::sync::Arc::new(
+            |params: &crate::capture::ShotParams| {
+                Ok(crate::capture::ShotResult {
+                    path: params.path.display().to_string(),
+                    scale: params.scale,
+                    pixel_width: 1500,
+                    pixel_height: 948,
+                    bytes: 4096,
+                    source: crate::capture::CAPTURE_SOURCE.to_owned(),
+                })
+            },
+        ));
+        let response = handle_request(
+            &RpcRequest {
+                cmd: "shot".to_owned(),
+                path: Some("out.png".to_owned()),
+                scale: Some(2),
+                ..request("shot")
+            },
+            &state,
+            &log_path,
+        );
+        assert!(response.ok, "{response:?}");
+        let shot = response.shot.expect("shot reply carries the result");
+        assert_eq!(shot.scale, 2);
+        assert_eq!(shot.pixel_width, 1500);
+        assert_eq!(shot.pixel_height, 948);
+
+        // An unsupported scale is rejected before the hook runs.
+        let response = handle_request(
+            &RpcRequest {
+                cmd: "shot".to_owned(),
+                path: Some("out.png".to_owned()),
+                scale: Some(3),
+                ..request("shot")
+            },
+            &state,
+            &log_path,
+        );
+        assert!(!response.ok);
+        assert!(response
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("--scale")));
+
+        crate::capture::clear_capture_registry_for_tests();
     }
 }

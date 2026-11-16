@@ -32,6 +32,11 @@ notify = "8"
 # DirectWrite/Direct3D backend, which does not need them.
 gpui = { version = "0.2.2", default-features = false }
 
+# LAB-03: frame capture encodes PNGs (docs/spec/stack.md). Same 0.25 line
+# `gpui` already pulls in, so the tree stays single-versioned. PNG only:
+# the `shot` path decodes nothing.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 zug-ui = { path = "crates/zug-ui" }
 zug-platform = { path = "crates/zug-platform" }
 zug-lab = { path = "crates/zug-lab" }

@@ -773,6 +773,8 @@ fn fetch_layout(lab: &str) -> Result<LayoutNode, String> {
             id: None,
             since_ms: None,
             timeout_ms: None,
+            path: None,
+            scale: None,
         },
     )?;
     if !response.ok {
