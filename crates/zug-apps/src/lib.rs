@@ -11,6 +11,7 @@ pub mod icons;
 pub mod index;
 pub mod launch;
 pub mod lnk;
+pub mod profiles;
 pub mod quit;
 pub mod synonyms;
 pub mod uninstall;

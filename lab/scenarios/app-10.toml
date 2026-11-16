@@ -1,0 +1,47 @@
+# APP-10 — Browser profiles as separate entries
+#
+# Executed end to end by `cargo xtask lab --filter app-10`. The
+# Local State parser lives in `crates/zug-apps/src/profiles.rs`
+# (`parse_local_state` / `apps_from_local_state` over injected JSON,
+# never the real %LOCALAPPDATA% in lab) and is proven by unit tests
+# for the Chrome/Edge/Brave shapes, the empty-name fallback and
+# malformed JSON -> no entries. `App::launch_args` carries
+# `--profile-directory=<dir>`, so `index::deduplicate` keeps
+# same-exe profiles separate, `App::search_item` gives each
+# profile a unique id plus `chrome`/`work`-style aliases, and
+# `plan_launch` records the args in the ShellExecuteExW intent.
+# This scenario proves the lab-visible half: the browser the
+# profiles hang off still ranks first for its name, in budget.
+id = "app-10"
+title = "Browser profile entries: chrome query ranks the browser first"
+
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "open"
+
+[[step]]
+type = "chrome"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "chrome-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Google Chrome"
+query = "chrome"
+selection = 0
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

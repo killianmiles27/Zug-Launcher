@@ -45,6 +45,7 @@ fn native() -> Vec<App> {
                             title: title_text,
                             target: None,
                             aumid: Some(id_text),
+                            launch_args: Vec::new(),
                         });
                     }
                 }

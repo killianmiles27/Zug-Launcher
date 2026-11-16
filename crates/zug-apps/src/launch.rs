@@ -37,9 +37,10 @@ pub enum LaunchAction {
     /// (`IApplicationActivationManager::ActivateApplication`).
     Activate { aumid: String },
     /// Open the target through the shell (`ShellExecuteExW`, `open`).
-    Open { target: String },
+    /// Browser-profile entries carry `--profile-directory=…` in `args`.
+    Open { target: String, args: Vec<String> },
     /// Run the target elevated (`ShellExecuteExW`, `runas`).
-    RunAs { target: String },
+    RunAs { target: String, args: Vec<String> },
     /// Nothing launchable: the row had neither AUMID nor target.
     Unavailable,
 }
@@ -119,13 +120,13 @@ pub fn plan_effects(_app: &App, action: &LaunchAction) -> Vec<SideEffect> {
             "IApplicationActivationManager::ActivateApplication",
             aumid.clone(),
         )],
-        LaunchAction::Open { target } => vec![SideEffect::new(
+        LaunchAction::Open { target, args } => vec![SideEffect::new(
             "ShellExecuteExW",
-            format!("verb=open file={target:?} show=SW_SHOWNORMAL"),
+            format!("verb=open file={target:?} args={args:?} show=SW_SHOWNORMAL"),
         )],
-        LaunchAction::RunAs { target } => vec![SideEffect::new(
+        LaunchAction::RunAs { target, args } => vec![SideEffect::new(
             "ShellExecuteExW",
-            format!("verb=runas file={target:?} show=SW_SHOWNORMAL"),
+            format!("verb=runas file={target:?} args={args:?} show=SW_SHOWNORMAL"),
         )],
         LaunchAction::Unavailable => Vec::new(),
     }
@@ -140,6 +141,7 @@ pub fn plan_launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) ->
         match &app.target {
             Some(target) => LaunchAction::RunAs {
                 target: target.clone(),
+                args: app.launch_args.clone(),
             },
             None => LaunchAction::Unavailable,
         }
@@ -154,6 +156,7 @@ pub fn plan_launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) ->
                 } else if let Some(target) = &app.target {
                     LaunchAction::Open {
                         target: target.clone(),
+                        args: app.launch_args.clone(),
                     }
                 } else {
                     LaunchAction::Unavailable
@@ -167,6 +170,7 @@ pub fn plan_launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) ->
     } else if let Some(target) = &app.target {
         LaunchAction::Open {
             target: target.clone(),
+            args: app.launch_args.clone(),
         }
     } else {
         LaunchAction::Unavailable
@@ -351,15 +355,15 @@ fn perform_native(_app: &App, action: &LaunchAction) {
                 let _ = SetForegroundWindow(HWND(*hwnd as *mut _));
             }
             LaunchAction::Activate { aumid } => activate_aumid(aumid),
-            LaunchAction::Open { target } => shell_execute("open", target),
-            LaunchAction::RunAs { target } => shell_execute("runas", target),
+            LaunchAction::Open { target, args } => shell_execute("open", target, args),
+            LaunchAction::RunAs { target, args } => shell_execute("runas", target, args),
             LaunchAction::Unavailable => {}
         }
     }
 }
 
 #[cfg(windows)]
-unsafe fn shell_execute(verb: &str, target: &str) {
+unsafe fn shell_execute(verb: &str, target: &str, args: &[String]) {
     use windows::{
         core::{HSTRING, PCWSTR},
         Win32::{
@@ -372,13 +376,15 @@ unsafe fn shell_execute(verb: &str, target: &str) {
     };
     let verb_h = HSTRING::from(verb);
     let file_h = HSTRING::from(target);
+    let params_h = HSTRING::from(args.join(" "));
+    let params = (!params_h.is_empty()).then_some(PCWSTR(params_h.as_ptr()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         hwnd: HWND(std::ptr::null_mut()),
         lpVerb: PCWSTR(verb_h.as_ptr()),
         lpFile: PCWSTR(file_h.as_ptr()),
-        lpParameters: PCWSTR(std::ptr::null()),
+        lpParameters: params.unwrap_or_else(PCWSTR::null),
         lpDirectory: PCWSTR(std::ptr::null()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
@@ -427,6 +433,7 @@ mod tests {
             title: title.to_owned(),
             target: target.map(str::to_owned),
             aumid: aumid.map(str::to_owned),
+            launch_args: Vec::new(),
         }
     }
 
@@ -463,7 +470,8 @@ mod tests {
         assert_eq!(
             outcome.action,
             LaunchAction::Open {
-                target: r"C:\VS\Code.exe".to_owned()
+                target: r"C:\VS\Code.exe".to_owned(),
+                args: Vec::new()
             }
         );
     }
@@ -480,7 +488,8 @@ mod tests {
         assert_eq!(
             outcome.action,
             LaunchAction::Open {
-                target: r"C:\VS\Code.exe".to_owned()
+                target: r"C:\VS\Code.exe".to_owned(),
+                args: Vec::new()
             }
         );
     }
@@ -524,7 +533,8 @@ mod tests {
         assert_eq!(
             outcome.action,
             LaunchAction::RunAs {
-                target: r"C:\VS\Code.exe".to_owned()
+                target: r"C:\VS\Code.exe".to_owned(),
+                args: Vec::new()
             }
         );
         let effect = &outcome.effects[0];
@@ -542,6 +552,44 @@ mod tests {
         );
         assert_eq!(outcome.action, LaunchAction::Unavailable);
         assert!(outcome.effects.is_empty());
+    }
+
+    #[test]
+    fn profile_entry_opens_the_exe_with_its_profile_directory() {
+        let work = crate::profiles::app_for_profile(
+            "Chrome",
+            r"C:\Chrome\chrome.exe",
+            "Profile 1",
+            "Work",
+        );
+        let outcome = plan_launch(&work, LaunchOptions::enter(), &[]);
+        assert_eq!(
+            outcome.action,
+            LaunchAction::Open {
+                target: r"C:\Chrome\chrome.exe".to_owned(),
+                args: vec!["--profile-directory=Profile 1".to_owned()],
+            }
+        );
+        let effect = &outcome.effects[0];
+        assert_eq!(effect.api, "ShellExecuteExW");
+        assert!(effect.detail.contains("verb=open"));
+        assert!(effect.detail.contains("--profile-directory=Profile 1"));
+        // Run-as-admin keeps the profile argument too.
+        let admin = plan_launch(
+            &work,
+            LaunchOptions {
+                run_as_admin: true,
+                ..Default::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            admin.action,
+            LaunchAction::RunAs {
+                target: r"C:\Chrome\chrome.exe".to_owned(),
+                args: vec!["--profile-directory=Profile 1".to_owned()],
+            }
+        );
     }
 
     #[test]
@@ -574,7 +622,8 @@ mod tests {
         assert_eq!(
             congestion.action,
             LaunchAction::Open {
-                target: r"C:\VS\Code.exe".to_owned()
+                target: r"C:\VS\Code.exe".to_owned(),
+                args: Vec::new()
             }
         );
         assert!(zug_platform::log()

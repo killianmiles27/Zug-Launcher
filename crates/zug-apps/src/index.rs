@@ -7,6 +7,11 @@ pub struct App {
     pub title: String,
     pub target: Option<String>,
     pub aumid: Option<String>,
+    /// Extra command-line arguments appended when launching `target`
+    /// (browser-profile entries carry `--profile-directory=…`).
+    /// Empty for ordinary apps; also part of the dedup identity, so
+    /// same-exe profiles stay separate entries.
+    pub launch_args: Vec<String>,
 }
 
 fn normalized(value: &str) -> String {
@@ -30,11 +35,15 @@ pub fn deduplicate(apps: impl IntoIterator<Item = App>) -> Vec<App> {
         i
     }
     for (i, app) in apps.iter().enumerate() {
+        // Launch arguments distinguish same-exe entries (browser
+        // profiles share one exe), so they are part of the identity
+        // key, not just the title/target.
+        let args_key = app.launch_args.join(" ").to_ascii_lowercase();
         for (kind, value) in [(0, app.aumid.as_deref()), (1, app.target.as_deref())] {
             let Some(value) = value.map(normalized).filter(|v| !v.is_empty()) else {
                 continue;
             };
-            if let Some(&other) = identities.get(&(kind, value.clone())) {
+            if let Some(&other) = identities.get(&(kind, value.clone(), args_key.clone())) {
                 let a = root(&parents, i);
                 let b = root(&parents, other);
                 if a != b {
@@ -43,7 +52,7 @@ pub fn deduplicate(apps: impl IntoIterator<Item = App>) -> Vec<App> {
                     parents[high] = low;
                 }
             } else {
-                identities.insert((kind, value), i);
+                identities.insert((kind, value, args_key.clone()), i);
             }
         }
     }
@@ -66,11 +75,18 @@ pub fn deduplicate(apps: impl IntoIterator<Item = App>) -> Vec<App> {
 
 impl App {
     pub fn search_item(&self) -> SearchItem {
-        let id = self
+        let base = self
             .aumid
             .as_ref()
             .or(self.target.as_ref())
             .unwrap_or(&self.title);
+        // Same-exe entries (browser profiles) need distinct ids;
+        // the launch args make each id unique per entry.
+        let id = if self.launch_args.is_empty() {
+            base.as_str().to_owned()
+        } else {
+            format!("{base} {}", self.launch_args.join(" "))
+        };
         // Smart names (APP-09): exe stem, acronym, AUMID tokens and
         // the synonym table all become aliases, so `vsc`, `wt`,
         // `winword`, `calc`… find the app by the name users type.
@@ -119,6 +135,7 @@ pub fn discover(fixtures: &[App], include_path: bool) -> Vec<App> {
                                     title: title.to_owned(),
                                     target: Some(path.to_string_lossy().into_owned()),
                                     aumid: None,
+                                    launch_args: Vec::new(),
                                 });
                             }
                         }
@@ -127,6 +144,9 @@ pub fn discover(fixtures: &[App], include_path: bool) -> Vec<App> {
             }
         }
     }
+    // Browser profiles hang off the discovered browser exes; each
+    // gets its own `<Browser> — <Profile>` entry (APP-10).
+    apps.extend(crate::profiles::discover_profiles());
     deduplicate(apps)
 }
 fn scan_links(root: &std::path::Path, apps: &mut Vec<App>) {
@@ -155,6 +175,7 @@ fn scan_links(root: &std::path::Path, apps: &mut Vec<App>) {
                     title: title.to_owned(),
                     target: Some(target),
                     aumid: None,
+                    launch_args: Vec::new(),
                 });
             }
         }
@@ -170,16 +191,19 @@ mod tests {
             title: "Editor".into(),
             target: Some("C:/Apps/Edit.exe".into()),
             aumid: None,
+            launch_args: Vec::new(),
         };
         let duplicate = App {
             title: "Editor link".into(),
             target: Some("c:\\apps\\EDIT.exe".into()),
             aumid: Some("vendor.editor!app".into()),
+            launch_args: Vec::new(),
         };
         let store = App {
             title: "Store".into(),
             target: None,
             aumid: Some("VENDOR.EDITOR!APP".into()),
+            launch_args: Vec::new(),
         };
         let result = deduplicate([app, duplicate, store]);
         assert_eq!(result.len(), 1);
@@ -191,6 +215,7 @@ mod tests {
             title: "Visual Studio Code".into(),
             target: Some("C:\\VS\\Code.exe".into()),
             aumid: Some("Microsoft.VisualStudioCode_8wekyb3d8bbwe!App".into()),
+            launch_args: Vec::new(),
         };
         let item = code.search_item();
         for alias in ["code", "vsc", "vs", "visualstudiocode"] {
@@ -204,6 +229,7 @@ mod tests {
             title: "WINWORD".into(),
             target: Some("C:\\Office\\WINWORD.EXE".into()),
             aumid: None,
+            launch_args: Vec::new(),
         };
         let word_item = word.search_item();
         assert!(
@@ -211,5 +237,40 @@ mod tests {
             "{:?}",
             word_item.aliases
         );
+    }
+    #[test]
+    fn deduplicate_keeps_same_target_profiles_separate() {
+        let exe = r"C:\Chrome\chrome.exe";
+        let work = crate::profiles::app_for_profile("Chrome", exe, "Profile 1", "Work");
+        let personal = crate::profiles::app_for_profile("Chrome", exe, "Profile 2", "Personal");
+        let work_again = crate::profiles::app_for_profile("Chrome", exe, "Profile 1", "Work");
+        let plain = App {
+            title: "Chrome".into(),
+            target: Some(exe.into()),
+            aumid: None,
+            launch_args: Vec::new(),
+        };
+        let result = deduplicate([work, personal, work_again, plain]);
+        assert_eq!(result.len(), 3, "{result:?}");
+    }
+    #[test]
+    fn profile_search_item_has_unique_id_and_profile_aliases() {
+        let exe = r"C:\Chrome\chrome.exe";
+        let work = crate::profiles::app_for_profile("Chrome", exe, "Profile 1", "Work");
+        let personal = crate::profiles::app_for_profile("Chrome", exe, "Profile 2", "Personal");
+        let work_item = work.search_item();
+        let personal_item = personal.search_item();
+        assert_ne!(work_item.id, personal_item.id);
+        assert!(work_item.id.contains("--profile-directory=Profile 1"));
+        assert_eq!(work_item.title, "Chrome — Work");
+        assert_eq!(work_item.kind, ItemKind::App);
+        for alias in ["chrome", "work"] {
+            assert!(
+                work_item.aliases.contains(&alias.to_owned()),
+                "missing {alias} in {:?}",
+                work_item.aliases
+            );
+        }
+        assert_eq!(work_item.exe.as_deref(), Some("chrome.exe"));
     }
 }
