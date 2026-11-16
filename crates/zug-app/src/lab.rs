@@ -49,7 +49,10 @@ pub mod layout;
 pub fn should_install_unified_search(name: &str) -> bool {
     name.starts_with("srch-")
         || name.starts_with("app-")
-        || matches!(name, "core-14" | "core-18" | "core-24")
+        || matches!(
+            name,
+            "core-14" | "core-15" | "core-18" | "core-19" | "core-24"
+        )
 }
 
 /// A running lab instance plus the app-side handles it needs.

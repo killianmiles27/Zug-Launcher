@@ -94,6 +94,19 @@ pub fn is_lab_suppressed() -> bool {
     !zug_platform::hotkeys_allowed() || !zug_platform::keyboard_hooks_allowed()
 }
 
+/// Game-mode guard for the launcher hotkey (CORE-15).
+///
+/// The launcher shortcut is paused while a game is active unless the
+/// detector config exempts it (`never_pause_launcher`). Lab mode never
+/// reaches this decision — nothing is installed there at all — so this is
+/// the runtime guard the real window consults before toggling.
+pub fn paused_by_game_mode(
+    game: &crate::game_mode::GameModeStateMachine,
+    launcher_hotkey: bool,
+) -> bool {
+    crate::game_mode::should_pause_hotkey(game, launcher_hotkey)
+}
+
 /// Convenience alias for install call sites.
 pub fn install_launcher_hotkey() -> AppHotkey {
     AppHotkey::try_install()
@@ -145,5 +158,24 @@ mod tests {
         };
         let rendered = format!("{hotkey:?}");
         assert!(rendered.contains("SuppressedInLab"));
+    }
+
+    #[test]
+    fn game_mode_guard_pauses_only_while_active() {
+        use crate::game_mode::{ForegroundGame, GameModeStateMachine};
+        let mut game = GameModeStateMachine::default();
+        assert!(!paused_by_game_mode(&game, true));
+        game.foreground_changed(&ForegroundGame {
+            executable: "game.exe".into(),
+            d3d_fullscreen: true,
+            ..Default::default()
+        });
+        assert!(paused_by_game_mode(&game, true));
+        assert!(paused_by_game_mode(&game, false));
+        game.config.never_pause_launcher = true;
+        assert!(!paused_by_game_mode(&game, true));
+        assert!(paused_by_game_mode(&game, false));
+        game.toggle();
+        assert!(!paused_by_game_mode(&game, false));
     }
 }

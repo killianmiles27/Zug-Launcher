@@ -1,0 +1,49 @@
+# CORE-15 — Game Mode (pause hotkeys in games)
+#
+# What this proves end-to-end (live lab instance, real window, DXGI shot):
+# the unified catalog surfaces the `Toggle Game Mode` command (from the
+# fixture PC plus the search built-ins) and the query `toggle game` ranks
+# it first, with the shell staying lint-clean within budget. This lab
+# installs the unified evaluator (see `should_install_unified_search`).
+#
+# The detection itself never runs in lab: the Win32 adapter
+# (`ForegroundGameMonitor` in `crates/zug-app/src/game_mode.rs`) is behind
+# `zug_platform::skip_if_dry_run`, so installing the foreground hook,
+# querying `SHQueryUserNotificationState`, probing the GameBar /
+# GameConfigStore registry keys and reading the foreground exe are all
+# recorded as dry-run intents without touching Win32. That is proven by
+# the unit tests (`monitor_install_uninstall_are_dry_run_gated_and_lab_safe`,
+# `guard_pauses_only_triggered_hotkeys` — taps, chords, repeats, injected
+# events and AltGr fed as synthetic `KeyEvent`s through the shared hotkey
+# state machine) and by the one real run on Windows, which still needs
+# the coordinator with Raycast closed (AGENTS.md §4.5).
+# Run: cargo xtask lab --filter core-15
+
+id = "core-15"
+title = "Game Mode: Toggle Game Mode ranks first for the toggle game query"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "toggle game"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "game-mode-query"
+
+[[step]]
+close = true
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle Game Mode"
+query = "toggle game"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

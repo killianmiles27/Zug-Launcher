@@ -1,0 +1,51 @@
+# CORE-19 — Auto-update (Velopack)
+#
+# What this proves end-to-end (live lab instance, real window, DXGI shot):
+# the unified catalog surfaces the `Check for Updates` command (from the
+# fixture PC plus the search built-ins) and the query `check updates`
+# ranks it first, with the shell staying lint-clean within budget. This
+# lab installs the unified evaluator (see `should_install_unified_search`).
+#
+# No update is ever fetched or applied in lab: `VelopackTransport` gates
+# every velopack call behind `zug_platform::skip_if_dry_run`, so check
+# records `velopack check` and reports up-to-date, download records
+# `velopack download` and apply records `velopack apply` ("Restart to
+# update") without any live network or process restart. The channel
+# (Stable / Beta), the manifest SHA-256 / signature policy
+# (`UpdatePolicy::verify_signature` rejects missing or invalid signatures
+# when enabled), the crash-at-start `RollbackGuard` marker and the
+# "Restart to update" banner are proven by the unit tests in
+# `crates/zug-app/src/update.rs`
+# (`signature_policy_rejects_missing_and_invalid_when_enabled`,
+# `velopack_transport_is_dry_run_gated_with_no_network_or_restart`,
+# `rollback_guard_marks_crash_at_start_and_healthy`).
+# Run: cargo xtask lab --filter core-19
+
+id = "core-19"
+title = "Auto-update: Check for Updates ranks first for the check updates query"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "check updates"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "check-updates-query"
+
+[[step]]
+close = true
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Check for Updates"
+query = "check updates"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
