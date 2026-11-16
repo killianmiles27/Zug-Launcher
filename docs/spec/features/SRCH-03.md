@@ -39,3 +39,9 @@ Ranking suite + lab scenario + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator design (`hydrogen-design`, 2026-11-16):
+  - Check existing `Sensitivity` enum in `crates/zug-search/src/score.rs` (`High`, `Medium`, `Low`, default `Medium`) and align presets directly with `docs/spec/fuzzy-search.md`:
+    - `High` (strictest): min-score threshold `0.55`, `max_typos = 0`.
+    - `Medium` (default): min-score threshold `0.40`, `max_typos = table` (`0` for len<=3, `1` for 4..=7, `2` for 8+).
+    - `Low` (lenient): min-score threshold `0.25`, `max_typos = table + 1`.
+  - Wire sensitivity preset into `zug-config` / launcher settings state so changing Settings -> Launcher -> Root Search Sensitivity (`High` / `Medium` / `Low`) updates live root search immediately and proves `High`/`Medium` suppress scattered-letter noise (e.g. `"sleep"` -> `"Show or Hide File Extensions"`), with unit tests + `tests/ranking.toml` + `lab/scenarios/srch-03.toml`.

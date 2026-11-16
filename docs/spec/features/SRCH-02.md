@@ -39,3 +39,7 @@ Ranking suite + lab scenario + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator design (`hydrogen-design`, 2026-11-16):
+  - Persist per-item frecency (`0.5^(age_days/7)`, 7-day half-life, capped at `0.35`) and `(query_prefix -> item_id)` pick counts (up to `0.50`, 30-day half-life decay) in SQLite WAL (`rusqlite` bundled per `docs/spec/stack.md`) inside `zug-search::store` (isolated to `%LOCALAPPDATA%\ZugLab\<name>` in lab mode; in-memory `Connection::open_in_memory()` supported for unit tests).
+  - Record launches for every non-empty prefix up to the full typed query (`"t"`, `"te"`, etc. when picking `X` on `"te"`), expose `'Reset Ranking'` per-item & global reset, and inject current `now_epoch_secs` (`FakeClock` in lab, never wall time in tests).
+  - Keep hard rerank tiers intact (`Tier 0` exact alias > `Tier 1` exact title / alias prefix > `Tier 2` blended score), ensure single-char queries rank mostly by frecency + query learning + popularity prior (keeping obscure tools like `Application Verifier (WOW)` below `Arc` for `"a"`), and keep all 14 `tests/ranking.toml` cases green.
