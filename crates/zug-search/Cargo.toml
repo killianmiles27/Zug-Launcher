@@ -13,6 +13,8 @@ description = "Blended fuzzy ranking (tiers, field weights, frecency, popularity
 # this crate so ranking results and ScoreBreakdown dumps never depend on
 # SIMD scores.
 frizbee = "0.13"
+# SRCH-02: persistent frecency + query-learning SQLite WAL store (docs/spec/stack.md).
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 # Integration tests rank the lab fixture catalog (fixtures in zug-lab, LAB-10)

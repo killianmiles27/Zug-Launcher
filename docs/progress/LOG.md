@@ -29,3 +29,9 @@
 - Diagnosed & fixed `[0,0,0,0]` GPUI capture frames in `crates/zug-app/src/lab.rs` (defer `place_lab_window` via `cx.spawn` outside `&mut App` borrow so `WM_SIZE` -> `bounds_changed` updates `viewport_size`/`content_mask` to `750x474`); serialized `zug-app` `set_lab_mode` tests via `lab_test_guard()`.
 - Verified real rendered `CORE-08` `contact-sheet.png` (`target/lab/run-10336/contact-sheet.png`) and full `cargo xtask check` green on `main` (169/169 selftest checks, `ui-lint` 40 nodes clean).
 - Next: dispatch Batch 6 (`SRCH-01`, `CORE-05`, `CORE-06`, `CORE-07`) in parallel across 4 Muse workers with disjoint file ownership.
+
+## 2026-11-16 18:30 — Batch 6 Complete (`SRCH-01`, `CORE-05`, `CORE-06`, `CORE-07`)
+- Merged `CORE-06` (`restore_focus` `AttachThreadInput` + Ctrl+V paste), `CORE-07` (`window_mode` compact/expanded + `Ctrl+1..9` favorites + spring height), `CORE-05` (`focus` `WM_ACTIVATE`/`WA_INACTIVE` + `FocusLossPolicy`), and `SRCH-01` (live unified `zug-search` catalog, section headers, type tags, 56/40/40 Raycast-blue GPUI shell over liquid glass, contact sheet visually verified against `raycast-01.png`).
+- Marked `SRCH-01`, `CORE-05`, `CORE-06`, `CORE-07` `done` (18 features `done`); regenerated `docs/spec/INDEX.md`; verified full `cargo xtask check` green on `main`.
+- Added `hydrogen-design` notes to `SRCH-02.md` & `SRCH-03.md`, pre-wired `rusqlite 0.32.1`, `fend-core 1.5.9`, `zug-apps`, `zug-calc`, `hud`, `autostart` stubs (`cargo check --workspace` green).
+- Next: dispatch Batch 7 (`[SRCH-02, SRCH-03]`, `[CALC-01, CALC-02]`, `[APP-01, APP-02]`, `[CORE-21]`, and Terra `[CORE-12]`).

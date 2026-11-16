@@ -1,0 +1,12 @@
+[package]
+name = "zug-calc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Inline calculator and unit conversions (CALC-01, CALC-02)"
+
+[dependencies]
+fend-core = "1.5"
+serde = { workspace = true }
+zug-search = { workspace = true }
+zug-lab = { workspace = true }

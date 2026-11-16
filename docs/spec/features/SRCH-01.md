@@ -4,7 +4,7 @@ title: Unified fuzzy root search
 area: Root search
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [CORE-03, LAB-07]
 crate: zug-search
 lane: muse

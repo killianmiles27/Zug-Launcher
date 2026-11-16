@@ -7,6 +7,8 @@ members = [
     "crates/zug-platform",
     "crates/zug-lab",
     "crates/zug-search",
+    "crates/zug-apps",
+    "crates/zug-calc",
     "crates/zug-config",
     "crates/zugctl",
 ]
@@ -42,3 +44,5 @@ zug-ui = { path = "crates/zug-ui" }
 zug-platform = { path = "crates/zug-platform" }
 zug-lab = { path = "crates/zug-lab" }
 zug-search = { path = "crates/zug-search" }
+zug-apps = { path = "crates/zug-apps" }
+zug-calc = { path = "crates/zug-calc" }
