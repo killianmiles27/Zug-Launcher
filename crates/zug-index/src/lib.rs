@@ -19,6 +19,7 @@
 //! * [`search`] — Search Files orchestration (FILE-02..05/10).
 
 pub mod actions;
+pub mod content;
 pub mod drag;
 pub mod entry;
 pub mod ignore;
@@ -43,6 +44,7 @@ pub use actions::{
     ACTION_OPEN_WITH, ACTION_PROPERTIES, ACTION_QUICKLINK, ACTION_RECYCLE, ACTION_RENAME,
     ACTION_REVEAL, ACTION_SEND_AI, ACTION_TERMINAL, ACTION_VSCODE,
 };
+pub use content::{windows_search_query, ContentHit, ContentIndex, Highlight, MAX_CONTENT_BYTES};
 pub use drag::{begin_drag, decode_cf_hdrop, drag_effects, serialize_cf_hdrop, DragPayload};
 pub use entry::{extension_of, is_vendor_path, parent_dir_of, EntryKind, FileEntry, IndexSnapshot};
 pub use ignore::{default_excludes, glob_match, normalize_path, IgnorePattern, IgnoreRules};
