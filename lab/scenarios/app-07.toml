@@ -1,0 +1,54 @@
+# APP-07 — Uninstall app
+#
+# Executed end to end by `cargo xtask lab --filter app-07`. The
+# uninstall decision lives in `crates/zug-apps/src/uninstall.rs`
+# (`plan_uninstall`: registry `UninstallString` for Win32 entries
+# enumerated under `HKLM`/`HKCU\...\Uninstall`, or
+# `PackageManager::RemovePackageAsync` for the matching MSIX
+# family — and `confirmed = false` returns `NeedsConfirm` with
+# zero side effects, so nothing is ever removed unconfirmed) and
+# is proven by unit tests (`unconfirmed_never_plans_a_side_effect`,
+# `confirmed_win32_runs_uninstall_string`,
+# `confirmed_msix_removes_package`,
+# `unknown_app_is_unavailable_and_gate_still_holds`,
+# `uninstall_command_splits_quoted_paths`,
+# `dry_run_records_only_after_confirm`): all intents are recorded
+# through `skip_if_dry_run`, no uninstaller runs. This scenario
+# proves the lab-visible half: the uninstallable app stays ranked
+# on top and the actions overlay opens (where Uninstall lives,
+# behind its confirm state) lint-clean in budget.
+
+id = "app-07"
+title = "Uninstall: actions open on the selected app behind confirm"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "word"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "word-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-open"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Microsoft Word"
+query = "word"
+selection = 0
+visible = true
+actions_open = true
+event = { kind = "key", detail = "ctrl+k" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

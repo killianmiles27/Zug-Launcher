@@ -12,5 +12,6 @@ pub mod index;
 pub mod launch;
 pub mod lnk;
 pub mod synonyms;
+pub mod uninstall;
 pub mod watcher;
 pub mod windows_enum;
