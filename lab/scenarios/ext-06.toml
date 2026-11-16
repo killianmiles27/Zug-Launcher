@@ -1,0 +1,63 @@
+# EXT-06 — Extension store = git repos
+#
+# Executed end to end by `cargo xtask lab --filter ext-06`. The lab
+# instance (name `srch-ext-06`, not `ext-06`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths.
+#
+# The store behaviour itself — install/update by tag over the
+# injectable `RepoTransport` (mocked offline, zero network), pure-Rust
+# SHA-256 manifest signatures, local-folder installs, and dev-mode
+# change detection — is proven offline by the `zug-ext` unit tests:
+#   crates/zug-ext/src/store.rs
+#     (sha256_matches_published_vectors,
+#      signature_verification_is_whitespace_and_case_tolerant,
+#      install_stores_the_verified_extension,
+#      install_fails_closed_on_signature_mismatch,
+#      install_rejects_invalid_manifests_without_storing,
+#      install_reports_missing_sources, update_moves_the_installed_tag,
+#      remove_drops_the_extension, resolve_tag_prefers_exact_then_latest_numeric,
+#      dev_reload_changes_reports_capability_edits,
+#      store_dev_reload_compares_against_the_installed_manifest,
+#      local_folder_transport_installs_offline)
+# Git access goes through the `RepoTransport` trait seam rather than a
+# `gix` dependency; tests make zero network calls.
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-06"
+title = "Extension store: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-06-empty"
+
+[[step]]
+type = "steam"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-06-steam-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Steam"
+query = "steam"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

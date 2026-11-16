@@ -1,0 +1,3 @@
+id = "walls"
+version = "1.0.0"
+net_domains = ["api.github.com"]

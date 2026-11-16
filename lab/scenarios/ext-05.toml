@@ -1,0 +1,60 @@
+# EXT-05 — Extension events/hooks
+#
+# Executed end to end by `cargo xtask lab --filter ext-05`. The lab
+# instance (name `srch-ext-05`, not `ext-05`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths.
+#
+# The event behaviour itself — the clipboard/foreground/file cron
+# (real `cron::Schedule` parsing + next-fire over `TimeUnitSpec`
+# ordinals driven by `FakeClock`)/hotkey/deeplink subscriptions and
+# the dispatcher — is proven offline by the `zug-ext` unit tests:
+#   crates/zug-ext/src/events.rs
+#     (cron_parses_and_rejects_invalid_expressions,
+#      civil_math_roundtrips_known_epochs,
+#      next_fire_after_finds_the_next_daily_morning, matches_checks_every_field,
+#      weekday_filter_rolls_to_the_next_monday,
+#      poll_fires_when_the_fake_clock_passes_the_schedule,
+#      fire_times_between_reports_every_fire_in_window,
+#      deeplinks_parse_and_reject_bad_shapes,
+#      hotkeys_parse_normalize_and_display,
+#      bus_routes_by_kind_and_dedupes_extensions, event_kind_covers_every_variant)
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-05"
+title = "Extension events/hooks: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-05-empty"
+
+[[step]]
+type = "sleep"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-05-sleep-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Sleep"
+query = "sleep"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
