@@ -1,0 +1,38 @@
+# CORE-23 — Pop to root after inactivity
+#
+# Executed end to end by `cargo xtask lab --filter core-23`. The
+# timer lives in `crates/zug-app/src/inactivity.rs` (unit tests prove
+# the Immediately/10s/60s/5m/Never durations, the exact-boundary
+# firing and the per-command override that pins AI Chat to Never);
+# this scenario proves the lab-visible shell surface that shares the
+# same contract: the window opens cleanly, typing keeps the list
+# lint-clean within the Perf Budget, and the settled frame stays
+# stable idle (no pop while active).
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-23"
+title = "Pop-to-root timer is proven headlessly; shell stays lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "inactivity-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "inactivity-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

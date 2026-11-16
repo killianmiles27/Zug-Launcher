@@ -1,1 +1,717 @@
-//! Open/close animations and reduced-motion gating (`CORE-09`).
+//! CORE-09 — open / close animations and reduced-motion gating.
+//!
+//! All timing and curve constants are loaded from `zug_ui::Tokens::motion`
+//! (`docs/spec/design-tokens.toml` `[motion]`), never hard-coded:
+//!
+//! * **Open** — `open_ms = 110` ms fade (`alpha 0 -> 1`) + scale
+//!   `open_scale_from = 0.98 -> 1.0`, cubic ease-out (`1 - (1 - t)^3`).
+//!   [`open_alpha`]/[`open_scale`] are pure functions of `elapsed_ms`.
+//! * **Close** — `close_ms = 80` ms fade (`alpha 1 -> 0`) + reverse scale
+//!   `1.0 -> 0.98` ([`close_alpha`]/[`close_scale`]).
+//! * **Selection highlight** — [`SelectionAnimator`] slides the active row's
+//!   vertical `y` with a spring (`selection_spring = { stiffness = 500,
+//!   damping = 40 }`), integrating in 60 Hz frames so any `advance`
+//!   sequence summing to the same total passes through identical frames.
+//! * **Compact -> expanded reveal** — `compact_expand_ms = 180` ms travel
+//!   (see [`window_mode::HeightAnimator`]) + `list_fade_delay_ms = 60` ms
+//!   stagger on rows via [`row_alpha`].
+//! * **Specular rim sweep** — `rim_sweep_ms = 450`, `rim_sweep_opacity =
+//!   0.06`, off by default behind a settings toggle
+//!   ([`rim_sweep_enabled`] is `false`).
+//!
+//! **Reduced motion & lab mode.** Motion is allowed only when *both* the
+//! in-app `reduce_motion` setting is off *and* Windows says client-area
+//! animations are on. The platform half lives in
+//! [`zug_platform::appearance::client_area_animations_enabled`]
+//! (`SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`, dry-run/test
+//! override supported); [`system_animations_enabled`] is this crate's
+//! wrapper over it. [`is_reduced_motion`] combines the two sources.
+//! [`should_animate`] is `false` when reduced motion is on *or* when the
+//! fake clock is in use (`ZugMode::Lab` — the lab `FakeClock` must be
+//! stepped explicitly to see intermediate frames); the `*_at` helpers then
+//! snap to `t = 1.0`. Nothing here reads the wall clock: every function
+//! takes an explicit `elapsed_ms`, so lab and unit tests step time
+//! deterministically. [`needs_tick`] is `false` when idle or hidden, so
+//! no background ticks run while the launcher is idle (idle CPU/GPU 0%).
+
+use zug_ui::Tokens;
+
+// ── Token accessors (the only way to read a value) ──
+
+/// Open duration from `[motion].open_ms` (110 ms).
+pub fn open_duration_ms() -> u32 {
+    Tokens::get().motion.open_ms
+}
+
+/// Close duration from `[motion].close_ms` (80 ms).
+pub fn close_duration_ms() -> u32 {
+    Tokens::get().motion.close_ms
+}
+
+/// Open scale start from `[motion].open_scale_from` (0.98).
+pub fn open_scale_from() -> f32 {
+    Tokens::get().motion.open_scale_from
+}
+
+/// Compact -> expanded travel from `[motion].compact_expand_ms` (180 ms).
+pub fn expand_duration_ms() -> u32 {
+    Tokens::get().motion.compact_expand_ms
+}
+
+/// List fade-in delay from `[motion].list_fade_delay_ms` (60 ms).
+pub fn list_fade_delay_ms() -> u32 {
+    Tokens::get().motion.list_fade_delay_ms
+}
+
+/// Spring stiffness from `[motion].selection_spring` (500).
+pub fn spring_stiffness() -> f32 {
+    Tokens::get().motion.selection_spring.stiffness
+}
+
+/// Spring damping from `[motion].selection_spring` (40).
+pub fn spring_damping() -> f32 {
+    Tokens::get().motion.selection_spring.damping
+}
+
+/// Rim sweep duration from `[motion].rim_sweep_ms` (450 ms).
+pub fn rim_sweep_duration_ms() -> u32 {
+    Tokens::get().motion.rim_sweep_ms
+}
+
+/// Rim sweep strength from `[motion].rim_sweep_opacity` (0.06).
+pub fn rim_sweep_opacity() -> f32 {
+    Tokens::get().motion.rim_sweep_opacity
+}
+
+/// Whether the one-time specular rim sweep on open runs. Off by default
+/// (design note): the layer builder exists so enabling it later is
+/// wiring, not design.
+pub fn rim_sweep_enabled() -> bool {
+    false
+}
+
+/// One animation frame at 60 Hz, in virtual milliseconds
+/// (`zug_lab::clock::FRAME_STEP`).
+pub const ANIMATION_FRAME_MS: u64 = 16;
+
+// ── Zug mode ──
+
+/// Where animation time comes from: a live window (wall clock, stepped by
+/// the compositor) or lab (`FakeClock`, stepped explicitly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZugMode {
+    /// Real launcher: wall time, animations run.
+    #[default]
+    Live,
+    /// Lab: `FakeClock` only moves when the lab steps it; animations
+    /// snap to `t = 1.0` unless time is stepped explicitly.
+    Lab,
+}
+
+impl ZugMode {
+    /// `true` when this is a lab instance (`FakeClock` in use).
+    pub fn is_lab(&self) -> bool {
+        *self == Self::Lab
+    }
+
+    /// `true` when this is the live launcher.
+    pub fn is_live(&self) -> bool {
+        *self == Self::Live
+    }
+
+    /// Mode from a lab flag (`true` = lab).
+    pub fn from_lab_flag(lab: bool) -> Self {
+        if lab {
+            Self::Lab
+        } else {
+            Self::Live
+        }
+    }
+
+    /// Mode from a fake-clock flag (`true` = fake clock in use).
+    pub fn from_fake_clock(fake: bool) -> Self {
+        Self::from_lab_flag(fake)
+    }
+}
+
+// ── Easing ──
+
+/// Cubic ease-out `1 - (1-t)^3` for `t` in `0.0..=1.0`.
+///
+/// Clamps out-of-range input (NaN counts as `0.0`), so every helper built
+/// on it is total: open/close curves, row fades and rim sweeps.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    if t.is_nan() {
+        return 0.0;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let remaining = 1.0 - t;
+    1.0 - remaining * remaining * remaining
+}
+
+/// Linear progress `elapsed_ms / duration`, clamped to `0.0..=1.0`.
+fn progress_of(elapsed_ms: u64, duration_ms: u32) -> f32 {
+    if duration_ms == 0 {
+        return 1.0;
+    }
+    (elapsed_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+}
+
+// ── Open / close ──
+
+/// Open alpha after `elapsed_ms` (`0.0` at 0, `1.0` at/after
+/// [`open_duration_ms`]).
+pub fn open_alpha(elapsed_ms: u64) -> f32 {
+    ease_out_cubic(progress_of(elapsed_ms, open_duration_ms()))
+}
+
+/// Open scale after `elapsed_ms` (`open_scale_from` at 0, `1.0` at/after
+/// [`open_duration_ms`]).
+pub fn open_scale(elapsed_ms: u64) -> f32 {
+    let start = open_scale_from();
+    start + (1.0 - start) * ease_out_cubic(progress_of(elapsed_ms, open_duration_ms()))
+}
+
+/// Close alpha after `elapsed_ms` (`1.0` at 0, `0.0` at/after
+/// [`close_duration_ms`]).
+pub fn close_alpha(elapsed_ms: u64) -> f32 {
+    1.0 - ease_out_cubic(progress_of(elapsed_ms, close_duration_ms()))
+}
+
+/// Close scale after `elapsed_ms` (`1.0` at 0, `open_scale_from` at/after
+/// [`close_duration_ms`]).
+pub fn close_scale(elapsed_ms: u64) -> f32 {
+    let start = open_scale_from();
+    1.0 - (1.0 - start) * ease_out_cubic(progress_of(elapsed_ms, close_duration_ms()))
+}
+
+// ── Reduced-motion gate ──
+
+/// Whether Windows says client-area animations are shown, via the
+/// platform wrapper over `SystemParametersInfoW`.
+///
+/// Dry-run (lab) records the query intent and returns the default/test
+/// override — see `zug_platform::appearance`.
+pub fn system_animations_enabled() -> bool {
+    zug_platform::appearance::client_area_animations_enabled().enabled
+}
+
+/// Reduced motion when the in-app setting is on *or* Windows turned
+/// animations off (`SPI_GETCLIENTAREAANIMATION == false`).
+pub fn is_reduced_motion(config_reduce_motion: bool, animations_enabled: bool) -> bool {
+    config_reduce_motion || !animations_enabled
+}
+
+/// Reduced motion for the current process under `config_reduce_motion`,
+/// querying the platform wrapper live.
+pub fn current_reduced_motion(config_reduce_motion: bool) -> bool {
+    is_reduced_motion(config_reduce_motion, system_animations_enabled())
+}
+
+/// Whether motion should animate at all: `false` under reduced motion or
+/// under a fake clock (`ZugMode::Lab`), in which case every animation
+/// snaps to its settled value. Both force `t = 1.0`.
+pub fn should_animate(reduced_motion: bool, fake_clock: bool) -> bool {
+    !(reduced_motion || fake_clock)
+}
+
+/// Whether the mode animates: live + motion allowed.
+pub fn mode_animated(mode: ZugMode, reduced_motion: bool) -> bool {
+    should_animate(reduced_motion, mode.is_lab())
+}
+
+/// Whether an animation row should request another frame: only when the
+/// launcher is visible and the animation has not settled. `false` when
+/// idle or hidden — zero background ticks while idle.
+pub fn needs_tick(visible: bool, settled: bool) -> bool {
+    visible && !settled
+}
+
+/// Open alpha that snaps to `1.0` when motion is reduced or a fake clock
+/// is in use; otherwise the eased curve at `elapsed_ms`.
+pub fn open_alpha_at(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if should_animate(reduced_motion, fake_clock) {
+        open_alpha(elapsed_ms)
+    } else {
+        1.0
+    }
+}
+
+/// Open scale that snaps to `1.0` when motion is reduced or a fake clock
+/// is in use; otherwise the eased curve at `elapsed_ms`.
+pub fn open_scale_at(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if should_animate(reduced_motion, fake_clock) {
+        open_scale(elapsed_ms)
+    } else {
+        1.0
+    }
+}
+
+/// Close alpha that snaps to `0.0` when motion is reduced or a fake clock
+/// is in use; otherwise the eased curve at `elapsed_ms`.
+pub fn close_alpha_at(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if should_animate(reduced_motion, fake_clock) {
+        close_alpha(elapsed_ms)
+    } else {
+        0.0
+    }
+}
+
+/// Close scale that snaps to `open_scale_from` when motion is reduced or
+/// a fake clock is in use; otherwise the eased curve at `elapsed_ms`.
+pub fn close_scale_at(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if should_animate(reduced_motion, fake_clock) {
+        close_scale(elapsed_ms)
+    } else {
+        open_scale_from()
+    }
+}
+
+// ── Compact -> expanded row stagger ──
+
+/// Fade for list row `row_index` after `elapsed_ms` of expansion travel.
+///
+/// Row 0 starts fading at `list_fade_delay_ms` (60 ms); each later row
+/// staggers by one frame (16 ms), then fades with ease-out over the open
+/// duration. Reduced/fake snaps every row to `1.0`.
+pub fn row_alpha(row_index: usize, elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if !should_animate(reduced_motion, fake_clock) {
+        return 1.0;
+    }
+    let delay = u64::from(list_fade_delay_ms()) + row_index as u64 * ANIMATION_FRAME_MS;
+    if elapsed_ms < delay {
+        return 0.0;
+    }
+    ease_out_cubic(progress_of(elapsed_ms - delay, open_duration_ms()))
+}
+
+// ── Rim sweep ──
+
+/// Rim sweep progress `0.0..=1.0` after `elapsed_ms` of the open sweep.
+/// Snaps to `1.0` when reduced/fake (the sweep is a one-time light pass;
+/// reduced motion skips it entirely).
+pub fn rim_sweep_progress(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    if !should_animate(reduced_motion, fake_clock) {
+        return 1.0;
+    }
+    ease_out_cubic(progress_of(elapsed_ms, rim_sweep_duration_ms()))
+}
+
+// ── Selection slide spring ──
+
+/// Vertical `y` (px) of the highlight for row `index`.
+pub fn y_for_row(index: usize) -> f32 {
+    index as f32 * Tokens::get().layout.row_height
+}
+
+/// Deterministic spring between two row `y` offsets, driven entirely by
+/// explicit virtual time. Nothing here reads the wall clock; the same
+/// `advance` sequence always yields bit-identical offsets. Snaps to
+/// `to` when reduced motion is on or a fake clock is in use, or once
+/// `expand_duration_ms` of virtual time has passed (the tail is cut, so
+/// every slide takes at most 180 ms and no ticks run while settled).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectionAnimator {
+    from: f32,
+    to: f32,
+    reduced_motion: bool,
+    fake_clock: bool,
+    velocity: f32,
+    y: f32,
+    elapsed_ms: u64,
+}
+
+impl SelectionAnimator {
+    /// An animator from `from` to `to` px (typical `y_for_row(a)` ->
+    /// `y_for_row(b)`). `reduced_motion` and `fake_clock` both force a snap.
+    pub fn new(from: f32, to: f32, reduced_motion: bool, fake_clock: bool) -> Self {
+        let instant = reduced_motion || fake_clock;
+        Self {
+            from,
+            to,
+            reduced_motion,
+            fake_clock,
+            velocity: 0.0,
+            y: if instant { to } else { from },
+            elapsed_ms: if instant {
+                u64::from(expand_duration_ms())
+            } else {
+                0
+            },
+        }
+    }
+
+    /// An animated animator (motion allowed, real clock).
+    pub fn animated(from: f32, to: f32) -> Self {
+        Self::new(from, to, false, false)
+    }
+
+    /// An animator that snaps to `to` immediately.
+    pub fn instant(from: f32, to: f32) -> Self {
+        Self::new(from, to, true, false)
+    }
+
+    /// An animator sliding between row `from_row` and `to_row`.
+    pub fn for_rows(
+        from_row: usize,
+        to_row: usize,
+        reduced_motion: bool,
+        fake_clock: bool,
+    ) -> Self {
+        Self::new(
+            y_for_row(from_row),
+            y_for_row(to_row),
+            reduced_motion,
+            fake_clock,
+        )
+    }
+
+    /// Start offset of this travel.
+    pub fn from(&self) -> f32 {
+        self.from
+    }
+
+    /// End offset of this travel.
+    pub fn to(&self) -> f32 {
+        self.to
+    }
+
+    /// Current offset in px.
+    pub fn y(&self) -> f32 {
+        self.y
+    }
+
+    /// Virtual milliseconds spent on this travel.
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed_ms
+    }
+
+    /// Spring velocity (px/s), exposed for tests.
+    pub fn velocity(&self) -> f32 {
+        self.velocity
+    }
+
+    /// `true` when this animator snaps instead of animating.
+    pub fn is_instant(&self) -> bool {
+        self.reduced_motion || self.fake_clock
+    }
+
+    /// `true` once the offset equals the target with no velocity left, or
+    /// `expand_duration_ms` of virtual time has passed.
+    pub fn is_settled(&self) -> bool {
+        (self.y == self.to && self.velocity == 0.0)
+            || self.elapsed_ms >= u64::from(expand_duration_ms())
+    }
+
+    /// Advances the slide by `delta_ms` of virtual time (sub-stepped at
+    /// 60 Hz frames) and returns the new offset. `advance(0)` never
+    /// moves an animated animator.
+    pub fn advance(&mut self, delta_ms: u64) -> f32 {
+        if self.is_instant() {
+            self.y = self.to;
+            self.velocity = 0.0;
+            return self.y;
+        }
+        let mut remaining = delta_ms;
+        while remaining > 0 {
+            let step = remaining.min(ANIMATION_FRAME_MS);
+            let dt = step as f32 / 1000.0;
+            let acceleration =
+                spring_stiffness() * (self.to - self.y) - spring_damping() * self.velocity;
+            self.velocity += acceleration * dt;
+            self.y += self.velocity * dt;
+            self.elapsed_ms += step;
+            remaining -= step;
+            if self.elapsed_ms >= u64::from(expand_duration_ms()) {
+                self.y = self.to;
+                self.velocity = 0.0;
+                self.elapsed_ms = u64::from(expand_duration_ms());
+                break;
+            }
+        }
+        self.y
+    }
+}
+
+/// Pure offset for a slide after `elapsed_ms` of virtual time. Same
+/// result as constructing a [`SelectionAnimator`] and advancing once.
+pub fn y_at(from: f32, to: f32, elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+    SelectionAnimator::new(from, to, reduced_motion, fake_clock).advance(elapsed_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use zug_lab::FakeClock;
+
+    // `animations.rs` compiled into this crate: proves at compile time
+    // that the module reads no wall-clock source. Needles are assembled
+    // so their text never appears literally in this file.
+    const SOURCE: &str = include_str!("animations.rs");
+
+    fn approx(actual: f32, expected: f32) -> bool {
+        (actual - expected).abs() < 1e-5
+    }
+
+    #[test]
+    fn timings_and_curves_come_from_the_token_file() {
+        let tokens = Tokens::get();
+        assert_eq!(open_duration_ms(), 110);
+        assert_eq!(open_duration_ms(), tokens.motion.open_ms);
+        assert_eq!(close_duration_ms(), 80);
+        assert_eq!(close_duration_ms(), tokens.motion.close_ms);
+        assert_eq!(open_scale_from(), 0.98);
+        assert_eq!(open_scale_from(), tokens.motion.open_scale_from);
+        assert_eq!(expand_duration_ms(), 180);
+        assert_eq!(expand_duration_ms(), tokens.motion.compact_expand_ms);
+        assert_eq!(list_fade_delay_ms(), 60);
+        assert_eq!(list_fade_delay_ms(), tokens.motion.list_fade_delay_ms);
+        assert_eq!(spring_stiffness(), 500.0);
+        assert_eq!(spring_damping(), 40.0);
+        assert_eq!(rim_sweep_duration_ms(), 450);
+        assert_eq!(rim_sweep_opacity(), tokens.motion.rim_sweep_opacity);
+        assert!(!rim_sweep_enabled(), "rim sweep is off by default");
+        assert_eq!(ANIMATION_FRAME_MS, 16);
+    }
+
+    #[test]
+    fn ease_out_cubic_matches_the_curve_and_clamps() {
+        assert!(approx(ease_out_cubic(0.0), 0.0));
+        assert!(approx(ease_out_cubic(1.0), 1.0));
+        // Cubic ease-out: halfway in time is 87.5% through the curve.
+        assert!(approx(ease_out_cubic(0.5), 0.875));
+        // Monotonic increasing.
+        let mut previous = ease_out_cubic(0.0);
+        for step in 1..=10 {
+            let value = ease_out_cubic(step as f32 / 10.0);
+            assert!(value >= previous, "ease-out must be monotonic");
+            previous = value;
+        }
+        // Clamps, including NaN.
+        assert!(approx(ease_out_cubic(-1.0), 0.0));
+        assert!(approx(ease_out_cubic(2.0), 1.0));
+        assert!(approx(ease_out_cubic(f32::NAN), 0.0));
+    }
+
+    #[test]
+    fn open_and_close_curves_span_their_durations() {
+        assert!(approx(open_alpha(0), 0.0));
+        assert!(approx(open_alpha(110), 1.0));
+        assert!(approx(open_alpha(10_000), 1.0,));
+        assert!(approx(open_scale(0), open_scale_from()));
+        assert!(approx(open_scale(110), 1.0));
+        let mid = open_alpha(55);
+        assert!(mid > 0.0 && mid < 1.0, "mid-open alpha {mid}");
+        let mid_scale = open_scale(55);
+        assert!(mid_scale > open_scale_from() && mid_scale < 1.0);
+
+        assert!(approx(close_alpha(0), 1.0));
+        assert!(approx(close_alpha(80), 0.0));
+        assert!(approx(close_alpha(10_000), 0.0));
+        assert!(approx(close_scale(0), 1.0));
+        assert!(approx(close_scale(80), open_scale_from()));
+        let mid_close = close_alpha(40);
+        assert!(mid_close > 0.0 && mid_close < 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_gate_combines_both_sources() {
+        assert!(!is_reduced_motion(false, true));
+        assert!(is_reduced_motion(true, true));
+        assert!(is_reduced_motion(false, false));
+        assert!(is_reduced_motion(true, false));
+        // The gate is an OR: either source alone forces reduced motion.
+
+        assert!(should_animate(false, false));
+        assert!(!should_animate(true, false));
+        assert!(!should_animate(false, true));
+        assert!(!should_animate(true, true));
+
+        assert!(mode_animated(ZugMode::Live, false));
+        assert!(!mode_animated(ZugMode::Live, true));
+        assert!(!mode_animated(ZugMode::Lab, false));
+        assert!(ZugMode::Lab.is_lab());
+        assert!(ZugMode::Live.is_live());
+        assert_eq!(ZugMode::from_lab_flag(true), ZugMode::Lab);
+        assert_eq!(ZugMode::from_fake_clock(false), ZugMode::Live);
+    }
+
+    #[test]
+    fn reduced_and_fake_snap_to_the_settled_value() {
+        for (reduced, fake) in [(true, false), (false, true), (true, true)] {
+            assert!(approx(open_alpha_at(0, reduced, fake), 1.0));
+            assert!(approx(open_alpha_at(50, reduced, fake), 1.0));
+            assert!(approx(open_scale_at(0, reduced, fake), 1.0));
+            assert!(approx(close_alpha_at(0, reduced, fake), 0.0));
+            assert!(approx(close_scale_at(0, reduced, fake), open_scale_from()));
+            assert!(approx(row_alpha(0, 0, reduced, fake), 1.0));
+            assert!(approx(row_alpha(5, 0, reduced, fake), 1.0));
+            assert!(approx(rim_sweep_progress(0, reduced, fake), 1.0));
+        }
+        // Animated path follows the eased curve.
+        assert!(approx(open_alpha_at(0, false, false), 0.0));
+        assert!(approx(open_alpha_at(110, false, false), 1.0));
+        assert!(approx(close_alpha_at(80, false, false), 0.0));
+    }
+
+    #[test]
+    fn zero_idle_ticks_when_hidden_or_settled() {
+        assert!(needs_tick(true, false));
+        assert!(!needs_tick(true, true));
+        assert!(!needs_tick(false, false));
+        assert!(!needs_tick(false, true));
+    }
+
+    #[test]
+    fn row_stagger_delays_later_rows_by_one_frame() {
+        assert!(approx(row_alpha(0, 0, false, false), 0.0));
+        assert!(approx(row_alpha(0, 60, false, false), 0.0));
+        let early = row_alpha(0, 61, false, false);
+        assert!(early > 0.0 && early < 1.0, "row 0 mid fade {early}");
+        // Row 1 starts one frame later, so at 61 ms it has not started.
+        assert!(approx(row_alpha(1, 61, false, false), 0.0));
+        let row1 = row_alpha(1, 77, false, false);
+        assert!(row1 > 0.0 && row1 < 1.0);
+        // Every row is fully faded by 60 + n*16 + 110 ms.
+        for index in 0..5 {
+            let done = 60 + index as u64 * 16 + 110;
+            assert!(approx(row_alpha(index, done, false, false), 1.0));
+        }
+    }
+
+    #[test]
+    fn selection_spring_slides_without_jitter_and_settles_in_budget() {
+        let mut animator = SelectionAnimator::animated(0.0, 80.0);
+        assert_eq!(animator.from(), 0.0);
+        assert_eq!(animator.to(), 80.0);
+        assert!(!animator.is_settled());
+        assert_eq!(animator.advance(0), 0.0, "advance(0) never moves");
+        assert_eq!(animator.elapsed_ms(), 0);
+
+        let travel = 80.0f32;
+        let mut peak_overshoot = 0.0f32;
+        let mut previous = 0.0f32;
+        for _ in 0..12 {
+            let y = animator.advance(ANIMATION_FRAME_MS);
+            peak_overshoot = peak_overshoot.max(y - 80.0);
+            // The spring must never run away: offsets stay near the
+            // [from, to] segment (5% tolerance for the damped overshoot).
+            assert!(
+                y >= -travel * 0.05 && y <= 80.0 + travel * 0.05,
+                "selection offset {y} must not jitter past the segment"
+            );
+            assert!(
+                y >= previous - 0.5,
+                "selection must not jump backwards ({previous} -> {y})"
+            );
+            previous = y;
+        }
+        assert_eq!(animator.elapsed_ms(), 180);
+        assert_eq!(animator.y(), 80.0);
+        assert!(animator.is_settled());
+        assert!(animator.velocity() == 0.0);
+        assert!(
+            peak_overshoot <= travel * 0.05,
+            "overshoot {peak_overshoot} must stay under 5% of travel"
+        );
+
+        // Reverse slide is symmetric; pure form agrees with stepping.
+        let mut back = SelectionAnimator::animated(80.0, 0.0);
+        assert_eq!(back.advance(180), 0.0);
+        assert!(back.is_settled());
+        assert_eq!(y_at(0.0, 80.0, 0, false, false), 0.0);
+        assert_eq!(y_at(0.0, 80.0, 180, false, false), 80.0);
+        // Row helpers are token-derived.
+        assert_eq!(y_for_row(0), 0.0);
+        assert_eq!(y_for_row(1), Tokens::get().layout.row_height);
+        assert_eq!(y_for_row(3), 3.0 * Tokens::get().layout.row_height);
+        let rows = SelectionAnimator::for_rows(2, 0, false, false);
+        assert_eq!(rows.from(), 2.0 * Tokens::get().layout.row_height);
+        assert_eq!(rows.to(), 0.0);
+    }
+
+    #[test]
+    fn selection_and_height_agree_on_virtual_time_determinism() {
+        // Same virtual deltas -> bit-identical offsets, always.
+        let mut first = SelectionAnimator::animated(0.0, 120.0);
+        let mut second = SelectionAnimator::animated(0.0, 120.0);
+        for step in [16_u64, 32, 16, 64, 52] {
+            assert_eq!(first.advance(step), second.advance(step));
+        }
+        assert_eq!(first.y(), second.y());
+
+        // Real time passing without virtual advances moves nothing.
+        let before = first.y();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(first.y(), before, "wall time must not move a spring");
+        assert_eq!(first.elapsed_ms(), 180);
+
+        // Source scan: the module itself names no wall-clock read.
+        for needle in [
+            concat!("Inst", "ant::now"),
+            concat!("System", "Time::now"),
+            concat!("UNIX", "_EPOCH"),
+        ] {
+            assert!(
+                !SOURCE.contains(needle),
+                "module must not contain wall-clock API {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fake_clock_step_assertions_are_deterministic() {
+        // Lab FakeClock stepping: intermediate frames are exact, and
+        // the snap path ignores elapsed time entirely.
+        let clock = FakeClock::new();
+        assert_eq!(clock.elapsed_ms(), 0);
+        assert!(approx(open_alpha_at(clock.elapsed_ms(), false, false), 0.0));
+
+        clock.advance(Duration::from_millis(55));
+        assert_eq!(clock.elapsed_ms(), 55);
+        let mid = open_alpha_at(clock.elapsed_ms(), false, false);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert!(approx(
+            open_scale_at(clock.elapsed_ms(), false, false),
+            open_scale(clock.elapsed_ms())
+        ));
+
+        clock.advance(Duration::from_millis(55));
+        assert_eq!(clock.elapsed_ms(), 110);
+        assert!(approx(open_alpha_at(clock.elapsed_ms(), false, false), 1.0));
+        assert!(approx(open_scale_at(clock.elapsed_ms(), false, false), 1.0));
+
+        clock.reset();
+        assert_eq!(clock.elapsed_ms(), 0);
+        // Fake-clock form snaps even at elapsed 0.
+        assert!(approx(open_alpha_at(clock.elapsed_ms(), false, true), 1.0));
+        assert!(approx(close_alpha_at(clock.elapsed_ms(), false, true), 0.0));
+
+        // Frames exactly cover the open budget: 7 frames of 16 ms.
+        assert_eq!(
+            clock.frames_for(Duration::from_millis(u64::from(open_duration_ms()))),
+            7
+        );
+        assert_eq!(
+            clock.frames_for(Duration::from_millis(u64::from(close_duration_ms()))),
+            5
+        );
+
+        // Selection stepped by the fake clock settles at the budget.
+        let mut animator = SelectionAnimator::animated(0.0, y_for_row(2));
+        for _ in 0..11 {
+            let y = animator.advance(ANIMATION_FRAME_MS);
+            clock.advance(Duration::from_millis(ANIMATION_FRAME_MS));
+            assert_eq!(clock.elapsed_ms(), animator.elapsed_ms());
+            let _ = y;
+        }
+        let y = animator.advance(4);
+        clock.advance(Duration::from_millis(4));
+        assert_eq!(clock.elapsed_ms(), animator.elapsed_ms());
+        let _ = y;
+        assert_eq!(animator.y(), y_for_row(2));
+        assert!(animator.is_settled());
+    }
+}

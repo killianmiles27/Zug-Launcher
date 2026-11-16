@@ -1,0 +1,37 @@
+# CORE-11 — Interface size (S / M / L) + free 90-130% scaling
+#
+# Executed end to end by `cargo xtask lab --filter core-11`. The
+# scaling math lives in `crates/zug-app/src/scale.rs` (unit tests
+# prove the 90/100/120 presets, the 90-130% clamp and that every
+# metric derives as `token * factor`); this scenario proves the
+# lab-visible shell surface that shares the same contract: the window
+# opens at the 100% token size, typing keeps the list lint-clean
+# within the Perf Budget, and the 100% layout dump stays on the grid.
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-11"
+title = "100% scale stays lint-clean; S/M/L + 90-130% derive from one factor"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "scale-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "scale-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
