@@ -1,0 +1,399 @@
+//! CORE-03 — pre-warmed hidden window + instant show.
+//!
+//! The launcher window is created at boot with `show: false` and
+//! `focus: false`: GPUI allocates its swapchain and paints the first frame
+//! during `open_window` (the frame is ready, the OS window just never
+//! appears), and the window is then parked hidden. A hotkey trigger performs
+//! the synchronous instant-show sequence — `ShowWindow(SW_SHOW)` +
+//! `SetForegroundWindow` + `DwmFlush` via [`zug_platform::window_lifecycle`] —
+//! and hides the window with `ShowWindow(SW_HIDE)` on the next trigger. The
+//! window is never destroyed: the swapchain and last frame survive every
+//! hide, so every show is hotkey → visible, never hotkey → create.
+//!
+//! Budget: hotkey → visible must stay under 16 ms (perf-budgets.toml
+//! `hotkey_to_visible_ms_p95 = 16`). [`PreWarmWindow`] measures every toggle
+//! and reports [`ShowReport::within_budget`] against
+//! [`INSTANT_SHOW_BUDGET_MS`].
+//!
+//! Lab mode never reaches this module: lab builds its own window through
+//! `lab::open_window` with `WS_EX_NOACTIVATE`, and `main.rs` only starts the
+//! pre-warmed window + hotkey polling outside the lab branch. Nothing here
+//! installs a hotkey or a hook.
+
+use std::time::Instant;
+
+use gpui::{App, WindowOptions};
+
+use zug_platform::window_lifecycle::LifecycleCall;
+
+/// Hotkey → visible budget in milliseconds (perf-budgets.toml).
+pub const INSTANT_SHOW_BUDGET_MS: f64 = 16.0;
+
+/// Where the pre-warmed window currently is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WarmState {
+    /// The window object exists but no frame has been painted yet.
+    #[default]
+    Cold,
+    /// Hidden, first frame painted: the state between boot and the first show.
+    PrewarmedHidden,
+    /// Visible (after a hotkey show).
+    Visible,
+    /// Hidden again after being visible; the last frame is retained.
+    Hidden,
+}
+
+impl WarmState {
+    /// `true` once at least one frame has been painted (swapchain warm).
+    pub fn is_warm(self) -> bool {
+        !matches!(self, Self::Cold)
+    }
+
+    /// `true` while the window is on screen.
+    pub fn is_visible(self) -> bool {
+        matches!(self, Self::Visible)
+    }
+}
+
+/// Running counters for the pre-warmed window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreWarmStats {
+    /// How many times the window was shown.
+    pub shows: u64,
+    /// How many times the window was hidden.
+    pub hides: u64,
+    /// Latency (ms) of the most recent show, if any.
+    pub last_show_ms: Option<f64>,
+    /// Slowest show so far (ms).
+    pub max_show_ms: f64,
+    /// Shows served from a warm swapchain (painted before the show).
+    pub warm_shows: u64,
+}
+
+/// What one show/hide toggle did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShowReport {
+    /// Whether the window is visible after the toggle.
+    pub visible: bool,
+    /// How long the synchronous toggle took (ms).
+    pub elapsed_ms: f64,
+    /// Whether `elapsed_ms` stayed under [`INSTANT_SHOW_BUDGET_MS`].
+    pub within_budget: bool,
+    /// The exact Win32 calls the toggle made (dry-run or applied evidence).
+    pub evidence: Vec<LifecycleCall>,
+    /// The state the window is in after the toggle.
+    pub state: WarmState,
+}
+
+/// The pre-warmed hidden window: its HWND, warm state and show counters.
+///
+/// `hwnd` is the `HWND as isize` of the `WINDOW_TITLE` window, discovered
+/// after `open_window` (same heuristic as `lab::attach_lab_window`). `0`
+/// means discovery failed (e.g. headless test context): the state machine
+/// still toggles, but the platform wrappers return
+/// [`zug_platform::window_lifecycle::LifecycleMode::Unsupported`] evidence and
+/// no OS call is made.
+pub struct PreWarmWindow {
+    hwnd: isize,
+    state: WarmState,
+    stats: PreWarmStats,
+}
+
+impl PreWarmWindow {
+    /// A new controller for `hwnd` in the [`WarmState::Cold`] state.
+    pub fn new(hwnd: isize) -> Self {
+        Self {
+            hwnd,
+            state: WarmState::Cold,
+            stats: PreWarmStats::default(),
+        }
+    }
+
+    /// The window handle this controller drives (`0` = none).
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    /// Re-points the controller at a (re-)discovered window handle.
+    pub fn set_hwnd(&mut self, hwnd: isize) {
+        self.hwnd = hwnd;
+    }
+
+    /// Current warm state.
+    pub fn state(&self) -> WarmState {
+        self.state
+    }
+
+    /// Running counters.
+    pub fn stats(&self) -> &PreWarmStats {
+        &self.stats
+    }
+
+    /// `true` once a frame has been painted (swapchain warm).
+    pub fn is_warm(&self) -> bool {
+        self.state.is_warm()
+    }
+
+    /// Marks the first frame as painted.
+    ///
+    /// `GPUI::open_window` draws at least once before returning, so the
+    /// caller invokes this immediately after opening the window: from then
+    /// on the swapchain is warm and the hidden window holds a real frame.
+    pub fn mark_painted(&mut self) {
+        if self.state == WarmState::Cold {
+            self.state = WarmState::PrewarmedHidden;
+        }
+    }
+
+    /// Boot prime: park the window hidden (it already is; `SW_HIDE` is
+    /// idempotent) and flush one DWM frame, returning the evidence.
+    ///
+    /// Leaves the window in [`WarmState::PrewarmedHidden`] when it was cold
+    /// but never painted; call [`Self::mark_painted`] first at boot so the
+    /// very first show is already warm.
+    pub fn warm_up(&mut self) -> Vec<LifecycleCall> {
+        let hide = zug_platform::window_lifecycle::hide_window(self.hwnd);
+        let flush = zug_platform::window_lifecycle::dwm_flush();
+        self.stats.hides += 1;
+        if self.state == WarmState::Cold {
+            self.state = WarmState::PrewarmedHidden;
+        }
+        vec![hide, flush]
+    }
+
+    /// One hotkey toggle: show when hidden, hide when visible. Runs the
+    /// Win32 calls synchronously and measures them.
+    pub fn toggle(&mut self) -> ShowReport {
+        if self.state.is_visible() {
+            self.hide_now()
+        } else {
+            self.show_now()
+        }
+    }
+
+    /// Shows the window now (`ShowWindow` + `SetForegroundWindow` + `DwmFlush`)
+    /// and records the latency.
+    pub fn show_now(&mut self) -> ShowReport {
+        let started = Instant::now();
+        let evidence = zug_platform::window_lifecycle::show_instant(self.hwnd).to_vec();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.stats.shows += 1;
+        if self.is_warm() {
+            self.stats.warm_shows += 1;
+        }
+        self.stats.last_show_ms = Some(elapsed_ms);
+        self.stats.max_show_ms = self.stats.max_show_ms.max(elapsed_ms);
+        self.state = WarmState::Visible;
+        ShowReport {
+            visible: true,
+            elapsed_ms,
+            within_budget: elapsed_ms <= INSTANT_SHOW_BUDGET_MS,
+            evidence,
+            state: self.state,
+        }
+    }
+
+    /// Hides the window now (`ShowWindow(SW_HIDE)`, never destroyed).
+    pub fn hide_now(&mut self) -> ShowReport {
+        let started = Instant::now();
+        let evidence = vec![zug_platform::window_lifecycle::hide_window(self.hwnd)];
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.stats.hides += 1;
+        self.state = WarmState::Hidden;
+        ShowReport {
+            visible: false,
+            elapsed_ms,
+            within_budget: elapsed_ms <= INSTANT_SHOW_BUDGET_MS,
+            evidence,
+            state: self.state,
+        }
+    }
+}
+
+impl std::fmt::Debug for PreWarmWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreWarmWindow")
+            .field("hwnd", &self.hwnd)
+            .field("state", &self.state)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+/// Finds the HWND of the launcher window (title [`crate::WINDOW_TITLE`])
+/// owned by this process, or `None` when there is none (headless tests).
+pub fn discover_main_hwnd() -> Option<isize> {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        zug_platform::process_windows(pid)
+            .into_iter()
+            .find(|hwnd| zug_platform::window_title(*hwnd).as_deref() == Some(crate::WINDOW_TITLE))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Window options for the pre-warmed hidden window: the same token geometry
+/// as [`crate::window_options`], but created hidden and unfocused so the
+/// window can be painted without ever appearing on screen.
+pub fn prewarm_window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        show: false,
+        focus: false,
+        ..crate::window_options(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zug_platform::window_lifecycle::LifecycleMode;
+
+    // `lab_mode()` is process-wide, so toggling it below follows the same
+    // pattern (and caveat) as `hotkey::tests`: force lab mode for the strict
+    // dry-run evidence assertions, then restore the prior flag.
+    fn restore_lab(prior_flag: bool) {
+        zug_platform::set_lab_mode(prior_flag);
+    }
+
+    fn force_dry_run() -> bool {
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        prior_flag
+    }
+
+    #[test]
+    fn cold_window_is_not_warm_and_toggle_shows_it() {
+        let prior = force_dry_run();
+        zug_platform::log().clear();
+        let mut warm = PreWarmWindow::new(0x1234);
+        assert_eq!(warm.state(), WarmState::Cold);
+        assert!(!warm.is_warm());
+        assert_eq!(warm.hwnd(), 0x1234);
+        assert_eq!(warm.stats().shows, 0);
+
+        warm.mark_painted();
+        assert_eq!(warm.state(), WarmState::PrewarmedHidden);
+        assert!(warm.is_warm());
+
+        let report = warm.toggle();
+        assert!(report.visible);
+        assert_eq!(report.state, WarmState::Visible);
+        assert_eq!(warm.state(), WarmState::Visible);
+        assert_eq!(warm.stats().shows, 1);
+        assert_eq!(warm.stats().warm_shows, 1);
+        assert!(warm.stats().last_show_ms.is_some());
+        assert!(warm.stats().max_show_ms >= 0.0);
+        assert!(report.within_budget);
+        // Instant-show sequence: ShowWindow + SetForegroundWindow + DwmFlush.
+        assert_eq!(report.evidence.len(), 3);
+        assert!(report
+            .evidence
+            .iter()
+            .all(|call| { call.mode == LifecycleMode::DryRun && call.is_dry_run() }));
+        assert_eq!(
+            report.evidence[0].effect,
+            zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_SHOW")
+        );
+        assert_eq!(
+            report.evidence[1].effect,
+            zug_platform::SideEffect::new("SetForegroundWindow", "hwnd=0x1234")
+        );
+        assert_eq!(
+            report.evidence[2].effect,
+            zug_platform::SideEffect::new("DwmFlush", "wait for DWM frame")
+        );
+
+        // Second toggle hides (never destroys).
+        let hidden = warm.toggle();
+        assert!(!hidden.visible);
+        assert_eq!(hidden.state, WarmState::Hidden);
+        assert_eq!(warm.state(), WarmState::Hidden);
+        assert_eq!(warm.stats().hides, 1);
+        assert_eq!(hidden.evidence.len(), 1);
+        assert_eq!(
+            hidden.evidence[0].effect,
+            zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_HIDE")
+        );
+
+        // Third toggle shows again; show counter tracks.
+        let shown_again = warm.toggle();
+        assert!(shown_again.visible);
+        assert_eq!(warm.stats().shows, 2);
+        assert_eq!(warm.stats().warm_shows, 2);
+        assert!(warm.stats().max_show_ms >= warm.stats().last_show_ms.expect("last show"));
+
+        restore_lab(prior);
+        zug_platform::log().clear();
+    }
+
+    #[test]
+    fn warm_up_parks_hidden_and_marks_stats() {
+        let prior = force_dry_run();
+        let mut warm = PreWarmWindow::new(0x1234);
+        warm.mark_painted();
+        let evidence = warm.warm_up();
+        assert_eq!(warm.state(), WarmState::PrewarmedHidden);
+        assert_eq!(warm.stats().hides, 1);
+        assert_eq!(evidence.len(), 2);
+        assert_eq!(
+            evidence[0].effect,
+            zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_HIDE")
+        );
+        assert_eq!(
+            evidence[1].effect,
+            zug_platform::SideEffect::new("DwmFlush", "wait for DWM frame")
+        );
+        restore_lab(prior);
+    }
+
+    #[test]
+    fn null_hwnd_toggles_state_without_os_calls() {
+        let prior = force_dry_run();
+        let mut warm = PreWarmWindow::new(0);
+        warm.mark_painted();
+        let report = warm.toggle();
+        assert!(report.visible);
+        assert_eq!(warm.state(), WarmState::Visible);
+        // Dry-run with a null handle still records intents (platform probe).
+        assert!(report.evidence.iter().all(|c| c.is_dry_run()));
+        restore_lab(prior);
+    }
+
+    #[test]
+    fn prewarm_options_stay_hidden_and_unfocused() {
+        let cx = gpui::TestAppContext::single();
+        let options = cx.update(|cx| prewarm_window_options(cx));
+        let base = cx.update(|cx| crate::window_options(cx));
+        assert!(!options.show, "pre-warmed window starts hidden");
+        assert!(!options.focus, "pre-warmed window starts unfocused");
+        assert_eq!(options.is_resizable, base.is_resizable);
+        assert_eq!(options.window_background, base.window_background);
+        assert_eq!(
+            options.window_bounds.as_ref().map(|b| b.get_bounds().size),
+            base.window_bounds.as_ref().map(|b| b.get_bounds().size)
+        );
+    }
+
+    #[test]
+    fn budget_and_state_helpers() {
+        assert_eq!(INSTANT_SHOW_BUDGET_MS, 16.0);
+        assert!(WarmState::PrewarmedHidden.is_warm());
+        assert!(WarmState::Visible.is_warm());
+        assert!(WarmState::Hidden.is_warm());
+        assert!(!WarmState::Cold.is_warm());
+        assert!(!WarmState::Cold.is_visible());
+        assert!(!WarmState::PrewarmedHidden.is_visible());
+        assert!(!WarmState::Hidden.is_visible());
+        assert!(WarmState::Visible.is_visible());
+        assert_eq!(WarmState::default(), WarmState::Cold);
+
+        let mut warm = PreWarmWindow::new(0x99);
+        warm.set_hwnd(0x77);
+        assert_eq!(warm.hwnd(), 0x77);
+    }
+}

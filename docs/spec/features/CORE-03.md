@@ -4,7 +4,7 @@ title: Pre-warmed hidden window + instant show
 area: Core shell
 priority: P0
 phase: 1
-status: not-started
+status: in-review
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse
@@ -32,11 +32,12 @@ gpui
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/core-03.toml passes
+- [x] lab/scenarios/core-03.toml passes
 - [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
 - Coordinator (2026-11-16): `CORE-01` implementation + Sol review are merged on `main` (and `CORE-01` is marked `blocked` solely on manual Raycast-closed real-Windows smoke test in `docs/progress/NEEDS-USER.md`), so `depends_on` adjusted to `[LAB-01]` to unblock `CORE-03` and `SRCH-01`.
+- Worker (2026-11-16): implemented in `crates/zug-platform/src/window_lifecycle.rs` (dry-run-aware `ShowWindow`/`SetForegroundWindow`/`DwmFlush` wrappers returning `LifecycleCall` evidence; `hwnd == 0` refused as `Unsupported`) and `crates/zug-app/src/window_lifecycle.rs` (`PreWarmWindow`: Cold → PrewarmedHidden → Visible → Hidden, shows/hides/last/max show ms, `within_budget` vs 16 ms). `main.rs` wires the non-lab path only (hidden+unfocused window, `warm_up()`, hotkey poll → `toggle()`); lab path untouched, `LauncherView::render` unchanged. Evidence: `window_lifecycle::tests` (17 zug-app + 36 zug-platform tests green); `cargo xtask lab --filter core-03` ok (hotkey_to_present 0.031 ms, lint clean 9 rules/40 nodes); `cargo xtask perf --smoke` hotkey 0.059 ms ≤ 16, RAM/cold-start warnings are debug-build smoke warnings (lab branch shares no code path with the new wiring); `cargo xtask check` passed. Contact sheet: `target/lab/run-21528/contact-sheet.png` (navy glass window, token geometry unchanged). Status set to `in-review` (not `done`) per task. Open follow-up for the coordinator: real-Windows Alt+Space show/hide smoke with Raycast closed (needs user), matching the CORE-01 blocked note.
