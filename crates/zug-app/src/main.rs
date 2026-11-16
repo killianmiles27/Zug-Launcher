@@ -2,17 +2,19 @@
 //!
 //! Two launch modes:
 //!
-//! * normal — one fixed-size glass window, focused, ready for the Alt+Space
-//!   hotkey that CORE-01 adds;
+//! * normal — one pre-warmed hidden glass window (CORE-03): created hidden at
+//!   boot and painted once, then shown synchronously on the Alt+Space hotkey
+//!   (CORE-01) and hidden again on the next trigger, never destroyed;
 //! * **lab** (`zug.exe --lab <name>`, AGENTS.md §4) — an isolated instance that
 //!   owns `%LOCALAPPDATA%\ZugLab\<name>`, runs dry-run, owns no hotkey and no
 //!   keyboard hook, and never takes focus. See [`zug_app::lab`].
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui::{App, AppContext, Application};
-use zug_app::{lab::LabRuntime, window_options, LauncherView};
+use gpui::{App, AppContext, Application, AsyncApp};
+use zug_app::{hotkey::AppHotkey, lab::LabRuntime, window_lifecycle, LauncherView};
 
 fn main() -> ExitCode {
     let lab = match LabRuntime::detect() {
@@ -37,9 +39,46 @@ fn main() -> ExitCode {
             return;
         }
 
-        cx.open_window(window_options(cx), |_, cx| cx.new(|_| LauncherView::new()))
-            .expect("failed to open the Zug launcher window");
-        cx.activate(true);
+        // CORE-03: pre-warmed hidden window. `open_window` with
+        // `show: false` allocates the swapchain and paints the first frame
+        // during creation — the frame is ready, the OS window never appears —
+        // and `warm_up()` parks it hidden for the first hotkey show. The
+        // window is never activated at boot: showing happens on the hotkey
+        // trigger via `PreWarmWindow::toggle`, which performs the synchronous
+        // `ShowWindow` + `SetForegroundWindow` + `DwmFlush` sequence.
+        // Lab mode returns before this branch, so no hotkey or hook is ever
+        // installed while testing (AGENTS.md §2.2).
+        let handle = cx
+            .open_window(window_lifecycle::prewarm_window_options(cx), |_, cx| {
+                cx.new(|_| LauncherView::new())
+            })
+            .expect("failed to open the pre-warmed Zug launcher window");
+        let hotkey = AppHotkey::try_install();
+        let mut warm = window_lifecycle::PreWarmWindow::new(
+            window_lifecycle::discover_main_hwnd().unwrap_or(0),
+        );
+        // GPUI already drew one frame inside `open_window`, so the swapchain
+        // is warm before the window is parked hidden.
+        warm.mark_painted();
+        let _ = warm.warm_up();
+        // Kept alive by the App registry; held here across the poll loop so
+        // the handle outlives every toggle.
+        let _handle = handle;
+        cx.spawn(move |cx: &mut AsyncApp| {
+            // Clone the async context so the future owns it ('static).
+            let cx = cx.clone();
+            async move {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(5))
+                        .await;
+                    if hotkey.try_recv().is_some() {
+                        let _report = warm.toggle();
+                    }
+                }
+            }
+        })
+        .detach();
     });
 
     if let Some(lab) = lab.as_ref() {

@@ -1,0 +1,32 @@
+# CORE-03 — Pre-warmed hidden window + instant show.
+#
+# The instant show itself (`ShowWindow` + `SetForegroundWindow` + `DwmFlush`
+# on hotkey, window never destroyed) is covered by the pure unit tests in
+# `crates/zug-app/src/window_lifecycle.rs` and the wrapper tests in
+# `crates/zug-platform/src/window_lifecycle.rs` (exact dry-run call evidence
+# for every toggle). Lab mode never installs the hotkey (AGENTS.md §2.2), so
+# this scenario proves the other half end to end: the launcher window the
+# pre-warmed path serves (same token geometry, `LauncherView::render`) still
+# opens and renders cleanly, and the lab `open` proxy for hotkey→visible
+# stays under the 16 ms budget (docs/spec/perf-budgets.toml).
+
+id = "core-03"
+title = "Launcher window opens and renders clean; open latency stays under the 16 ms hotkey budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+wait = true
+
+[[step]]
+shot = "prewarmed-window"
+
+[[step]]
+wait = true
+
+[[assert]]
+visible = true
+lint = "clean"
+perf = { hotkey_to_visible_ms_p95 = 16 }

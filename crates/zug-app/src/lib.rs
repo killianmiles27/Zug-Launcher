@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod hotkey;
 pub mod lab;
+pub mod window_lifecycle;
 
 use gpui::{
     div, px, size, App, Bounds, Context, IntoElement, Render, SharedString, Styled,
