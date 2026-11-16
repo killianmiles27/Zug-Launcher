@@ -1,0 +1,76 @@
+# EXT-02 — Raycast extension compatibility layer (@raycast/api shim)
+#
+# Executed end to end by `cargo xtask lab --filter ext-02`. The lab
+# instance (name `srch-ext-02`, not `ext-02`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths. Follow-up
+# for the coordinator: generalize that check to include `ext-` names.
+#
+# The compat runtime itself — NDJSON JSON-RPC stdio handshake,
+# React-like UI node → ExtensionView mapping, Toast/Clipboard/
+# LocalStorage/Cache/Environment/Preferences/LaunchCommand/
+# frontmost/OAuth RPC, timeout/orphan/crash recovery, Node spawn
+# double-gate — is proven offline by the `zug-ext` unit tests (no
+# Node binary, no OS clipboard, no process spawns; in-memory pipes +
+# injected launcher):
+#   crates/zug-ext/src/raycast_compat.rs
+#     (handshake_rejects_calls_before_initialize,
+#      pipe_handshake_is_multi_step, idle_kill_uses_sixty_second_deadline,
+#      ui_list_maps_react_nodes_and_roundtrips,
+#      ui_all_five_surfaces_map_to_zug_views,
+#      ui_invalid_shapes_are_rejected, ui_extended_views_roundtrip,
+#      ui_snapshot_before_set_view_fails,
+#      toast_clipboard_storage_rpc_over_pipes,
+#      clipboard_is_denied_without_manifest_capability,
+#      environment_and_preferences_roundtrip, hud_and_frontmost_rpc,
+#      launch_command_uses_injected_launcher,
+#      oauth_begin_callback_roundtrip,
+#      oauth_callback_rejects_bad_state_and_errors,
+#      oauth_begin_is_reproducible_with_seed,
+#      rpc_encode_decode_roundtrips,
+#      malformed_line_is_answered_and_session_survives,
+#      timeout_then_recovery_and_orphan_skip,
+#      threaded_serve_roundtrip_and_shutdown,
+#      crash_resets_handshake_but_keeps_storage,
+#      spawn_requires_opt_in_and_never_runs_in_tests,
+#      shim_source_covers_the_api_surface,
+#      pipe_line_readers_handle_partial_writes)
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-02"
+title = "Raycast compat layer: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-02-empty"
+
+[[step]]
+type = "arc"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-02-arc-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "arc"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
