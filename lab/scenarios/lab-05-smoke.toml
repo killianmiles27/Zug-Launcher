@@ -1,0 +1,37 @@
+# LAB-05 — scenario runner smoke.
+# Executed end to end by `cargo xtask lab --filter lab-05-smoke` and by the
+# `lab-05-runner` selftest inside `cargo xtask lab --selftest`.
+
+id = "lab-05-smoke"
+title = "LAB-05 smoke: open, type hdr, capture states for the contact sheet"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+key = "down"
+
+[[step]]
+shot = "selection-moved"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -7485,8 +7485,10 @@ dependencies = [
 name = "zug-lab"
 version = "0.1.0"
 dependencies = [
+ "image",
  "serde",
  "serde_json",
+ "toml 0.8.23",
  "windows 0.61.3",
  "zug-platform",
 ]
