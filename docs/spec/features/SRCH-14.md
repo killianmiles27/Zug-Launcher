@@ -4,7 +4,7 @@ title: "Color detection & conversion"
 area: Root search
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-01]
 crate: zug-search
 lane: muse
