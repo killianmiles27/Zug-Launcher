@@ -1,4 +1,5 @@
-//! `cargo xtask lab` — the lab self-test (LAB-01 + LAB-02 + LAB-04).
+//! `cargo xtask lab` — the lab self-test (LAB-01 + LAB-02 + LAB-04)
+//! plus the TOML scenario runner (LAB-05).
 //!
 //! `cargo xtask lab --selftest` proves the lab-mode contract on real
 //! processes, with nothing stealing focus and nothing left behind:
@@ -26,14 +27,21 @@
 //!    surface (750x474 at `--scale 1`, 1500x948 at `--scale 2`) while the
 //!    window is unfocused, without moving the foreground window.
 //!
-//! The scenario runner, frame capture and golden diffs are LAB-03…LAB-06; they
-//! will start instances through the same [`LabRun`] helper.
+//! The scenario runner (LAB-05, `lab/scenarios/*.toml` via
+//! [`zug_lab::scenario`]) starts instances through the same [`LabRun`] helper
+//! as the selftest. `cargo xtask lab [--filter <pat>]` runs the scenarios;
+//! pending scenarios (e.g. `data-01.toml`, whose config-RPC keys have no
+//! plumbing yet) are reported, not launched.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+use zug_lab::scenario::{
+    build_contact_sheet, load_dir as load_scenarios, matches_filter, sanitize_lab_name,
+    ContactSheetOptions, ParsedScenario, ScenarioStatus, ScenarioStep,
+};
 use zug_lab::{LabState, LabStatus};
 
 /// How long a fresh lab instance may take to publish `ready`.
@@ -59,14 +67,47 @@ pub fn main(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some("--help") | Some("-h") | None => {
-            println!("usage: cargo xtask lab --selftest");
-            println!("  scenarios (lab/scenarios/*.toml) arrive with LAB-05");
-            ExitCode::from(2)
+        Some("--help") | Some("-h") => {
+            println!("usage: cargo xtask lab [--filter <pat>] | --selftest");
+            println!("  (no args)      run every lab/scenarios/*.toml");
+            println!("  --filter <pat> run scenarios whose id or file stem contains <pat>");
+            println!("  --selftest     LAB-01..LAB-08 selftest (incl. lab-05-runner)");
+            ExitCode::SUCCESS
         }
+        Some("--filter") => {
+            let filter = args.get(1).cloned().unwrap_or_default();
+            if filter.is_empty() {
+                eprintln!("--filter needs a pattern, e.g. cargo xtask lab --filter lab-05-smoke");
+                return ExitCode::from(2);
+            }
+            match run_scenarios(Some(filter)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("lab scenarios FAILED: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some(first) if first.starts_with("--filter=") => {
+            let filter = first.strip_prefix("--filter=").unwrap_or("").to_owned();
+            match run_scenarios(Some(filter)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("lab scenarios FAILED: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        None => match run_scenarios(None) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("lab scenarios FAILED: {err}");
+                ExitCode::from(1)
+            }
+        },
         Some(other) => {
             eprintln!("unknown lab argument {other:?}");
-            eprintln!("usage: cargo xtask lab --selftest");
+            eprintln!("usage: cargo xtask lab [--filter <pat>] | --selftest");
             ExitCode::from(2)
         }
     }
@@ -77,6 +118,25 @@ struct ScenarioResult {
     name: &'static str,
     checks: Vec<String>,
     run_dir: PathBuf,
+}
+
+/// Outcome of one file in `lab/scenarios/*.toml`.
+struct ScenarioRunResult {
+    id: String,
+    status: ScenarioStatus,
+    steps: Vec<String>,
+    asserts: Vec<String>,
+    shots: Vec<(String, PathBuf)>,
+    run_dir: PathBuf,
+    error: Option<String>,
+}
+
+impl ScenarioRunResult {
+    fn passed(&self) -> bool {
+        self.status == ScenarioStatus::Runnable
+            && self.error.is_none()
+            && self.asserts.iter().all(|entry| entry.starts_with("ok"))
+    }
 }
 
 /// Everything one selftest invocation produced.
@@ -98,6 +158,669 @@ impl SelftestReport {
         }
         out
     }
+}
+
+fn run_scenarios(filter: Option<String>) -> Result<(), String> {
+    let exe = zug_exe()?;
+    let ctl = zugctl_exe()?;
+    let root = workspace_root()
+        .join("target")
+        .join("lab")
+        .join(format!("run-{}", std::process::id()));
+    std::fs::create_dir_all(&root)
+        .map_err(|err| format!("cannot create {}: {err}", root.display()))?;
+    println!("lab scenarios: {}", root.display());
+    let filter_ref = filter.as_deref();
+    let results = run_scenario_dir(&root, &exe, &ctl, filter_ref)?;
+    write_scenario_report(&root, filter_ref, &results)?;
+    println!(
+        "\nlab scenarios done: {} scenario(s), report.md + contact-sheet.png in {}",
+        results.len(),
+        root.display()
+    );
+    let failed = results
+        .iter()
+        .filter(|result| !result.passed() && !result.is_pending_like())
+        .count();
+    if failed > 0 {
+        return Err(format!(
+            "{failed} scenario(s) failed; see {}",
+            root.join("report.md").display()
+        ));
+    }
+    Ok(())
+}
+
+impl ScenarioRunResult {
+    fn is_pending_like(&self) -> bool {
+        matches!(
+            self.status,
+            ScenarioStatus::Pending(_) | ScenarioStatus::Invalid(_)
+        )
+    }
+}
+
+fn run_scenario_dir(
+    root: &Path,
+    exe: &Path,
+    ctl: &Path,
+    filter: Option<&str>,
+) -> Result<Vec<ScenarioRunResult>, String> {
+    let dir = workspace_root().join("lab").join("scenarios");
+    let parsed = load_scenarios(&dir);
+    let mut results = Vec::new();
+    for scenario in parsed.iter().filter(|entry| matches_filter(entry, filter)) {
+        let scenario_dir = root.join(scenario.display_id());
+        std::fs::create_dir_all(&scenario_dir)
+            .map_err(|err| format!("cannot create {}: {err}", scenario_dir.display()))?;
+        println!(
+            "\n== scenario {} ({:?}) ==",
+            scenario.display_id(),
+            scenario.status
+        );
+        results.push(execute_scenario(scenario, &scenario_dir, root, exe, ctl)?);
+    }
+    if results.is_empty() {
+        println!(
+            "no scenarios matched filter {filter:?} in {}",
+            dir.display()
+        );
+    }
+    // One run-level contact sheet, labeled per scenario + step shot.
+    let mut all_shots = Vec::new();
+    for result in &results {
+        for (label, path) in &result.shots {
+            all_shots.push((format!("{}/{label}", result.id), path.clone()));
+        }
+        // Per-scenario sheet too when the scenario has at least two shots.
+        if result.shots.len() >= 2 {
+            let per = scenario_dir_for(root, result).join("contact-sheet.png");
+            let _ = build_contact_sheet(&result.shots, &per, &ContactSheetOptions::default());
+        }
+    }
+    if !all_shots.is_empty() {
+        let sheet = root.join("contact-sheet.png");
+        let built = build_contact_sheet(&all_shots, &sheet, &ContactSheetOptions::default())?;
+        println!(
+            "contact sheet: {} ({}x{}, {} tiles)",
+            built.path.display(),
+            built.width,
+            built.height,
+            built.labels.len()
+        );
+    }
+    Ok(results)
+}
+
+fn scenario_dir_for(root: &Path, result: &ScenarioRunResult) -> PathBuf {
+    if result.run_dir.starts_with(root) {
+        result.run_dir.clone()
+    } else {
+        root.join(&result.id)
+    }
+}
+
+fn execute_scenario(
+    parsed: &ParsedScenario,
+    scenario_dir: &Path,
+    _root: &Path,
+    exe: &Path,
+    ctl: &Path,
+) -> Result<ScenarioRunResult, String> {
+    let id = parsed.display_id().to_owned();
+    match &parsed.status {
+        ScenarioStatus::Pending(reason) => {
+            println!("  pending: {reason}");
+            return Ok(ScenarioRunResult {
+                id,
+                status: ScenarioStatus::Pending(reason.clone()),
+                steps: vec![format!("pending: {reason}")],
+                asserts: Vec::new(),
+                shots: Vec::new(),
+                run_dir: scenario_dir.to_path_buf(),
+                error: None,
+            });
+        }
+        ScenarioStatus::Invalid(reason) => {
+            println!("  invalid: {reason}");
+            return Ok(ScenarioRunResult {
+                id,
+                status: ScenarioStatus::Invalid(reason.clone()),
+                steps: vec![format!("invalid: {reason}")],
+                asserts: Vec::new(),
+                shots: Vec::new(),
+                run_dir: scenario_dir.to_path_buf(),
+                error: Some(reason.clone()),
+            });
+        }
+        ScenarioStatus::Runnable => {}
+    }
+    let scenario = parsed
+        .scenario
+        .as_ref()
+        .ok_or_else(|| "runnable scenario has no body".to_owned())?;
+    println!("  title: {}", scenario.title);
+    println!("  fixtures: {:?}", scenario.fixtures);
+    let mut result = ScenarioRunResult {
+        id: scenario.id.clone(),
+        status: ScenarioStatus::Runnable,
+        steps: Vec::new(),
+        asserts: Vec::new(),
+        shots: Vec::new(),
+        run_dir: scenario_dir.to_path_buf(),
+        error: None,
+    };
+    let lab_name = sanitize_lab_name(&scenario.id);
+    let exec_dir = scenario_dir.join("instance");
+    std::fs::create_dir_all(&exec_dir)
+        .map_err(|err| format!("cannot create {}: {err}", exec_dir.display()))?;
+    let mut run = match LabRun::start(exe, &exec_dir, &lab_name) {
+        Ok(run) => run,
+        Err(err) => {
+            result.error = Some(err.clone());
+            result.steps.push(format!("FAIL start instance: {err}"));
+            return Ok(result);
+        }
+    };
+    if let Err(err) = run.wait_ready() {
+        result.error = Some(err.clone());
+        result.steps.push(format!("FAIL instance ready: {err}"));
+        let _ = run.quit_and_wait();
+        return Ok(result);
+    }
+    let localappdata = run.localappdata.clone();
+    let mut lint_notes: Vec<String> = Vec::new();
+    for (index, step) in scenario.steps.iter().enumerate() {
+        match execute_step(
+            step,
+            &lab_name,
+            ctl,
+            &localappdata,
+            scenario_dir,
+            &mut result,
+        ) {
+            Ok(notes) => {
+                for note in notes {
+                    lint_notes.push(format!("step[{index}] {note}"));
+                }
+            }
+            Err(err) => {
+                let entry = format!("FAIL step[{index}]: {err}");
+                println!("  {entry}");
+                result.steps.push(entry);
+                if result.error.is_none() {
+                    result.error = Some(err);
+                }
+                break;
+            }
+        }
+    }
+    // Final snapshot + perf + lint for asserts.
+    let state_json = scenario_ctl(
+        ctl,
+        &lab_name,
+        &localappdata,
+        &["state", "--json"],
+        scenario_dir,
+    );
+    let perf_json = scenario_ctl(
+        ctl,
+        &lab_name,
+        &localappdata,
+        &["perf", "--json"],
+        scenario_dir,
+    );
+    let final_lint = scenario_ctl(
+        ctl,
+        &lab_name,
+        &localappdata,
+        &["layout", "--json"],
+        scenario_dir,
+    );
+    let needs_lint = scenario
+        .asserts
+        .iter()
+        .any(|a| a.lint.as_deref() == Some("clean"));
+    let lint_result = if needs_lint {
+        match &final_lint {
+            Ok(dump) => {
+                let dump_path = scenario_dir.join("final-layout.json");
+                std::fs::write(&dump_path, dump)
+                    .map_err(|err| format!("cannot write layout: {err}"))?;
+                Some(run_ui_lint(&dump_path))
+            }
+            Err(err) => Some(Err(format!("layout failed: {err}"))),
+        }
+    } else {
+        None
+    };
+    if let Some(err) = &result.error {
+        result.asserts.push(format!("FAIL skipped asserts: {err}"));
+    } else {
+        eval_asserts(
+            scenario,
+            &state_json,
+            &perf_json,
+            lint_result.as_ref(),
+            &mut result,
+        );
+        for note in &lint_notes {
+            result.steps.push(note.clone());
+        }
+    }
+    match run.quit_and_wait() {
+        Ok(Some(0)) => result.steps.push("ok instance quit cleanly".to_owned()),
+        Ok(code) => {
+            result.error = Some(format!("instance exit {code:?}"));
+            result.steps.push(format!("FAIL instance exit {code:?}"));
+        }
+        Err(err) => {
+            result.error = Some(err.clone());
+            result.steps.push(format!("FAIL quit: {err}"));
+        }
+    }
+    Ok(result)
+}
+
+fn scenario_ctl(
+    ctl: &Path,
+    lab_name: &str,
+    localappdata: &Path,
+    args: &[&str],
+    scenario_dir: &Path,
+) -> Result<String, String> {
+    let output = Command::new(ctl)
+        .arg("--lab")
+        .arg(lab_name)
+        .args(args)
+        .env("LOCALAPPDATA", localappdata)
+        .env_remove("ZUG_DRY_RUN")
+        .current_dir(scenario_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run zugctl {}: {err}", args.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "zugctl {} exited {:?}: {stdout} {stderr}",
+            args.join(" "),
+            output.status.code()
+        ))
+    }
+}
+
+fn execute_step(
+    step: &ScenarioStep,
+    lab_name: &str,
+    ctl: &Path,
+    localappdata: &Path,
+    scenario_dir: &Path,
+    result: &mut ScenarioRunResult,
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if let Some(flag) = step.open {
+        if flag {
+            let out = scenario_ctl(ctl, lab_name, localappdata, &["open"], scenario_dir)?;
+            result.steps.push(format!(
+                "ok open (visible={})",
+                envelope_state(&out)
+                    .get("visible")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            ));
+        }
+    }
+    if let Some(flag) = step.close {
+        if flag {
+            let out = scenario_ctl(ctl, lab_name, localappdata, &["close"], scenario_dir)?;
+            result.steps.push(format!(
+                "ok close (visible={})",
+                envelope_state(&out)
+                    .get("visible")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            ));
+        }
+    }
+    if let Some(text) = &step.text {
+        let out = scenario_ctl(ctl, lab_name, localappdata, &["type", text], scenario_dir)?;
+        result.steps.push(format!(
+            "ok type {text:?} query={}",
+            envelope_state(&out)
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        ));
+    }
+    if let Some(chord) = &step.key {
+        let out = scenario_ctl(ctl, lab_name, localappdata, &["key", chord], scenario_dir)?;
+        result.steps.push(format!(
+            "ok key {chord} selection={}",
+            envelope_state(&out)
+                .get("selection")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ));
+    }
+    if let Some(index) = step.select {
+        let out = scenario_ctl(
+            ctl,
+            lab_name,
+            localappdata,
+            &["select", &index.to_string()],
+            scenario_dir,
+        )?;
+        result.steps.push(format!(
+            "ok select {index} -> {}",
+            envelope_state(&out)
+                .get("selection")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        ));
+    }
+    if let Some(action) = &step.action {
+        let _out = scenario_ctl(
+            ctl,
+            lab_name,
+            localappdata,
+            &["action", action],
+            scenario_dir,
+        )?;
+        result.steps.push(format!("ok action {action}"));
+    }
+    if let Some(wait) = &step.wait {
+        let idle = match wait {
+            zug_lab::scenario::WaitValue::Bool(flag) => *flag,
+            zug_lab::scenario::WaitValue::Table(table) => table.idle.unwrap_or(true),
+        };
+        if idle {
+            let _out = scenario_ctl(
+                ctl,
+                lab_name,
+                localappdata,
+                &["wait", "--idle"],
+                scenario_dir,
+            )?;
+            result.steps.push("ok wait --idle".to_owned());
+        }
+    }
+    if let Some(ms) = step.sleep_ms {
+        std::thread::sleep(Duration::from_millis(ms));
+        result.steps.push(format!("ok sleep_ms {ms}"));
+    }
+    if let Some(shot) = &step.shot {
+        let scale = step.scale.unwrap_or(1);
+        let shot_path = scenario_dir.join(format!("{shot}.png"));
+        let shot_arg = shot_path.display().to_string();
+        let _out = scenario_ctl(
+            ctl,
+            lab_name,
+            localappdata,
+            &["shot", &shot_arg, "--scale", &scale.to_string()],
+            scenario_dir,
+        )?;
+        result.shots.push((shot.clone(), shot_path.clone()));
+        result.steps.push(format!(
+            "ok shot {shot}.png scale {scale} ({})",
+            shot_path.display()
+        ));
+        let layout_out = scenario_ctl(
+            ctl,
+            lab_name,
+            localappdata,
+            &["layout", "--json"],
+            scenario_dir,
+        )?;
+        let dump_path = scenario_dir.join(format!("{shot}.layout.json"));
+        std::fs::write(&dump_path, &layout_out)
+            .map_err(|err| format!("cannot write layout: {err}"))?;
+        match run_ui_lint(&dump_path) {
+            Ok(summary) => notes.push(format!("ok lint {shot}: {summary}")),
+            Err(err) => notes.push(format!("FAIL lint {shot}: {err}")),
+        }
+    }
+    Ok(notes)
+}
+
+fn eval_asserts(
+    scenario: &zug_lab::scenario::Scenario,
+    state_json: &Result<String, String>,
+    perf_json: &Result<String, String>,
+    lint: Option<&Result<String, String>>,
+    result: &mut ScenarioRunResult,
+) {
+    let state = match state_json {
+        Ok(text) => parse_json(text).unwrap_or(serde_json::Value::Null),
+        Err(err) => {
+            result
+                .asserts
+                .push(format!("FAIL state unavailable: {err}"));
+            return;
+        }
+    };
+    let perf = match perf_json {
+        Ok(text) => parse_json(text).unwrap_or(serde_json::Value::Null),
+        Err(_) => serde_json::Value::Null,
+    };
+    let rows = state
+        .get("rows")
+        .and_then(|rows| rows.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let titles: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get("title")
+                .and_then(|title| title.as_str())
+                .map(str::to_owned)
+        })
+        .collect();
+    for (index, assert) in scenario.asserts.iter().enumerate() {
+        let mut ok = true;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(want) = &assert.top {
+            let got = titles.first().cloned().unwrap_or_default();
+            let pass = &got == want;
+            ok &= pass;
+            parts.push(format!("top={want:?} got={got:?}"));
+        }
+        if let Some(want) = assert.row_count.or(assert.rows) {
+            ok &= titles.len() == want;
+            parts.push(format!("row_count={want} got={}", titles.len()));
+        }
+        for needle in [
+            assert.contains.as_deref(),
+            assert.visible_text.as_deref(),
+            assert.rows_contain.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let pass = titles.iter().any(|title| title.contains(needle));
+            ok &= pass;
+            parts.push(format!(
+                "contains={needle:?} {}",
+                if pass { "found" } else { "missing" }
+            ));
+        }
+        if let Some(want) = &assert.query {
+            let got = state.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            ok &= got == want;
+            parts.push(format!("query={want:?} got={got:?}"));
+        }
+        if let Some(want) = assert.selection {
+            let got = state
+                .get("selection")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(usize::MAX as u64);
+            ok &= got as usize == want;
+            parts.push(format!("selection={want} got={got}"));
+        }
+        if let Some(want) = &assert.view {
+            let got = state.get("view").and_then(|v| v.as_str()).unwrap_or("");
+            ok &= got == want;
+            parts.push(format!("view={want:?} got={got:?}"));
+        }
+        if let Some(want) = assert.visible {
+            let got = state.get("visible").and_then(|v| v.as_bool());
+            ok &= got == Some(want);
+            parts.push(format!("visible={want} got={got:?}"));
+        }
+        if let Some(want) = assert.actions_open {
+            let got = state.get("actions_open").and_then(|v| v.as_bool());
+            ok &= got == Some(want);
+            parts.push(format!("actions_open={want} got={got:?}"));
+        }
+        if let Some(spec) = &assert.not_in_top {
+            let top: Vec<&String> = titles.iter().take(spec.n).collect();
+            let bad: Vec<&String> = spec
+                .titles
+                .iter()
+                .filter(|title| top.contains(title))
+                .collect();
+            ok &= bad.is_empty();
+            parts.push(format!(
+                "not_in_top n={} excluded={:?}",
+                spec.n, spec.titles
+            ));
+        }
+        if let Some(event) = &assert.event {
+            let events = state
+                .get("events")
+                .and_then(|events| events.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let found = events.iter().any(|entry| {
+                entry.get("kind").and_then(|v| v.as_str()) == event.kind.as_deref()
+                    && entry.get("detail").and_then(|v| v.as_str()) == event.detail.as_deref()
+            });
+            ok &= found;
+            parts.push(format!("event={:?}", event));
+        }
+        if let Some(want) = assert.lint.as_deref() {
+            if want == "clean" {
+                match lint {
+                    Some(Ok(summary)) if summary.contains("clean") => {
+                        parts.push(format!("lint=clean ({summary})"))
+                    }
+                    Some(Err(err)) => {
+                        ok = false;
+                        parts.push(format!("lint=clean FAILED ({err})"));
+                    }
+                    Some(Ok(summary)) => {
+                        ok = false;
+                        parts.push(format!("lint=clean FAILED ({summary})"));
+                    }
+                    None => parts.push("lint=clean (not fetched)".to_owned()),
+                }
+            } else {
+                parts.push(format!("lint={want:?} (unknown value)"));
+                ok = false;
+            }
+        }
+        if let Some(spec) = &assert.perf {
+            if let Some(budget) = spec.keystroke_to_results_ms {
+                let got = perf
+                    .get("keystroke_to_results_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::NAN);
+                ok &= got.is_finite() && got <= budget;
+                parts.push(format!("keystroke_to_results_ms={budget} got={got:.3}"));
+            }
+            if let Some(budget) = spec.hotkey_to_present_ms.or(spec.hotkey_to_visible_ms_p95) {
+                let got = perf
+                    .get("hotkey_to_present_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::NAN);
+                ok &= got.is_finite() && got <= budget;
+                parts.push(format!("hotkey_to_present_ms={budget} got={got:.3}"));
+            }
+            if let Some(budget) = spec.cold_start_ms {
+                let got = perf
+                    .get("cold_start_ms")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(f64::NAN);
+                ok &= got.is_finite() && got <= budget;
+                parts.push(format!("cold_start_ms={budget} got={got:.3}"));
+            }
+        }
+        let label = parts.join("; ");
+        let entry = if ok {
+            format!("ok assert[{index}] {label}")
+        } else {
+            format!("FAIL assert[{index}] {label}")
+        };
+        println!("  {entry}");
+        result.asserts.push(entry);
+        if !ok && result.error.is_none() {
+            result.error = Some(format!("assert {index} failed"));
+        }
+    }
+}
+
+fn write_scenario_report(
+    root: &Path,
+    filter: Option<&str>,
+    results: &[ScenarioRunResult],
+) -> Result<(), String> {
+    let mut file = std::fs::File::create(root.join("report.md"))
+        .map_err(|err| format!("cannot write report: {err}"))?;
+    writeln!(file, "# Lab scenarios\n").map_err(|err| err.to_string())?;
+    writeln!(file, "- filter: `{}`", filter.unwrap_or("(none)")).map_err(|err| err.to_string())?;
+    writeln!(
+        file,
+        "- scenarios: `{}`",
+        workspace_root().join("lab").join("scenarios").display()
+    )
+    .map_err(|err| err.to_string())?;
+    writeln!(file, "- contact sheet: `contact-sheet.png` (labeled tiles; also per-scenario `contact-sheet.png`)\n").map_err(|err| err.to_string())?;
+    for result in results {
+        let status = match &result.status {
+            ScenarioStatus::Runnable => {
+                if result.passed() {
+                    "passed"
+                } else {
+                    "failed"
+                }
+            }
+            ScenarioStatus::Pending(_) => "pending",
+            ScenarioStatus::Invalid(_) => "invalid",
+        };
+        writeln!(file, "## {} ({})\n", result.id, status).map_err(|err| err.to_string())?;
+        writeln!(file, "dir: `{}`\n", result.run_dir.display()).map_err(|err| err.to_string())?;
+        if let Some(reason) = match &result.status {
+            ScenarioStatus::Pending(reason) | ScenarioStatus::Invalid(reason) => Some(reason),
+            ScenarioStatus::Runnable => None,
+        } {
+            writeln!(file, "reason: {reason}\n").map_err(|err| err.to_string())?;
+        }
+        if !result.steps.is_empty() {
+            writeln!(file, "### steps").map_err(|err| err.to_string())?;
+            for step in &result.steps {
+                writeln!(file, "- {step}").map_err(|err| err.to_string())?;
+            }
+            writeln!(file).map_err(|err| err.to_string())?;
+        }
+        if !result.asserts.is_empty() {
+            writeln!(file, "### asserts").map_err(|err| err.to_string())?;
+            for entry in &result.asserts {
+                writeln!(file, "- {entry}").map_err(|err| err.to_string())?;
+            }
+            writeln!(file).map_err(|err| err.to_string())?;
+        }
+        if !result.shots.is_empty() {
+            writeln!(file, "### screenshots").map_err(|err| err.to_string())?;
+            for (label, path) in &result.shots {
+                writeln!(file, "- `{label}`: `{}`", path.display())
+                    .map_err(|err| err.to_string())?;
+            }
+            writeln!(file).map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn selftest() -> Result<SelftestReport, String> {
@@ -125,6 +848,7 @@ fn selftest() -> Result<SelftestReport, String> {
         lab_08_perf(&root, &exe, &ctl)?,
         lab_04_layout(&root, &exe, &ctl)?,
         lab_03_shot(&root, &exe, &ctl)?,
+        lab_05_runner(&root, &exe, &ctl)?,
     ];
     let report = SelftestReport { root, scenarios };
     write_report(&report)?;
@@ -819,6 +1543,101 @@ fn lab_03_shot(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, St
     checks.finish("lab-03-shot")?;
     Ok(ScenarioResult {
         name: "lab-03-shot",
+        checks: checks.entries,
+        run_dir,
+    })
+}
+
+/// Scenario 7 (LAB-05): the TOML scenario runner end to end.
+///
+/// Checks parsing (smoke is runnable, data-01 is pending), the contact
+/// sheet builder, and one live execution of `lab-05-smoke.toml` through
+/// the same `execute_scenario` path as `cargo xtask lab`.
+fn lab_05_runner(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, String> {
+    println!("\n== scenario lab-05-runner ==");
+    let run_dir = root.join("runner");
+    std::fs::create_dir_all(&run_dir).map_err(|err| format!("{err}"))?;
+    let mut checks = Checks::default();
+    let dir = workspace_root().join("lab").join("scenarios");
+    let parsed = load_scenarios(&dir);
+    let smoke = parsed
+        .iter()
+        .find(|entry| entry.display_id() == "lab-05-smoke");
+    checks.expect("lab-05-smoke.toml exists", smoke.is_some());
+    if let Some(smoke) = smoke {
+        checks.expect("lab-05-smoke is runnable", smoke.is_runnable());
+        let body = smoke.scenario.as_ref().expect("smoke body");
+        checks.expect(
+            "smoke has open + type + shot steps",
+            body.steps.iter().any(|step| step.open == Some(true))
+                && body.steps.iter().any(|step| step.text.is_some())
+                && body.steps.iter().any(|step| step.shot.is_some()),
+        );
+        checks.expect(
+            "smoke asserts top Toggle HDR",
+            body.asserts
+                .iter()
+                .any(|entry| entry.top.as_deref() == Some("Toggle HDR")),
+        );
+    }
+    let data = parsed.iter().find(|entry| entry.display_id() == "data-01");
+    checks.expect("data-01.toml exists", data.is_some());
+    if let Some(data) = data {
+        checks.expect(
+            "data-01 is pending (config-RPC unimplemented)",
+            data.is_pending(),
+        );
+    }
+    // Contact sheet from synthetic tiles.
+    let synthetic = run_dir.join("synthetic");
+    std::fs::create_dir_all(&synthetic).map_err(|err| format!("{err}"))?;
+    let sheet_out = synthetic.join("contact-sheet.png");
+    let built = build_contact_sheet(
+        &[
+            ("synthetic/a".to_owned(), synthetic.join("a.png")),
+            ("synthetic/b".to_owned(), synthetic.join("b.png")),
+        ],
+        &sheet_out,
+        &ContactSheetOptions::default(),
+    );
+    checks.expect(
+        "synthetic sheet fails without PNGs (builder is honest)",
+        built.is_err(),
+    );
+    // Live execution of the smoke scenario through the runner.
+    let live_root = run_dir.join("live");
+    std::fs::create_dir_all(&live_root).map_err(|err| format!("{err}"))?;
+    let results = run_scenario_dir(&live_root, exe, ctl, Some("lab-05-smoke"))?;
+    checks.expect("live run yields one scenario", results.len() == 1);
+    if let Some(first) = results.first() {
+        checks.expect("smoke executes without error", first.error.is_none());
+        checks.expect(
+            "smoke asserts all ok",
+            first.asserts.iter().all(|entry| entry.starts_with("ok")) && !first.asserts.is_empty(),
+        );
+        checks.expect("smoke captured at least two shots", first.shots.len() >= 2);
+        for (_label, path) in &first.shots {
+            checks.expect(
+                format!("shot PNG exists: {}", path.display()),
+                path.is_file()
+                    && png_dimensions(&std::fs::read(path).unwrap_or_default()).is_some(),
+            );
+        }
+    }
+    write_scenario_report(&live_root, Some("lab-05-smoke"), &results)?;
+    checks.expect("report.md written", live_root.join("report.md").is_file());
+    checks.expect(
+        "run contact-sheet.png written",
+        live_root.join("contact-sheet.png").is_file(),
+    );
+    checks.expect(
+        "contact sheet is a valid PNG",
+        png_dimensions(&std::fs::read(live_root.join("contact-sheet.png")).unwrap_or_default())
+            .is_some(),
+    );
+    checks.finish("lab-05-runner")?;
+    Ok(ScenarioResult {
+        name: "lab-05-runner",
         checks: checks.entries,
         run_dir,
     })

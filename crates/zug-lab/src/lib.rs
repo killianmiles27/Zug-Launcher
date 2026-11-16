@@ -29,6 +29,7 @@ pub mod log;
 pub mod perf;
 pub mod pipe;
 pub mod rpc;
+pub mod scenario;
 pub mod state;
 
 use std::fmt;
@@ -60,6 +61,11 @@ pub use perf::{
 pub use rpc::{
     call_pipe, handle_request, parse_duration_ms, read_logs_since, spawn_pipe_server, RpcRequest,
     RpcResponse,
+};
+pub use scenario::{
+    build_contact_sheet, load_dir as load_scenarios, matches_filter, parse_scenario,
+    sanitize_lab_name, scenario_files, ContactSheet, ContactSheetOptions, ParsedScenario, Scenario,
+    ScenarioAssert, ScenarioStatus, ScenarioStep,
 };
 pub use state::{LabAppState, LabEvent, Row, ScoreBreakdown, Section, StateSnapshot, Toast};
 

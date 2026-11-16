@@ -12,6 +12,11 @@ zug-platform = { workspace = true }
 # status.json is the contract between zug.exe --lab and `cargo xtask lab`.
 serde = { workspace = true }
 serde_json = "1"
+# LAB-05: TOML scenario runner (parsing lab/scenarios/*.toml) + contact sheet
+# (tile images with labeled grid). Both are already in [workspace.dependencies]
+# and Cargo.lock: toml 0.8 for scenarios, image 0.25 PNG-only for the sheet.
+toml = { workspace = true }
+image = { workspace = true }
 
 # LAB-02: the `zugctl` automation pipe (JSON-RPC over `CreateNamedPipeW`).
 # Only the pipe/msg features are needed: a current-user message-mode pipe plus
