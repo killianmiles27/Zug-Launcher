@@ -1,0 +1,45 @@
+# WIN-18 — Virtual desktops (open/close/rename/move 1-9 + pin to all).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands, so the lab
+# shell cannot yet show the WIN-18 commands as rows for this query).
+# The scenario types "virtual desktop" and keeps the shell clean
+# for both states (empty / filtered) in the contact sheet.
+# Command matching is asserted in crates/zug-wm unit tests (no
+# real desktop is ever touched):
+#   * pure model: open/close/rename/switch/move/pin/auto-close — desktops::tests::*
+#   * dry-run logs the expected COM calls — win32::tests::virtual_desktop_writes_are_dry_run_gated_and_logged
+#   * commands found by name/keywords (virtual desktop, workspace, pin) — commands::tests::every_command_is_found_by_its_name_and_keywords
+#   * execute logs MoveWindowToDesktop/PinView/UnpinView/RemoveDesktop — commands::tests::virtual_desktop_commands_log_the_expected_com_calls
+
+id = "win-18"
+title = "Virtual desktops smoke: type 'virtual desktop', shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "desktops"
+
+[[step]]
+type = "virtual desktop"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "virtual-desktop-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+query = "virtual desktop"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
