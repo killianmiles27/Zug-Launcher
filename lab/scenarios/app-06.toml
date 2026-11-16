@@ -1,0 +1,50 @@
+# APP-06 — Open file location / properties
+#
+# Executed end to end by `cargo xtask lab --filter app-06`. The
+# reveal/properties decision lives in
+# `crates/zug-apps/src/file_location.rs` (`plan_reveal` /
+# `plan_properties` → `SHOpenFolderAndSelectItems` /
+# `SHObjectProperties` for the resolved `.exe`, never the `.lnk`)
+# and is proven by unit tests (`reveal_targets_the_exe_not_the_shortcut`,
+# `reveal_plan_records_folder_and_exe`, `properties_plan_uses_filepath_sheet`,
+# `parent_dir_reads_last_component`,
+# `dry_run_records_intents_and_reaches_no_os`): the shell intents are
+# recorded through `skip_if_dry_run`, Explorer and the properties
+# sheet are never opened. This scenario proves the lab-visible
+# half: the selected app stays ranked on top and the actions
+# overlay opens (where Show/Properties live) lint-clean in budget.
+
+id = "app-06"
+title = "Reveal in Explorer / Properties: actions open on the selected app"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "code"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "code-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-open"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Visual Studio Code"
+query = "code"
+selection = 0
+visible = true
+actions_open = true
+event = { kind = "key", detail = "ctrl+k" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

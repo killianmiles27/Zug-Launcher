@@ -352,9 +352,7 @@ mod tests {
 
     #[test]
     fn version_info_is_recorded_not_read_in_dry_run() {
-        use std::sync::Mutex;
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().expect("env lock");
+        let _guard = crate::DRY_RUN_TEST_LOCK.lock().expect("env lock");
         let prior = std::env::var_os("ZUG_DRY_RUN");
         unsafe {
             std::env::set_var("ZUG_DRY_RUN", "1");
