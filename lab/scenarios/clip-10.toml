@@ -1,0 +1,36 @@
+# CLIP-10 — QR code extraction.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shot — while the QR decoding itself is asserted deterministically in
+# crates/zug-clip unit tests:
+#   crates/zug-clip/src/qr.rs
+#     (`rqrr` + `image` decode a genuine version-1 QR symbol rendered
+#      from rqrr's published module matrix, link/text classification,
+#      non-QR and undecodable blobs yield no codes)
+#
+# Run: cargo xtask lab --filter clip-10
+
+id = "clip-10"
+title = "QR extraction smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-qr"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

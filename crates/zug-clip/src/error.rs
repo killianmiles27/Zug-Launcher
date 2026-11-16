@@ -19,6 +19,8 @@ pub enum ClipError {
     Privacy(String),
     /// DPAPI encryption / decryption failed.
     Crypto(String),
+    /// OCR failed (no engine, undecodable image, recognizer error).
+    Ocr(String),
 }
 
 impl fmt::Display for ClipError {
@@ -31,6 +33,7 @@ impl fmt::Display for ClipError {
             Self::Unsupported => write!(f, "clipboard capture is Windows-only"),
             Self::Privacy(detail) => write!(f, "clipboard privacy: {detail}"),
             Self::Crypto(detail) => write!(f, "clipboard crypto: {detail}"),
+            Self::Ocr(detail) => write!(f, "clipboard OCR: {detail}"),
         }
     }
 }
@@ -54,6 +57,7 @@ impl PartialEq for ClipError {
             (Self::Win32(a), Self::Win32(b)) => a == b,
             (Self::Privacy(a), Self::Privacy(b)) => a == b,
             (Self::Crypto(a), Self::Crypto(b)) => a == b,
+            (Self::Ocr(a), Self::Ocr(b)) => a == b,
             (Self::NoData, Self::NoData) | (Self::Unsupported, Self::Unsupported) => true,
             _ => false,
         }

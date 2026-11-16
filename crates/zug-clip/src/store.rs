@@ -16,8 +16,9 @@
 
 use crate::crypto::{protect_bytes, unprotect_bytes};
 use crate::error::ClipError;
-use crate::item::{ClipboardItem, FormatBlob};
+use crate::item::{build_item, content_hash, ClipboardItem, FormatBlob, FORMAT_UNICODE_TEXT};
 use crate::kind::ItemKind;
+use crate::snippet_ai::SnippetDraft;
 use rusqlite::{params, Connection};
 
 const SCHEMA: &str = "
@@ -26,10 +27,14 @@ CREATE TABLE IF NOT EXISTS clipboard_items (
     hash TEXT NOT NULL UNIQUE,
     kind TEXT NOT NULL,
     source_app TEXT NOT NULL,
-    captured_at_ms INTEGER NOT NULL
+    captured_at_ms INTEGER NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    display_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_clipboard_items_captured
     ON clipboard_items(captured_at_ms DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_clipboard_items_pinned
+    ON clipboard_items(pinned DESC, captured_at_ms DESC, id ASC);
 CREATE TABLE IF NOT EXISTS clipboard_formats (
     item_id TEXT NOT NULL REFERENCES clipboard_items(id) ON DELETE CASCADE,
     format TEXT NOT NULL,
@@ -37,6 +42,23 @@ CREATE TABLE IF NOT EXISTS clipboard_formats (
 );
 CREATE INDEX IF NOT EXISTS idx_clipboard_formats_item
     ON clipboard_formats(item_id, format);
+CREATE INDEX IF NOT EXISTS idx_clipboard_formats_format
+    ON clipboard_formats(format, item_id);
+CREATE TABLE IF NOT EXISTS clipboard_ocr (
+    item_id TEXT PRIMARY KEY REFERENCES clipboard_items(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clipboard_snippets (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source_item TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_clipboard_snippets_created
+    ON clipboard_snippets(created_at_ms DESC, id ASC);
 ";
 
 /// What one [`ClipboardStore::insert`] call did.
@@ -46,6 +68,33 @@ pub enum InsertOutcome {
     Inserted,
     /// An item with the same content hash already exists; nothing written.
     Duplicate,
+}
+
+/// One `clipboard_items` row, before its format blobs are loaded.
+struct ItemRow {
+    id: String,
+    hash: String,
+    kind: String,
+    source_app: String,
+    captured_at_ms: i64,
+    pinned: bool,
+    display_name: Option<String>,
+}
+
+impl ItemRow {
+    /// Row order: id, hash, kind, source_app, captured_at_ms, pinned,
+    /// display_name (the shared `SELECT` of [`ClipboardStore`]).
+    fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            hash: row.get(1)?,
+            kind: row.get(2)?,
+            source_app: row.get(3)?,
+            captured_at_ms: row.get(4)?,
+            pinned: row.get::<_, i64>(5)? != 0,
+            display_name: row.get(6)?,
+        })
+    }
 }
 
 /// SQLite-backed clipboard history. `Send` so capture threads can own it.
@@ -80,6 +129,13 @@ impl ClipboardStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
+        // Columns added after CLIP-01: older DB files grow them here.
+        // `ALTER TABLE ... ADD COLUMN` fails with "duplicate column" when
+        // the column already exists, which is exactly the steady state.
+        let _ = conn.execute_batch(
+            "ALTER TABLE clipboard_items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+        );
+        let _ = conn.execute_batch("ALTER TABLE clipboard_items ADD COLUMN display_name TEXT;");
         Ok(())
     }
 
@@ -136,61 +192,60 @@ impl ClipboardStore {
     /// Load one item (with all its format blobs) by id.
     pub fn get(&self, id: &str) -> Result<Option<ClipboardItem>, ClipError> {
         let mut stmt = self.conn.prepare(
-            "SELECT hash, kind, source_app, captured_at_ms FROM clipboard_items WHERE id = ?1",
+            "SELECT id, hash, kind, source_app, captured_at_ms, pinned, display_name
+             FROM clipboard_items WHERE id = ?1",
         )?;
-        let row = stmt
-            .query_row([id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .ok();
-        let Some((hash, kind, source_app, captured_at_ms)) = row else {
+        let row = stmt.query_row([id], ItemRow::from_row).ok();
+        let Some(row) = row else {
             return Ok(None);
         };
-        Ok(Some(ClipboardItem {
-            id: id.to_owned(),
-            hash,
-            kind: ItemKind::from_db_str(&kind),
-            formats: self.formats_for(id)?,
-            source_app,
-            captured_at_ms,
-        }))
+        Ok(Some(self.item_from_row(row)?))
     }
 
-    /// Most recent items first, at most `limit`.
+    /// Most recent items first, at most `limit`. Pinned items sort first.
     pub fn list_recent(&self, limit: usize) -> Result<Vec<ClipboardItem>, ClipError> {
-        let ids: Vec<(String, String, String, String, i64)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, hash, kind, source_app, captured_at_ms
-                 FROM clipboard_items ORDER BY captured_at_ms DESC, id ASC LIMIT ?1",
-            )?;
-            let rows = stmt.query_map([limit as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })?;
+        self.query_items(
+            "SELECT id, hash, kind, source_app, captured_at_ms, pinned, display_name
+             FROM clipboard_items
+             ORDER BY pinned DESC, captured_at_ms DESC, id ASC LIMIT ?1",
+            limit,
+        )
+    }
+
+    /// Pinned items only, newest first (the pinned section of history).
+    pub fn list_pinned(&self) -> Result<Vec<ClipboardItem>, ClipError> {
+        self.query_items(
+            "SELECT id, hash, kind, source_app, captured_at_ms, pinned, display_name
+             FROM clipboard_items WHERE pinned != 0
+             ORDER BY captured_at_ms DESC, id ASC LIMIT ?1",
+            usize::MAX,
+        )
+    }
+
+    fn query_items(&self, sql: &str, limit: usize) -> Result<Vec<ClipboardItem>, ClipError> {
+        let rows: Vec<ItemRow> = {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt.query_map([limit as i64], ItemRow::from_row)?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let mut items = Vec::with_capacity(ids.len());
-        for (id, hash, kind, source_app, captured_at_ms) in ids {
-            items.push(ClipboardItem {
-                id: id.clone(),
-                hash,
-                kind: ItemKind::from_db_str(&kind),
-                formats: self.formats_for(&id)?,
-                source_app,
-                captured_at_ms,
-            });
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(self.item_from_row(row)?);
         }
         Ok(items)
+    }
+
+    fn item_from_row(&self, row: ItemRow) -> Result<ClipboardItem, ClipError> {
+        Ok(ClipboardItem {
+            formats: self.formats_for(&row.id)?,
+            hash: row.hash,
+            kind: ItemKind::from_db_str(&row.kind),
+            id: row.id,
+            source_app: row.source_app,
+            captured_at_ms: row.captured_at_ms,
+            pinned: row.pinned,
+            display_name: row.display_name,
+        })
     }
 
     /// Number of stored items.
@@ -210,6 +265,179 @@ impl ClipboardStore {
             [cutoff_ms],
         )?;
         Ok(deleted)
+    }
+
+    /// Delete every item captured at or after `cutoff_ms` (CLIP-08 bulk
+    /// "delete last 5m/15m/30m/1h/24h": `cutoff = now_ms - window_ms`).
+    /// Pinned items are never bulk-deleted. Returns how many were deleted.
+    pub fn delete_within(&mut self, cutoff_ms: i64) -> Result<usize, ClipError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM clipboard_items WHERE captured_at_ms >= ?1 AND pinned = 0",
+            [cutoff_ms],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Pin or unpin one item (CLIP-08). `false` when the id is unknown.
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<bool, ClipError> {
+        Ok(self.conn.execute(
+            "UPDATE clipboard_items SET pinned = ?1 WHERE id = ?2",
+            params![pinned, id],
+        )? == 1)
+    }
+
+    /// Rename one item (CLIP-08). `false` when the id is unknown.
+    pub fn rename(&mut self, id: &str, display_name: &str) -> Result<bool, ClipError> {
+        Ok(self.conn.execute(
+            "UPDATE clipboard_items SET display_name = ?1 WHERE id = ?2",
+            params![display_name, id],
+        )? == 1)
+    }
+
+    /// Delete one item (CLIP-08); blobs/OCR rows cascade. `false` when
+    /// the id is unknown.
+    pub fn delete_item(&mut self, id: &str) -> Result<bool, ClipError> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM clipboard_items WHERE id = ?1", [id])?
+            == 1)
+    }
+
+    /// Replace the `CF_UNICODETEXT` payload of one item with `new_text`
+    /// (edit-before-paste, CLIP-08), keeping the original id, timestamp,
+    /// pinned flag and rename. Returns the id of the edited item, or
+    /// `None` when the id is unknown or the edit yields no formats.
+    ///
+    /// The hash is recomputed over all formats, so dedupe keeps working:
+    /// if a *different* item already holds the edited content, the edited
+    /// row is removed and that item's id is returned (merge, not a
+    /// duplicate).
+    pub fn edit_text(&mut self, id: &str, new_text: &str) -> Result<Option<String>, ClipError> {
+        let Some(item) = self.get(id)? else {
+            return Ok(None);
+        };
+        let mut formats: Vec<FormatBlob> = item
+            .formats
+            .iter()
+            .filter(|blob| blob.format != FORMAT_UNICODE_TEXT)
+            .cloned()
+            .collect();
+        let mut data: Vec<u8> = new_text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.extend_from_slice(&[0, 0]);
+        formats.push(FormatBlob::new(FORMAT_UNICODE_TEXT, data));
+        let Some(edited) = build_item(formats, &item.source_app, item.captured_at_ms) else {
+            return Ok(None);
+        };
+        let new_hash = content_hash(&edited.formats);
+        // Merge into an existing item that already holds this content.
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM clipboard_items WHERE hash = ?1 AND id != ?2",
+                params![new_hash, id],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(existing) = existing {
+            self.delete_item(id)?;
+            return Ok(Some(existing));
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE clipboard_items SET hash = ?1, kind = ?2 WHERE id = ?3",
+            params![new_hash, edited.kind.as_str(), id],
+        )?;
+        // Replace only the text blob; every other format stays as captured.
+        let text_data = edited
+            .formats
+            .iter()
+            .find(|blob| blob.format == FORMAT_UNICODE_TEXT)
+            .map(|blob| blob.data.clone())
+            .unwrap_or_default();
+        let stored = if self.encrypt_blobs {
+            protect_bytes(&text_data)?
+        } else {
+            text_data
+        };
+        tx.execute(
+            "DELETE FROM clipboard_formats WHERE item_id = ?1 AND format = ?2",
+            params![id, FORMAT_UNICODE_TEXT],
+        )?;
+        tx.execute(
+            "INSERT INTO clipboard_formats (item_id, format, data) VALUES (?1, ?2, ?3)",
+            params![id, FORMAT_UNICODE_TEXT, stored],
+        )?;
+        tx.execute(
+            "UPDATE clipboard_items SET pinned = ?1, display_name = ?2 WHERE id = ?3",
+            params![item.pinned, item.display_name, id],
+        )?;
+        tx.commit()?;
+        Ok(Some(id.to_owned()))
+    }
+
+    /// Store extracted OCR text for one item (CLIP-09, one row per item,
+    /// `INSERT OR REPLACE`).
+    pub fn set_ocr_text(
+        &mut self,
+        item_id: &str,
+        text: &str,
+        engine: &str,
+        created_at_ms: i64,
+    ) -> Result<(), ClipError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO clipboard_ocr (item_id, text, engine, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![item_id, text, engine, created_at_ms],
+        )?;
+        Ok(())
+    }
+
+    /// OCR text previously extracted for one item (CLIP-09).
+    pub fn ocr_text(&self, item_id: &str) -> Result<Option<String>, ClipError> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT text FROM clipboard_ocr WHERE item_id = ?1",
+                [item_id],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(text)
+    }
+
+    /// Save a snippet draft (CLIP-11); a draft with the same id is
+    /// replaced. Returns the stored id.
+    pub fn save_snippet(&mut self, snippet: &SnippetDraft) -> Result<String, ClipError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO clipboard_snippets (id, title, body, source_item, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                snippet.id,
+                snippet.title,
+                snippet.body,
+                snippet.source_item,
+                snippet.created_at_ms
+            ],
+        )?;
+        Ok(snippet.id.clone())
+    }
+
+    /// Saved snippet drafts, newest first (CLIP-11).
+    pub fn list_snippets(&self) -> Result<Vec<SnippetDraft>, ClipError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, body, source_item, created_at_ms FROM clipboard_snippets
+             ORDER BY created_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SnippetDraft {
+                id: row.get::<_, String>(0)?,
+                title: row.get::<_, String>(1)?,
+                body: row.get::<_, String>(2)?,
+                source_item: row.get::<_, String>(3)?,
+                created_at_ms: row.get::<_, i64>(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(ClipError::from)
     }
 
     fn formats_for(&self, id: &str) -> Result<Vec<FormatBlob>, ClipError> {
@@ -242,10 +470,9 @@ mod tests {
     use crate::item::{build_item, FormatBlob, FORMAT_HTML, FORMAT_UNICODE_TEXT};
 
     fn text_blob(text: &str) -> FormatBlob {
-        FormatBlob::new(
-            FORMAT_UNICODE_TEXT,
-            text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-        )
+        let mut data: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.extend_from_slice(&[0, 0]); // NUL-terminated, like a real copy
+        FormatBlob::new(FORMAT_UNICODE_TEXT, data)
     }
 
     #[test]
@@ -345,6 +572,102 @@ mod tests {
         if !prior_env {
             std::env::remove_var("ZUG_DRY_RUN");
         }
+    }
+
+    #[test]
+    fn pin_rename_delete_and_bulk_within_window() {
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let old = build_item(vec![text_blob("old")], "A", 100).expect("old");
+        let recent = build_item(vec![text_blob("recent")], "A", 900).expect("recent");
+        let pinned_recent = build_item(vec![text_blob("pinned recent")], "A", 950).expect("pinned");
+        store.insert(&old).expect("insert old");
+        store.insert(&recent).expect("insert recent");
+        store.insert(&pinned_recent).expect("insert pinned");
+
+        // Pin floats to the top of list_recent and lists separately.
+        assert!(store.set_pinned(&pinned_recent.id, true).expect("pin"));
+        assert!(!store.set_pinned("clip_missing", true).expect("pin missing"));
+        let recent_first = store.list_recent(10).expect("list");
+        assert_eq!(recent_first[0].id, pinned_recent.id, "pinned first");
+        assert!(recent_first[0].pinned);
+        assert_eq!(store.list_pinned().expect("pinned").len(), 1);
+        // Unpin: the row is still found (idempotent write reports true).
+        assert!(store.set_pinned(&pinned_recent.id, false).expect("unpin"));
+        assert!(store.list_pinned().expect("pinned").is_empty());
+        assert!(store.set_pinned(&pinned_recent.id, true).expect("re-pin"));
+
+        // Rename shows as the display title; unknown ids report false.
+        assert!(store.rename(&old.id, "My old clip").expect("rename"));
+        assert!(!store.rename("clip_missing", "x").expect("rename missing"));
+        let renamed = store.get(&old.id).expect("get").expect("present");
+        assert_eq!(renamed.display_name.as_deref(), Some("My old clip"));
+        assert_eq!(renamed.display_title(), "My old clip");
+
+        // Bulk delete last 5m: cutoff 500 removes only the 900/950 items,
+        // and the pinned one survives the bulk delete.
+        assert_eq!(store.delete_within(500).expect("bulk"), 1);
+        assert!(store.get(&pinned_recent.id).expect("get pinned").is_some());
+        assert!(store.get(&recent.id).expect("get recent").is_none());
+
+        // Delete one item; unknown ids report false.
+        assert!(store.delete_item(&old.id).expect("delete"));
+        assert!(!store.delete_item(&old.id).expect("delete again"));
+        assert_eq!(store.count(), Ok(1));
+    }
+
+    #[test]
+    fn edit_text_keeps_id_timestamp_and_dedupes() {
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let original = build_item(
+            vec![
+                text_blob("original text"),
+                FormatBlob::new("HTML Format", b"<b>x</b>".to_vec()),
+            ],
+            "Notepad++",
+            1234,
+        )
+        .expect("original");
+        store.insert(&original).expect("insert original");
+        let other = build_item(
+            vec![
+                text_blob("taken content"),
+                FormatBlob::new("HTML Format", b"<b>x</b>".to_vec()),
+            ],
+            "App",
+            2000,
+        )
+        .expect("other");
+        store.insert(&other).expect("insert other");
+        store.rename(&original.id, "keep me").expect("rename");
+        store.set_pinned(&original.id, true).expect("pin");
+
+        // Unknown id → None, nothing written.
+        assert_eq!(store.edit_text("clip_missing", "x"), Ok(None));
+
+        // Edit keeps id/timestamp/pinned/rename, updates text + kind, and
+        // the non-text formats stay.
+        let id = store
+            .edit_text(&original.id, "https://example.com/edited")
+            .expect("edit")
+            .expect("id");
+        assert_eq!(id, original.id);
+        let edited = store.get(&original.id).expect("get").expect("present");
+        assert_eq!(edited.captured_at_ms, 1234);
+        assert!(edited.pinned);
+        assert_eq!(edited.display_name.as_deref(), Some("keep me"));
+        assert_eq!(edited.preview(), "https://example.com/edited");
+        assert_eq!(edited.kind, ItemKind::Link);
+        assert_eq!(edited.formats.len(), 2, "HTML format kept, text replaced");
+        assert_ne!(edited.hash, original.hash, "hash recomputed");
+
+        // Editing into another item's content merges instead of violating
+        // the hash UNIQUE constraint.
+        let merged = store
+            .edit_text(&original.id, "taken content")
+            .expect("merge");
+        assert_eq!(merged, Some(other.id.clone()));
+        assert!(store.get(&original.id).expect("get merged").is_none());
+        assert_eq!(store.count(), Ok(1));
     }
 
     #[test]

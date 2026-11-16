@@ -1,0 +1,38 @@
+# CLIP-09 — OCR text from images.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shot — while every clipboard behaviour it stands for is asserted
+# deterministically in crates/zug-clip unit tests:
+#   crates/zug-clip/src/ocr.rs
+#     (mock engine indexes extracted text into the searchable SQLite
+#      store, OCR row deleted with the item, real engine gated behind
+#      skip_if_dry_run + applied() — no WinRT in tests/lab)
+#   crates/zug-clip/src/view.rs
+#     (OCR text makes image items searchable)
+#
+# Run: cargo xtask lab --filter clip-09
+
+id = "clip-09"
+title = "OCR smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-ocr"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

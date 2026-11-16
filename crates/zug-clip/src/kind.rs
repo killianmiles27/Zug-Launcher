@@ -35,6 +35,19 @@ impl ItemKind {
         }
     }
 
+    /// Human label used in kind filters and detail headers
+    /// (`"Text"`, `"Images"`, …).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Image => "Images",
+            Self::Files => "Files",
+            Self::Link => "Links",
+            Self::Email => "Emails",
+            Self::Color => "Colors",
+        }
+    }
+
     /// Inverse of [`ItemKind::as_str`]; `Text` for unknown strings.
     pub fn from_db_str(s: &str) -> Self {
         match s {

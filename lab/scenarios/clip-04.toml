@@ -1,0 +1,37 @@
+# CLIP-04 — Clipboard History view (list + preview).
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shot — while every clipboard behaviour it stands for is asserted
+# deterministically in crates/zug-clip unit tests:
+#   crates/zug-clip/src/view.rs
+#     (kind filter Text|Images|Files|Links|Emails|Colors + source-app
+#      filter, search over text/rename/OCR, detail preview with
+#      char/word counts, color swatch, image thumbnail info, link
+#      summary)
+#
+# Run: cargo xtask lab --filter clip-04
+
+id = "clip-04"
+title = "History view smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-history"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
