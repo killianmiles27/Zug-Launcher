@@ -1,14 +1,15 @@
-//! JSON-RPC automation protocol for lab instances (LAB-02).
+//! JSON-RPC automation protocol for lab instances (LAB-02, layout in LAB-04).
 //!
 //! One JSON object per request over the lab instance pipe. Commands:
-//! `open`, `close`, `type`, `key`, `select`, `action`, `state`, `wait`,
-//! `logs`, `ping` (liveness) and `perf` (LAB-08 latency/memory snapshot).
+//! `open`, `close`, `type`, `key`, `select`, `action`, `state`, `layout`,
+//! `wait`, `logs`, `ping` (liveness) and `perf` (LAB-08 latency/memory snapshot).
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::instance::LabInstance;
+use crate::layout::{build_layout, LayoutNode};
 use crate::log::epoch_millis;
 use crate::perf::{self, PerfSnapshot};
 use crate::state::{LabAppState, StateSnapshot};
@@ -40,6 +41,8 @@ pub struct RpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<StateSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<bool>,
@@ -53,6 +56,19 @@ impl RpcResponse {
             ok: true,
             error: None,
             state: Some(state),
+            layout: None,
+            logs: None,
+            idle: None,
+            perf: None,
+        }
+    }
+
+    pub fn ok_with_layout(layout: LayoutNode) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            state: None,
+            layout: Some(layout),
             logs: None,
             idle: None,
             perf: None,
@@ -64,6 +80,7 @@ impl RpcResponse {
             ok: true,
             error: None,
             state: None,
+            layout: None,
             logs: None,
             idle: None,
             perf: Some(perf),
@@ -75,6 +92,7 @@ impl RpcResponse {
             ok: false,
             error: Some(message.into()),
             state: None,
+            layout: None,
             logs: None,
             idle: None,
             perf: None,
@@ -184,12 +202,14 @@ fn handle_request_inner(request: &RpcRequest, state: &LabAppState, log_path: &Pa
             None => RpcResponse::error("action requires id".to_owned()),
         },
         "state" | "ping" => RpcResponse::ok_with_state(state.snapshot()),
+        "layout" => RpcResponse::ok_with_layout(build_layout(&state.snapshot())),
         "wait" => {
             let snapshot = state.snapshot();
             RpcResponse {
                 ok: true,
                 error: None,
                 state: Some(snapshot),
+                layout: None,
                 logs: None,
                 idle: Some(true),
                 perf: None,
@@ -199,6 +219,7 @@ fn handle_request_inner(request: &RpcRequest, state: &LabAppState, log_path: &Pa
             ok: true,
             error: None,
             state: None,
+            layout: None,
             logs: Some(read_logs_since(log_path, request.since_ms)),
             idle: None,
             perf: None,
@@ -328,6 +349,21 @@ mod tests {
         let response = handle_request(&request("wait"), &state, &log_path);
         assert!(response.ok, "{response:?}");
         assert_eq!(response.idle, Some(true));
+
+        // Layout projects the same state onto the token window tree.
+        let response = handle_request(&request("layout"), &state, &log_path);
+        assert!(response.ok, "{response:?}");
+        let layout = response.layout.expect("layout reply carries a tree");
+        assert_eq!(layout.role, "window");
+        assert_eq!(layout.bounds.width, 750.0);
+        assert_eq!(layout.bounds.height, 474.0);
+        let list = layout
+            .children
+            .iter()
+            .find(|node| node.role == "list")
+            .expect("list node in dump");
+        assert!(list.children.iter().any(|node| node.role == "row"));
+        assert!(response.state.is_none());
 
         let response = handle_request(&request("logs"), &state, &log_path);
         assert!(response.ok, "{response:?}");

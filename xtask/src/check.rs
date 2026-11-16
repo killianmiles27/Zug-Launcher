@@ -9,8 +9,9 @@
 //! 4. `cargo xtask spec check`
 //! 5. `cargo xtask perf --smoke`
 //! 6. `cargo xtask lab --selftest`
+//! 7. `cargo xtask ui-lint` (synthetic healthy dump, LAB-04)
 //!
-//! Ranking, ui-lint and scenario steps join this list with LAB-04/LAB-05/LAB-07.
+//! Ranking and scenario steps join this list with LAB-05/LAB-07.
 
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -60,6 +61,11 @@ const STEPS: &[Step] = &[
         command: "<xtask>",
         args: &["lab", "--selftest"],
     },
+    Step {
+        name: "ui-lint",
+        command: "<xtask>",
+        args: &["ui-lint"],
+    },
 ];
 
 /// Entry point for `cargo xtask check`.
@@ -72,8 +78,9 @@ pub fn main() -> ExitCode {
         let started = Instant::now();
         println!("\n== {} ==", step.name);
 
-        // `<xtask>` runs this very binary, so `spec` and `lab` never pay for a
-        // second `cargo` invocation (and never pick up a different profile).
+        // `<xtask>` runs this very binary, so `spec`, `lab` and `ui-lint`
+        // never pay for a second `cargo` invocation (and never pick up a
+        // different profile).
         let mut command = match step.command {
             "<xtask>" => match std::env::current_exe() {
                 Ok(exe) => Command::new(exe),

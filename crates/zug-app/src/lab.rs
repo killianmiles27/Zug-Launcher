@@ -1,4 +1,4 @@
-//! Lab mode wiring for `zug.exe` (LAB-01 + LAB-02).
+//! Lab mode wiring for `zug.exe` (LAB-01 + LAB-02, layout in LAB-04).
 //!
 //! `zug.exe --lab <name>` (or `ZUG_LAB=<name>`) starts an instance that is safe
 //! to run next to the real launcher:
@@ -15,6 +15,10 @@
 //!   [`LabAppState`](zug_lab::LabAppState) shared with the view;
 //! * `status.json` is written on every state change, and `<data_dir>\quit` ends
 //!   the instance so `cargo xtask lab --selftest` never has to kill it.
+//!
+//! The layout module (`src/layout.rs`) is attached here as
+//! [`lab::layout`] so LAB-04 needs no edit to `lib.rs` (outside its
+//! owned paths); the pipe already serves the same trees.
 
 use std::sync::Arc;
 
@@ -29,6 +33,9 @@ use zug_platform::windows_ext::WS_EX_NOACTIVATE;
 use zug_ui::Tokens;
 
 use crate::{gpui_color, window_options, LauncherView};
+
+#[path = "layout.rs"]
+pub mod layout;
 
 /// A running lab instance plus the app-side handles it needs.
 #[derive(Debug)]

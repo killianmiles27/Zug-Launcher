@@ -3879,13 +3879,55 @@ pub fn fake_clipboard_history() -> Vec<ClipboardEntry> {
             source_app: app.to_owned(),
         };
     vec![
-        entry("clip-01", ClipboardKind::Text, "todo: hdr calibration screenshots", 240, "Notepad++"),
-        entry("clip-02", ClipboardKind::Link, "https://example.com/invoice-2025-03.pdf", 190, "Arc"),
-        entry("clip-03", ClipboardKind::Image, "1920x1080 PNG 1.2 MB screenshot.png", 150, "Snipping Tool"),
-        entry("clip-04", ClipboardKind::Text, "cargo xtask lab --filter srch-02", 120, "Windows Terminal"),
-        entry("clip-05", ClipboardKind::Link, "https://example.com/raycast-launcher", 90, "Microsoft Edge"),
-        entry("clip-06", ClipboardKind::Sensitive, "ghp_fake_token_redacted", 60, "KeePassXC"),
-        entry("clip-07", ClipboardKind::Image, "1024x1024 PNG 940 KB logo.png", 35, "ShareX"),
+        entry(
+            "clip-01",
+            ClipboardKind::Text,
+            "todo: hdr calibration screenshots",
+            240,
+            "Notepad++",
+        ),
+        entry(
+            "clip-02",
+            ClipboardKind::Link,
+            "https://example.com/invoice-2025-03.pdf",
+            190,
+            "Arc",
+        ),
+        entry(
+            "clip-03",
+            ClipboardKind::Image,
+            "1920x1080 PNG 1.2 MB screenshot.png",
+            150,
+            "Snipping Tool",
+        ),
+        entry(
+            "clip-04",
+            ClipboardKind::Text,
+            "cargo xtask lab --filter srch-02",
+            120,
+            "Windows Terminal",
+        ),
+        entry(
+            "clip-05",
+            ClipboardKind::Link,
+            "https://example.com/raycast-launcher",
+            90,
+            "Microsoft Edge",
+        ),
+        entry(
+            "clip-06",
+            ClipboardKind::Sensitive,
+            "ghp_fake_token_redacted",
+            60,
+            "KeePassXC",
+        ),
+        entry(
+            "clip-07",
+            ClipboardKind::Image,
+            "1024x1024 PNG 940 KB logo.png",
+            35,
+            "ShareX",
+        ),
         entry(
             "clip-08",
             ClipboardKind::Text,
@@ -3893,8 +3935,20 @@ pub fn fake_clipboard_history() -> Vec<ClipboardEntry> {
             12,
             "Visual Studio Code",
         ),
-        entry("clip-09", ClipboardKind::Link, "https://example.com/windows-hdr-guide", 4, "Arc"),
-        entry("clip-10", ClipboardKind::Sensitive, "api_key=sk-fake-redacted", 1, "Git"),
+        entry(
+            "clip-09",
+            ClipboardKind::Link,
+            "https://example.com/windows-hdr-guide",
+            4,
+            "Arc",
+        ),
+        entry(
+            "clip-10",
+            ClipboardKind::Sensitive,
+            "api_key=sk-fake-redacted",
+            1,
+            "Git",
+        ),
     ]
 }
 

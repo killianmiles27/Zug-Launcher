@@ -12,9 +12,10 @@
 //! * animations are stepped by a [`FakeClock`], never by wall time;
 //! * lifecycle is observable from outside through `status.json` + `lab.log`,
 //!   which is what `cargo xtask lab --selftest` asserts on.
-//! * a JSON-RPC automation pipe (LAB-02) lets `zugctl` open/close/type/key/
-//!   select/action and read [`StateSnapshot`]s through [`call_pipe`], served
-//!   by [`rpc::spawn_pipe_server`].
+//! * a JSON-RPC automation pipe (LAB-02, layout in LAB-04) lets `zugctl`
+//!   open/close/type/key/select/action and read [`StateSnapshot`]s plus the
+//!   layout element tree ([`layout::LayoutNode`]) through [`call_pipe`],
+//!   served by [`rpc::spawn_pipe_server`].
 //!
 //! [`LabInstance`] is the entry point used by `zug.exe`; the rest of the crate
 //! is the small, testable pieces it is built from.
@@ -22,6 +23,7 @@
 pub mod clock;
 pub mod fixtures;
 pub mod instance;
+pub mod layout;
 pub mod log;
 pub mod perf;
 pub mod pipe;
@@ -43,6 +45,10 @@ pub use fixtures::{
     REQUIRED_RANKING_TITLES,
 };
 pub use instance::{ClockStatus, LabFontPolicy, LabInstance, LabState, LabStatus, WindowReport};
+pub use layout::{
+    build_layout, composite_over, contrast_ratio, intersects, on_grid, parse_hex,
+    relative_luminance, Bounds, Font, LayoutNode, WINDOW_RGB,
+};
 pub use log::LabLog;
 pub use perf::{
     global as perf_global, percentile, percentile_95, qpc_frequency, qpc_now, ticks_to_ms,

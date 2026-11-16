@@ -7,15 +7,17 @@
 //!   spec show <ID>                  print one feature file
 //!   spec index                      regenerate docs/spec/INDEX.md
 //!
-//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest, perf --smoke
+//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest, perf --smoke, ui-lint
 //!   lab --selftest                  real `zug.exe --lab` instances, isolated and focus-safe
 //!   perf [--smoke] [--lab <name>]   budget probe (LAB-08): ephemeral instance, graded vs perf-budgets.toml
+//!   ui-lint                         9-rule lint over a layout dump (LAB-04)
 //!
-//! Golden screenshots and ui-lint are added by LAB-04…LAB-07.
+//! Golden screenshots and scenario runner are added by LAB-03/LAB-05/LAB-06/LAB-07.
 
 mod check;
 mod lab;
 mod perf;
+mod ui_lint;
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -494,15 +496,19 @@ fn main() -> ExitCode {
         Some("lab") => lab::main(&args[1..]),
         Some("perf") => perf::main(&args[1..]),
         Some("check") => check::main(),
+        Some("ui-lint") => ui_lint::main(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <spec|check|lab|perf> ...");
+            eprintln!("usage: cargo xtask <spec|check|lab|perf|ui-lint> ...");
             eprintln!("  spec <check|ready|status|show|index> ...");
-            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest, perf --smoke");
+            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest, perf --smoke, ui-lint");
             eprintln!(
                 "  lab --selftest           lab-mode self-test (real zug.exe --lab instances)"
             );
             eprintln!(
                 "  perf [--smoke]           budget probe: ephemeral lab instance vs perf-budgets.toml (LAB-08)"
+            );
+            eprintln!(
+                "  ui-lint [file] [--lab <name>]  layout lint over design-tokens.toml (LAB-04)"
             );
             ExitCode::from(2)
         }
