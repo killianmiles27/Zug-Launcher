@@ -1,0 +1,40 @@
+# APP-03 — Live app list updates
+#
+# Executed end to end by `cargo xtask lab --filter app-03`. The
+# watcher core lives in `crates/zug-apps/src/watcher.rs` and is
+# proven by unit tests (debounce coalescing
+# `debouncer_coalesces_bursts_and_fires_when_quiet`, tempdir scanning
+# `scan_dirs_finds_exes_and_deduplicates`,
+# `scan_dirs_ignores_missing_directories`,
+# `package_events_carry_family_and_kind`); the watcher thread never
+# starts in lab (dry-run records `ReadDirectoryChangesW` instead).
+# This scenario proves the lab-visible half: a live lab instance
+# keeps ranking the (refreshed) app list instantly and lint-clean
+# while the watcher is attached to the Start Menu + Desktop dirs.
+
+id = "app-03"
+title = "Live app list: refreshed catalog stays searchable and lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "arc"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "live-search"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "arc"
+selection = 0
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

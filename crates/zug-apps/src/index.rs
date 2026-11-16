@@ -71,7 +71,13 @@ impl App {
             .as_ref()
             .or(self.target.as_ref())
             .unwrap_or(&self.title);
-        let mut item = SearchItem::new(id, &self.title, ItemKind::App).subtitle("Application");
+        // Smart names (APP-09): exe stem, acronym, AUMID tokens and
+        // the synonym table all become aliases, so `vsc`, `wt`,
+        // `winword`, `calc`… find the app by the name users type.
+        let aliases = crate::synonyms::search_terms(self);
+        let mut item = SearchItem::new(id, &self.title, ItemKind::App)
+            .subtitle("Application")
+            .aliases(aliases);
         if let Some(target) = &self.target {
             item.path = Some(target.clone());
             item.exe = target.rsplit(['\\', '/']).next().map(str::to_owned);
@@ -178,5 +184,32 @@ mod tests {
         let result = deduplicate([app, duplicate, store]);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].search_item().kind, ItemKind::App);
+    }
+    #[test]
+    fn search_item_carries_smart_names() {
+        let code = App {
+            title: "Visual Studio Code".into(),
+            target: Some("C:\\VS\\Code.exe".into()),
+            aumid: Some("Microsoft.VisualStudioCode_8wekyb3d8bbwe!App".into()),
+        };
+        let item = code.search_item();
+        for alias in ["code", "vsc", "vs", "visualstudiocode"] {
+            assert!(
+                item.aliases.contains(&alias.to_owned()),
+                "missing {alias} in {:?}",
+                item.aliases
+            );
+        }
+        let word = App {
+            title: "WINWORD".into(),
+            target: Some("C:\\Office\\WINWORD.EXE".into()),
+            aumid: None,
+        };
+        let word_item = word.search_item();
+        assert!(
+            word_item.aliases.contains(&"word".to_owned()),
+            "{:?}",
+            word_item.aliases
+        );
     }
 }

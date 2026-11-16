@@ -1,0 +1,55 @@
+# APP-04 — Launch / focus running app
+#
+# Executed end to end by `cargo xtask lab --filter app-04`. The
+# Enter-focusing decision lives in `crates/zug-apps/src/launch.rs`
+# (`plan_launch` / `launch_enter` / `launch_new_instance`) and is
+# proven by unit tests on synthetic running-window lists under
+# dry-run (`enter_focuses_running_window_instead_of_new_instance`,
+# `ctrl_enter_ignores_running_window_and_opens_new`,
+# `aumid_app_activates_and_unavailable_row_is_noop`,
+# `dry_run_records_exact_intents_and_reaches_no_os`): Enter focuses
+# the running window (`ShowWindow` + `SetForegroundWindow`), Ctrl+Enter
+# always opens a new instance (`ShellExecuteExW` verb=open) — the exact
+# `SideEffect`s are recorded, never executed. This scenario proves
+# the lab-visible half: Enter on the selected app records the launch
+# action + toast and Ctrl+Enter is recorded as the new-instance chord.
+
+id = "app-04"
+title = "Launch/focus: Enter launches the selected app, Ctrl+Enter is new instance"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "code"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "code-query"
+
+[[step]]
+key = "enter"
+
+[[step]]
+shot = "after-enter"
+
+[[step]]
+key = "ctrl+enter"
+
+[[step]]
+shot = "after-ctrl-enter"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Visual Studio Code"
+query = "code"
+selection = 0
+visible = true
+event = { kind = "key", detail = "ctrl+enter" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

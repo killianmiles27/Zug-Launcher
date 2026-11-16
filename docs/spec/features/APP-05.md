@@ -4,7 +4,7 @@ title: Run as administrator
 area: Applications
 priority: P0
 phase: 1
-status: not-started
+status: in-review
 depends_on: [SRCH-01]
 crate: zug-apps
 lane: muse
@@ -32,10 +32,11 @@ windows
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/app-05.toml passes
+- [x] lab/scenarios/app-05.toml passes
 - [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+2026-11 worker: implemented in `crates/zug-apps/src/launch.rs` (`run_as_admin()` → `LaunchAction::RunAs`, `ShellExecuteExW` verb=runas via `PCWSTR`, gated `skip_if_dry_run` + `applied()` so UAC never fires in tests/lab; no-target rows are `Unavailable` with no effects). Unit tests: `run_as_admin_plans_shell_execute_runas`, `dry_run_records_exact_intents_and_reaches_no_os` (log contains `verb=runas`, `applied()` stays empty under dry-run). Lab: `lab/scenarios/app-05.toml` passes (top=Visual Studio Code, event ctrl+shift+enter recorded, keystroke 6.9 ms vs 8 budget); contact sheet `target/lab/run-28440/contact-sheet.png` (APP-05/AFTER-RUNAS tile); `cargo xtask check` passed.
