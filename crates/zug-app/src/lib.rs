@@ -11,7 +11,9 @@
 //! never installs a hotkey or hook, so running `zug` during
 //! development cannot fight the user's real launcher (AGENTS.md §2.2).
 
+pub mod animations;
 pub mod app_icons;
+pub mod appearance;
 pub mod autostart;
 pub mod capture;
 pub mod deeplink;
@@ -20,11 +22,15 @@ pub mod glass;
 pub mod hotkey;
 pub mod hud;
 pub mod ime;
+pub mod inactivity;
 pub mod lab;
 pub mod placement;
 pub mod restore_focus;
+pub mod scale;
 pub mod search;
 pub mod settings;
+pub mod tray;
+pub mod watchdog;
 pub mod window_lifecycle;
 pub mod window_mode;
 

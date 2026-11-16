@@ -15,6 +15,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+pub mod appearance;
 pub mod autostart;
 pub mod focus;
 pub mod glass;
@@ -24,6 +25,8 @@ pub mod ime;
 pub mod instance_lock;
 pub mod monitor;
 pub mod restore_focus;
+pub mod tray;
+pub mod watchdog;
 pub mod window_lifecycle;
 
 /// Test-only lock serializing updates of process-wide lab mode.

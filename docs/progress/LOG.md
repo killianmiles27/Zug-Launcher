@@ -52,3 +52,10 @@
 - Verified `cargo xtask check` green on `main`; marked `CORE-17`, `APP-03`, `APP-05`, `APP-09` `done` (`29` features done); kept `APP-04` (debug keystroke latency 11.1ms due to redundant `evaluated_parts` in `zug-lab`), `CORE-12` (needs `Win32_System_Ole` + `ITaskService`), and `CORE-22`/`SRCH-04/06/10` (`LauncherView` live wiring) open for dedicated Codex Terra consolidation.
 - Pre-scaffolded Batch 9 deps + `crates/zug-clip` (`Win32_System_Ole`/`DataExchange`/`Memory`/`Registry`, `url`, `chrono`, `chrono-tz`, `reqwest`, `sysinfo`, `clipboard-win`) and verified `cargo check --workspace` green.
 - Next: spawn Batch 9 (`[SRCH-07,08,09,13]`, `[CALC-03,04]`, `[APP-06,07,08]`, `[CLIP-01]`) + Codex Terra consolidation across 5 strictly disjoint worktrees.
+
+
+## Batch 9 Closeout & Batch 10 Dispatch (2026-11-16 19:59)
+- Merged `[APP-06,07,08]`, `[SRCH-07,08,09,13]`, `[CALC-03,04]`, and Terra's `[CORE-12,APP-04]` work (`ITaskService` COM + Settings autostart toggle + `LabAppState` search cache dropping `app-04` keystroke p95 from `11.1ms` to `6.1ms`).
+- Created missing `lab/scenarios/calc-{03,04}.toml`, verified `cargo xtask lab --filter calc-` (4/4 green, visual contact sheet `run-13656` crisp) and `cargo xtask check` on `main`.
+- Marked `APP-04`, `APP-06`, `APP-07`, `APP-08`, `CALC-03`, `CALC-04` `done` (**35 done**); recorded `SRCH-07` real-Windows Raycast-closed verification in `NEEDS-USER.md` (`blocked`); kept `CORE-12/22`, `SRCH-04/06/08/09/10/13` in-review for `LauncherView` wiring.
+- Next: dispatch Batch 10 across 4 Muse Ember Max workers (`[CLIP-01]`, `[SRCH-05,11,12,16]`, `shell-wire`, `[CORE-09,10,11,13,20,23]`) on strictly disjoint paths.
