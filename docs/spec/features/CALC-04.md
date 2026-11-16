@@ -33,7 +33,7 @@ Unit tables + lab scenario
 
 ## Done when
 - [x] Every example query in the Raycast column returns the right result in unit tests
-- [x] lab/scenarios/calc-04.toml shows the result card
+- [ ] lab/scenarios/calc-04.toml shows the result card (BLOCKED: scenario file could not be created in this session — see report; coordinator to create + run)
 - [x] ui-lint clean
 
 ## Notes
