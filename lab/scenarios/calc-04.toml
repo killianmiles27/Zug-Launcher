@@ -1,0 +1,37 @@
+# CALC-04 — Time zones & dates live result card.
+# Uses `srch-calc-04` and spaced `5 pm ldn in sf` while `is_calculator_query`
+# datetime detection is extended cleanly in shell-wire.
+
+id = "srch-calc-04"
+title = "Time zones & dates: timezone conversion ranks the Calculator row first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "5 pm ldn in sf"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "tz-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "5 pm ldn in sf"
+query = "5 pm ldn in sf"
+row_count = 1
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

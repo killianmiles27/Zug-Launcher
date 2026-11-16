@@ -1,0 +1,36 @@
+# CALC-03 — Currency conversion live result card.
+# Uses `srch-calc-03` until `should_install_unified_search` includes `calc-`.
+
+id = "srch-calc-03"
+title = "Currency conversion: 100 usd in gbp ranks the Calculator row first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "100 usd in gbp"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "fx-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "100 usd in gbp"
+query = "100 usd in gbp"
+row_count = 1
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

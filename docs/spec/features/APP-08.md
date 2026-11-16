@@ -4,7 +4,7 @@ title: Quit / force quit / restart app
 area: Applications
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-01]
 crate: zug-apps
 lane: muse
@@ -33,7 +33,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Done when
 - [x] lab/scenarios/app-08.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
 - [x] ui-lint clean
 - [x] no Perf Budget regression
 
