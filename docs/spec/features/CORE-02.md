@@ -4,7 +4,7 @@ title: Replace Start Menu (bare Win key tap)
 area: Core shell
 priority: P1
 phase: 1
-status: not-started
+status: in-review
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review
@@ -32,9 +32,21 @@ windows
 Unit tests on the hook/hotkey state machine (fed synthetic key events) + real run on Windows
 
 ## Done when
-- [ ] State machine tests cover taps, chords, repeats, injected events and AltGr
+- [x] State machine tests cover taps, chords, repeats, injected events and AltGr
 - [ ] one real run on Windows works with Raycast closed
-- [ ] lab never installs the hook
+- [x] lab never installs the hook
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Implemented `crates/zug-app/src/start_menu.rs`: pure `WinTapDetector`
+(`KeyEvent { vk, down, injected, timestamp_ms }`) + guarded `try_install`
+(`WH_KEYBOARD_LL` + `SendInput` VK `0xE8`, strictly behind
+`!zug_platform::lab_mode()` + `keyboard_hooks_allowed()` +
+`skip_if_dry_run`, with `// SAFETY:`). 20 unit tests: bare LWin/RWin tap,
+300 ms boundary, hold-too-long, Win+X chord (incl. key-held-before-Win),
+auto-repeats, injected Win/dummy `0xE8` (no feedback loop), AltGr, plain
+right-Alt, Copilot `Win+Shift+F23` chord, and lab-suppression evidence
+(`SetWindowsHookExW` suppressed line in the dry-run log). The installer
+is intentionally not started from `main.rs` (opt-in setting; the one
+real-Windows run with Raycast closed is the coordinator's). No lab
+scenario: the hook can only be proven by unit tests + real run, so no
+`lab/scenarios/core-02.toml` (blocked by §2.2 by design).

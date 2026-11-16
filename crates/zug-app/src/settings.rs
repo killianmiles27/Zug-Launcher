@@ -237,6 +237,17 @@ pub fn settings_search_items() -> Vec<SearchItem> {
             "settings".to_string(),
             "zug".to_string(),
         ];
+        // The About page hosts the CORE-24 diagnostics panel
+        // (conflicts, hook health, index stats, memory, log tail,
+        // 'Copy Debug Report'): let users find it by what it shows,
+        // like any other Settings surface in Raycast.
+        if page == SettingsPage::About {
+            keywords.extend(
+                ["diagnostics", "debug", "report", "copy debug report"]
+                    .iter()
+                    .map(|word| (*word).to_string()),
+            );
+        }
         for entry in entries_for_page(page) {
             keywords.extend(entry.keywords.iter().map(|word| (*word).to_string()));
         }
@@ -475,6 +486,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         if let Some(info) = page_info(model.page) {
             pane = pane.child(pane_note(info));
         }
+        if model.page == SettingsPage::About {
+            pane = pane.child(diagnostics_panel());
+        }
     }
     if visible.is_empty() {
         let message = if searching {
@@ -570,6 +584,41 @@ fn pane_note(text: &str) -> impl IntoElement {
         .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
         .text_color(gpui_color(tokens.color.text_tertiary))
         .child(text.to_string())
+}
+
+/// The CORE-24 diagnostics panel for the About page: hotkey conflicts,
+/// hook health, index stats, memory footprint, log-tail state and the
+/// `'Copy Debug Report'` byte count. One line per fact, token-pure
+/// styles; the secret-safe report text comes from
+/// [`crate::diagnostics`] (redacted by construction).
+fn diagnostics_panel() -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap(px(layout.spacing[0]))
+        .py(px(layout.spacing[1]));
+    panel = panel.child(
+        div()
+            .px(px(layout.spacing[0]))
+            .py(px(layout.spacing[0]))
+            .text_size(px(tokens.type_.section_header.size))
+            .font_weight(FontWeight(tokens.type_.section_header.weight as f32))
+            .text_color(gpui_color(tokens.color.text_tertiary))
+            .child("Diagnostics"),
+    );
+    for line in crate::diagnostics::about_lines() {
+        panel = panel.child(
+            div()
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .truncate()
+                .child(line),
+        );
+    }
+    panel
 }
 
 /// One setting row: title + help on the left, bound value pill + key on the right.
@@ -835,6 +884,33 @@ mod tests {
         let hits = zug_config::search_entries("gap");
         assert!(hits.iter().any(|entry| entry.id == "window-gap"));
         assert!(hits.iter().any(|entry| entry.id == "advanced-gap"));
+    }
+
+    #[test]
+    fn about_page_renders_the_diagnostics_panel() {
+        let (state, dir) = state_in("about-diagnostics");
+        state.select_page(SettingsPage::About);
+        // The pane renders without panicking on the About page, and the
+        // diagnostics lines carry every fact the CORE-24 panel shows.
+        let _ = settings_pane(&state);
+        let _ = settings_shell(&state);
+        let lines = crate::diagnostics::about_lines();
+        for want in [
+            "Hotkeys:",
+            "Catalog:",
+            "Memory:",
+            "Log tail:",
+            "Copy Debug Report:",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(want)),
+                "missing {want}: {lines:?}"
+            );
+        }
+        // The About page has no settings entries, so the diagnostics
+        // panel is the whole pane content besides the page info note.
+        assert!(state.visible_entries().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

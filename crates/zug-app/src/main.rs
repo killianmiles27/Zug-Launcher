@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Application, AsyncApp};
-use zug_app::{hotkey::AppHotkey, lab::LabRuntime, window_lifecycle, LauncherView};
+use zug_app::{hotkey::AppHotkey, lab::LabRuntime, taskbar, window_lifecycle, LauncherView};
 
 fn main() -> ExitCode {
     let lab = match LabRuntime::detect() {
@@ -54,6 +54,10 @@ fn main() -> ExitCode {
             })
             .expect("failed to open the pre-warmed Zug launcher window");
         let hotkey = AppHotkey::try_install();
+        // CORE-14: auto-show the taskbar while the launcher is open
+        // (Raycast parity). Non-lab only — lab returns before this branch
+        // and the controller's queries are dry-run-aware regardless.
+        let mut taskbar_controller = taskbar::TaskbarController::new(true);
         let mut warm = window_lifecycle::PreWarmWindow::new(
             window_lifecycle::discover_main_hwnd().unwrap_or(0),
         );
@@ -73,7 +77,12 @@ fn main() -> ExitCode {
                         .timer(Duration::from_millis(5))
                         .await;
                     if hotkey.try_recv().is_some() {
-                        let _report = warm.toggle();
+                        let report = warm.toggle();
+                        if report.visible {
+                            let _ = taskbar_controller.on_launcher_open();
+                        } else {
+                            let _ = taskbar_controller.on_launcher_close();
+                        }
                     }
                 }
             }

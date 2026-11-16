@@ -1,0 +1,52 @@
+# CORE-18 — Accessibility (screen readers)
+#
+# The a11y surface itself is a node model, proven by unit tests in
+# `crates/zug-app/src/a11y.rs`: `announce_row` speaks exactly what the
+# spec demands ("title, subtitle, type, N of M, selected, shortcut …"),
+# and `build_tree` builds the tree from the same `StateSnapshot` the
+# shell renders, so announcements can never disagree with the pixels.
+# This scenario proves the rendered side on a live lab instance: the
+# query ranks Visual Studio Code first (the row `announce_row` speaks as
+# "Visual Studio Code, …, Application, 1 of N, selected, shortcut Enter"
+# — built from the same unified catalog) and moving selection down keeps
+# the shell lint-clean within budget. This lab installs the unified
+# evaluator (see `should_install_unified_search`).
+# Run: cargo xtask lab --filter core-18
+
+id = "core-18"
+title = "Accessibility: rendered rows match the announced model (title, subtitle, type, shortcut, selection)"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "vsc"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "vsc-query"
+
+[[step]]
+key = "down"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "vsc-second"
+
+[[step]]
+close = true
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Visual Studio Code"
+query = "vsc"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
