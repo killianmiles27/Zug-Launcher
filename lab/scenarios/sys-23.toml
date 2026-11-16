@@ -1,0 +1,55 @@
+# SYS-23 — Wi-Fi: list / connect / disconnect / toggle
+#
+# Executed end to end by `cargo xtask lab --filter sys-23`. Lab name
+# `srch-sys-23` for the same reason as `sys-01.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/wifi.rs`
+# (`Radio::SetStateAsync` for the toggle; `WlanOpenHandle` +
+# `WlanEnumInterfaces` + `WlanScan` + `WlanGetAvailableNetworkList` /
+# `WlanConnect` / `WlanDisconnect` for list/connect/disconnect;
+# `WlanConnect` is hand-declared because its bindings need the
+# `Win32_NetworkManagement_Ndis` feature, which is not enabled here)
+# with `toggle_wifi` / `list_wifi_networks` / `connect_wifi_network`
+# / `disconnect_wifi` wrappers in `crates/zug-sys/src/exec.rs`,
+# proven by the `zug-sys` unit tests (`wifi::tests` plus
+# `dry_run_dispatch_covers_every_sys_command`:
+# dry-run records the `Radio::SetStateAsync` / `Wlan*` intents,
+# no radio or WLAN change in lab). Catalog/keyword finding (`wifi`,
+# `wi-fi`, `wireless`, `flight mode` on SYS-25) is proven by
+# `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `toggle wifi`
+# query ranks the fixture `Toggle Wi-Fi` row first.
+
+id = "srch-sys-23"
+title = "Wi-Fi: toggle wifi query ranks Toggle Wi-Fi first, WLAN/Radio proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "toggle wifi"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toggle-wifi-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle Wi-Fi"
+query = "toggle wifi"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

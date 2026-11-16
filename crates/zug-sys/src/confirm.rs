@@ -7,7 +7,9 @@
 //! another destructive command re-arms for the new command (the previous
 //! arm is discarded). Non-destructive commands never arm. The armed set
 //! is the SYS-04 trio (Restart / Shut Down / Log Out), SYS-19 Empty
-//! Recycle Bin and SYS-22 Quit All Apps (see [`SystemCommand::is_destructive`]).
+//! Recycle Bin, SYS-22 Quit All Apps, SYS-27 Empty Clipboard + Clear
+//! Temp Files and SYS-28 Restart Explorer (see
+//! [`SystemCommand::is_destructive`]).
 //!
 //! The state machine is pure (no Win32, no clock), so the two-step flow is
 //! proven by unit tests; [`crate::exec::execute`] consumes
@@ -205,6 +207,17 @@ mod tests {
             SystemCommand::EjectAllDisks,
             SystemCommand::ToggleHiddenFiles,
             SystemCommand::HideAllApps,
+            SystemCommand::ToggleWifi,
+            SystemCommand::ListWifiNetworks,
+            SystemCommand::ConnectWifiNetwork,
+            SystemCommand::DisconnectWifi,
+            SystemCommand::ToggleBluetooth,
+            SystemCommand::ConnectBluetoothDevice,
+            SystemCommand::PairBluetoothDevice,
+            SystemCommand::ToggleAirplaneMode,
+            SystemCommand::DismissNotifications,
+            SystemCommand::ToggleDoNotDisturb,
+            SystemCommand::OpenTaskManager,
         ] {
             let mut fresh = ConfirmationState::new();
             assert_eq!(
@@ -224,6 +237,9 @@ mod tests {
             SystemCommand::LogOut,
             SystemCommand::EmptyRecycleBin,
             SystemCommand::QuitAllApps,
+            SystemCommand::EmptyClipboard,
+            SystemCommand::ClearTempFiles,
+            SystemCommand::RestartExplorer,
         ] {
             let mut state = ConfirmationState::new();
             state.on_enter(command);
