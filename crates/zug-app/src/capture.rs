@@ -1,14 +1,31 @@
-//! Lab window frame capture.
+//! Lab-only capture of GPUI's D3D11 swapchain before Present.
 use std::sync::Arc;
 use zug_lab::capture::{self, ShotParams, ShotResult};
 use zug_lab::LabInstance;
 
-/// Install the app-side capture implementation before the pipe starts.
-pub fn install_hook(_instance: &Arc<LabInstance>) {
-    capture::install_capture_hook(Arc::new(shot));
+/// Install before GPUI starts rendering, only for a lab instance.
+pub fn install_hook(instance: &Arc<LabInstance>) {
+    #[cfg(windows)]
+    if let Err(error) = windows_capture::install() {
+        instance.log().error("capture_hook", &[("error", error)]);
+    }
+    #[cfg(not(windows))]
+    let _ = instance;
+    let instance = instance.clone();
+    capture::install_capture_hook(Arc::new(move |params| {
+        let result = shot(params)?;
+        instance.log().info(
+            "shot",
+            &[
+                ("source", result.source.clone()),
+                ("path", result.path.clone()),
+            ],
+        );
+        Ok(result)
+    }));
 }
 
-/// Identify the window to capture.
+/// Record the lab window before its first frame.
 pub fn set_window_handle(hwnd: isize) {
     capture::set_window_handle(hwnd);
 }
@@ -20,43 +37,52 @@ fn shot(_: &ShotParams) -> Result<ShotResult, String> {
 
 #[cfg(windows)]
 fn shot(params: &ShotParams) -> Result<ShotResult, String> {
+    windows_capture::shot(params)
+}
+
+#[cfg(windows)]
+mod windows_capture {
+    use super::*;
     use image::{imageops::FilterType, RgbaImage};
-    use std::time::{Duration, Instant};
-    use windows::{
-        core::{factory, Interface},
-        Graphics::{
-            Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem},
-            DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
-        },
-        Win32::{
-            Foundation::{HMODULE, HWND},
-            Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*, Dxgi::IDXGIDevice},
-            System::WinRT::{
-                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-                Graphics::Capture::IGraphicsCaptureItemInterop,
-            },
+    use std::{
+        ffi::c_void,
+        mem,
+        sync::{
+            atomic::{AtomicPtr, Ordering},
+            Condvar, Mutex, OnceLock,
         },
     };
-    let hwnd = capture::window_handle().ok_or("lab window is not ready")?;
-    let (width, height) = capture::output_size(params.scale).ok_or("invalid scale")?;
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // Balance successful initialization on the capture thread.
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() };
-        }
+    use windows::{
+        core::{Interface, HRESULT},
+        Win32::{
+            Foundation::HMODULE,
+            Graphics::{
+                Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+                Direct3D11::*,
+                Dxgi::{Common::*, *},
+            },
+            System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE},
+        },
+    };
+
+    type Present = unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT;
+    static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static FRAME: OnceLock<(Mutex<Option<RgbaImage>>, Condvar)> = OnceLock::new();
+
+    fn frame() -> &'static (Mutex<Option<RgbaImage>>, Condvar) {
+        FRAME.get_or_init(|| (Mutex::new(None), Condvar::new()))
     }
-    let result = (|| -> Result<RgbaImage, String> {
-        // All COM interfaces and mapped memory remain on this thread, and the
-        // staging resource is unmapped before any of them are released.
+
+    pub fn install() -> Result<(), String> {
+        static INSTALL: OnceLock<Result<(), String>> = OnceLock::new();
+        INSTALL.get_or_init(install_once).clone()
+    }
+
+    fn install_once() -> Result<(), String> {
+        // A composition swapchain matches GPUI's transparent window backend.
+        // Its shared DXGI vtable remains loaded for the process lifetime.
         unsafe {
-            windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            )
-            .map_err(|e| format!("RoInitialize: {e}"))?;
-            let _apartment = Apartment;
             let mut device = None;
-            let mut context = None;
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -66,50 +92,82 @@ fn shot(params: &ShotParams) -> Result<ShotResult, String> {
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
-                Some(&mut context),
+                None,
             )
-            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-            let device = device.expect("D3D device");
-            let context = context.expect("D3D context");
-            let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("DXGI cast: {e}"))?;
-            let winrt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)
-                .map_err(|e| format!("WinRT device: {e}"))?
-                .cast()
-                .map_err(|e| format!("device cast: {e}"))?;
-            let interop: IGraphicsCaptureItemInterop =
-                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                    .map_err(|e| format!("capture factory: {e}"))?;
-            let item: GraphicsCaptureItem = interop
-                .CreateForWindow(HWND(hwnd as *mut _))
-                .map_err(|e| format!("CreateForWindow: {e}"))?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                item.Size().map_err(|e| format!("item size: {e}"))?,
-            )
-            .map_err(|e| format!("frame pool: {e}"))?;
-            let session = pool
-                .CreateCaptureSession(&item)
-                .map_err(|e| format!("session: {e}"))?;
-            session
-                .StartCapture()
-                .map_err(|e| format!("StartCapture: {e}"))?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let frame = loop {
-                if let Ok(frame) = pool.TryGetNextFrame() {
-                    break frame;
-                }
-                if Instant::now() >= deadline {
-                    return Err("timed out waiting for capture frame".into());
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            .map_err(|e| e.to_string())?;
+            let device = device.ok_or("D3D11 returned no device")?;
+            let factory: IDXGIFactory2 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 1,
+                Height: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                ..Default::default()
             };
-            let surface = frame.Surface().map_err(|e| e.to_string())?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| e.to_string())?;
-            let texture: ID3D11Texture2D = access.GetInterface().map_err(|e| e.to_string())?;
+            let chain = factory
+                .CreateSwapChainForComposition(&device, &desc, None)
+                .map_err(|e| e.to_string())?;
+            let vtable = *(chain.as_raw() as *const *mut *mut c_void);
+            let slot = vtable.add(8);
+            let mut old = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(
+                slot.cast(),
+                mem::size_of::<*mut c_void>(),
+                PAGE_READWRITE,
+                &mut old,
+            )
+            .map_err(|e| e.to_string())?;
+            ORIGINAL.store(*slot, Ordering::Release);
+            *slot = present as *mut c_void;
+            let mut ignored = PAGE_PROTECTION_FLAGS(0);
+            VirtualProtect(
+                slot.cast(),
+                mem::size_of::<*mut c_void>(),
+                old,
+                &mut ignored,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+    }
+
+    unsafe extern "system" fn present(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
+        // No panic may cross the COM ABI; failure to capture must never prevent Present.
+        let _ = std::panic::catch_unwind(|| {
+            if capture::window_handle().is_some() {
+                if let Some(chain) = unsafe { IDXGISwapChain::from_raw_borrowed(&this) } {
+                    if let Ok(image) = unsafe { readback(chain) } {
+                        if let Ok(mut cached) = frame().0.lock() {
+                            *cached = Some(image);
+                            frame().1.notify_all();
+                        }
+                    }
+                }
+            }
+        });
+        let original: Present = unsafe { mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+        unsafe { original(this, sync, flags) }
+    }
+
+    unsafe fn readback(chain: &IDXGISwapChain) -> Result<RgbaImage, String> {
+        unsafe {
+            let texture: ID3D11Texture2D = chain.GetBuffer(0).map_err(|e| e.to_string())?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
+            if desc.Width <= 1 || desc.Height <= 1 || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err("not a lab frame".into());
+            }
+            let device: ID3D11Device = chain.GetDevice().map_err(|e| e.to_string())?;
+            let context = device.GetImmediateContext().map_err(|e| e.to_string())?;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -118,7 +176,7 @@ fn shot(params: &ShotParams) -> Result<ShotResult, String> {
             device
                 .CreateTexture2D(&desc, None, Some(&mut staging))
                 .map_err(|e| e.to_string())?;
-            let staging = staging.expect("staging texture");
+            let staging = staging.ok_or("no staging texture")?;
             context.CopyResource(&staging, &texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context
@@ -147,34 +205,39 @@ fn shot(params: &ShotParams) -> Result<ShotResult, String> {
                 }
             }
             context.Unmap(&staging, 0);
-            frame.Close().map_err(|e| e.to_string())?;
-            session.Close().map_err(|e| e.to_string())?;
-            pool.Close().map_err(|e| e.to_string())?;
-            Ok(
-                RgbaImage::from_raw(desc.Width, desc.Height, pixels)
-                    .expect("matching pixel buffer"),
-            )
+            RgbaImage::from_raw(desc.Width, desc.Height, pixels)
+                .ok_or("invalid frame buffer".into())
         }
-    })()
-    .map_err(|err| format!("capture failed: {err}"))?;
-    let filter = if width >= result.width() && height >= result.height() {
-        FilterType::Nearest
-    } else {
-        FilterType::Triangle
-    };
-    let resized = image::imageops::resize(&result, width, height, filter);
-    resized
-        .save(&params.path)
-        .map_err(|err| format!("PNG write failed: {err}"))?;
-    let bytes = std::fs::metadata(&params.path)
-        .map_err(|err| err.to_string())?
-        .len();
-    Ok(ShotResult {
-        path: params.path.display().to_string(),
-        scale: params.scale,
-        pixel_width: width,
-        pixel_height: height,
-        bytes,
-        source: capture::CAPTURE_SOURCE.to_owned(),
-    })
+    }
+
+    pub fn shot(params: &ShotParams) -> Result<ShotResult, String> {
+        let (width, height) = capture::output_size(params.scale).ok_or("invalid scale")?;
+        let cache = frame().0.lock().map_err(|_| "capture cache poisoned")?;
+        let (cache, _) = frame()
+            .1
+            .wait_timeout_while(cache, std::time::Duration::from_secs(5), |image| {
+                image.is_none()
+            })
+            .map_err(|_| "capture cache poisoned")?;
+        let image = cache.clone().ok_or("no presented frame available")?;
+        let filter = if width >= image.width() && height >= image.height() {
+            FilterType::Nearest
+        } else {
+            FilterType::Triangle
+        };
+        image::imageops::resize(&image, width, height, filter)
+            .save(&params.path)
+            .map_err(|e| format!("PNG write failed: {e}"))?;
+        let bytes = std::fs::metadata(&params.path)
+            .map_err(|e| e.to_string())?
+            .len();
+        Ok(ShotResult {
+            path: params.path.display().to_string(),
+            scale: params.scale,
+            pixel_width: width,
+            pixel_height: height,
+            bytes,
+            source: capture::CAPTURE_SOURCE.to_owned(),
+        })
+    }
 }

@@ -23,24 +23,14 @@ zug-platform = { workspace = true }
 image = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# LAB-03: D3D11 + Windows.Graphics.Capture readback. GPUI 0.2.2 keeps its
-# swapchain `pub(crate)`, so the shot hook captures the window through
-# Graphics Capture (`CreateForWindow`) and reads the surface back with
-# ID3D11DeviceContext::CopyResource → staging texture → Map. No
-# PrintWindow/BitBlt of the desktop, no focus, occlusion-independent
-# (see crates/zug-app/src/capture.rs for the full constraint note).
+# LAB-03: lab-only DXGI swapchain readback.
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_System_Com",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Direct3D11",
-    "Win32_System_WinRT_Graphics_Capture",
-    "Graphics_Capture",
-    "Graphics_DirectX_Direct3D11",
+    "Win32_System_Memory",
 ] }
 
 [dev-dependencies]

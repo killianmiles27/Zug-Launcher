@@ -12,7 +12,7 @@
 //! registry because the pipe server thread and the GPUI window attach run in
 //! different contexts; both are set once, before `status.json` says `ready`.
 //!
-//! The window is captured through its own surface, never through the screen:
+//! The window is captured from its own swapchain, never through the screen:
 //! no `PrintWindow`/`BitBlt` of the desktop, no focus change, and occlusion
 //! cannot change the pixels. In lab mode the window paints the `window_tint`
 //! token as a solid fill, so the PNG is deterministic: nothing behind the
@@ -35,7 +35,7 @@ pub const WINDOW_LOGICAL_HEIGHT: u32 = 474;
 /// Shot scales `zugctl shot --scale` accepts.
 pub const SUPPORTED_SCALES: [u8; 2] = [1, 2];
 /// `ShotResult::source` when the frame came from the D3D11 readback.
-pub const CAPTURE_SOURCE: &str = "d3d11-graphics-capture";
+pub const CAPTURE_SOURCE: &str = "d3d11-swapchain";
 
 /// One `shot` request, validated. `path` is already resolved by the caller
 /// (see `zugctl`'s working directory); the app writes the PNG there.

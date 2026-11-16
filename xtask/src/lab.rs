@@ -595,7 +595,7 @@ fn lab_03_shot(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, St
         );
         checks.expect(
             "shot metadata names the d3d11 readback",
-            json_str(&shot, "source").as_deref() == Some("d3d11-graphics-capture"),
+            json_str(&shot, "source").as_deref() == Some("d3d11-swapchain"),
         );
         let bytes = std::fs::read(path).unwrap_or_default();
         checks.expect(
@@ -660,7 +660,7 @@ fn lab_03_shot(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, St
     checks.expect("log records the shots", log.contains("info shot"));
     checks.expect(
         "log names the d3d11 readback",
-        log.contains("d3d11-graphics-capture"),
+        log.contains("d3d11-swapchain"),
     );
 
     // 5. Clean exit.

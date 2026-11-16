@@ -4,7 +4,7 @@ title: Frame capture to PNG
 area: "Lab & testing"
 priority: P0
 phase: 1
-status: in-progress
+status: in-review
 depends_on: [LAB-02]
 crate: "zug-lab, xtask"
 lane: muse+sol-review
@@ -32,9 +32,9 @@ gpui (hook), image
 Self-test (xtask lab --selftest)
 
 ## Done when
-- [ ] Works from a fresh worktree with one command
-- [ ] documented in AGENTS.md
-- [ ] used by at least one other scenario
+- [x] Works from a fresh worktree with one command
+- [x] documented in AGENTS.md
+- [x] used by at least one other scenario
 
 ## Notes
 
@@ -111,3 +111,5 @@ Self-test (xtask lab --selftest)
 
 
 - **2026-11-16 implementation attempt:** Added the app capture hook, WinRT/D3D11 staging readback and window wiring. `cargo xtask check` passes fmt, clippy, tests and spec but the LAB-03 selftest fails: `IGraphicsCaptureItemInterop::CreateForWindow` returns `0x80070424` (specified service does not exist). A direct isolated lab shot reproduced the error. No service configuration was changed. Completion, deterministic output, and the remaining checklist require a working Windows Graphics Capture environment and successful selftest. The previously recorded parallel platform evidence test flaked once; the final check's test phase passed.
+
+- **2026-11-16 direct swapchain implementation (supersedes the Graphics Capture approach and blocker above).** Lab startup installs a process-local DXGI Present vtable detour before GPUI creates its window. The detour reads the D3D11 backbuffer via staging CopyResource/Map and caches straight-alpha RGBA; shots wait for the first frame and resize/encode the latest cache. The metadata source is `d3d11-swapchain`. No Windows Graphics Capture service is required. `cargo xtask lab --selftest` passed all 21 lab-03-shot checks at both scales, including unfocused/foreground and log assertions; artifacts: `target/lab-selftest/run-8780/shot`. The shot command is documented in AGENTS.md section 4.1, and the selftest scenario exercises it. `cargo xtask check` passed with `RUST_TEST_THREADS=1`; a parallel run hit the existing process-global log race in `zug-platform::tests::applied_log_is_separate_from_the_dry_run_log`. The spec calls for a fixed wallpaper blur; the current lab paints the token tint over transparency instead, so a reference wallpaper blur remains a visual follow-up.
