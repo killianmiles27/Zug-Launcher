@@ -1,0 +1,54 @@
+# SYS-01 — Lock Screen (LockWorkStation)
+#
+# Executed end to end by `cargo xtask lab --filter sys-01`. The lab
+# instance (name `srch-sys-01`, not `sys-01`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `calc-01.toml` / `srch-calc-01`). Follow-up for the
+# coordinator: generalize that check to include `sys-` names.
+#
+# The execution half lives in `crates/zug-sys/src/exec.rs`
+# (`lock_screen` → `LockWorkStation`) and is proven by the
+# `zug-sys` unit tests (`dry_run_dispatch_covers_every_sys_command`,
+# `dry_run_wrappers_hit_the_same_plans`: the dry-run log records
+# `LockWorkStation` and the OS is never locked). Catalog/keyword
+# finding (`lock`, `lock screen`, `secure`) is proven by
+# `catalog::tests::every_required_keyword_finds_its_command` and
+# `search_items_rank_by_keyword_with_zug_search` over the 14-entry
+# `zug-sys` catalogue. This scenario proves the lab-visible half: the
+# `lock` query ranks the fixture `Lock` row first, lint-clean in budget.
+
+id = "srch-sys-01"
+title = "Lock Screen: lock query ranks Lock first, LockWorkStation proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "lock"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "lock-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Lock"
+query = "lock"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

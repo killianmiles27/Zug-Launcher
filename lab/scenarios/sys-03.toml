@@ -1,0 +1,41 @@
+# SYS-03 — Hibernate (SetSuspendState true)
+#
+# Executed end to end by `cargo xtask lab --filter sys-03`. Same
+# `srch-sys-03` lab-name note as sys-01. Execution
+# (`hibernate` → `SetSuspendState Hibernate=true ForceCritical=false
+# DisableWakeEvents=false`) and keyword finding are proven by the
+# `zug-sys` unit tests listed in sys-01. Lab-visible half: `hibernate`
+# ranks `Hibernate` first, lint-clean in budget.
+
+id = "srch-sys-03"
+title = "Hibernate: hibernate query ranks Hibernate first, SetSuspendState proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hibernate"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hibernate-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Hibernate"
+query = "hibernate"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,0 +1,46 @@
+# SYS-07 — Toggle Energy Saver (registry toggle seam)
+#
+# Executed end to end by `cargo xtask lab --filter sys-07`. Same
+# `srch-sys-07` lab-name note as sys-01. Execution
+# (`toggle_energy_saver` → `RegSetValueExW HKCU\Software\Microsoft\EnergySaver
+# EnergySaverEnabled` toggle) and `battery saver`/`power mode` finding
+# are proven by the `zug-sys` unit tests listed in sys-01. The fixture
+# catalog carries no Energy Saver row (`POWER & BATTERY` is the nearest
+# display-power row), so this scenario proves the shell side on a live
+# instance — the same pattern as SRCH-08/13/14: an `hdr` query still
+# ranks `Toggle HDR` first, lint-clean in budget — while the toggle
+# itself is proven in unit tests. Win11 24H2 behavior (no public setter
+# API, per-user value + policy) is documented in the SYS-07 Notes.
+
+id = "srch-sys-07"
+title = "Toggle Energy Saver: shell stays clean; energy-saver toggle proven in unit tests"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

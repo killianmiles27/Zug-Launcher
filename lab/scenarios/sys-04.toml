@@ -1,0 +1,76 @@
+# SYS-04 — Restart / Shut Down / Log Out (ExitWindowsEx, confirm guard)
+#
+# Executed end to end by `cargo xtask lab --filter sys-04`. Same
+# `srch-sys-04` lab-name note as sys-01. Execution
+# (`restart`/`shut_down`/`log_out` → enable `SE_SHUTDOWN_NAME` +
+# `ExitWindowsEx EWX_REBOOT`/`EWX_SHUTDOWN`/`EWX_LOGOFF`) and the
+# Enter-to-confirm guard (`Press Enter again to … · Esc to cancel`,
+# two Enters or Esc cancels) are proven by the `zug-sys` unit tests
+# (`confirm::tests`, `exec::tests::arming_records_no_win32_effects`,
+# `dry_run_dispatch_covers_every_sys_command`). Keyword finding
+# (`reboot`, `power off`, `sign out`) is proven over the `zug-sys`
+# catalogue in `catalog::tests`; this scenario uses the
+# fixture-verbatim `reboot`/`shutdown`/`sign out` queries.
+# `close`/`open` resets the query between segments (the runner only
+# appends on `type`); the final assert pins the `Log Out` segment.
+# Lab-visible half: each query ranks its trio member first,
+# lint-clean in budget. No `Enter` is pressed here: the lab shell only
+# records the launch toast, and the two-step Win32 dispatch itself is
+# the unit-tested guard above.
+
+id = "srch-sys-04"
+title = "Restart/Shut Down/Log Out: reboot, shutdown and sign out each rank their command first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "reboot"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "reboot-query"
+
+[[step]]
+close = true
+
+[[step]]
+open = true
+
+[[step]]
+type = "shutdown"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "shutdown-query"
+
+[[step]]
+close = true
+
+[[step]]
+open = true
+
+[[step]]
+type = "sign out"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "sign-out-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Log Out"
+query = "sign out"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

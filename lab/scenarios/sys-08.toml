@@ -1,0 +1,49 @@
+# SYS-08 — Play/Pause, Next/Previous Track, Seek ±10s (SMTC + SendInput)
+#
+# Executed end to end by `cargo xtask lab --filter sys-08`. Same
+# `srch-sys-08` lab-name note as sys-01. Execution
+# (`play_or_pause_media`/`next_track`/`previous_track`/`seek_forward`/
+# `seek_backward` → SMTC `TryPlayAsync`/`TryPauseAsync`/`TrySkipNextAsync`/
+# `TrySkipPreviousAsync`/`TryChangePlaybackPositionAsync` with
+# `SendInput VK_MEDIA_*` fallback for transport) and keyword finding
+# (`play`, `pause`, `next`, `previous`, `seek`, `music`, `media`) are
+# proven by the `zug-sys` unit tests listed in sys-01. The fixture
+# catalog carries `Play or Pause Media`/`Next Track`/`Previous Track`
+# but no seek rows, so this scenario types the fixture-verbatim
+# `pause` query (unique keyword for `Play or Pause Media`); seek
+# finding is proven over the `zug-sys` catalogue in unit tests.
+# Lab-visible half: `pause` ranks `Play or Pause Media` first,
+# lint-clean in budget.
+
+id = "srch-sys-08"
+title = "Media transport: pause query ranks Play or Pause Media first, SMTC proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "pause"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "pause-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Play or Pause Media"
+query = "pause"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

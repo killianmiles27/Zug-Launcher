@@ -1,0 +1,45 @@
+# SYS-02 — Sleep (SetSuspendState false)
+#
+# Executed end to end by `cargo xtask lab --filter sys-02`. Same
+# `srch-sys-02` lab-name note as sys-01. Execution
+# (`sleep` → `SetSuspendState Hibernate=false ForceCritical=false
+# DisableWakeEvents=false`) and the `suspend`/`standby` keyword finding
+# are proven by the `zug-sys` unit tests listed in sys-01. The fixture
+# catalog carries `Sleep` with keywords `sleep/power/standby/nap` (no
+# `suspend` keyword), so this scenario types the fixture-verbatim
+# `sleep` query; `suspend` finding is proven over the `zug-sys`
+# catalogue in unit tests. Lab-visible half: `sleep` ranks `Sleep`
+# first, lint-clean in budget.
+
+id = "srch-sys-02"
+title = "Sleep: sleep query ranks Sleep first, SetSuspendState proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "sleep"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "sleep-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Sleep"
+query = "sleep"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

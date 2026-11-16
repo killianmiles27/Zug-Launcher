@@ -1,0 +1,43 @@
+# SYS-05 — Sleep Displays (SC_MONITORPOWER broadcast)
+#
+# Executed end to end by `cargo xtask lab --filter sys-05`. Same
+# `srch-sys-05` lab-name note as sys-01. Execution
+# (`sleep_displays` → `SendMessageW HWND_BROADCAST WM_SYSCOMMAND
+# SC_MONITORPOWER 2`) and `monitor off` finding are proven by the
+# `zug-sys` unit tests listed in sys-01 (the fixture catalog carries
+# `Sleep Displays` without a `monitor off` keyword, so this scenario
+# types the fixture-verbatim `sleep displays` query). Lab-visible
+# half: the query ranks `Sleep Displays` first, lint-clean in budget.
+
+id = "srch-sys-05"
+title = "Sleep Displays: sleep displays query ranks Sleep Displays first, monitor-off proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "sleep displays"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "sleep-displays-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Sleep Displays"
+query = "sleep displays"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
