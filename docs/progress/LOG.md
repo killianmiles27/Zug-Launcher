@@ -40,3 +40,8 @@
 - Merged `CORE-21` (`hud` footer toasts + floating bottom-center HUD pill), `CALC-01` + `CALC-02` (`zug-calc` over `fend-core 1.5` + conversions + 90d FakeClock history, 47 tests), and `SRCH-02` + `SRCH-03` (`zug-search::store` SQLite WAL learned frecency/query picks + sensitivity presets 0.55/0.40/0.25). Marked all 5 `done` (`23` total `done`); verified `cargo xtask check` green on `main` after each merge.
 - Handled Pi Auto-Mode write block on `[APP-01, APP-02]` by retrying on Codex Terra (`term_7335d244` with `$env:TEMP\zug-app01-target` for sandbox Cargo lock isolation), now running final `cargo xtask check`.
 - Next: review & merge `[APP-01, APP-02]`, finish shell integrations (`zug-calc` card, `hud`, `focus`, `restore_focus`, `window_mode`), and launch Batch 8.
+
+## 2026-11-16 19:00 — Batch 7 Complete (`APP-01`, `APP-02` Done) & Batch 8 Launch
+- Merged `[APP-01, APP-02]` (`zug-apps` StartMenu/Desktop/`FOLDERID_AppsFolder` COM enumeration + `.lnk` parser + 64px `IShellItemImageFactory` icons + `icons.atlas` disk cache + GPUI `RenderImage` badges) from Codex Terra (`c019639`); verified `cargo xtask lab --filter app` (`run-22284`, `top="Arc"`) and full `cargo xtask check` green on `main`.
+- Marked `APP-01` and `APP-02` `done` (`25` features `done`); regenerated `docs/spec/INDEX.md`; pre-wired Batch 8 deps/stubs (`notify`, `Win32_System_Threading` in `zug-apps`, `zug-config` in `zug-app`, `ime` & `settings` modules).
+- Next: dispatch Batch 8 across 4 Muse workers (`[SRCH-04,06,10]`, `[APP-03,04,05,09]`, `[CORE-22]`, `[CORE-17]`) + 1 Codex Terra worker (`[CORE-12]`) with `$env:CARGO_TARGET_DIR` isolation.

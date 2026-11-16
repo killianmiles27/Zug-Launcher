@@ -46,3 +46,4 @@ zug-lab = { path = "crates/zug-lab" }
 zug-search = { path = "crates/zug-search" }
 zug-apps = { path = "crates/zug-apps" }
 zug-calc = { path = "crates/zug-calc" }
+zug-config = { path = "crates/zug-config" }

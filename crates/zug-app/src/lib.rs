@@ -19,10 +19,12 @@ pub mod focus;
 pub mod glass;
 pub mod hotkey;
 pub mod hud;
+pub mod ime;
 pub mod lab;
 pub mod placement;
 pub mod restore_focus;
 pub mod search;
+pub mod settings;
 pub mod window_lifecycle;
 pub mod window_mode;
 

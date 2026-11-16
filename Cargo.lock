@@ -7531,6 +7531,7 @@ dependencies = [
  "serde_json",
  "windows 0.61.3",
  "zug-apps",
+ "zug-config",
  "zug-lab",
  "zug-platform",
  "zug-search",
@@ -7542,6 +7543,7 @@ name = "zug-apps"
 version = "0.1.0"
 dependencies = [
  "image",
+ "notify",
  "serde",
  "windows 0.61.3",
  "zug-lab",

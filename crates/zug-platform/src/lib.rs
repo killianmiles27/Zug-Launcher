@@ -20,6 +20,7 @@ pub mod focus;
 pub mod glass;
 pub mod hotkey;
 pub mod hud;
+pub mod ime;
 pub mod instance_lock;
 pub mod monitor;
 pub mod restore_focus;

@@ -4,7 +4,7 @@ title: "Toasts & HUD"
 area: Core shell
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [CORE-03]
 crate: zug-app
 lane: muse
