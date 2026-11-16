@@ -58,3 +58,23 @@ Ranking suite + lab scenario + golden shot
   `LauncherView` rendering `actions_for_item` + `rank_actions` (filter
   `action.children` the same way when a sub-menu is open), dispatching on action
   ids as dry-runs in lab. No `zug-app` changes here.
+- 2026-11-16 shell-wire worker (feat/shell-wire): the overlay is wired.
+  On `actions_open`, `action_panel` builds the panel from
+  `actions_for_item` + `rank_actions` (definition order, primary first)
+  over the selected row (catalog lookup, `kind_for_tag` fallback for
+  fixture rows), card = window width token × 0.48 (no span token exists)
+  with double-painted `window_tint_compact` (no solid card token; 80%
+  over 80% ≈ 96%, so list text stops bleeding), first row highlighted
+  as the `Enter` target, sub-menus marked `›`. Evidence:
+  `actions-view.png`, `target/lab/run-18816/` (re-run with the final
+  paint). Filtering the panel by panel-typed text and dispatching on
+  action ids stay follow-ups (no lab chord routes into the panel).
+- Also wired in the same task: the live `CalcCard` (CALC-01..04) renders
+  on `Calculator` rows (`calculator_card` re-derives `CalResult::to_card`
+  per frame; `percent-query.png` shows `52% of 900 → 468` with
+  `Enter to copy`/`Ctrl+Enter to paste` hints, `target/lab/run-21080/`),
+  and calculator detection moved into `search::is_calculator_query`
+  (won/zl/symbols + `5pm`/`time in`/`days until`, gated on engine
+  success) because `crates/zug-search/**` is outside this task's owned
+  paths — this closes CALC-04's documented follow-up; `calc-01..04`
+  scenarios re-ran green in the same check.

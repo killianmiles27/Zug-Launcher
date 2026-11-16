@@ -14,14 +14,16 @@
 # trees (Primary Enter, Secondary Ctrl+Enter, Tertiary
 # Ctrl+Shift+Enter, sub-menus, shortcut-chip overrides), unique ids,
 # definition order on empty query, and filtering that reuses `rank()`
-# (so typos and tiers behave like root search). This scenario proves the
-# shell side on a live instance: Ctrl+K toggles the actions view over
-# the ranked `hdr` selection, lint-clean within budget. The GPUI Action
-# Panel overlay itself lands with the `LauncherView` wiring after Batch
-# 8 (render from `actions_for_item` + `rank_actions`).
+# (so typos and tiers behave like root search).
+#
+# Shell wiring (shell-wire task): when `actions_open` is set (Ctrl+K),
+# `LauncherView` overlays the selected row's panel — `actions_for_item`
+# on the catalog item + `rank_actions` in definition order — as a card
+# over the list (`actions-view.png`). The snapshot rows/bottom `top`
+# stay the launcher rows, exactly as the asserts below pin.
 
 id = "srch-10"
-title = "Action Panel: Ctrl+K opens actions view over hdr selection"
+title = "Action Panel: Ctrl+K overlays the Toggle HDR actions over the list"
 fixtures = ["apps:realistic-pc"]
 
 [[step]]

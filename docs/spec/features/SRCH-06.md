@@ -59,3 +59,11 @@ Ranking suite + lab scenario + golden shot
   `matched_alias` and focus argument 1 from `alias_invocation` in `LauncherView`;
   persist via `AliasManager::all`/`from_pairs` (sorted pairs, last write wins).
   No `zug-config` changes here.
+- 2026-11-16 shell-wire worker (feat/shell-wire): the alias tag is wired.
+  `search::alias_badge` = `matched_alias` over the catalog item, and
+  `result_title` renders the badge chip (display alias as typed, e.g.
+  `VSC`) after the title on exact whole-query alias hits only
+  (`vsc-query.png`, `target/lab/run-4472/`; verified against
+  `docs/reference/raycast-01.png` row rhythm). Argument-focus
+  (`alias_invocation` → focus arg 1) renders with the input field,
+  still a follow-up.

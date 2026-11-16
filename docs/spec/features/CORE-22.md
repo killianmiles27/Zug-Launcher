@@ -72,4 +72,19 @@ Lab scenario + ui-lint + golden shot
   style) instead: please run `cargo fmt --all` and `cargo xtask check` at review
   before merging. Gate was green except fmt on first run (clippy, test, spec,
   perf smoke, lab selftest, ui-lint all passed on main before fmt-only edits).
+- 2026-11-16 shell-wire worker (feat/shell-wire): the root-to-Settings route
+  is wired in `LauncherView`. `sync_shell_state` latches the Settings
+  window (`settings::settings_shell` over a lazily-built `SettingsView`)
+  on exactly two lab events — `action`/`open-settings` (`Enter` on Open
+  Settings) and `key`/`ctrl+,` — per `reaction_for`, and closing the
+  launcher unlatches to bare glass. The lab-isolation bug this exposed
+  (the route first read the REAL user config because `xtask lab` passes
+  `--lab NAME` without `ZUG_LAB`) is fixed by pinning `ZUG_LAB` in
+  `LabRuntime::start`; `core-22.toml` now proves the `Enter` trigger
+  (`settings-open.png`, `event=action/open-settings`, `target/lab/run-
+  25952/`) and `core-12.toml` the `Ctrl+,` trigger. Typing `settings`
+  alone never swaps the shell, so lab selftests stay green.
+  `settings_search_items` are still NOT in the root catalog (deliberate:
+  they would break `row_count=1` for `settings` if the unified search
+  were installed for `core-*`; it stays fixture-only there).
 

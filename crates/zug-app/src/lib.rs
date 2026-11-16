@@ -35,11 +35,13 @@ pub mod window_lifecycle;
 pub mod window_mode;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
-    div, img, px, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render,
+    div, img, px, size, App, Bounds, Context, Div, FontWeight, IntoElement, ParentElement, Render,
     Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
+use zug_config::ConfigStore;
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
 use zug_ui::{Rgba, Tokens};
@@ -90,13 +92,61 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// frames never re-rank). A closed launcher renders as the bare glass,
 /// matching the closed layout dump. The real window ([`LauncherView::new`])
 /// renders the unified empty-query catalog directly.
-#[derive(Clone, Debug, Default)]
+///
+/// Shell wiring on top of the snapshot (this task): the CORE-22
+/// Settings window latches on `Enter` on `Open Settings` or `Ctrl+,`
+/// and covers the shell until the launcher closes; `Ctrl+F` toggles
+/// the selected row in the shared [`search::favorites`] manager
+/// (SRCH-04); rows that matched an alias show an alias badge (SRCH-06);
+/// `Ctrl+K` overlays the selected row's actions (SRCH-10); `Calculator`
+/// rows render the live `CalcCard` (CALC-01..04); the footer toast is
+/// the HUD [`hud::ToastManager`]'s current toast; and `compact_mode`
+/// config renders the compact bar with its favorites strip
+/// ([`window_mode`]).
+#[derive(Debug)]
 pub struct LauncherView {
     glass_applied: bool,
     glass_attempted: bool,
     app_state: Option<Arc<LabAppState>>,
     viewed_version: Option<u64>,
     viewed_snapshot: Option<StateSnapshot>,
+    /// The CORE-22 Settings window, created lazily on the first
+    /// `Open Settings` trigger so views that never open it pay nothing.
+    settings: Option<settings::SettingsView>,
+    /// Latched while the Settings window covers the root shell.
+    settings_open: bool,
+    /// Lab events already reacted to (settings route, `Ctrl+F` toggle).
+    events_seen: usize,
+    /// Snapshot toasts already mirrored into `toast_manager`.
+    toasts_mirrored: usize,
+    /// Last mirrored toast text, the footer fallback after expiry.
+    last_toast_text: String,
+    /// Footer toast source (HUD `ToastManager`, CORE-07).
+    toast_manager: hud::ToastManager,
+    /// Wall-clock origin for `ToastManager` virtual times.
+    started: Instant,
+    /// Window mode from `config.toml` (`compact_mode`).
+    window_mode: window_mode::WindowModeConfig,
+}
+
+impl Default for LauncherView {
+    fn default() -> Self {
+        Self {
+            glass_applied: false,
+            glass_attempted: false,
+            app_state: None,
+            viewed_version: None,
+            viewed_snapshot: None,
+            settings: None,
+            settings_open: false,
+            events_seen: 0,
+            toasts_mirrored: 0,
+            last_toast_text: "Ready".to_owned(),
+            toast_manager: hud::ToastManager::new(),
+            started: Instant::now(),
+            window_mode: Self::configured_window_mode(),
+        }
+    }
 }
 
 impl LauncherView {
@@ -164,6 +214,127 @@ impl LauncherView {
             .clone()
             .expect("render cache is filled")
     }
+
+    /// Window mode from the live `config.toml` (`compact_mode`).
+    ///
+    /// Compact carries the favorites strip (`compact_with_favorites`):
+    /// the config has no dedicated "show favorites in compact" key, and
+    /// the strip is the whole point of the mode on an empty query. Reads
+    /// go through `ConfigStore::from_env`, so lab windows read the
+    /// isolated lab config dir, and a missing/invalid file is expanded.
+    fn configured_window_mode() -> window_mode::WindowModeConfig {
+        let store = ConfigStore::from_env();
+        if store.snapshot().app.compact_mode {
+            window_mode::WindowModeConfig::compact_with_favorites()
+        } else {
+            window_mode::WindowModeConfig::expanded()
+        }
+    }
+
+    /// The CORE-22 Settings window route, latched on the first trigger.
+    ///
+    /// The window lives over the same `ConfigStore::from_env` the rest
+    /// of the shell reads, so in lab mode it opens the isolated lab
+    /// `config.toml` — where `autostart_row` shows the current
+    /// `Open at login` mode (CORE-12) from the platform read.
+    fn open_settings(&mut self) {
+        if self.settings.is_none() {
+            self.settings = Some(settings::SettingsView::new(Arc::new(
+                ConfigStore::from_env(),
+            )));
+        }
+        self.settings_open = true;
+    }
+
+    /// Virtual milliseconds since construction, for `ToastManager`.
+    fn toast_now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::from(u32::MAX))
+    }
+
+    /// Reacts to lab events that arrived since the previous frame.
+    ///
+    /// Two reactions, both gated so legacy behaviour cannot change:
+    ///
+    /// * the Settings route (CORE-22) latches on `Enter` on the
+    ///   `Open Settings` row (an `action` event with detail
+    ///   `open-settings`) or on the `Ctrl+,` chord (a `key` event) —
+    ///   and only those: typing `settings` must never replace the
+    ///   shell, which is what keeps the lab selftests green;
+    /// * `Ctrl+F` (SRCH-04) toggles the selected row in the shared
+    ///   favorites manager and re-registers the evaluator so the
+    ///   snapshot picks up the `Favorites` section on the next frame.
+    ///   The view is the only party that sees the event log, so it is
+    ///   the one that toggles; it only does so when the unified
+    ///   evaluator is installed (`has_search_evaluator`), leaving the
+    ///   fixture-evaluator labs (lab selftests, core-12/22) untouched.
+    ///
+    /// Snapshot toasts are mirrored into the footer `ToastManager` on
+    /// the same pass.
+    fn sync_shell_state(&mut self, snapshot: &StateSnapshot, window: &mut Window) {
+        if self.events_seen < snapshot.events.len() {
+            let mut toggled = false;
+            for event in &snapshot.events[self.events_seen..] {
+                match reaction_for(&event.kind, &event.detail) {
+                    ShellReaction::OpenSettings => self.open_settings(),
+                    #[allow(clippy::single_match)]
+                    ShellReaction::ToggleFavorite => {
+                        if !self.settings_open {
+                            if let Some(state) = &self.app_state {
+                                if state.has_search_evaluator() {
+                                    if let Some(row) = snapshot.rows.get(snapshot.selection) {
+                                        search::toggle_favorite(&row.id);
+                                        state.set_search_evaluator(search::evaluator());
+                                        toggled = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ShellReaction::None => {}
+                }
+            }
+            self.events_seen = snapshot.events.len();
+            if toggled {
+                // The re-registered evaluator moved the version; paint the
+                // fresh snapshot (with the Favorites section) next frame.
+                window.request_animation_frame();
+            }
+        }
+        if snapshot.toasts.len() > self.toasts_mirrored {
+            let now = self.toast_now_ms();
+            for toast in &snapshot.toasts[self.toasts_mirrored..] {
+                self.toast_manager.show(
+                    hud::Toast::new_at(hud::ToastKind::Success, toast.message.clone(), now)
+                        .with_ttl(30_000),
+                );
+                self.last_toast_text = toast.message.clone();
+            }
+            self.toasts_mirrored = snapshot.toasts.len();
+        }
+    }
+}
+
+/// What [`LauncherView::sync_shell_state`] does with one lab event.
+///
+/// Pure so the trigger table is unit-testable without a window: the
+/// Settings route (CORE-22) fires on exactly two events, everything
+/// else is ignored (in particular, no query text ever opens Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellReaction {
+    /// Latch the Settings window (`Enter` on `Open Settings`, `Ctrl+,`).
+    OpenSettings,
+    /// Toggle the selected row in the favorites manager (`Ctrl+F`).
+    ToggleFavorite,
+    /// No shell reaction.
+    None,
+}
+
+fn reaction_for(kind: &str, detail: &str) -> ShellReaction {
+    match (kind, detail) {
+        ("action", "open-settings") | ("key", "ctrl+,") => ShellReaction::OpenSettings,
+        ("key", "ctrl+f") => ShellReaction::ToggleFavorite,
+        _ => ShellReaction::None,
+    }
 }
 
 impl Render for LauncherView {
@@ -183,7 +354,16 @@ impl Render for LauncherView {
         let snapshot = self.snapshot_for_render();
         if !snapshot.visible {
             // Closed launcher: the bare window (the dump does the same).
+            // Closing also exits the Settings route, so the next open
+            // always starts on the root shell.
+            self.settings_open = false;
             return root;
+        }
+        self.sync_shell_state(&snapshot, window);
+        if self.settings_open {
+            if let Some(view) = &self.settings {
+                return root.child(settings::settings_shell(view.state()));
+            }
         }
         if snapshot
             .rows
@@ -193,15 +373,148 @@ impl Render for LauncherView {
         {
             window.request_animation_frame();
         }
-        root.child(root_shell(snapshot))
+        if window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
+            == window_mode::WindowMode::Compact
+        {
+            return root.child(compact_shell(&snapshot));
+        }
+        let toast_text = {
+            self.toast_manager.tick(self.toast_now_ms());
+            self.toast_manager
+                .current(self.toast_now_ms())
+                .map(|toast| toast.title.clone())
+                .unwrap_or_else(|| self.last_toast_text.clone())
+        };
+        root.child(root_shell(snapshot, &toast_text))
     }
+}
+
+/// The `Ctrl+K` action panel overlay (SRCH-10): the selected row's
+/// contextual actions in definition order (primary first, so `Enter`
+/// works before anything is typed), each with its shortcut chip.
+/// Sub-menus carry a `›` marker. The item comes from the unified
+/// catalog by row id; fixture rows (legacy labs) fall back to a
+/// `SearchItem` built from the row itself.
+fn action_panel(snapshot: &StateSnapshot) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let header_style = &tokens.type_.section_header;
+    let title_style = &tokens.type_.row_title;
+    let tag_style = &tokens.type_.type_tag;
+    let row_height = layout.row_height;
+    let Some(row) = snapshot.rows.get(snapshot.selection) else {
+        return div();
+    };
+    let item = search::catalog_item_by_id(&row.id).unwrap_or_else(|| {
+        zug_search::SearchItem::new(
+            row.id.clone(),
+            row.title.clone(),
+            search::kind_for_tag(&row.tag),
+        )
+        .subtitle(row.subtitle.clone())
+    });
+    let actions = zug_search::actions::actions_for_item(&item);
+    let ranked = zug_search::rank_actions(&actions, "");
+    let mut panel = div()
+        .absolute()
+        .top(px(layout.search_bar_height + layout.spacing[3]))
+        .right(px(layout.spacing[3]))
+        // ~48% of the token window width (360 px of 750).
+        .w(px(layout.window_width * 0.48))
+        .flex()
+        .flex_col()
+        .rounded(px(layout.window_radius))
+        // The denser window tint painted twice: there is no solid card
+        // token, so two token-pure layers (80% over 80% ≈ 96%) keep
+        // the list from bleeding through the overlay.
+        .bg(gpui_color(tokens.color.window_tint_compact))
+        .px(px(layout.spacing[3]))
+        .py(px(layout.spacing[2]))
+        .gap(px(layout.spacing[0]))
+        .overflow_hidden();
+    // Second tint layer, filling the card under the content: 80% over
+    // 80% ≈ 96% opacity, so list text stops bleeding through. There is
+    // no solid card token, so this is the token-pure near-solid card.
+    panel = panel.child(
+        div()
+            .absolute()
+            .size_full()
+            .rounded(px(layout.window_radius))
+            .bg(gpui_color(tokens.color.window_tint_compact)),
+    );
+    panel = panel.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(layout.spacing[2]))
+            .child(
+                div()
+                    .text_size(px(header_style.size))
+                    .font_weight(FontWeight(header_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .child("Actions"),
+            )
+            .child(
+                div()
+                    .text_size(px(title_style.size))
+                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .truncate()
+                    .child(row.title.clone()),
+            ),
+    );
+    for (index, ranked_action) in ranked.iter().take(12).enumerate() {
+        let action = &ranked_action.action;
+        let title = if action.children.is_empty() {
+            action.title.clone()
+        } else {
+            format!("{}  ›", action.title)
+        };
+        let mut entry = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(layout.spacing[2]))
+            .h(px(row_height))
+            .px(px(layout.spacing[1]))
+            .rounded(px(layout.row_radius))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(title_style.size))
+                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .px(px(layout.spacing[1]))
+                    .rounded(px(layout.row_radius))
+                    .bg(gpui_color(tokens.color.tag_bg))
+                    .text_size(px(tag_style.size))
+                    .font_weight(FontWeight(tag_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.tag_text))
+                    .child(action.shortcut_label()),
+            );
+        if index == 0 {
+            // The primary action is the `Enter` target.
+            entry = entry.bg(gpui_color(tokens.color.accent_soft));
+        }
+        panel = panel.child(entry);
+    }
+    panel
 }
 
 /// The token root shell over the glass: search bar, divider, list,
 /// divider, footer. Full-size relative column so it paints above the
-/// absolute glass layers.
-fn root_shell(snapshot: StateSnapshot) -> impl IntoElement {
-    div()
+/// absolute glass layers. When `Ctrl+K` opened the action panel
+/// (`snapshot.actions_open`), the panel overlays the list.
+fn root_shell(snapshot: StateSnapshot, toast_text: &str) -> impl IntoElement {
+    let mut shell = div()
         .relative()
         .flex()
         .flex_col()
@@ -210,7 +523,85 @@ fn root_shell(snapshot: StateSnapshot) -> impl IntoElement {
         .child(divider())
         .child(result_list(&snapshot))
         .child(divider())
-        .child(footer(&snapshot))
+        .child(footer(toast_text));
+    if snapshot.actions_open {
+        shell = shell.child(action_panel(&snapshot));
+    }
+    shell
+}
+
+/// The compact bar ([`window_mode::WindowMode::Compact`] on an empty
+/// query, CORE-22 `compact_mode`): the search bar plus the favorites
+/// strip when compact carries one. The window stays 750×474, so the
+/// bar paints at the top over the glass; typing switches back to the
+/// full [`root_shell`].
+fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
+    let mut shell = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(search_bar(snapshot));
+    if let Some(strip) = favorites_strip_element() {
+        shell = shell.child(strip);
+    }
+    shell
+}
+
+/// The 44 px favorites strip for the compact bar (SRCH-04 §5.2):
+/// pinned rows in `FavoriteManager` order with `Ctrl+1..9` chips.
+/// `None` when nothing is pinned — an empty strip is never painted.
+fn favorites_strip_element() -> Option<impl IntoElement> {
+    let ids = search::favorite_ids();
+    if ids.is_empty() {
+        return None;
+    }
+    let strip = window_mode::FavoritesStrip::new(
+        ids.iter()
+            .map(|id| {
+                let title = search::catalog_item_by_id(id)
+                    .map(|item| item.title)
+                    .unwrap_or_else(|| id.clone());
+                window_mode::Favorite::new(id.clone(), title)
+            })
+            .collect(),
+    );
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.row_subtitle;
+    let mut element = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(window_mode::favorites_strip_height(true)))
+        .px(px(layout.spacing[3]));
+    for (index, favorite) in strip.favorites().iter().enumerate() {
+        let digit = window_mode::shortcut_digit(index).unwrap_or(0);
+        element = element.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[0]))
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .truncate()
+                        .child(favorite.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child(format!("Ctrl+{digit}")),
+                ),
+        );
+    }
+    Some(element)
 }
 
 /// 56 px search bar: logo, query/placeholder, Quick AI hint.
@@ -313,21 +704,34 @@ fn result_list(snapshot: &StateSnapshot) -> impl IntoElement {
             .unwrap_or_else(|| "Commands".to_owned());
         list = list.child(section_header(&title));
         for row in &snapshot.rows {
-            list = list.child(result_row(row, index == snapshot.selection));
+            list = list.child(list_row(row, index == snapshot.selection, &snapshot.query));
             index += 1;
         }
         return list;
     }
     // Multi-section snapshot: rows arrive grouped, so a header opens
-    // whenever the row's section changes.
+    // whenever the row's section changes. A leading `favorites` section
+    // (SRCH-04) does not follow from the row tags — its rows keep the
+    // tags of their kinds — so its rows are the manager's ids in
+    // snapshot order, rendered first under the `Favorites` header.
+    // (Favorite rows arrive grouped at the front, so one pass suffices.)
+    let favorite_ids = search::favorite_ids();
+    let favorites_section = snapshot
+        .sections
+        .iter()
+        .any(|section| section.id == "favorites");
     let mut current: Option<String> = None;
     for row in &snapshot.rows {
-        let (_, title) = search::section_for_tag(&row.tag);
+        let title = if favorites_section && favorite_ids.contains(&row.id) {
+            "Favorites".to_owned()
+        } else {
+            search::section_for_tag(&row.tag).1
+        };
         if current.as_deref() != Some(title.as_str()) {
             list = list.child(section_header(&title));
             current = Some(title);
         }
-        list = list.child(result_row(row, index == snapshot.selection));
+        list = list.child(list_row(row, index == snapshot.selection, &snapshot.query));
         index += 1;
     }
     list
@@ -346,11 +750,116 @@ fn section_header(title: &str) -> impl IntoElement {
         .child(title.to_owned())
 }
 
-/// One 40 px result row: icon badge, title + subtitle, type tag.
-fn result_row(row: &Row, selected: bool) -> impl IntoElement {
+/// One list row: the live calculator card for `Calculator` rows
+/// (CALC-01..04), a regular row otherwise.
+fn list_row(row: &Row, selected: bool, query: &str) -> Div {
+    if row.tag == "Calculator" {
+        calculator_card(row, selected, query)
+    } else {
+        result_row(row, selected, query)
+    }
+}
+
+/// The live calculator card (CALC-01..04): the query on top, the
+/// answer large, and `Enter to copy` / `Ctrl+Enter to paste` hints plus
+/// the `Calculator` tag at the right. Re-derived from the query on
+/// every frame via `CalResult::to_card`, so the snapshot's routing row
+/// and this card can never disagree. If the engine refuses the query
+/// (the routing row exists but nothing evaluates), the routing text
+/// renders in the card shape instead of a broken answer.
+fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
+    let calc_card = match zug_calc::Calculator::new().evaluate(query) {
+        Ok(result) => result.to_card(),
+        Err(_) => zug_calc::CalcCard {
+            query: query.to_owned(),
+            result: row.subtitle.clone(),
+            copy_text: String::new(),
+            paste_text: String::new(),
+            enter_hint: "Enter to copy".to_owned(),
+            ctrl_enter_hint: "Ctrl+Enter to paste".to_owned(),
+            tag: "Calculator".to_owned(),
+        },
+    };
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let title_style = &tokens.type_.row_title;
+    let input = &tokens.type_.search_input;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let mut card = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.row_height * 2.0))
+        .px(px(layout.spacing[1]))
+        .rounded(px(layout.row_radius));
+    if selected {
+        card = card.bg(gpui_color(tokens.color.accent_soft));
+    }
+    card.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .truncate()
+                    .child(calc_card.query.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(input.size))
+                    .font_weight(FontWeight(input.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(calc_card.result.clone()),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(layout.spacing[0]))
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .child(calc_card.enter_hint.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .child(calc_card.ctrl_enter_hint.clone()),
+            ),
+    )
+    .child(
+        div()
+            .px(px(layout.spacing[1]))
+            .py(px(layout.spacing[0]))
+            .rounded(px(layout.row_radius))
+            .bg(gpui_color(tokens.color.tag_bg))
+            .text_size(px(tag_style.size))
+            .font_weight(FontWeight(tag_style.weight as f32))
+            .text_color(gpui_color(tokens.color.tag_text))
+            .child(calc_card.tag.clone()),
+    )
+}
+
+/// One 40 px result row: icon badge, title + subtitle, type tag.
+///
+/// When the whole query is an exact alias of this row (SRCH-06), the
+/// alias badge renders on the title line next to the title — the
+/// display alias the user typed, like Raycast's alias tag.
+fn result_row(row: &Row, selected: bool, query: &str) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
     let subtitle_style = &tokens.type_.row_subtitle;
     let tag_style = &tokens.type_.type_tag;
     let initial = row.title.chars().next().unwrap_or('?').to_string();
@@ -394,14 +903,7 @@ fn result_row(row: &Row, selected: bool) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .child(
-                    div()
-                        .text_size(px(title_style.size))
-                        .font_weight(FontWeight(title_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child(row.title.clone()),
-                )
+                .child(result_title(row, query))
                 .child(
                     div()
                         .text_size(px(subtitle_style.size))
@@ -424,16 +926,50 @@ fn result_row(row: &Row, selected: bool) -> impl IntoElement {
         )
 }
 
-/// 40 px footer: toast/context left, actions right.
-fn footer(snapshot: &StateSnapshot) -> impl IntoElement {
+/// The result-row title line (SRCH-06): the row title, plus the alias
+/// badge chip when the whole query is an exact alias of this row.
+fn result_title(row: &Row, query: &str) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let tag_style = &tokens.type_.type_tag;
+    let title = div()
+        .flex_1()
+        .text_size(px(title_style.size))
+        .font_weight(FontWeight(title_style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_primary))
+        .truncate()
+        .child(row.title.clone());
+    let mut line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[0]))
+        .child(title);
+    if let Some(alias) = search::alias_badge(&row.id, query) {
+        line = line.child(
+            div()
+                .px(px(layout.spacing[0]))
+                .rounded(px(layout.row_radius))
+                .bg(gpui_color(tokens.color.tag_bg))
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.accent))
+                .child(alias),
+        );
+    }
+    line
+}
+
+/// The 40 px footer: toast/context left, actions right.
+///
+/// `toast_text` is the HUD `ToastManager`'s current toast (or the last
+/// mirrored snapshot toast, or `Ready`), threaded from the view so the
+/// manager stays the single footer source.
+fn footer(toast_text: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
-    let context = snapshot
-        .toasts
-        .last()
-        .map(|toast| toast.message.clone())
-        .unwrap_or_else(|| "Ready".to_owned());
     div()
         .flex()
         .flex_row()
@@ -448,7 +984,7 @@ fn footer(snapshot: &StateSnapshot) -> impl IntoElement {
                 .font_weight(FontWeight(style.weight as f32))
                 .text_color(gpui_color(tokens.color.text_secondary))
                 .truncate()
-                .child(context),
+                .child(toast_text.to_owned()),
         )
         .child(
             div()
@@ -549,5 +1085,33 @@ mod tests {
             state.snapshot().rows.first().map(|row| row.id.as_str()),
             Some("toggle-hdr")
         );
+    }
+
+    #[test]
+    fn settings_route_fires_on_open_settings_enter_and_ctrl_comma_only() {
+        // CORE-22: the route is `Enter` on Open Settings or `Ctrl+,` —
+        // never on query text (that is what keeps lab selftests green).
+        assert_eq!(
+            reaction_for("action", "open-settings"),
+            ShellReaction::OpenSettings
+        );
+        assert_eq!(reaction_for("key", "ctrl+,"), ShellReaction::OpenSettings);
+        assert_eq!(reaction_for("key", "ctrl+f"), ShellReaction::ToggleFavorite);
+        // Typing and launching anything else must not open Settings.
+        assert_eq!(reaction_for("action", "toggle-hdr"), ShellReaction::None);
+        assert_eq!(reaction_for("key", "enter"), ShellReaction::None);
+        assert_eq!(reaction_for("key", "ctrl+k"), ShellReaction::None);
+        assert_eq!(reaction_for("type", "settings"), ShellReaction::None);
+        assert_eq!(reaction_for("key", "settings"), ShellReaction::None);
+    }
+
+    #[test]
+    fn view_defaults_to_expanded_with_no_settings_route_latched() {
+        let view = LauncherView::new();
+        assert!(!view.settings_open);
+        assert!(view.settings.is_none());
+        assert_eq!(view.events_seen, 0);
+        assert_eq!(view.toasts_mirrored, 0);
+        assert_eq!(view.last_toast_text, "Ready");
     }
 }

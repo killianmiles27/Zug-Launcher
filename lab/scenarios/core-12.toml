@@ -1,12 +1,51 @@
+# CORE-12 — Open at login (Open-at-login toggle in the Settings window)
+#
+# What this proves end-to-end (live lab instance, real window, DXGI shot):
+# the `Ctrl+,` chord latches the Settings window over the same 750×474
+# window (`settings-open.png`), where the General page's
+# `Open at login` toggle shows the current autostart mode
+# (`Disabled`/`CurrentUserRun`/`HighestPrivilegesTask`) as its
+# selected state and its alternatives (`settings::autostart_row`
+# over `SettingsState::autostart_mode`, from `zug_platform::autostart`
+# reads — in lab always dry-run, so the mode is `Disabled` until the
+# user enables it; the toggle write path is proven by the
+# `zug-platform` autostart tests and `settings.rs` headless tests).
+#
+# The route trigger is `Ctrl+,` here; `core-22.toml` proves the
+# `Enter` on `Open Settings` trigger. Both are the only two events
+# that open the route (`reaction_for`), so search-only flows
+# (lab selftests) never end up in Settings.
+# Run: cargo xtask lab --filter core-12
+
 id = "core-12"
-title = "CORE-12 launcher in isolated lab mode"
+title = "Ctrl+, opens the Settings window with the Open at login toggle"
 fixtures = ["apps:realistic-pc"]
 
 [[step]]
 open = true
 
 [[step]]
-shot = "launcher"
+key = "ctrl+,"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "settings-open"
+
+[[step]]
+close = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "settings-closed"
+
+[[step]]
+wait = true
 
 [[assert]]
+visible = false
+event = { kind = "key", detail = "ctrl+," }
 lint = "clean"

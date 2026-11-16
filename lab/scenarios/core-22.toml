@@ -1,21 +1,28 @@
 # CORE-22 — Settings window
 #
 # What this proves end-to-end (live lab instance, real window, DXGI shot):
-# root search — the entry point to Zug settings — surfaces `Open Settings`
-# first for the query `settings`, within budget and lint-clean. The Settings
-# window itself (sidebar/pane over the live `config.toml` model, searchable
-# entries, comment-preserving saves) is proven headlessly in
-# `crates/zug-app/src/settings.rs` (window opens at 750x474, search
-# filtering, TOML round-trips, live-reload sync — 8 tests) and
-# `crates/zug-config/src/settings.rs` (11-page IA, the 25-entry catalog,
-# spec terms hotkey/gap/sensitivity/compact mode/open at login/interface
-# size). The root catalog export (`settings_search_items`) is likewise
-# covered by those unit tests; wiring it into the root catalog is a
-# root-search change outside this task's owned paths.
+# root search surfaces `Open Settings` first for the query `settings`,
+# and pressing Enter on it (an `action` event with detail `open-settings`)
+# latches the Settings window over the same 750×474 window
+# (`settings-open.png`: sidebar + pane over the live `config.toml`
+# model, built by `settings::settings_shell` from
+# `SettingsView`/`SettingsState` which are proven headlessly in
+# `crates/zug-app/src/settings.rs` — window opens at 750x474, search
+# filtering, TOML round-trips, live-reload sync — 8 tests — and
+# `crates/zug-config/src/settings.rs` for the 11-page IA / 25-entry
+# catalog).
+#
+# The route is deliberately narrow (shell-wire task): `reaction_for`
+# latches ONLY on `Enter` on `Open Settings` (`action`/`open-settings`)
+# or `Ctrl+,` (`key`/`ctrl+,`) — typing `settings` never replaces the
+# shell — so the lab selftests (which only drive search) are
+# unaffected. `core-12.toml` proves the `Ctrl+,` trigger; this
+# scenario proves the `Enter` trigger and that closing the launcher
+# exits the route back to bare glass.
 # Run: cargo xtask lab --filter core-22
 
 id = "core-22"
-title = "Settings: root search surfaces Open Settings first, lint-clean"
+title = "Settings: Enter on Open Settings opens the Settings window over the shell"
 fixtures = ["apps:realistic-pc"]
 
 [[step]]
@@ -28,10 +35,13 @@ type = "settings"
 shot = "settings-row"
 
 [[step]]
-key = "down"
+key = "enter"
 
 [[step]]
 sleep_ms = 300
+
+[[step]]
+shot = "settings-open"
 
 [[step]]
 close = true
@@ -50,5 +60,6 @@ top = "Open Settings"
 row_count = 1
 query = "settings"
 visible = false
+event = { kind = "action", detail = "open-settings" }
 lint = "clean"
 perf = { keystroke_to_results_ms = 8 }

@@ -12,14 +12,17 @@
 # `matched_alias_names_the_winning_alias_only_on_exact_hits`): multiple
 # aliases per item, one owner per alias (last assignment wins), Tier 0
 # exact-alias beating an exact title, normalized lookup, and the
-# `"alias "` → focus-argument-1 signal (`AliasInvocation`). This
-# scenario proves the lab-visible half: the fixture `vsc` alias + acronym
-# ranks Visual Studio Code first, lint-clean within budget. The alias
-# tag / argument-focus rendering lands with the `LauncherView` wiring
-# after Batch 8 (eat from `matched_alias` / `alias_invocation`).
+# `"alias "` → focus-argument-1 signal (`AliasInvocation`).
+#
+# Shell wiring (shell-wire task): for a row whose catalog item has the
+# whole query as an exact alias, `LauncherView` renders the alias badge
+# chip on the title line (`search::alias_badge` over `matched_alias`) —
+# see `vsc-query.png` (the `vsc` chip next to Visual Studio Code).
+# The badge is a GPUI rendering detail; the snapshot/layout dump keep
+# the ranked row unchanged.
 
 id = "srch-06"
-title = "Exact alias vsc ranks Visual Studio Code first"
+title = "Exact alias vsc ranks Visual Studio Code first, with the alias badge"
 fixtures = ["apps:realistic-pc"]
 
 [[step]]

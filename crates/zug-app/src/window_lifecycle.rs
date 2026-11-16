@@ -26,6 +26,11 @@ use gpui::{App, WindowOptions};
 
 use zug_platform::window_lifecycle::LifecycleCall;
 
+use crate::focus::{
+    apply_decision_to_warm, FocusLossController, FocusLossPolicy, PlatformFocusEvent,
+};
+use crate::restore_focus::PreviousFocusTracker;
+
 /// Hotkey → visible budget in milliseconds (perf-budgets.toml).
 pub const INSTANT_SHOW_BUDGET_MS: f64 = 16.0;
 
@@ -93,10 +98,19 @@ pub struct ShowReport {
 /// still toggles, but the platform wrappers return
 /// [`zug_platform::window_lifecycle::LifecycleMode::Unsupported`] evidence and
 /// no OS call is made.
+///
+/// Focus wiring: the controller owns a [`FocusLossController`] (CORE-05)
+/// and a [`PreviousFocusTracker`] (CORE-06). [`Self::show_now`] captures
+/// the previous foreground before showing; [`Self::hide_now`] hides and
+/// restores it — feeding their evidence through the same `ShowReport`
+/// channel as the show/hide calls (the restore itself only ever parks
+/// the launcher and refocuses the recorded app, never destroys).
 pub struct PreWarmWindow {
     hwnd: isize,
     state: WarmState,
     stats: PreWarmStats,
+    focus_controller: FocusLossController,
+    previous_focus: PreviousFocusTracker,
 }
 
 impl PreWarmWindow {
@@ -106,6 +120,8 @@ impl PreWarmWindow {
             hwnd,
             state: WarmState::Cold,
             stats: PreWarmStats::default(),
+            focus_controller: FocusLossController::new(FocusLossPolicy::new()),
+            previous_focus: PreviousFocusTracker::new(hwnd),
         }
     }
 
@@ -115,8 +131,47 @@ impl PreWarmWindow {
     }
 
     /// Re-points the controller at a (re-)discovered window handle.
+    ///
+    /// The previous-focus tracker is rebuilt for the new handle: a
+    /// record aimed at the old window would restore the wrong target.
     pub fn set_hwnd(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
+        self.previous_focus = PreviousFocusTracker::new(hwnd);
+    }
+
+    /// The stateful focus-loss controller (CORE-05).
+    pub fn focus_controller(&self) -> &FocusLossController {
+        &self.focus_controller
+    }
+
+    /// The mutable focus-loss controller, e.g. to install a policy with
+    /// `set_policy` (compact-mode sync lives in [`Self::set_compact_mode`]).
+    pub fn focus_controller_mut(&mut self) -> &mut FocusLossController {
+        &mut self.focus_controller
+    }
+
+    /// The previous-foreground tracker (CORE-06).
+    pub fn previous_focus(&self) -> &PreviousFocusTracker {
+        &self.previous_focus
+    }
+
+    /// Syncs the focus policy's compact flag from the `compact_mode`
+    /// config (Raycast parity: compact collapses on hide).
+    pub fn set_compact_mode(&mut self, compact: bool) {
+        let mut policy = *self.focus_controller.policy();
+        policy.compact_mode = compact;
+        self.focus_controller.set_policy(policy);
+    }
+
+    /// Routes one classified focus event (from `WM_ACTIVATE` /
+    /// `WM_ACTIVATEAPP` via `zug_platform::focus`): decides under the
+    /// controller's policy and hides when the policy says so. Returns
+    /// the hide [`ShowReport`] when the window actually hid. The
+    /// `WM_*` dispatch loop itself is CORE-05's own hook; this is the
+    /// shell seam it calls into.
+    pub fn on_focus_event(&mut self, event: PlatformFocusEvent) -> Option<ShowReport> {
+        let decision = self.focus_controller.on_event(event);
+        apply_decision_to_warm(self, decision)
     }
 
     /// Current warm state.
@@ -172,9 +227,12 @@ impl PreWarmWindow {
     }
 
     /// Shows the window now (`ShowWindow` + `SetForegroundWindow` + `DwmFlush`)
-    /// and records the latency.
+    /// and records the latency. Captures the previous foreground first
+    /// (CORE-06) so the next hide can restore the app the user came from;
+    /// the capture is probe-only and does not change the show evidence.
     pub fn show_now(&mut self) -> ShowReport {
         let started = Instant::now();
+        self.previous_focus.capture_before_show();
         let evidence = zug_platform::window_lifecycle::show_instant(self.hwnd).to_vec();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.stats.shows += 1;
@@ -184,6 +242,7 @@ impl PreWarmWindow {
         self.stats.last_show_ms = Some(elapsed_ms);
         self.stats.max_show_ms = self.stats.max_show_ms.max(elapsed_ms);
         self.state = WarmState::Visible;
+        self.focus_controller.set_visible(true);
         ShowReport {
             visible: true,
             elapsed_ms,
@@ -193,13 +252,18 @@ impl PreWarmWindow {
         }
     }
 
-    /// Hides the window now (`ShowWindow(SW_HIDE)`, never destroyed).
+    /// Hides the window now (`ShowWindow(SW_HIDE)`, never destroyed) and
+    /// restores the previous foreground (CORE-06): the tracker's hide is
+    /// the evidence entry, exactly as the plain hide was, and the
+    /// restore is consumed whether or not it lands.
     pub fn hide_now(&mut self) -> ShowReport {
         let started = Instant::now();
-        let evidence = vec![zug_platform::window_lifecycle::hide_window(self.hwnd)];
+        let report = self.previous_focus.restore_on_hide();
+        let evidence = vec![report.hide];
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.stats.hides += 1;
         self.state = WarmState::Hidden;
+        self.focus_controller.set_visible(false);
         ShowReport {
             visible: false,
             elapsed_ms,
@@ -216,6 +280,8 @@ impl std::fmt::Debug for PreWarmWindow {
             .field("hwnd", &self.hwnd)
             .field("state", &self.state)
             .field("stats", &self.stats)
+            .field("focus_controller", &self.focus_controller)
+            .field("previous_focus", &self.previous_focus)
             .finish()
     }
 }
@@ -398,5 +464,70 @@ mod tests {
         let mut warm = PreWarmWindow::new(0x99);
         warm.set_hwnd(0x77);
         assert_eq!(warm.hwnd(), 0x77);
+    }
+
+    #[test]
+    fn show_captures_previous_focus_and_hide_restores_it() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        zug_platform::log().clear();
+        let mut warm = PreWarmWindow::new(0x1234);
+        warm.mark_painted();
+        // Show captures the previous foreground (the probe logs a
+        // `GetForegroundWindow` dry-run call) — and the show evidence
+        // is untouched by it.
+        let report = warm.show_now();
+        assert!(report.visible);
+        assert_eq!(report.evidence.len(), 3, "show evidence unchanged");
+        assert!(
+            zug_platform::log()
+                .entries()
+                .iter()
+                .any(|entry| entry.api == "GetForegroundWindow"),
+            "show must probe the foreground before showing (CORE-06)"
+        );
+        // Hide: the tracker's hide is the single evidence entry; the
+        // restore is consumed.
+        let hidden = warm.hide_now();
+        assert!(!hidden.visible);
+        assert_eq!(hidden.evidence.len(), 1, "hide evidence unchanged");
+        assert_eq!(
+            hidden.evidence[0].effect,
+            zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_HIDE")
+        );
+        assert!(warm.previous_focus().previous().is_none());
+        restore_lab(prior);
+        zug_platform::log().clear();
+    }
+
+    #[test]
+    fn focus_events_hide_when_policy_decides_and_pinned_stays_open() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut warm = PreWarmWindow::new(0x1234);
+        warm.mark_painted();
+        let _ = warm.show_now();
+        assert!(warm.state().is_visible());
+        // Unpinned deactivation hides.
+        let report = warm
+            .on_focus_event(PlatformFocusEvent::Deactivated)
+            .expect("deactivation hides a visible window");
+        assert!(!report.visible);
+        assert_eq!(warm.state(), WarmState::Hidden);
+        // A pinned window keeps open across deactivation.
+        let _ = warm.show_now();
+        warm.focus_controller_mut()
+            .set_policy(FocusLossPolicy::new().with_pinned(true));
+        assert!(warm
+            .on_focus_event(PlatformFocusEvent::Deactivated)
+            .is_none());
+        assert!(warm.state().is_visible());
+        // Activations never hide.
+        assert!(warm.on_focus_event(PlatformFocusEvent::Activated).is_none());
+        assert!(warm.state().is_visible());
+        // Compact sync reaches the policy.
+        warm.set_compact_mode(true);
+        assert!(warm.focus_controller().policy().compact_mode);
+        restore_lab(prior);
     }
 }
