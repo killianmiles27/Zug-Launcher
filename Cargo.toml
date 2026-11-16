@@ -6,6 +6,7 @@ members = [
     "crates/zug-app",
     "crates/zug-platform",
     "crates/zug-lab",
+    "crates/zug-search",
     "crates/zug-config",
     "crates/zugctl",
 ]

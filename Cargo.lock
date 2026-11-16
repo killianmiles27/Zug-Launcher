@@ -1920,6 +1920,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "frizbee"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19435f276a44d90570cb403d22fbe4b20c80eabc134f718d6ec0ae888eb47edc"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "futf"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7499,6 +7508,16 @@ name = "zug-platform"
 version = "0.1.0"
 dependencies = [
  "windows 0.61.3",
+]
+
+[[package]]
+name = "zug-search"
+version = "0.1.0"
+dependencies = [
+ "frizbee",
+ "serde",
+ "toml 0.8.23",
+ "zug-lab",
 ]
 
 [[package]]

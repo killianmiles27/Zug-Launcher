@@ -1,0 +1,22 @@
+[package]
+name = "zug-search"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Blended fuzzy ranking (tiers, field weights, frecency, popularity prior)"
+
+[dependencies]
+# docs/spec/stack.md: frizbee is the SIMD Smith-Waterman matcher (typo
+# tolerance, prefilter candidate generation — Pipeline 3 of
+# docs/spec/fuzzy-search.md). It only gates candidates; the blended score
+# (tiers, field weights, bonuses, priors) is computed deterministically in
+# this crate so ranking results and ScoreBreakdown dumps never depend on
+# SIMD scores.
+frizbee = "0.13"
+
+[dev-dependencies]
+# Integration tests rank the lab fixture catalog (fixtures in zug-lab, LAB-10)
+# and parse tests/ranking.toml.
+zug-lab = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
