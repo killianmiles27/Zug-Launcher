@@ -1,0 +1,51 @@
+# WINT-13 - Notes (floating markdown notes)
+#
+# Executed end to end by `cargo xtask lab --filter wint-13`. The scenario id
+# is `srch-wint-13` (not `wint-13`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-13`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The notes behaviours (pulldown-cmark
+# outline + task-list parsing, in-memory note-store CRUD, the
+# always-on-top window request and the Ctrl+J send-to-AI payload
+# builder, and the File SearchItem export) are proven by the
+# `zug-win` unit tests in `crates/zug-win/src/notes.rs`
+# (`outline_and_todos_come_from_pulldown_cmark`,
+# `store_crud_round_trips`,
+# `window_and_ai_payloads_carry_title_body_and_todos`). This
+# scenario proves the shell side on a live instance: a `create note`
+# query ranks the `Create Note` row first, lint-clean within budget.
+
+id = "srch-wint-13"
+title = "Notes: create note query ranks the create note row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "create note"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "create-note-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Create Note"
+query = "create note"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

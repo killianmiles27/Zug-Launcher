@@ -10,6 +10,23 @@
 //!   `ms-officeapp` neutralisation that stops `Hyper+W` launching Word.
 //! * [`emoji`] — WINT-09 Emoji & Symbols picker: `emojis`-crate search,
 //!   hand-curated symbol tables, skin-tone memory and recent picks.
+//! * [`games`] — WINT-03 Games launcher: Steam VDF/ACF, Epic .item,
+//!   GOG registry and Xbox MSIX parsers into [`SearchItem`]s.
+//! * [`selection`] — WINT-05 Explorer selection & selected text
+//!   (UIA `GetSelection` + Ctrl+C clipboard fallback, Explorer
+//!   `IShellWindows` walk), every COM block dry-run gated.
+//! * [`auto_quit`] — WINT-07 Auto Quit idle apps: deterministic
+//!   foreground-inactivity tracker + dry-run-gated graceful/hard quit.
+//! * [`screenshots`] — WINT-08 Screenshots search: folder index
+//!   plus injectable `Windows.Media.Ocr` OCR trait.
+//! * [`translator`] — WINT-10 Translator: `whatlang` detection,
+//!   pinned pairs, DeepL request builder + `zug-ai` port.
+//! * [`calendar`] — WINT-12 Calendar: Graph/Google JSON parsers,
+//!   PKCE challenge builder, Teams/Zoom/Meet link extractor.
+//! * [`notes`] — WINT-13 Notes: markdown outline/todo parsing,
+//!   in-memory note store, floating-window + send-to-AI payloads.
+//! * [`scripts`] — WINT-14 Script Commands: `@raycast` / `@zug`
+//!   header parser, modes, ANSI stripping and dry-run run plans.
 //!
 //! Every OS shell, registry, COM or power call in this crate is gated
 //! behind [`zug_platform::skip_if_dry_run`] (real executions are also
@@ -17,7 +34,15 @@
 //! instances (`ZUG_LAB`) are always dry-run and never install the hook
 //! ([`zug_platform::keyboard_hooks_allowed`]).
 
+pub mod auto_quit;
+pub mod calendar;
 pub mod emoji;
+pub mod games;
 pub mod hyper;
+pub mod notes;
 pub mod run;
+pub mod screenshots;
+pub mod scripts;
+pub mod selection;
 pub mod settings;
+pub mod translator;

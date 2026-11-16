@@ -1,0 +1,54 @@
+# WINT-05 - Explorer selection & selected text access
+#
+# Executed end to end by `cargo xtask lab --filter wint-05`. The scenario id
+# is `srch-wint-05` (not `wint-05`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-05`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The selection behaviours (UIA
+# IUIAutomationTextPattern::GetSelection provider with dry-run
+# short-circuit before any COM call, Ctrl+C clipboard save/restore
+# fallback ordering, Explorer IShellWindows -> IWebBrowserApp ->
+# IFolderView2 selection seam, File/Folder SearchItem export) are
+# proven by the `zug-win` unit tests in
+# `crates/zug-win/src/selection.rs`
+# (`fake_providers_return_injected_results`,
+# `clipboard_save_restore_preserves_user_data`,
+# `real_providers_short_circuit_before_com_in_lab`,
+# `explorer_items_export_file_and_folder_kinds`). This scenario
+# proves the shell side on a live instance: a `file explorer` query
+# ranks the `File Explorer` row first, lint-clean within budget.
+
+id = "srch-wint-05"
+title = "Selection: file explorer query ranks the explorer row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "file explorer"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "file-explorer-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "File Explorer"
+query = "file explorer"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

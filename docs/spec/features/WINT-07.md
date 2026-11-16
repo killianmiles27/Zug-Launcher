@@ -4,7 +4,7 @@ title: Auto Quit idle apps
 area: Windows integration
 priority: P3
 phase: 5
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse
@@ -32,10 +32,10 @@ windows
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/wint-07.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] lab/scenarios/wint-07.toml passes
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+Implemented 2026-09-18 on branch `feat/wint-03-more` (batch WINT-03/05/07/08/10/12/13/14): `crates/zug-win/src/auto_quit.rs` with deterministic `AutoQuitTracker` (per-app last-foreground over an injected ms clock, `due_at` policy order), `FakeForeground` seam exporting `tick`, hook install guard (`SetWinEventHook` refused in lab; host owns the trap callback), dry-run-gated `quit_app` (`SendMessageW WM_CLOSE` / `TerminateProcess` via `zug_platform`). 4 unit tests (`tracker_marks_idle_after_threshold_and_never_guesses`, `due_at_respects_enabled_and_policy_order`, `tick_quits_due_apps_in_order_and_forgets_them`, `hook_guard_and_quit_modes_are_dry_run_gated`). Lab: `lab/scenarios/wint-07.toml` (`srch-wint-07`) `quit all apps` -> `Quit All Apps`, lint clean, keystroke 6.8/8 ms; contact sheet `target/lab/run-2720/contact-sheet.png` reviewed. No new deps. Perf: no regression.

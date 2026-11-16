@@ -1,0 +1,52 @@
+# WINT-10 - Translator
+#
+# Executed end to end by `cargo xtask lab --filter wint-10`. The scenario id
+# is `srch-wint-10` (not `wint-10`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-10`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The translator behaviours (whatlang
+# auto-detection, pinned language pairs winning over the default
+# target, offline FakeTranslator, the pure DeepL request builder and
+# the zug-ai port with prompt shape) are proven by the `zug-win`
+# unit tests in `crates/zug-win/src/translator.rs`
+# (`language_detection_covers_major_languages`,
+# `pinned_favorites_win_over_the_default_target`,
+# `fake_and_deepl_requests_are_offline_and_deterministic`,
+# `ai_port_prompt_carries_only_language_codes`). This scenario
+# proves the lab side on a live instance: a translator-style query
+# keeps the shell visible and lint-clean (the same shape as
+# `srch-wint-04`, which has no hook install either).
+
+id = "srch-wint-10"
+title = "Translator: translate query keeps the shell safe and clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "translate"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "translate-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+query = "translate"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

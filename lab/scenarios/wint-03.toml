@@ -1,0 +1,54 @@
+# WINT-03 - Games launcher (Steam / Epic / GOG / Xbox)
+#
+# Executed end to end by `cargo xtask lab --filter wint-03`. The scenario id
+# is `srch-wint-03` (not `wint-03`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-03`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The games behaviours (Steam
+# libraryfolders.vdf + appmanifest_*.acf parsing, Epic .item JSON,
+# GOG registry-values model, Xbox MSIX AppxManifest parsing, launcher
+# deep-link launch URLs, SearchItem export with launcher subtitles and
+# dry-run-gated launches) are proven by the `zug-win` unit tests in
+# `crates/zug-win/src/games.rs` (`steam_libraryfolders_lists_every_root`,
+# `steam_appmanifest_parses_name_and_exe`,
+# `epic_item_parses_display_name_and_location`,
+# `gog_registry_and_xbox_manifest_parse`,
+# `search_items_tag_the_launcher_and_rank`,
+# `launch_records_a_dry_run_shell_call`). This scenario proves the
+# shell side on a live instance: a `steam` query ranks the `Steam`
+# row first, lint-clean within budget.
+
+id = "srch-wint-03"
+title = "Games launcher: steam query ranks the steam row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "steam"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "steam-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Steam"
+query = "steam"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

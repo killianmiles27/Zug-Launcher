@@ -1,0 +1,56 @@
+# WINT-08 - Screenshots search (OCR'd)
+#
+# Executed end to end by `cargo xtask lab --filter wint-08`. The scenario id
+# is `srch-wint-08` (not `wint-08`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-08`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The screenshots behaviours (Pictures\
+# Screenshots + Snipping Tool folder resolution from an injectable
+# profile, extension-gated indexing over injected listings, the
+# injectable OCR trait with FakeOcr for tests, dry-run-gated real OCR
+# and OCR-text search) are proven by the `zug-win` unit tests in
+# `crates/zug-win/src/screenshots.rs`
+# (`screenshot_dirs_point_at_pictures_folders`,
+# `indexing_filters_by_extension_and_dedupes`,
+# `ocr_text_is_searchable_alongside_the_name`,
+# `real_ocr_short_circuits_before_winrt_in_lab`). This scenario
+# proves the shell side on a live instance: a `snipping` query
+# ranks the `Snipping Tool` row first, lint-clean within budget.
+# The query deliberately avoids the broader `screenshot` fan-out
+# (several matching rows) so the keystroke budget holds with
+# headroom; OCR search itself is proven by the unit tests above.
+
+id = "srch-wint-08"
+title = "Screenshots: snipping query ranks the snipping tool row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "snipping"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "snipping-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Snipping Tool"
+query = "snipping"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,0 +1,52 @@
+# WINT-14 - Script Commands (Raycast-compatible)
+#
+# Executed end to end by `cargo xtask lab --filter wint-14`. The scenario id
+# is `srch-wint-14` (not `wint-14`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-14`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The script behaviours (@raycast.* and
+# @zug.* header parsing, silent/compact/fullOutput/inline modes with
+# refresh intervals, ANSI stripping, interpreter selection, dry-run
+# run plans and the Job timeout policy) are proven by the `zug-win`
+# unit tests in `crates/zug-win/src/scripts.rs`
+# (`headers_parse_raycast_and_zug_prefixes`,
+# `ansi_stripping_removes_colors_and_cursors`,
+# `run_plans_and_dry_run_execution_are_deterministic`). This
+# scenario proves the shell side on a live instance: a
+# `powershell` query ranks the `PowerShell 7` row first,
+# lint-clean within budget.
+
+id = "srch-wint-14"
+title = "Script Commands: powershell query ranks the shell row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "powershell"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "powershell-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "PowerShell 7"
+query = "powershell"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

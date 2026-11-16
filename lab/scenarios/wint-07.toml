@@ -1,0 +1,52 @@
+# WINT-07 - Auto Quit idle apps
+#
+# Executed end to end by `cargo xtask lab --filter wint-07`. The scenario id
+# is `srch-wint-07` (not `wint-07`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-07`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The auto-quit behaviours (deterministic
+# per-app last-foreground tracker over an injected clock, idle
+# thresholds, policy-ordered due lists, hook install guard refused in
+# lab, dry-run-gated WM_CLOSE / TerminateProcess quits) are proven by
+# the `zug-win` unit tests in `crates/zug-win/src/auto_quit.rs`
+# (`tracker_marks_idle_after_threshold_and_never_guesses`,
+# `due_at_respects_enabled_and_policy_order`,
+# `tick_quits_due_apps_in_order_and_forgets_them`,
+# `hook_guard_and_quit_modes_are_dry_run_gated`). This scenario
+# proves the shell side on a live instance: a `quit all apps` query
+# ranks the `Quit All Apps` row first, lint-clean within budget.
+
+id = "srch-wint-07"
+title = "Auto Quit: quit all apps query ranks the quit row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "quit all apps"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "quit-all-apps-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Quit All Apps"
+query = "quit all apps"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
