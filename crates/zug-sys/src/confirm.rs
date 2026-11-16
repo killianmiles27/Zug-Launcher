@@ -186,6 +186,16 @@ mod tests {
             SystemCommand::ToggleEnergySaver,
             SystemCommand::PlayOrPauseMedia,
             SystemCommand::NextTrack,
+            SystemCommand::VolumeUp,
+            SystemCommand::VolumeDown,
+            SystemCommand::MuteVolume,
+            SystemCommand::OpenVolumeMixer,
+            SystemCommand::SwitchAudioOutput,
+            SystemCommand::ToggleMicrophoneMute,
+            SystemCommand::ToggleCameraMute,
+            SystemCommand::ShowDesktop,
+            SystemCommand::ToggleSystemAppearance,
+            SystemCommand::EnableAutoDarkMode,
         ] {
             let mut fresh = ConfirmationState::new();
             assert_eq!(

@@ -1,0 +1,47 @@
+# SYS-12 — Toggle Microphone Mute (IAudioEndpointVolume on eCapture)
+#
+# Executed end to end by `cargo xtask lab --filter sys-12`. Lab name
+# `srch-sys-12` for the same reason as `sys-09.toml`.
+#
+# The fixture catalog has no mic-mute row; the closest lab-visible row
+# is the `Microphone access` privacy setting. The `microphone` query
+# ranks that fixture row first. The execution half lives in
+# `crate::audio::toggle_capture_muted` (default capture endpoint +
+# `IAudioEndpointVolume::SetMute`) with the `toggle_microphone_mute`
+# wrapper in `crates/zug-sys/src/exec.rs`, proven by the `zug-sys`
+# unit tests (`dry_run_dispatch_covers_every_sys_command`:
+# dry-run records `IAudioEndpointVolume::SetMute endpoint=eCapture`).
+# Catalog/keyword finding (`mic mute`) is proven by `catalog::tests`.
+
+id = "srch-sys-12"
+title = "Toggle Microphone Mute: microphone query ranks Microphone access first, capture mute proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "microphone"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "microphone-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Microphone access"
+query = "microphone"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,4 +1,4 @@
-//! Command catalog for SYS-01..08.
+//! Command catalog for SYS-01..15.
 //!
 //! [`SystemCommand`] is the Verb + Object catalogue Zug's root shell
 //! offers. [`catalog`] returns every command in stable display order;
@@ -24,7 +24,7 @@
 use zug_platform::SideEffect;
 use zug_search::{ItemKind, SearchItem};
 
-/// One built-in Windows system command (SYS-01..08).
+/// One built-in Windows system command (SYS-01..15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SystemCommand {
     /// SYS-01: `LockWorkStation`.
@@ -65,6 +65,44 @@ pub enum SystemCommand {
     SeekForward,
     /// SYS-08: SMTC `TryChangePlaybackPositionAsync(-10 s)`.
     SeekBackward,
+    /// SYS-09: `IAudioEndpointVolume` master volume +10 % (render).
+    VolumeUp,
+    /// SYS-09: `IAudioEndpointVolume` master volume -10 % (render).
+    VolumeDown,
+    /// SYS-09: `IAudioEndpointVolume::SetMasterVolumeLevelScalar` to 0 %.
+    SetVolume0,
+    /// SYS-09: set master volume to 25 %.
+    SetVolume25,
+    /// SYS-09: set master volume to 50 %.
+    SetVolume50,
+    /// SYS-09: set master volume to 75 %.
+    SetVolume75,
+    /// SYS-09: set master volume to 100 %.
+    SetVolume100,
+    /// SYS-09: `IAudioEndpointVolume::SetMute(true)` on render.
+    MuteVolume,
+    /// SYS-09: `IAudioEndpointVolume::SetMute(false)` on render.
+    UnmuteVolume,
+    /// SYS-10: `ShellExecuteW(sndvol.exe)` — opens the Volume Mixer UI.
+    OpenVolumeMixer,
+    /// SYS-11: `IPolicyConfig::SetDefaultEndpoint` for render output.
+    SwitchAudioOutput,
+    /// SYS-11: `IPolicyConfig::SetDefaultEndpoint` for capture input.
+    SwitchAudioInput,
+    /// SYS-12: `IAudioEndpointVolume::SetMute(toggled)` on capture.
+    ToggleMicrophoneMute,
+    /// SYS-13: HKCU camera consent-store toggle (`Allow`/`Deny`).
+    ToggleCameraMute,
+    /// SYS-14: `IShellDispatch4::ToggleDesktop` via `Shell.Application`.
+    ShowDesktop,
+    /// SYS-15: flips `AppsUseLightTheme` / `SystemUsesLightTheme`.
+    ToggleSystemAppearance,
+    /// SYS-15: forces dark (`AppsUseLightTheme = 0`).
+    SetDarkMode,
+    /// SYS-15: forces light (`AppsUseLightTheme = 1`).
+    SetLightMode,
+    /// SYS-15: dark when the local solar calc says night.
+    EnableAutoDarkMode,
 }
 
 impl SystemCommand {
@@ -85,6 +123,25 @@ impl SystemCommand {
             Self::PreviousTrack => "previous-track",
             Self::SeekForward => "seek-forward-10s",
             Self::SeekBackward => "seek-backward-10s",
+            Self::VolumeUp => "volume-up",
+            Self::VolumeDown => "volume-down",
+            Self::SetVolume0 => "set-volume-0",
+            Self::SetVolume25 => "set-volume-25",
+            Self::SetVolume50 => "set-volume-50",
+            Self::SetVolume75 => "set-volume-75",
+            Self::SetVolume100 => "set-volume-100",
+            Self::MuteVolume => "mute-volume",
+            Self::UnmuteVolume => "unmute-volume",
+            Self::OpenVolumeMixer => "open-volume-mixer",
+            Self::SwitchAudioOutput => "switch-audio-output",
+            Self::SwitchAudioInput => "switch-audio-input",
+            Self::ToggleMicrophoneMute => "toggle-microphone-mute",
+            Self::ToggleCameraMute => "toggle-camera-mute",
+            Self::ShowDesktop => "show-desktop",
+            Self::ToggleSystemAppearance => "toggle-system-appearance",
+            Self::SetDarkMode => "set-dark-mode",
+            Self::SetLightMode => "set-light-mode",
+            Self::EnableAutoDarkMode => "enable-auto-dark-mode",
         }
     }
 
@@ -105,6 +162,25 @@ impl SystemCommand {
             Self::PreviousTrack => "Previous Track",
             Self::SeekForward => "Seek Forward 10 Seconds",
             Self::SeekBackward => "Seek Backward 10 Seconds",
+            Self::VolumeUp => "Raise Volume",
+            Self::VolumeDown => "Lower Volume",
+            Self::SetVolume0 => "Set Volume 0%",
+            Self::SetVolume25 => "Set Volume 25%",
+            Self::SetVolume50 => "Set Volume 50%",
+            Self::SetVolume75 => "Set Volume 75%",
+            Self::SetVolume100 => "Set Volume 100%",
+            Self::MuteVolume => "Mute Volume",
+            Self::UnmuteVolume => "Unmute Volume",
+            Self::OpenVolumeMixer => "Open Volume Mixer",
+            Self::SwitchAudioOutput => "Switch Audio Output",
+            Self::SwitchAudioInput => "Switch Audio Input",
+            Self::ToggleMicrophoneMute => "Toggle Microphone Mute",
+            Self::ToggleCameraMute => "Toggle Camera Mute",
+            Self::ShowDesktop => "Show Desktop",
+            Self::ToggleSystemAppearance => "Toggle System Appearance",
+            Self::SetDarkMode => "Set Dark Mode",
+            Self::SetLightMode => "Set Light Mode",
+            Self::EnableAutoDarkMode => "Enable Auto Dark Mode",
         }
     }
 
@@ -122,6 +198,25 @@ impl SystemCommand {
             | Self::PreviousTrack
             | Self::SeekForward
             | Self::SeekBackward => "Media",
+            Self::VolumeUp
+            | Self::VolumeDown
+            | Self::SetVolume0
+            | Self::SetVolume25
+            | Self::SetVolume50
+            | Self::SetVolume75
+            | Self::SetVolume100
+            | Self::MuteVolume
+            | Self::UnmuteVolume
+            | Self::OpenVolumeMixer
+            | Self::SwitchAudioOutput
+            | Self::SwitchAudioInput
+            | Self::ToggleMicrophoneMute => "Audio",
+            Self::ToggleCameraMute => "Capture",
+            Self::ShowDesktop => "Windows",
+            Self::ToggleSystemAppearance
+            | Self::SetDarkMode
+            | Self::SetLightMode
+            | Self::EnableAutoDarkMode => "Personalization",
         }
     }
 
@@ -140,6 +235,24 @@ impl SystemCommand {
             | Self::PreviousTrack
             | Self::SeekForward
             | Self::SeekBackward => "SYS-08",
+            Self::VolumeUp
+            | Self::VolumeDown
+            | Self::SetVolume0
+            | Self::SetVolume25
+            | Self::SetVolume50
+            | Self::SetVolume75
+            | Self::SetVolume100
+            | Self::MuteVolume
+            | Self::UnmuteVolume => "SYS-09",
+            Self::OpenVolumeMixer => "SYS-10",
+            Self::SwitchAudioOutput | Self::SwitchAudioInput => "SYS-11",
+            Self::ToggleMicrophoneMute => "SYS-12",
+            Self::ToggleCameraMute => "SYS-13",
+            Self::ShowDesktop => "SYS-14",
+            Self::ToggleSystemAppearance
+            | Self::SetDarkMode
+            | Self::SetLightMode
+            | Self::EnableAutoDarkMode => "SYS-15",
         }
     }
 
@@ -261,6 +374,133 @@ impl SystemCommand {
                 "music",
                 "media",
             ],
+            Self::VolumeUp => &[
+                "raise volume",
+                "volume up",
+                "louder",
+                "volume",
+                "sound",
+                "audio",
+                "increase volume",
+            ],
+            Self::VolumeDown => &[
+                "lower volume",
+                "volume down",
+                "quieter",
+                "volume",
+                "sound",
+                "audio",
+                "decrease volume",
+            ],
+            Self::SetVolume0 => &["set volume", "volume 0", "0%", "volume", "sound", "audio"],
+            Self::SetVolume25 => &["set volume", "volume 25", "25%", "volume", "sound", "audio"],
+            Self::SetVolume50 => &["set volume", "volume 50", "50%", "volume", "sound", "audio"],
+            Self::SetVolume75 => &["set volume", "volume 75", "75%", "volume", "sound", "audio"],
+            Self::SetVolume100 => &[
+                "set volume",
+                "volume 100",
+                "100%",
+                "max volume",
+                "volume",
+                "sound",
+                "audio",
+            ],
+            Self::MuteVolume => &[
+                "mute volume",
+                "mute",
+                "silence",
+                "volume",
+                "sound",
+                "audio",
+                "mute sound",
+            ],
+            Self::UnmuteVolume => &[
+                "unmute volume",
+                "unmute",
+                "volume",
+                "sound",
+                "audio",
+                "restore sound",
+            ],
+            Self::OpenVolumeMixer => &[
+                "open volume mixer",
+                "volume mixer",
+                "mixer",
+                "app volume",
+                "per-app volume",
+                "sound",
+                "audio",
+            ],
+            Self::SwitchAudioOutput => &[
+                "switch audio output",
+                "switch audio",
+                "switch output",
+                "speakers",
+                "headphones",
+                "sound output",
+                "audio device",
+            ],
+            Self::SwitchAudioInput => &[
+                "switch audio input",
+                "switch audio",
+                "switch input",
+                "microphone",
+                "sound input",
+                "audio device",
+            ],
+            Self::ToggleMicrophoneMute => &[
+                "toggle microphone mute",
+                "mic mute",
+                "mute microphone",
+                "mute mic",
+                "microphone mute",
+                "mic",
+            ],
+            Self::ToggleCameraMute => &[
+                "toggle camera mute",
+                "camera mute",
+                "mute camera",
+                "webcam",
+                "camera",
+                "webcam mute",
+            ],
+            Self::ShowDesktop => &[
+                "show desktop",
+                "minimize all",
+                "desktop",
+                "show desktop windows",
+                "hide windows",
+            ],
+            Self::ToggleSystemAppearance => &[
+                "toggle system appearance",
+                "dark mode",
+                "light mode",
+                "theme",
+                "appearance",
+                "toggle theme",
+            ],
+            Self::SetDarkMode => &[
+                "set dark mode",
+                "dark",
+                "dark mode",
+                "theme",
+                "enable dark mode",
+            ],
+            Self::SetLightMode => &[
+                "set light mode",
+                "light",
+                "light mode",
+                "theme",
+                "enable light mode",
+            ],
+            Self::EnableAutoDarkMode => &[
+                "enable auto dark mode",
+                "auto dark mode",
+                "sunrise",
+                "sunset",
+                "dark mode",
+                "theme",
+            ],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
@@ -282,6 +522,25 @@ impl SystemCommand {
             Self::PreviousTrack => &["previous"],
             Self::SeekForward => &["seek"],
             Self::SeekBackward => &["seek"],
+            Self::VolumeUp => &["louder", "volume up"],
+            Self::VolumeDown => &["quieter", "volume down"],
+            Self::SetVolume0 => &["volume 0"],
+            Self::SetVolume25 => &["volume 25"],
+            Self::SetVolume50 => &["volume 50"],
+            Self::SetVolume75 => &["volume 75"],
+            Self::SetVolume100 => &["max volume"],
+            Self::MuteVolume => &["mute", "silence"],
+            Self::UnmuteVolume => &["unmute"],
+            Self::OpenVolumeMixer => &["mixer"],
+            Self::SwitchAudioOutput => &["speakers", "headphones"],
+            Self::SwitchAudioInput => &["microphone"],
+            Self::ToggleMicrophoneMute => &["mic mute"],
+            Self::ToggleCameraMute => &["webcam"],
+            Self::ShowDesktop => &["desktop"],
+            Self::ToggleSystemAppearance => &["theme"],
+            Self::SetDarkMode => &["dark"],
+            Self::SetLightMode => &["light"],
+            Self::EnableAutoDarkMode => &["auto dark"],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
@@ -297,6 +556,50 @@ impl SystemCommand {
         terms.extend(self.keywords());
         terms.extend(self.aliases());
         terms
+    }
+
+    /// Maps a preset percent to its catalog command.
+    pub fn set_volume_for(percent: u8) -> Option<SystemCommand> {
+        match percent {
+            0 => Some(Self::SetVolume0),
+            25 => Some(Self::SetVolume25),
+            50 => Some(Self::SetVolume50),
+            75 => Some(Self::SetVolume75),
+            100 => Some(Self::SetVolume100),
+            _ => None,
+        }
+    }
+
+    /// `SYS-09` preset level (`Some(0 | 25 | 50 | 75 | 100)`), else `None`.
+    pub fn volume_percent(self) -> Option<u8> {
+        match self {
+            Self::SetVolume0 => Some(0),
+            Self::SetVolume25 => Some(25),
+            Self::SetVolume50 => Some(50),
+            Self::SetVolume75 => Some(75),
+            Self::SetVolume100 => Some(100),
+            _ => None,
+        }
+    }
+
+    /// Layer target for mixer routing (`SYS-10`).
+    pub fn is_audio_system(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeUp
+                | Self::VolumeDown
+                | Self::SetVolume0
+                | Self::SetVolume25
+                | Self::SetVolume50
+                | Self::SetVolume75
+                | Self::SetVolume100
+                | Self::MuteVolume
+                | Self::UnmuteVolume
+                | Self::OpenVolumeMixer
+                | Self::SwitchAudioOutput
+                | Self::SwitchAudioInput
+                | Self::ToggleMicrophoneMute
+        )
     }
 
     /// `true` when `query` finds this command (case-insensitive keyword or
@@ -330,6 +633,25 @@ pub fn catalog() -> Vec<SystemCommand> {
         SystemCommand::PreviousTrack,
         SystemCommand::SeekForward,
         SystemCommand::SeekBackward,
+        SystemCommand::VolumeUp,
+        SystemCommand::VolumeDown,
+        SystemCommand::SetVolume0,
+        SystemCommand::SetVolume25,
+        SystemCommand::SetVolume50,
+        SystemCommand::SetVolume75,
+        SystemCommand::SetVolume100,
+        SystemCommand::MuteVolume,
+        SystemCommand::UnmuteVolume,
+        SystemCommand::OpenVolumeMixer,
+        SystemCommand::SwitchAudioOutput,
+        SystemCommand::SwitchAudioInput,
+        SystemCommand::ToggleMicrophoneMute,
+        SystemCommand::ToggleCameraMute,
+        SystemCommand::ShowDesktop,
+        SystemCommand::ToggleSystemAppearance,
+        SystemCommand::SetDarkMode,
+        SystemCommand::SetLightMode,
+        SystemCommand::EnableAutoDarkMode,
     ]
 }
 
@@ -355,6 +677,25 @@ pub fn search_item(command: SystemCommand) -> SearchItem {
         SystemCommand::PreviousTrack => (0.20, 0.03),
         SystemCommand::SeekForward => (0.08, 0.01),
         SystemCommand::SeekBackward => (0.08, 0.01),
+        SystemCommand::VolumeUp => (0.70, 0.05),
+        SystemCommand::VolumeDown => (0.70, 0.05),
+        SystemCommand::SetVolume0 => (0.10, 0.01),
+        SystemCommand::SetVolume25 => (0.10, 0.01),
+        SystemCommand::SetVolume50 => (0.10, 0.01),
+        SystemCommand::SetVolume75 => (0.10, 0.01),
+        SystemCommand::SetVolume100 => (0.10, 0.01),
+        SystemCommand::MuteVolume => (0.50, 0.04),
+        SystemCommand::UnmuteVolume => (0.20, 0.02),
+        SystemCommand::OpenVolumeMixer => (0.25, 0.03),
+        SystemCommand::SwitchAudioOutput => (0.15, 0.02),
+        SystemCommand::SwitchAudioInput => (0.15, 0.02),
+        SystemCommand::ToggleMicrophoneMute => (0.25, 0.03),
+        SystemCommand::ToggleCameraMute => (0.20, 0.03),
+        SystemCommand::ShowDesktop => (0.30, 0.04),
+        SystemCommand::ToggleSystemAppearance => (0.25, 0.03),
+        SystemCommand::SetDarkMode => (0.15, 0.02),
+        SystemCommand::SetLightMode => (0.15, 0.02),
+        SystemCommand::EnableAutoDarkMode => (0.08, 0.01),
     };
     SearchItem::new(command.id(), command.title(), ItemKind::Command)
         .subtitle(command.subtitle())
@@ -454,7 +795,128 @@ pub fn plan_effects(command: SystemCommand) -> Vec<SideEffect> {
             "GlobalSystemMediaTransportControlsSessionManager::RequestAsync",
             "action=ChangePlaybackPosition delta_ms=-10000",
         )],
+        SystemCommand::VolumeUp => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_scalar=step(current,+10%)",
+        )],
+        SystemCommand::VolumeDown => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_scalar=step(current,-10%)",
+        )],
+        SystemCommand::SetVolume0 => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_percent=0",
+        )],
+        SystemCommand::SetVolume25 => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_percent=25",
+        )],
+        SystemCommand::SetVolume50 => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_percent=50",
+        )],
+        SystemCommand::SetVolume75 => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_percent=75",
+        )],
+        SystemCommand::SetVolume100 => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMasterVolumeLevelScalar",
+            "endpoint=eRender role=eConsole level_percent=100",
+        )],
+        SystemCommand::MuteVolume => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMute",
+            "endpoint=eRender role=eConsole muted=true",
+        )],
+        SystemCommand::UnmuteVolume => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMute",
+            "endpoint=eRender role=eConsole muted=false",
+        )],
+        SystemCommand::OpenVolumeMixer => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=\"sndvol.exe\" parameters=\"\" directory=NULL show=SW_SHOWNORMAL",
+        )],
+        SystemCommand::SwitchAudioOutput => vec![SideEffect::new(
+            "IPolicyConfig::SetDefaultEndpoint",
+            "flow=eRender role=eConsole device_id=enumerate(IMMDeviceEnumerator::EnumAudioEndpoints)",
+        )],
+        SystemCommand::SwitchAudioInput => vec![SideEffect::new(
+            "IPolicyConfig::SetDefaultEndpoint",
+            "flow=eCapture role=eConsole device_id=enumerate(IMMDeviceEnumerator::EnumAudioEndpoints)",
+        )],
+        SystemCommand::ToggleMicrophoneMute => vec![SideEffect::new(
+            "IAudioEndpointVolume::SetMute",
+            "endpoint=eCapture role=eConsole muted=toggle(GetMute)",
+        )],
+        SystemCommand::ToggleCameraMute => vec![SideEffect::new(
+            "RegSetValueExW",
+            r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam valueName=Value type=REG_SZ data=toggle(Allow|Deny)",
+        )],
+        SystemCommand::ShowDesktop => vec![SideEffect::new(
+            "IShellDispatch4::ToggleDesktop",
+            "progId=Shell.Application",
+        )],
+        SystemCommand::ToggleSystemAppearance => vec![
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=AppsUseLightTheme type=REG_DWORD data=toggle",
+            ),
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=SystemUsesLightTheme type=REG_DWORD data=toggle",
+            ),
+            SideEffect::new(
+                "SendMessageTimeoutW",
+                "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
+            ),
+        ],
+        SystemCommand::SetDarkMode => vec![
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=AppsUseLightTheme type=REG_DWORD data=0",
+            ),
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=SystemUsesLightTheme type=REG_DWORD data=0",
+            ),
+            SideEffect::new(
+                "SendMessageTimeoutW",
+                "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
+            ),
+        ],
+        SystemCommand::SetLightMode => vec![
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=AppsUseLightTheme type=REG_DWORD data=1",
+            ),
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=SystemUsesLightTheme type=REG_DWORD data=1",
+            ),
+            SideEffect::new(
+                "SendMessageTimeoutW",
+                "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
+            ),
+        ],
+        SystemCommand::EnableAutoDarkMode => vec![
+            SideEffect::new(
+                "SunCalendar::desired_dark",
+                "source=NOAA solar sunrise/sunset utc_offset_minutes=local lat_lon=ZUG_LAT/ZUG_LON",
+            ),
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=AppsUseLightTheme type=REG_DWORD data=auto(solar)",
+            ),
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Themes\Personalize valueName=SystemUsesLightTheme type=REG_DWORD data=auto(solar)",
+            ),
+            SideEffect::new(
+                "SendMessageTimeoutW",
+                "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
+            ),
+        ],
     }
+    // Placeholder anchor replaced below
 }
 
 #[cfg(test)]
@@ -465,22 +927,26 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_unique() {
         let all = catalog();
-        assert_eq!(all.len(), 14);
-        assert_eq!(catalog_len(), 14);
+        assert_eq!(all.len(), 33);
+        assert_eq!(catalog_len(), 33);
         let ids: HashSet<&str> = all.iter().map(|c| c.id()).collect();
-        assert_eq!(ids.len(), 14, "ids must be unique");
+        assert_eq!(ids.len(), 33, "ids must be unique");
         let titles: HashSet<&str> = all.iter().map(|c| c.title()).collect();
-        assert_eq!(titles.len(), 14, "titles must be unique");
+        assert_eq!(titles.len(), 33, "titles must be unique");
         // Every SYS id is covered.
         let sys: HashSet<&str> = all.iter().map(|c| c.sys_id()).collect();
         for id in [
             "SYS-01", "SYS-02", "SYS-03", "SYS-04", "SYS-05", "SYS-06", "SYS-07", "SYS-08",
+            "SYS-09", "SYS-10", "SYS-11", "SYS-12", "SYS-13", "SYS-14", "SYS-15",
         ] {
             assert!(sys.contains(id), "missing {id}");
         }
-        // SYS-04 carries three commands, SYS-08 carries five.
+        // SYS-04 carries three commands, SYS-08 carries five, SYS-09
+        // carries nine (raise/lower, 5 presets, mute, unmute).
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-04").count(), 3);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-08").count(), 5);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-09").count(), 9);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-15").count(), 4);
         for command in all {
             assert!(!command.title().is_empty(), "{command:?}");
             assert!(!command.id().is_empty(), "{command:?}");
@@ -534,6 +1000,21 @@ mod tests {
             ("next", SystemCommand::NextTrack),
             ("previous", SystemCommand::PreviousTrack),
             ("seek", SystemCommand::SeekForward),
+            ("sound", SystemCommand::VolumeUp),
+            ("audio", SystemCommand::VolumeDown),
+            ("louder", SystemCommand::VolumeUp),
+            ("quieter", SystemCommand::VolumeDown),
+            ("mixer", SystemCommand::OpenVolumeMixer),
+            ("app volume", SystemCommand::OpenVolumeMixer),
+            ("speakers", SystemCommand::SwitchAudioOutput),
+            ("headphones", SystemCommand::SwitchAudioOutput),
+            ("mic mute", SystemCommand::ToggleMicrophoneMute),
+            ("microphone", SystemCommand::SwitchAudioInput),
+            ("webcam", SystemCommand::ToggleCameraMute),
+            ("desktop", SystemCommand::ShowDesktop),
+            ("dark mode", SystemCommand::SetDarkMode),
+            ("light mode", SystemCommand::SetLightMode),
+            ("theme", SystemCommand::ToggleSystemAppearance),
         ];
         for (query, want) in cases {
             assert!(
@@ -567,7 +1048,7 @@ mod tests {
     #[test]
     fn search_items_rank_by_keyword_with_zug_search() {
         let items = search_items();
-        assert_eq!(items.len(), 14);
+        assert_eq!(items.len(), 33);
         // Rank each SYS keyword over the merged catalogue: the owning
         // command must be in the ranked set (fuzzy tier-2 gate admits it).
         let cases: &[(&str, &str)] = &[
@@ -585,6 +1066,14 @@ mod tests {
             ("next track", "next-track"),
             ("previous track", "previous-track"),
             ("seek forward", "seek-forward-10s"),
+            ("louder", "volume-up"),
+            ("quieter", "volume-down"),
+            ("mixer", "open-volume-mixer"),
+            ("speakers", "switch-audio-output"),
+            ("mic mute", "toggle-microphone-mute"),
+            ("webcam", "toggle-camera-mute"),
+            ("show desktop", "show-desktop"),
+            ("toggle system appearance", "toggle-system-appearance"),
         ];
         for (query, want_id) in cases {
             let ranked = zug_search::rank(query, &items);
@@ -658,5 +1147,91 @@ mod tests {
         assert!(plan_effects(SystemCommand::SeekBackward)[0]
             .detail
             .contains("delta_ms=-10000"));
+        // SYS-09..15 plans name the exact Win32 seam.
+        assert!(plan_effects(SystemCommand::VolumeUp)[0]
+            .detail
+            .contains("eRender"));
+        assert!(plan_effects(SystemCommand::VolumeDown)[0]
+            .detail
+            .contains("step(current,-10%)"));
+        for preset in [0u8, 25, 50, 75, 100] {
+            let command = SystemCommand::set_volume_for(preset).expect("preset");
+            assert_eq!(command.volume_percent(), Some(preset));
+            assert!(plan_effects(command)[0]
+                .detail
+                .contains(&format!("level_percent={preset}")));
+        }
+        assert!(plan_effects(SystemCommand::MuteVolume)[0]
+            .detail
+            .contains("muted=true"));
+        assert!(plan_effects(SystemCommand::UnmuteVolume)[0]
+            .detail
+            .contains("muted=false"));
+        assert_eq!(
+            plan_effects(SystemCommand::OpenVolumeMixer)[0].api,
+            "ShellExecuteW"
+        );
+        assert!(plan_effects(SystemCommand::OpenVolumeMixer)[0]
+            .detail
+            .contains("sndvol.exe"));
+        assert_eq!(
+            plan_effects(SystemCommand::SwitchAudioOutput)[0].api,
+            "IPolicyConfig::SetDefaultEndpoint"
+        );
+        assert!(plan_effects(SystemCommand::SwitchAudioInput)[0]
+            .detail
+            .contains("eCapture"));
+        assert!(plan_effects(SystemCommand::ToggleMicrophoneMute)[0]
+            .detail
+            .contains("eCapture"));
+        assert!(plan_effects(SystemCommand::ToggleCameraMute)[0]
+            .detail
+            .contains("ConsentStore"));
+        assert!(plan_effects(SystemCommand::ToggleCameraMute)[0]
+            .detail
+            .contains("webcam"));
+        assert_eq!(
+            plan_effects(SystemCommand::ShowDesktop)[0].api,
+            "IShellDispatch4::ToggleDesktop"
+        );
+        // Appearance family: two registry writes + broadcast each.
+        assert_eq!(plan_effects(SystemCommand::ToggleSystemAppearance).len(), 3);
+        assert!(plan_effects(SystemCommand::ToggleSystemAppearance)[2]
+            .detail
+            .contains("ImmersiveColorSet"));
+        assert!(plan_effects(SystemCommand::SetDarkMode)[0]
+            .detail
+            .contains("data=0"));
+        assert!(plan_effects(SystemCommand::SetLightMode)[0]
+            .detail
+            .contains("data=1"));
+        assert_eq!(plan_effects(SystemCommand::EnableAutoDarkMode).len(), 4);
+        // Non-presets and non-volume commands map to nothing.
+        assert_eq!(SystemCommand::set_volume_for(30), None);
+        assert_eq!(SystemCommand::VolumeUp.volume_percent(), None);
+        assert_eq!(SystemCommand::ToggleCameraMute.volume_percent(), None);
+    }
+
+    #[test]
+    fn sys09_preset_commands_cover_every_pinned_level() {
+        // SetVolume0/25/50/75/100 must exist exactly once each.
+        let presets: Vec<SystemCommand> = catalog()
+            .into_iter()
+            .filter_map(|c| c.volume_percent().map(|p| (c, p)))
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(
+            presets,
+            vec![
+                SystemCommand::SetVolume0,
+                SystemCommand::SetVolume25,
+                SystemCommand::SetVolume50,
+                SystemCommand::SetVolume75,
+                SystemCommand::SetVolume100,
+            ]
+        );
+        for preset in [0u8, 25, 50, 75, 100] {
+            assert!(SystemCommand::set_volume_for(preset).is_some());
+        }
     }
 }
