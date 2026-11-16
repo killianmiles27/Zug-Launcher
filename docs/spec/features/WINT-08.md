@@ -4,7 +4,7 @@ title: "Screenshots search (OCR'd)"
 area: Windows integration
 priority: P2
 phase: 5
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse

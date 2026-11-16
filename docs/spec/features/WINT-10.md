@@ -4,7 +4,7 @@ title: Translator
 area: Windows integration
 priority: P2
 phase: 3
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse
