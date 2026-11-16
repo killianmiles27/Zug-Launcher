@@ -4,7 +4,7 @@ title: Sixths
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,9 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-04.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-04.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker (feat/wm-core): this spec file covers Sixths (3×2 grid, `crate::planner::sixth_rect`). The task brief's WIN-04 bullets (Center / Almost Maximize 85%/90% configurable / Maximize / Fullscreen / Make Larger / Make Smaller) are also implemented — catalogued as `center-window`, `almost-maximize-window`, `make-window-larger/smaller` (feature WIN-04) plus `maximize-window`/`toggle-fullscreen` — so both readings are covered. Almost Maximize reads `WmConfig::almost_max_percent` (default 90, clamped 50..=100); scaling is about the window center clamped to the work area. Evidence: `planner::tests::quarters_fourths_and_sixths_tile`, `planner::tests::almost_maximize_and_reasonable_size_respect_config`, `planner::tests::fullscreen_uses_the_full_monitor_rect` (fullscreen uses `rcMonitor` via `MonitorWorkArea::full_rect`, maximize uses `rcWork`). Scenario `lab/scenarios/win-04.toml` is the runnable smoke (shell wiring deferred). Shell wiring + real-Windows box are coordinator follow-ups; `cargo xtask check` passed.

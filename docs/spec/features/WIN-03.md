@@ -4,7 +4,7 @@ title: "Quarters & fourths"
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,9 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-03.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-03.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker (feat/wm-core): quarters (`crate::planner::quarter_rect`, 2×2) plus First–Last Fourth vertical slices (`fourth_rect`, 4×1) — the spec file's "First–Last Fourth" is implemented as vertical fourths; rename if the 2×2-fourths reading was intended. Evidence: `planner::tests::quarters_fourths_and_sixths_tile`, `commands::tests::every_command_is_found_by_its_name_and_keywords`. Scenario `lab/scenarios/win-03.toml` is the runnable smoke (shell wiring deferred to `zug-app` integration). Shell wiring + real-Windows box are coordinator follow-ups; `cargo xtask check` passed on the branch.

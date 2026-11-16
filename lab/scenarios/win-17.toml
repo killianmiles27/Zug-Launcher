@@ -1,0 +1,31 @@
+# WIN-17 — Switch Windows (fuzzy window switcher: visible/non-cloaked/non-WS_EX_TOOLWINDOW/owner==NULL filter + MRU + minimize/close/focus actions).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * real-window filter follows the spec — types::tests::real_window_filter_follows_the_spec
+#   * filter keeps only real windows — switcher::tests::filter_keeps_only_real_windows
+#   * MRU ordering — switcher::tests::mru_puts_recent_windows_first_and_ranks_them
+#   * fuzzy search over title/app — switcher::tests::fuzzy_search_matches_title_and_app
+#   * switch-windows command found by name — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-17"
+title = "Window switcher smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "switcher"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
