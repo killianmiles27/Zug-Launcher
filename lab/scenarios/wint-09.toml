@@ -1,0 +1,56 @@
+# WINT-09 — Emoji & Symbols picker
+#
+# Executed end to end by `cargo xtask lab --filter wint-09`. The scenario id
+# is `srch-wint-09` (not `wint-09`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) — the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-09`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The picker behaviours (`emojis`-crate
+# iteration with CLDR names + shortcodes, hand-curated arrows/math/
+# currency/box-drawing/Greek/kaomoji symbols, skin-tone preference
+# memory with the modifier applied on pick, most-recent-first pick
+# history with JSON round-trip, and the `SearchItem` export) are
+# proven by the `zug-win` unit tests in
+# `crates/zug-win/src/emoji.rs` (`picker_catalog_covers_emoji_and_symbols`,
+# `search_finds_emoji_by_name_and_shortcode`,
+# `search_finds_arrows_currency_and_kaomoji`,
+# `skin_tone_memory_applies_and_parses`,
+# `recent_picks_dedupe_and_cap`,
+# `search_with_recents_floats_picks_first`,
+# `picker_state_round_trips_through_json`). This scenario proves the
+# shell side on a live instance: an `emoji` query ranks the
+# `Open Emoji Panel` row first, lint-clean within budget.
+
+id = "srch-wint-09"
+title = "Emoji picker: emoji query ranks the emoji panel row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "emoji"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "emoji-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Open Emoji Panel"
+query = "emoji"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
