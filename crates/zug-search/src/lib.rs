@@ -58,13 +58,16 @@ pub mod store;
 pub mod actions;
 pub mod aliases;
 pub mod args;
+pub mod colors;
 pub mod fallbacks;
 pub mod favorites;
+pub mod folder_browser;
 pub mod history;
 pub mod hotkeys;
 pub mod item;
 pub mod management;
 pub mod quickselect;
+pub mod recent;
 pub mod sections;
 pub mod suggestions;
 pub mod urls;
@@ -79,6 +82,13 @@ pub use aliases::{
 pub use args::{
     ArgKind, ArgsError, ArgsSession, CommandArg, Direction, Focus, TabOutcome, MAX_ARGS,
 };
+pub use colors::{
+    color_actions, detect_color, is_color_query, pick_screen_color, pick_screen_color_row,
+    pick_screen_color_with_sampler, prepend_color_actions, ColorConversions, DetectedColor,
+    COLOR_COPY_CSS_VAR_ID, COLOR_COPY_HEX_ID, COLOR_COPY_HSL_ID, COLOR_COPY_OKLCH_ID,
+    COLOR_COPY_RGB_ID, COLOR_COPY_RUST_ID, COLOR_COPY_WINUI_ID, PICKER_FIXTURE,
+    PICK_SCREEN_COLOR_ID,
+};
 pub use fallbacks::{
     append_fallbacks, build_fallbacks, rank_with_fallbacks, FallbackConfig, FallbackKind,
     FALLBACK_ASK_AI_ID, FALLBACK_GOOGLE_ID, FALLBACK_PATH_SEARCH_ID, FALLBACK_SEARCH_FILES_ID,
@@ -87,11 +97,21 @@ pub use favorites::{
     favorites_sections, split_favorites, FavoriteManager, FavoriteSlot, FAVORITES_SECTION_ID,
     FAVORITES_SECTION_TITLE, MAX_FAVORITES,
 };
+pub use folder_browser::{
+    expand_path, is_path_query, list_dir, on_shift_tab, on_sort_toggle, parent_dir,
+    parse_path_query, DirEntry, FolderBrowser, PathQuery, SortMode,
+};
 pub use history::SearchHistory;
 pub use management::{deeplink_for_item, filter_to_enabled, CommandManager};
 pub use quickselect::{
     badge_for_index, badges_for_visible, digit_for_index, index_for_digit, resolve_quick_select,
     shortcut_label, QuickSelectBadge, MAX_QUICK_SELECT,
+};
+pub use recent::{
+    file_name_of, list_lnk_files, merge_recent, parse_lnk_target, read_recent_folder,
+    read_windows_recent, recent_entry_from_lnk, recent_entry_from_lnk_name, recent_items_for_query,
+    recent_search_items, recent_to_search_item, windows_recent_dir, windows_recent_dir_for,
+    RecentEntry,
 };
 pub use suggestions::{
     quick_ai_row, suggest_for_query, suggest_items, suggestions_section, SuggestionContext,

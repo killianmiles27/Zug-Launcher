@@ -149,7 +149,14 @@ impl Store {
                  enabled INTEGER NOT NULL DEFAULT 1
              );
              CREATE INDEX IF NOT EXISTS idx_command_states_enabled
-                 ON command_states(enabled);", 
+                 ON command_states(enabled);
+             CREATE TABLE IF NOT EXISTS file_opens (
+                 path TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 opened_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_file_opens_opened
+                 ON file_opens(opened_at);", 
         )?;
         Ok(())
     }
@@ -446,6 +453,64 @@ impl Store {
         conn.execute_batch("DELETE FROM frecency_uses; DELETE FROM query_picks;")?;
         Ok(())
     }
+
+    /// Records one file open (SRCH-15 own open history) at
+    /// `opened_at`: upserts the path to the newest open time.
+    ///
+    /// Blank paths are rejected. The display name is derived from the
+    /// path's last segment and stored alongside.
+    pub fn record_file_open(&self, path: &str, opened_at: i64) -> Result<(), StoreError> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "path must not be empty".to_owned(),
+            ));
+        }
+        let name = crate::recent::file_name_of(path);
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO file_opens (path, name, opened_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(path) DO UPDATE SET name = excluded.name,
+                 opened_at = excluded.opened_at",
+            rusqlite::params![path, name, opened_at],
+        )?;
+        Ok(())
+    }
+
+    /// Own open history, newest first, capped at `limit` (`0`
+    /// yields empty), as [`crate::recent::RecentEntry`]s.
+    pub fn recent_files(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::recent::RecentEntry>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT path, name, opened_at FROM file_opens
+             ORDER BY opened_at DESC, path LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, name, opened_at) = row?;
+            out.push(crate::recent::RecentEntry {
+                path,
+                name,
+                opened_at: Some(opened_at),
+                modified_at: None,
+            });
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -682,5 +747,23 @@ mod tests {
     fn empty_item_id_is_rejected() {
         let store = Store::open_in_memory().unwrap();
         assert!(store.record_pick("a", "  ", 0).is_err());
+    }
+
+    #[test]
+    fn file_opens_round_trip_newest_first() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_file_open(r"C:\Docs\a.txt", 10).unwrap();
+        store.record_file_open(r"C:\Docs\b.txt", 20).unwrap();
+        // Re-opening moves the path to the newest open time.
+        store.record_file_open(r"C:\Docs\a.txt", 30).unwrap();
+        let recent = store.recent_files(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].path, r"C:\Docs\a.txt");
+        assert_eq!(recent[0].name, "a.txt");
+        assert_eq!(recent[0].opened_at, Some(30));
+        assert_eq!(recent[1].path, r"C:\Docs\b.txt");
+        assert_eq!(store.recent_files(1).unwrap().len(), 1);
+        assert!(store.recent_files(0).unwrap().is_empty());
+        assert!(store.record_file_open("   ", 0).is_err());
     }
 }
