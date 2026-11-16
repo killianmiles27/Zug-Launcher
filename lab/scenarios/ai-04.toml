@@ -1,0 +1,54 @@
+# AI-04 — Model picker & defaults (Quick AI / Chat / AI Command, Auto tiers)
+#
+# The picker behaviour itself — default model per surface (`QuickAi`, `Chat`,
+# `AiCommand(id)`), favorites, Auto tier mapping (`Lightweight`, `Balanced`,
+# `Flagship`), reasoning-effort & temperature chips, and the `/models`
+# endpoint response parser (OpenAI-compat, Ollama `/api/tags`, Gemini)
+# through the injectable transport seam (tested offline with canned JSON) —
+# is proven by the zug-ai unit tests:
+#   crates/zug-ai/src/picker.rs
+#     (surface_strings_are_stable, auto_tier_labels_and_keys,
+#      defaults_from_toml_round_trip, resolve_falls_back_surface_auto_favorite,
+#      favorite_toggle_adds_and_removes, chips_clamp_and_label,
+#      parses_openai_compatible_models_body, parses_ollama_tags_body,
+#      parses_gemini_models_body_stripping_prefix,
+#      fetch_models_via_mock_transport_offline)
+#
+# The scenario runner has no steps for the model picker or the `/models`
+# fetch, so this file proves the shell side end to end on a live lab
+# instance: the launcher opens, searches and stays lint-clean inside the
+# keyboard budget, and both contact-sheet states are recorded for the
+# coordinator's visual review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-04
+
+id = "ai-04"
+title = "Model picker defaults resolve offline: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-04-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-04-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

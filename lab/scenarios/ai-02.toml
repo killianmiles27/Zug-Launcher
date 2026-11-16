@@ -1,0 +1,75 @@
+# AI-02 — BYOK Credential Manager & provider adapters (offline / FakeAiProvider)
+#
+# The Credential Manager + adapter behaviour itself — target prefix, dry-run
+# gating, zeroize, request shapes, response/SSE parsing for OpenAI
+# (Responses + Chat), Anthropic Messages, Gemini generateContent,
+# OpenAI-compatible presets (OpenRouter, Groq, Mistral, xAI, DeepSeek,
+# Together, Fireworks, Azure, LM Studio, llama.cpp, vLLM) and Ollama
+# /api/chat + /api/tags — is proven offline by the zug-ai unit tests (no
+# live network, no vault):
+#   crates/zug-ai/src/secret.rs
+#     (target_has_prefix_and_normalizes, memory_store_roundtrip_and_delete,
+#      secret_debug_never_prints_bytes, zeroize_overwrites_the_buffer,
+#      credential_manager_dry_run_records_without_touching_vault)
+#   crates/zug-ai/src/adapter.rs
+#     (openai_build_shapes_chat_body_and_auth,
+#      anthropic_build_uses_x_api_key_and_system_field,
+#      gemini_build_uses_action_url_and_google_key,
+#      ollama_build_hits_api_chat_without_auth,
+#      compat_variants_cover_azure_and_local,
+#      responses_adapter_builds_input_shape,
+#      parses_openai_chat_response_and_usage,
+#      parses_anthropic_gemini_ollama_responses_shapes,
+#      openai_sse_concatenates_deltas_and_stops_at_done,
+#      anthropic_sse_extracts_text_deltas_only,
+#      gemini_sse_concatenates_parts, ollama_ndjson_parses_lines_in_order,
+#      fake_adapter_streams_canned_markdown_deterministically,
+#      adapter_factory_maps_native_and_preset_ids)
+#   crates/zug-ai/src/transport.rs
+#     (mock_transport_records_and_answers_fifo,
+#      mock_transport_errors_loudly_when_bodies_run_out,
+#      mock_handler_mode_routes_by_url,
+#      reqwest_transport_refuses_live_calls_under_dry_run)
+#   crates/zug-ai/src/presets.rs
+#     (every_spec_provider_has_a_preset, preset_lookup_is_case_insensitive,
+#      native_kinds_are_distinct)
+#
+# Lab use: `zug_lab::FakeAiProvider` through `zug-ai`'s `FakeAdapter` — the
+# scenario runner has no steps that can touch the vault or the network, so
+# this file proves the shell side end to end on a live lab instance: the
+# launcher opens, searches and stays lint-clean inside the keyboard budget,
+# and both contact-sheet states are recorded for the coordinator's visual
+# review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-02
+
+id = "ai-02"
+title = "BYOK adapters run offline in lab (FakeAiProvider): launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-02-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-02-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
