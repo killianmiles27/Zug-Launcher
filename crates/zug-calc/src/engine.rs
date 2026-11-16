@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::conversions::format_mixed_fraction;
+use crate::currency::ExchangeRates;
 use crate::history::{system_now_ms, CalcHistory, HistoryEntry, THREE_MONTHS_MS};
-use crate::normalize::{prepare, NormalizeConfig, PostKind, PreparedQuery};
+use crate::normalize::{prepare_with, NormalizeConfig, PostKind, PreparedQuery};
 
 /// Angle mode for bare trig calls. Raycast's Math Functions defaults to
 /// radians (switchable to degrees); `fend-core` is radian-native, so
@@ -173,11 +174,19 @@ pub fn swap_units_query(query: &str) -> Option<String> {
 /// `evaluate` is pure: it never touches history. Use
 /// [`Calculator::evaluate_and_record`] (or push the result's
 /// [`CalResult::history_entry`] into [`Calculator::history`]) to record.
+///
+/// Currency (`100 usd in gbp`) resolves against [`ExchangeRates`] bundled
+/// offline by default (CALC-03); time/date queries resolve against a fixed
+/// `now` when one is set, otherwise the wall clock (CALC-04). Neither path
+/// touches the network; live refresh is explicit via
+/// [`Calculator::refresh_rates`].
 #[derive(Clone, Debug)]
 pub struct Calculator {
     context: fend_core::Context,
     config: CalculatorConfig,
     history: CalcHistory,
+    fx: Option<ExchangeRates>,
+    fixed_now: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Default for Calculator {
@@ -193,13 +202,67 @@ impl Calculator {
         Self::with_config(CalculatorConfig::default())
     }
 
-    /// A new calculator with explicit settings.
+    /// A new calculator with explicit settings (bundled FX snapshot,
+    /// wall-clock `now`).
     pub fn with_config(config: CalculatorConfig) -> Self {
         Self {
             context: fend_core::Context::new(),
             config,
             history: CalcHistory::with_retention(config.history_retention_ms),
+            fx: Some(ExchangeRates::bundled()),
+            fixed_now: None,
         }
+    }
+
+    /// Calculator with an explicit FX table (tests/lab inject bundled or
+    /// stub tables; never a live fetch).
+    pub fn with_fx_rates(rates: ExchangeRates) -> Self {
+        Self {
+            fx: Some(rates),
+            ..Self::new()
+        }
+    }
+
+    /// Calculator with no FX provider: currency-shaped queries fail with
+    /// [`CalError::ExchangeRatesUnavailable`] (the pre-CALC-03 contract).
+    pub fn without_rates() -> Self {
+        Self {
+            fx: None,
+            ..Self::new()
+        }
+    }
+
+    /// Calculator with a fixed `now` for datetime queries (deterministic
+    /// tests/lab; production uses the wall clock).
+    pub fn with_fixed_now(now: chrono::DateTime<chrono::Utc>) -> Self {
+        Self {
+            fixed_now: Some(now),
+            ..Self::new()
+        }
+    }
+
+    /// Current FX table, if any.
+    pub fn fx_rates(&self) -> Option<&ExchangeRates> {
+        self.fx.as_ref()
+    }
+
+    /// Replaces the FX table (e.g. with a refreshed/cached snapshot).
+    pub fn set_fx_rates(&mut self, rates: ExchangeRates) {
+        self.fx = Some(rates);
+    }
+
+    /// Explicit live refresh: fetch frankfurter, save to `cache`, swap the
+    /// table. Dry-run/lab (`ZUG_DRY_RUN`/`ZUG_LAB`) and `skip_network = true`
+    /// callers never fetch — they get the cached-or-bundled snapshot.
+    pub fn refresh_rates(
+        &mut self,
+        cache: &crate::currency::RateCache,
+        skip_network: bool,
+    ) -> Result<ExchangeRates, crate::currency::CurrencyError> {
+        let fetcher = crate::currency::FrankfurterFetcher::new();
+        let rates = crate::currency::refresh_rates(cache, move || fetcher.fetch(), skip_network)?;
+        self.fx = Some(rates.clone());
+        Ok(rates)
     }
 
     /// Engine settings.
@@ -228,7 +291,8 @@ impl Calculator {
             angle_mode: self.config.angle_mode,
             rem_base_px: self.config.rem_base_px,
         };
-        let prepared = prepare(query, config);
+        let now = self.fixed_now.unwrap_or_else(chrono::Utc::now);
+        let prepared = prepare_with(query, config, self.fx.as_ref(), now);
         let (normalized, display, copy_text) = match prepared {
             PreparedQuery::Direct { result, normalized } => {
                 (normalized, result.display, result.copy_text)
@@ -292,8 +356,24 @@ impl Calculator {
             context: self.context.clone(),
             config: self.config,
             history: CalcHistory::new(),
+            fx: self.fx.clone(),
+            fixed_now: self.fixed_now,
         };
         clone.evaluate(query).ok()
+    }
+
+    /// Evaluates `query` as if `now` were the wall clock (deterministic
+    /// datetime queries in tests/lab; FX is unaffected).
+    pub fn evaluate_at(
+        &mut self,
+        query: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<CalResult, CalError> {
+        let prior = self.fixed_now;
+        self.fixed_now = Some(now);
+        let result = self.evaluate(query);
+        self.fixed_now = prior;
+        result
     }
 }
 
@@ -596,15 +676,74 @@ mod tests {
     }
 
     #[test]
-    fn currency_without_handler_is_a_typed_error() {
-        let err = calc()
+    fn currency_without_provider_is_a_typed_error() {
+        let err = Calculator::without_rates()
             .evaluate("100 usd in eur")
-            .expect_err("currency needs a handler");
+            .expect_err("currency needs a provider");
         assert_eq!(err, CalError::ExchangeRatesUnavailable);
-        let err = calc()
+        let err = Calculator::without_rates()
             .evaluate("100 USD to EUR")
-            .expect_err("currency needs a handler");
+            .expect_err("currency needs a provider");
         assert_eq!(err, CalError::ExchangeRatesUnavailable);
+    }
+
+    #[test]
+    fn currency_default_uses_bundled_offline_rates() {
+        let mut calc = calc();
+        assert_eq!(
+            calc.evaluate("100 usd in gbp").unwrap().display,
+            "\u{a3}79.81"
+        );
+        assert_eq!(
+            calc.evaluate("100 usd in eur").unwrap().display,
+            "\u{20ac}96.26"
+        );
+        assert_eq!(
+            calc.evaluate("10K usd in eur").unwrap().display,
+            "\u{20ac}9,625.57"
+        );
+        assert_eq!(
+            calc.evaluate("10K won in eur").unwrap().display,
+            "\u{20ac}6.54"
+        );
+        assert_eq!(
+            calc.evaluate("100 zl in eur").unwrap().display,
+            "\u{20ac}23.28"
+        );
+        assert!(calc.fx_rates().is_some());
+        // Stub table (injected, network-free) drives the same path.
+        let mut stub = Calculator::with_fx_rates(ExchangeRates::empty());
+        assert!(stub.fx_rates().is_some());
+        assert!(stub.evaluate("100 usd in gbp").is_err());
+    }
+
+    #[test]
+    fn datetime_queries_use_fixed_now() {
+        let mut calc = Calculator::with_fixed_now(
+            chrono::DateTime::parse_from_rfc3339("2025-06-15T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        );
+        assert_eq!(
+            calc.evaluate("5pm ldn in sf").unwrap().display,
+            "09:00 America/Los_Angeles"
+        );
+        assert_eq!(
+            calc.evaluate("time in tokyo").unwrap().display,
+            "21:00 Asia/Tokyo"
+        );
+        assert_eq!(
+            calc.evaluate("days until 2025-06-20").unwrap().display,
+            "5 days"
+        );
+        assert_eq!(
+            calc.evaluate("workdays until 2025-06-20").unwrap().display,
+            "5 workdays"
+        );
+        assert_eq!(
+            calc.evaluate("3 days from now").unwrap().display,
+            "2025-06-18 12:00 UTC"
+        );
     }
 
     #[test]

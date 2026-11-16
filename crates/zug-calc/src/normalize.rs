@@ -15,6 +15,8 @@ use crate::conversions::{
     mw_to_dbm, note_to_hz, note_to_midi, parse_number, periods_per_year, px_to_rem, rem_to_px,
     DirectResult, LinearPower,
 };
+use crate::currency::{bundled_rates, convert_query, ExchangeRates};
+use crate::datetime::convert_datetime_query;
 
 /// How a `fend-core` result is post-processed before display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +87,43 @@ pub fn fold_unicode(query: &str) -> String {
     out
 }
 
-/// Prepares `query` for evaluation (see the module docs for the rewrites).
+/// Prepares `query` for evaluation with the bundled FX snapshot and wall
+/// time. Prefer [`prepare_with`] when the caller owns a rate table or a
+/// fixed clock (engine/tests/lab). Shared by both: currency and datetime
+/// sheets resolve here, everything else falls through to `fend-core`.
 pub fn prepare(query: &str, config: NormalizeConfig) -> PreparedQuery {
+    prepare_with(query, config, Some(bundled_rates()), chrono::Utc::now())
+}
+
+/// Prepares `query` with an explicit FX table and `now` (deterministic
+/// under `FakeClock`-style fixed time; never touches the network).
+///
+/// `rates = None` preserves the legacy contract: currency-shaped queries
+/// reach `fend-core` and fail with `ExchangeRatesUnavailable`.
+pub fn prepare_with(
+    query: &str,
+    config: NormalizeConfig,
+    rates: Option<&ExchangeRates>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> PreparedQuery {
+    if let Some(rates) = rates {
+        if let Some(result) = convert_query(query, rates) {
+            return PreparedQuery::Direct {
+                normalized: query.trim().to_owned(),
+                result,
+            };
+        }
+    }
+    if let Some(result) = convert_datetime_query(query, now) {
+        return PreparedQuery::Direct {
+            normalized: query.trim().to_owned(),
+            result,
+        };
+    }
+    prepare_core(query, config)
+}
+
+fn prepare_core(query: &str, config: NormalizeConfig) -> PreparedQuery {
     let folded = fold_unicode(query.trim());
     if folded.is_empty() {
         return PreparedQuery::Fend {
