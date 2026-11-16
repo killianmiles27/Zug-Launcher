@@ -1,4 +1,4 @@
-//! Lab mode wiring for `zug.exe` (LAB-01).
+//! Lab mode wiring for `zug.exe` (LAB-01 + LAB-02).
 //!
 //! `zug.exe --lab <name>` (or `ZUG_LAB=<name>`) starts an instance that is safe
 //! to run next to the real launcher:
@@ -11,13 +11,17 @@
 //! * the layout is the token geometry at a fixed 100% scale;
 //! * the font family is pinned to the design token, no enumerated fallback;
 //! * a [`FakeClock`](zug_lab::FakeClock) owns animation time;
+//! * the automation pipe (LAB-02) serves `zugctl` from a
+//!   [`LabAppState`](zug_lab::LabAppState) shared with the view;
 //! * `status.json` is written on every state change, and `<data_dir>\quit` ends
 //!   the instance so `cargo xtask lab --selftest` never has to kill it.
 
 use std::sync::Arc;
 
 use gpui::{div, App, AppContext, Bounds, IntoElement, Pixels, Styled, Window, WindowOptions};
-use zug_lab::{LabConfig, LabError, LabFontPolicy, LabInstance, WindowReport};
+use zug_lab::{
+    spawn_pipe_server, LabAppState, LabConfig, LabError, LabFontPolicy, LabInstance, WindowReport,
+};
 use zug_platform::windows_ext::WS_EX_NOACTIVATE;
 use zug_ui::Tokens;
 
@@ -27,6 +31,7 @@ use crate::{gpui_color, window_options, LauncherView};
 #[derive(Debug)]
 pub struct LabRuntime {
     instance: Arc<LabInstance>,
+    app_state: Arc<LabAppState>,
 }
 
 impl LabRuntime {
@@ -67,14 +72,30 @@ impl LabRuntime {
                 ("source", "design-tokens.toml".to_owned()),
             ],
         );
+        // LAB-02: the `zugctl` automation pipe. Started before the window so
+        // the pipe is already listening when `status.json` reports `ready`
+        // and `cargo xtask lab` can drive it immediately. The state is
+        // shared (Arc) so the GPUI view and the pipe read the same model.
+        let app_state = Arc::new(LabAppState::new());
+        let instance = Arc::new(instance);
+        let _pipe_thread = spawn_pipe_server(instance.clone(), app_state.clone());
+        instance
+            .log()
+            .info("pipe", &[("name", instance.config().pipe_name.clone())]);
         Ok(Self {
-            instance: Arc::new(instance),
+            instance,
+            app_state,
         })
     }
 
     /// The underlying instance (paths, log, clock).
     pub fn instance(&self) -> &Arc<LabInstance> {
         &self.instance
+    }
+
+    /// The automation state the pipe and the view share (LAB-02).
+    pub fn app_state(&self) -> &Arc<LabAppState> {
+        &self.app_state
     }
 
     /// Window options for lab mode.
