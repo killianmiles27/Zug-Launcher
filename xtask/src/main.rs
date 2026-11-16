@@ -7,13 +7,15 @@
 //!   spec show <ID>                  print one feature file
 //!   spec index                      regenerate docs/spec/INDEX.md
 //!
-//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest
+//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest, ui-lint
 //!   lab --selftest                  real `zug.exe --lab` instances, isolated and focus-safe
+//!   ui-lint                         9-rule lint over a layout dump (LAB-04)
 //!
-//! Golden screenshots, perf and ui-lint are added by LAB-04…LAB-08.
+//! Golden screenshots and perf are added by LAB-05…LAB-08.
 
 mod check;
 mod lab;
+mod ui_lint;
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -491,12 +493,18 @@ fn main() -> ExitCode {
         Some("spec") => spec_main(&args[1..]),
         Some("lab") => lab::main(&args[1..]),
         Some("check") => check::main(),
+        Some("ui-lint") => ui_lint::main(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <spec|check|lab> ...");
+            eprintln!("usage: cargo xtask <spec|check|lab|ui-lint> ...");
             eprintln!("  spec <check|ready|status|show|index> ...");
-            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest");
+            eprintln!(
+                "  check                    fmt, clippy, test, spec check, lab --selftest, ui-lint"
+            );
             eprintln!(
                 "  lab --selftest           lab-mode self-test (real zug.exe --lab instances)"
+            );
+            eprintln!(
+                "  ui-lint [file] [--lab <name>]  layout lint over design-tokens.toml (LAB-04)"
             );
             ExitCode::from(2)
         }

@@ -1,10 +1,11 @@
-//! `zugctl` — drive a lab instance through its named pipe (LAB-02).
+//! `zugctl` — drive a lab instance through its named pipe (LAB-02, layout in LAB-04).
 //!
 //! ```powershell
 //! zugctl --lab srch-02 open
 //! zugctl --lab srch-02 type "hdr"
 //! zugctl --lab srch-02 key ctrl+k
 //! zugctl --lab srch-02 state --json
+//! zugctl --lab srch-02 layout --json
 //! ```
 //!
 //! Everything a person can do with the keyboard, an agent can do here:
@@ -20,7 +21,7 @@ use zug_lab::{call_pipe, parse_duration_ms, LabConfig, RpcRequest};
 #[derive(Parser, Debug)]
 #[command(
     name = "zugctl",
-    about = "Drive a lab zug instance over its named pipe (LAB-02)"
+    about = "Drive a lab zug instance over its named pipe (LAB-02 + LAB-04)"
 )]
 struct Cli {
     /// Lab instance name (or `ZUG_LAB`).
@@ -59,6 +60,12 @@ enum Commands {
     /// Print query, selection, sections, rows (with scores), toasts and view.
     State {
         /// Print as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dump the layout element tree for `cargo xtask ui-lint`.
+    Layout {
+        /// Print as JSON (what `ui-lint` reads).
         #[arg(long)]
         json: bool,
     },
@@ -119,6 +126,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
             ..request("action")
         },
         Commands::State { .. } => request("state"),
+        Commands::Layout { .. } => request("layout"),
         Commands::Wait { idle, timeout } => {
             if !idle {
                 eprintln!("zugctl: wait requires --idle");
@@ -161,6 +169,15 @@ fn run(cli: &Cli) -> Result<u8, String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&state).map_err(|err| err.to_string())?
+            );
+        }
+        Commands::Layout { .. } => {
+            let layout = response
+                .layout
+                .ok_or_else(|| "layout reply carried no layout".to_owned())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&layout).map_err(|err| err.to_string())?
             );
         }
         Commands::Logs { .. } => {
@@ -226,6 +243,10 @@ mod tests {
         let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "state", "--json"])
             .expect("parse state");
         assert!(matches!(cli.command, Commands::State { json: true }));
+
+        let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "layout", "--json"])
+            .expect("parse layout");
+        assert!(matches!(cli.command, Commands::Layout { json: true }));
 
         let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "wait", "--idle"])
             .expect("parse wait");

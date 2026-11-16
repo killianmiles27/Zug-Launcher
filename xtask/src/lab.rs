@@ -1,4 +1,4 @@
-//! `cargo xtask lab` — the lab self-test (LAB-01 + LAB-02).
+//! `cargo xtask lab` — the lab self-test (LAB-01 + LAB-02 + LAB-04).
 //!
 //! `cargo xtask lab --selftest` proves the lab-mode contract on real
 //! processes, with nothing stealing focus and nothing left behind:
@@ -14,6 +14,9 @@
 //! 3. **lab-02-zugctl** — a live `zug.exe --lab selftest-zugctl` is driven
 //!    through `zugctl` (open, key, select, type, action, state, wait, logs,
 //!    close, esc) and every command is asserted against the state snapshot.
+//! 4. **lab-04-layout** — a live lab window is opened, queried with
+//!    `zugctl layout --json`, and the dump is linted with `cargo xtask ui-lint`
+//!    (LAB-04, 9 rules); open and closed dumps must both be clean.
 //!
 //! The scenario runner, frame capture and golden diffs are LAB-03…LAB-06; they
 //! will start instances through the same [`LabRun`] helper.
@@ -111,6 +114,7 @@ fn selftest() -> Result<SelftestReport, String> {
         single_instance(&root, &exe)?,
         concurrent_instances(&root, &exe)?,
         lab_02_zugctl(&root, &exe, &ctl)?,
+        lab_04_layout(&root, &exe, &ctl)?,
     ];
     let report = SelftestReport { root, scenarios };
     write_report(&report)?;
@@ -519,6 +523,202 @@ fn parse_json(text: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(text).map_err(|err| format!("zugctl output is not JSON ({err}): {text}"))
 }
 
+/// Scenario 4 (LAB-04): the live window dumps a clean layout tree.
+///
+/// Sequence: open → type "hdr" → `layout --json` (parsed as a tree) →
+/// `cargo xtask ui-lint` on the dump file (must exit 0) → close →
+/// `layout --json` again (bare window, must also lint clean) → quit.
+fn lab_04_layout(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, String> {
+    println!("\n== scenario lab-04-layout ==");
+    let run_dir = root.join("layout");
+    std::fs::create_dir_all(&run_dir).map_err(|err| format!("{err}"))?;
+    let mut checks = Checks::default();
+
+    let mut run = LabRun::start(exe, &run_dir, "selftest-layout")?;
+    let _status = run.wait_ready()?;
+    let localappdata = run.localappdata.clone();
+    let lab_name = "selftest-layout";
+
+    let ctl_out = |args: &[&str]| -> Result<(Option<i32>, String, String), String> {
+        let output = Command::new(ctl)
+            .arg("--lab")
+            .arg(lab_name)
+            .args(args)
+            .env("LOCALAPPDATA", &localappdata)
+            .env_remove("ZUG_DRY_RUN")
+            .output()
+            .map_err(|err| format!("cannot run zugctl {}: {err}", args.join(" ")))?;
+        Ok((
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    };
+
+    // Open the launcher and rank Toggle HDR, then dump the layout tree.
+    let (code, out, _err) = ctl_out(&["open"])?;
+    checks.expect("open succeeds", code == Some(0));
+    checks.expect(
+        "open shows the launcher",
+        json_bool(&envelope_state(&out), "visible") == Some(true),
+    );
+    let (code, out, _err) = ctl_out(&["type", "hdr"])?;
+    checks.expect("type hdr succeeds", code == Some(0));
+    checks.expect(
+        "query is hdr before the dump",
+        json_str(&envelope_state(&out), "query").as_deref() == Some("hdr"),
+    );
+
+    let (code, out, _err) = ctl_out(&["layout", "--json"])?;
+    checks.expect("layout --json succeeds", code == Some(0));
+    let dump_path = run_dir.join("layout.json");
+    std::fs::write(&dump_path, &out)
+        .map_err(|err| format!("cannot write {}: {err}", dump_path.display()))?;
+    let layout = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect(
+        "layout root is the window",
+        layout.get("role").and_then(|role| role.as_str()) == Some("window"),
+    );
+    checks.expect("layout window is 750x474", {
+        let bounds = layout.get("bounds");
+        bounds
+            .and_then(|bounds| bounds.get("width"))
+            .and_then(|width| width.as_f64())
+            == Some(750.0)
+            && bounds
+                .and_then(|bounds| bounds.get("height"))
+                .and_then(|height| height.as_f64())
+                == Some(474.0)
+    });
+    checks.expect(
+        "layout has search, list and footer",
+        layout_children(&layout)
+            .iter()
+            .any(|child| child_role(child) == "search-bar")
+            && layout_children(&layout)
+                .iter()
+                .any(|child| child_role(child) == "list")
+            && layout_children(&layout)
+                .iter()
+                .any(|child| child_role(child) == "footer"),
+    );
+    checks.expect(
+        "layout carries the typed query",
+        layout_has_text(&layout, "hdr"),
+    );
+    checks.expect(
+        "layout ranks Toggle HDR",
+        layout_has_text(&layout, "Toggle HDR"),
+    );
+    checks.expect(
+        "every row advertises an icon",
+        layout_rows_have_icons(&layout),
+    );
+
+    // The dump file must pass the real `ui-lint` CLI (9 rules).
+    let lint = run_ui_lint(&dump_path)?;
+    println!("  ui-lint: {lint}");
+    checks.expect(
+        "ui-lint exits clean on the live dump",
+        lint.contains("clean"),
+    );
+
+    // A closed launcher dumps the bare window, which must lint clean too.
+    let (code, _out, _err) = ctl_out(&["close"])?;
+    checks.expect("close succeeds", code == Some(0));
+    let (code, out, _err) = ctl_out(&["layout", "--json"])?;
+    checks.expect("closed layout --json succeeds", code == Some(0));
+    let closed = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect(
+        "closed layout is the bare window",
+        closed.get("role").and_then(|role| role.as_str()) == Some("window")
+            && layout_children(&closed).is_empty(),
+    );
+    let closed_path = run_dir.join("layout-closed.json");
+    std::fs::write(&closed_path, &out)
+        .map_err(|err| format!("cannot write {}: {err}", closed_path.display()))?;
+    let closed_lint = run_ui_lint(&closed_path)?;
+    println!("  ui-lint closed: {closed_lint}");
+    checks.expect(
+        "ui-lint exits clean on the closed dump",
+        closed_lint.contains("clean"),
+    );
+
+    let exit_code = run.quit_and_wait()?;
+    checks.expect("instance exits cleanly on quit", exit_code == Some(0));
+    checks.expect(
+        "final state is stopped",
+        run.read_status().map(|s| s.state) == Ok(LabState::Stopped),
+    );
+    checks.expect("no process left behind", !run.is_running());
+
+    checks.finish("lab-04-layout")?;
+    Ok(ScenarioResult {
+        name: "lab-04-layout",
+        checks: checks.entries,
+        run_dir,
+    })
+}
+
+fn layout_children(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    value
+        .get("children")
+        .and_then(|children| children.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn child_role(value: &serde_json::Value) -> &str {
+    value
+        .get("role")
+        .and_then(|role| role.as_str())
+        .unwrap_or("")
+}
+
+fn layout_has_text(value: &serde_json::Value, needle: &str) -> bool {
+    if value.get("text").and_then(|text| text.as_str()) == Some(needle) {
+        return true;
+    }
+    layout_children(value)
+        .iter()
+        .any(|child| layout_has_text(child, needle))
+}
+
+fn layout_rows_have_icons(value: &serde_json::Value) -> bool {
+    let children = layout_children(value);
+    if child_role(value) == "row" {
+        return children.iter().any(|child| {
+            child.get("icon_slot").and_then(|slot| slot.as_bool()) == Some(true)
+                && child.get("icon").and_then(|icon| icon.as_str()).is_some()
+        });
+    }
+    children.iter().all(layout_rows_have_icons)
+}
+
+/// Runs this xtask binary's `ui-lint` on a dump file and returns its
+/// stdout summary (panics with a report when the binary fails to run).
+fn run_ui_lint(dump: &Path) -> Result<String, String> {
+    let current =
+        std::env::current_exe().map_err(|err| format!("cannot locate xtask.exe: {err}"))?;
+    let output = Command::new(current)
+        .arg("ui-lint")
+        .arg(dump)
+        .current_dir(workspace_root())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run ui-lint {}: {err}", dump.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.success() {
+        Ok(stdout.trim().to_owned())
+    } else {
+        Err(format!(
+            "ui-lint failed on {}: {stdout}{stderr}",
+            dump.display()
+        ))
+    }
+}
+
 /// `zugctl` envelope (`{"ok":true,"state":{…}}`) → its state object (or null).
 fn envelope_state(out: &str) -> serde_json::Value {
     match parse_json(out) {
@@ -639,7 +839,7 @@ impl Checks {
 fn write_report(report: &SelftestReport) -> Result<(), String> {
     let mut file = std::fs::File::create(report.root.join("report.md"))
         .map_err(|err| format!("cannot write report: {err}"))?;
-    writeln!(file, "# Lab self-test (LAB-01, LAB-02)\n").map_err(|err| err.to_string())?;
+    writeln!(file, "# Lab self-test (LAB-01, LAB-02, LAB-04)\n").map_err(|err| err.to_string())?;
     writeln!(file, "- binary: `zug.exe --lab <name>`").map_err(|err| err.to_string())?;
     writeln!(file, "- driver: `zugctl --lab <name> …`").map_err(|err| err.to_string())?;
     writeln!(file, "- date: {} ms\n", zug_lab::log::epoch_millis())
