@@ -74,6 +74,9 @@ const MAX_NAME_LEN: usize = 64;
 /// Lab mode renders at a fixed 100% layout scale (AGENTS.md §4.2).
 pub const LAB_SCALE_FACTOR: f32 = 1.0;
 
+#[cfg(test)]
+pub(crate) static PLATFORM_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Everything a lab instance needs to stay isolated from the real launcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LabConfig {

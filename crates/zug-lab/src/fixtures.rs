@@ -4700,6 +4700,10 @@ mod tests {
 
     #[test]
     fn dry_run_recorder_receives_suppressed_effects() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        zug_platform::clear_dry_run_hooks();
         let sink: Arc<Mutex<Vec<zug_platform::SideEffect>>> = Arc::new(Mutex::new(Vec::new()));
         let before = dry_run_hook_count();
         let after = record_dry_run_to(Arc::clone(&sink));

@@ -488,6 +488,9 @@ mod tests {
 
     #[test]
     fn start_creates_dirs_and_publishes_starting_status() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("start");
 
         let instance = LabInstance::start(config.clone()).expect("instance starts");
@@ -520,6 +523,9 @@ mod tests {
 
     #[test]
     fn window_ready_publishes_the_measured_window() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("ready");
         let instance = LabInstance::start(config.clone()).expect("instance starts");
         instance
@@ -552,6 +558,9 @@ mod tests {
 
     #[test]
     fn guards_refuse_a_dry_run_free_lab() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("guards");
         let instance = LabInstance::start(config).expect("instance starts");
         assert!(zug_platform::dry_run_enabled());
@@ -563,6 +572,9 @@ mod tests {
 
     #[test]
     fn quit_file_ends_the_wait_early() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("quit");
         let instance = LabInstance::start(config.clone()).expect("instance starts");
         assert!(!instance.quit_requested());
@@ -581,6 +593,9 @@ mod tests {
 
     #[test]
     fn stale_quit_file_from_a_previous_run_is_ignored() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("stale");
         fs::create_dir_all(&config.data_dir).expect("data dir");
         fs::write(config.quit_path(), b"").expect("old quit file");
@@ -595,6 +610,9 @@ mod tests {
 
     #[test]
     fn platform_evidence_is_drained_into_the_transcript() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (config, root) = scratch_config("evidence");
         let instance = LabInstance::start(config.clone()).expect("instance starts");
         zug_platform::log().record_intent("RegisterHotKey", "id=1 VK_SPACE");

@@ -174,6 +174,9 @@ mod tests {
 
     #[test]
     fn drain_moves_platform_entries_into_the_transcript() {
+        let _guard = crate::PLATFORM_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = temp_log_path("drain");
         let log = LabLog::create(&path, false).expect("create log");
         zug_platform::log().record_intent("RegisterHotKey", "id=1 VK_SPACE");

@@ -107,6 +107,8 @@ lint = "clean"
 perf = { keystroke_to_results_ms = 8 }
 ```
 
+Available fixture IDs (`zug_lab::fixtures`): `apps:realistic-pc`, `frecency:arc-heavy`, `files:realistic-tree`, plus fake clipboard, fake windows, `FakeAiProvider`, `FakeClock`, and `install_dry_run_recorder`.
+
 ### 4.3 What `ui-lint` catches (so the UI isn't dumb)
 
 Text cut off where it shouldn't be · overlapping elements · spacing off the 4 px grid · contrast below 4.5:1 (text) or 3:1 (icons) · misaligned row baselines · empty icon slots · hit targets under 24 px · content outside the window · any colour or size not taken from `zug-ui` tokens.
