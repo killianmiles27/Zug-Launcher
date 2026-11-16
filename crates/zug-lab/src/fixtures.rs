@@ -3728,17 +3728,17 @@ fn synthetic_file(state: &mut u64, index: usize) -> FixtureFile {
     // into a build/vendor/cache subtree: the deep-path shape ranking
     // down-ranks (`hdr_ui_spv.h` lives here too, as a curated entry).
     let mut segments: Vec<String> = Vec::new();
-    if index % 8 == 0 {
+    if index.is_multiple_of(8) {
         segments.push(pick(state, PROJECTS).to_owned());
-        if index % 4 == 0 {
+        if index.is_multiple_of(4) {
             segments.push(pick(state, VENDOR_SEGMENTS).to_owned());
-            if index % 12 == 0 {
+            if index.is_multiple_of(12) {
                 segments.push(pick(state, &["debug", "release", "cache", "deps"]).to_owned());
             }
         }
     }
     // Every 23rd synthetic entry is a folder; every 97th is an invoice PDF.
-    if index % 23 == 0 {
+    if index.is_multiple_of(23) {
         let leaf = format!(
             "{}_{index:05}",
             pick(state, &["data", "snapshot", "export", "archive"])
@@ -3758,10 +3758,10 @@ fn synthetic_file(state: &mut u64, index: usize) -> FixtureFile {
     if stem == "invoice" {
         extension = "pdf".to_owned();
     }
-    if index % 97 == 0 {
+    if index.is_multiple_of(97) {
         stem.push_str(&format!("_2025_{index:04}"));
         extension = "pdf".to_owned();
-    } else if index % 61 == 0 {
+    } else if index.is_multiple_of(61) {
         stem.push_str(&format!("_copy_{index:04}"));
     } else {
         stem.push_str(&format!("_{index:05}"));
@@ -3783,7 +3783,7 @@ fn synthetic_file(state: &mut u64, index: usize) -> FixtureFile {
 fn join_path(root: &str, dir: &str, segments: &[String]) -> String {
     let mut path = format!("{root}\\{dir}");
     for segment in segments {
-        path.push_str("\\");
+        path.push('\\');
         path.push_str(segment);
     }
     path
