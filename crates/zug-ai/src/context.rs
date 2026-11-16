@@ -387,17 +387,65 @@ impl ScreenCapture for BitBltCapture {
 #[cfg(windows)]
 fn bit_blt_real(width: i32, height: i32) -> Result<Vec<u8>, AiError> {
     use windows::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
     };
 
-    // SAFETY: every handle created here is released / deleted before
-    // return. `CreateDIBSection` returns a caller-owned DIB bitmap whose
-    // bits are readable for width*height*4 bytes. The screen DC is the
-    // primary display; no pixel data escapes except as encoded PNG bytes.
-    unsafe {
-        let screen_dc = GetDC(None);
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+    if width <= 0 || height <= 0 {
+        return Err(AiError::parse("screenshot dimensions must be positive"));
+    }
+    struct ScreenDc(HDC);
+    impl Drop for ScreenDc {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` was returned by `GetDC(None)` and is released once.
+                unsafe {
+                    let _ = ReleaseDC(None, self.0);
+                }
+            }
+        }
+    }
+    struct MemDc(HDC);
+    impl Drop for MemDc {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` was created by `CreateCompatibleDC` and is deleted once.
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+    struct SelectedDib {
+        dc: HDC,
+        prev: HGDIOBJ,
+        dib: HBITMAP,
+    }
+    impl Drop for SelectedDib {
+        fn drop(&mut self) {
+            // SAFETY: restore prior GDI selection before deleting `self.dib`.
+            unsafe {
+                if !self.prev.is_invalid() {
+                    let _ = SelectObject(self.dc, self.prev);
+                }
+                if !self.dib.is_invalid() {
+                    let _ = DeleteObject(self.dib.into());
+                }
+            }
+        }
+    }
+
+    // SAFETY: every GDI handle is owned by an RAII guard and cleaned up even on error.
+    // `CreateDIBSection` allocates width*height*4 readable bytes checked non-null before copy.
+    let mut rgba = unsafe {
+        let screen_dc = ScreenDc(GetDC(None));
+        if screen_dc.0.is_invalid() {
+            return Err(AiError::network("GetDC failed for screenshot"));
+        }
+        let mem_dc = MemDc(CreateCompatibleDC(Some(screen_dc.0)));
+        if mem_dc.0.is_invalid() {
+            return Err(AiError::network("CreateCompatibleDC failed for screenshot"));
+        }
         let header = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: width,
@@ -412,7 +460,7 @@ fn bit_blt_real(width: i32, height: i32) -> Result<Vec<u8>, AiError> {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let dib = CreateDIBSection(
-            Some(mem_dc),
+            Some(mem_dc.0),
             &info,
             windows::Win32::Graphics::Gdi::DIB_RGB_COLORS,
             &mut bits,
@@ -420,21 +468,42 @@ fn bit_blt_real(width: i32, height: i32) -> Result<Vec<u8>, AiError> {
             0,
         )
         .map_err(|_| AiError::network("CreateDIBSection failed for screenshot"))?;
-        let previous = SelectObject(mem_dc, dib.into());
-        BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), 0, 0, SRCCOPY)
-            .map_err(|_| AiError::network("BitBlt failed for screenshot"))?;
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
-        std::ptr::copy_nonoverlapping(bits as *const u8, rgba.as_mut_ptr(), rgba.len());
-        let _ = SelectObject(mem_dc, previous);
-        let _ = DeleteObject(dib.into());
-        let _ = windows::Win32::Graphics::Gdi::DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-        // BGRA → RGBA swap for the PNG encoder.
-        for chunk in rgba.as_chunks_mut::<4>().0 {
-            chunk.swap(0, 2);
+        let previous = SelectObject(mem_dc.0, dib.into());
+        let _selected = SelectedDib {
+            dc: mem_dc.0,
+            prev: previous,
+            dib,
+        };
+        BitBlt(
+            mem_dc.0,
+            0,
+            0,
+            width,
+            height,
+            Some(screen_dc.0),
+            0,
+            0,
+            SRCCOPY,
+        )
+        .map_err(|_| AiError::network("BitBlt failed for screenshot"))?;
+        if bits.is_null() {
+            return Err(AiError::network(
+                "CreateDIBSection returned null pixel buffer",
+            ));
         }
-        encode_png(width as u32, height as u32, &rgba)
+        let byte_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| AiError::parse("screenshot buffer size overflow"))?;
+        let mut rgba = vec![0u8; byte_len];
+        std::ptr::copy_nonoverlapping(bits as *const u8, rgba.as_mut_ptr(), byte_len);
+        rgba
+    };
+    // BGRA → RGBA swap for the PNG encoder.
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        chunk.swap(0, 2);
     }
+    encode_png(width as u32, height as u32, &rgba)
 }
 
 /// Encodes RGBA pixels as a PNG (the `image` crate's high-level
