@@ -141,13 +141,13 @@ You plan, delegate, review and merge. **You don't write bulk code.** Gemini usag
 cargo xtask spec check                                 # spec is valid before planning
 orca status --json
 orca orchestration --help                              # orchestration must be on: Settings → Experimental
-orca orchestration worker-start --help                 # does --agent accept "pi"? If not, use the low-level path in 6.3
-pi --list-models ember                                 # confirm the Muse Ember id (expected meta/muse-ember-1.0)
+orca orchestration worker-start --help                 # confirm supported --agent IDs (pi uses the low-level path in 6.3)
+pi --list-models ember                                 # confirm the Muse Ember id (muse/muse-ember-1.0)
 pi --list-models deepseek-v4.1-flash                   # confirm opencode-go/deepseek-v4.1-flash exists
 codex --version                                        # confirm profiles zug-oracle and zug-terra exist (6.5)
 ```
 
-Write the confirmed model IDs into `.orca/zug-lanes.json` so you never re-check them.
+Write the confirmed model IDs into `.orca/zug-lanes.json` (local-only, gitignored) so you never re-check them.
 
 ### 6.2 The loop
 
@@ -170,15 +170,10 @@ Write the confirmed model IDs into `.orca/zug-lanes.json` so you never re-check 
 
 ### 6.3 Spawning a worker
 
-Preferred:
-```powershell
-orca orchestration worker-start --task <taskId> --worktree new-child --name core-01-hotkey --agent pi --model meta/muse-ember-1.0 --effort max --setup run --json
-```
-
-Low-level path, if `--agent pi` isn't accepted:
+`orca orchestration worker-start --agent` does not accept `pi`, so spawn Pi workers via the low-level path:
 ```powershell
 orca worktree create --repo id:<repoId> --name core-01-hotkey --json                       # → path
-orca terminal create --worktree path:<path> --command "pi --model meta/muse-ember-1.0:max" --json   # → handle
+orca terminal create --worktree path:<path> --command "pi --model muse/muse-ember-1.0:max" --json   # → handle
 orca terminal wait --terminal <handle> --for tui-idle --timeout-ms 60000 --json
 orca orchestration dispatch --task <taskId> --to <handle> --inject --json
 ```
@@ -187,7 +182,7 @@ Lanes, verbatim (use the exact strings from `.orca/zug-lanes.json`):
 
 | Lane | Command | When |
 |---|---|---|
-| **muse** (default) | `pi --model meta/muse-ember-1.0:max` | All implementation |
+| **muse** (default) | `pi --model muse/muse-ember-1.0:max` | All implementation |
 | **deepseek** | `pi --model opencode-go/deepseek-v4.1-flash:max` | Muse 429/quota, or more than 4 Muse workers are busy. Use the **opencode-go** provider only. Never use `opencode/…` (Zen) or the `oc-sdk-go/…` bridge. |
 | **terra** | `codex exec --profile zug-terra "<task spec>"` | A pi worker reported a permission/sandbox block twice |
 | **oracle** | `codex exec --profile zug-oracle "<question>"` | Rare second opinion (6.5) |
