@@ -7477,6 +7477,7 @@ dependencies = [
  "windows 0.61.3",
  "zug-lab",
  "zug-platform",
+ "zug-search",
  "zug-ui",
 ]
 

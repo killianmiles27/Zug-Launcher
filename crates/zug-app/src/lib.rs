@@ -9,11 +9,14 @@
 
 pub mod capture;
 pub mod deeplink;
+pub mod focus;
 pub mod glass;
 pub mod hotkey;
 pub mod lab;
 pub mod placement;
+pub mod restore_focus;
 pub mod window_lifecycle;
+pub mod window_mode;
 
 use gpui::{
     px, size, App, Bounds, Context, IntoElement, Render, SharedString, TitlebarOptions, Window,

@@ -41,3 +41,4 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 zug-ui = { path = "crates/zug-ui" }
 zug-platform = { path = "crates/zug-platform" }
 zug-lab = { path = "crates/zug-lab" }
+zug-search = { path = "crates/zug-search" }
