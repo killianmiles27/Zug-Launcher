@@ -413,6 +413,12 @@ fn set_clipboard_formats(formats: &[FormatBlob]) -> Result<(), ClipError> {
 
     for blob in formats {
         let format_id = format_id_for(blob);
+        if format_id == 0 {
+            return Err(ClipError::Win32(format!(
+                "RegisterClipboardFormatW({}) returned 0",
+                blob.format
+            )));
+        }
         // Copy the payload into a fresh HGLOBAL the clipboard takes over.
         // SAFETY: `blob.data` outlives the memcpy below; GlobalAlloc
         // returns an owned movable block of exactly that size.
