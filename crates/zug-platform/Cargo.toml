@@ -1,0 +1,6 @@
+[package]
+name = "zug-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Safe wrappers over Win32, with dry-run support"

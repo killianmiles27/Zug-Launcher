@@ -1,0 +1,21 @@
+[package]
+name = "zug-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Zug Launcher shell (binary: zug.exe)"
+
+[[bin]]
+name = "zug"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI 0.2.2 from crates.io (see the workspace Cargo.toml comment for why the
+# published crate is pinned instead of the git dependency in docs/spec/stack.md).
+gpui = { workspace = true }
+zug-ui = { workspace = true }
+
+[dev-dependencies]
+# `test-support` provides the headless TestAppContext used by the window tests.
+# Feature unification only affects test builds; the binary keeps the lean set.
+gpui = { workspace = true, features = ["test-support"] }

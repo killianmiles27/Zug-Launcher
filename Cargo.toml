@@ -1,6 +1,31 @@
 [workspace]
 resolver = "2"
-members = ["xtask"]   # add crates/* here as they are created
+members = [
+    "xtask",
+    "crates/zug-ui",
+    "crates/zug-app",
+    "crates/zug-platform",
+    "crates/zug-lab",
+]
 
 [workspace.package]
 edition = "2021"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# GPUI: Zed's GPU-accelerated UI framework, using the published crates.io release
+# 0.2.2 (same upstream as the git dependency named in docs/spec/stack.md). The
+# published crate keeps CI/fresh clones reproducible without a Zed checkout and
+# tracks the framework version we can pin in Cargo.lock. `default-features = false`
+# drops the Linux-only Wayland/X11 + font-kit backends and Zed's embed-resource
+# manifest step (this box has no rc.exe on PATH); Windows renders through GPUI's
+# DirectWrite/Direct3D backend, which does not need them.
+gpui = { version = "0.2.2", default-features = false }
+
+zug-ui = { path = "crates/zug-ui" }
+zug-platform = { path = "crates/zug-platform" }
+zug-lab = { path = "crates/zug-lab" }

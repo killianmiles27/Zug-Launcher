@@ -1,0 +1,6 @@
+[package]
+name = "zug-lab"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Lab mode and automation plumbing for Zug Launcher"
