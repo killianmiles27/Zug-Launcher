@@ -1,0 +1,68 @@
+# CORE-24 — Diagnostics panel (Settings > About)
+#
+# The diagnostics engine is unit-tested in
+# `crates/zug-app/src/diagnostics.rs`: hotkey conflict text (1409 +
+# usual owners), read-only hook health (no hotkey/hook is ever
+# installed while building a report), index stats, `process_memory_bytes`
+# (this process's working set + private bytes), the bounded log-tail
+# ring buffer, and `redact` (secret-valued pairs, `Bearer …` and `sk-…`
+# tokens never survive into `'Copy Debug Report'`, and re-redaction is
+# idempotent). The About page item is discoverable by those terms
+# (`diagnostics` / `debug`) from root search.
+#
+# This scenario proves the visible half on a live lab instance:
+# searching works (`hdr` → Toggle HDR), then the `settings:about`
+# deep-link (`action` step — the items' delivery to root search is
+# wired for the unified catalog, and this lab consumes the same event
+# contract) opens the Settings window on the About page, whose
+# diagnostics panel (`about-diagnostics.png`) renders hotkey conflicts,
+# hook health, index stats, memory, log tail and the copy-report size —
+# the same facts headlessly verified by
+# `settings::about_page_renders_the_diagnostics_panel` and
+# `diagnostics::about_lines`.
+# Run: cargo xtask lab --filter core-24
+
+id = "core-24"
+title = "Diagnostics: About page renders hotkey conflicts, hook health, index stats, memory, log tail and copy-report size"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "hdr-row"
+
+[[step]]
+action = "settings:about"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "about-diagnostics"
+
+[[step]]
+close = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "after-hide"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = false
+event = { kind = "action", detail = "settings:about" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

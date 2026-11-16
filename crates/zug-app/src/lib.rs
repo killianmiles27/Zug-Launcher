@@ -11,12 +11,14 @@
 //! never installs a hotkey or hook, so running `zug` during
 //! development cannot fight the user's real launcher (AGENTS.md §2.2).
 
+pub mod a11y;
 pub mod animations;
 pub mod app_icons;
 pub mod appearance;
 pub mod autostart;
 pub mod capture;
 pub mod deeplink;
+pub mod diagnostics;
 pub mod focus;
 pub mod glass;
 pub mod hotkey;
@@ -29,6 +31,8 @@ pub mod restore_focus;
 pub mod scale;
 pub mod search;
 pub mod settings;
+pub mod start_menu;
+pub mod taskbar;
 pub mod tray;
 pub mod watchdog;
 pub mod window_lifecycle;
@@ -42,6 +46,7 @@ use gpui::{
     Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_config::ConfigStore;
+use zug_config::SettingsPage;
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
 use zug_ui::{Rgba, Tokens};
@@ -276,6 +281,12 @@ impl LauncherView {
             for event in &snapshot.events[self.events_seen..] {
                 match reaction_for(&event.kind, &event.detail) {
                     ShellReaction::OpenSettings => self.open_settings(),
+                    ShellReaction::OpenSettingsPage(page) => {
+                        self.open_settings();
+                        if let Some(view) = &self.settings {
+                            view.state().select_page(page);
+                        }
+                    }
                     #[allow(clippy::single_match)]
                     ShellReaction::ToggleFavorite => {
                         if !self.settings_open {
@@ -323,6 +334,9 @@ impl LauncherView {
 enum ShellReaction {
     /// Latch the Settings window (`Enter` on `Open Settings`, `Ctrl+,`).
     OpenSettings,
+    /// Latch the Settings window on one page (`Enter` on a
+    /// `settings:<page>` deep-link row, e.g. `settings:about`).
+    OpenSettingsPage(SettingsPage),
     /// Toggle the selected row in the favorites manager (`Ctrl+F`).
     ToggleFavorite,
     /// No shell reaction.
@@ -333,6 +347,20 @@ fn reaction_for(kind: &str, detail: &str) -> ShellReaction {
     match (kind, detail) {
         ("action", "open-settings") | ("key", "ctrl+,") => ShellReaction::OpenSettings,
         ("key", "ctrl+f") => ShellReaction::ToggleFavorite,
+        // Settings deep links (`settings:<page>` rows from
+        // `settings_search_items`): `Enter` on e.g. `settings:about`
+        // opens Settings on that page. Entry rows
+        // (`settings:<page>/<entry>`) carry no page reaction — they are
+        // searchable rows, not page links.
+        ("action", detail) => {
+            let page = detail
+                .strip_prefix("settings:")
+                .and_then(SettingsPage::from_id);
+            match page {
+                Some(page) => ShellReaction::OpenSettingsPage(page),
+                None => ShellReaction::None,
+            }
+        }
         _ => ShellReaction::None,
     }
 }
@@ -1097,6 +1125,21 @@ mod tests {
         );
         assert_eq!(reaction_for("key", "ctrl+,"), ShellReaction::OpenSettings);
         assert_eq!(reaction_for("key", "ctrl+f"), ShellReaction::ToggleFavorite);
+        // Settings deep links latch the window on the linked page.
+        assert_eq!(
+            reaction_for("action", "settings:about"),
+            ShellReaction::OpenSettingsPage(SettingsPage::About)
+        );
+        assert_eq!(
+            reaction_for("action", "settings:launcher"),
+            ShellReaction::OpenSettingsPage(SettingsPage::Launcher)
+        );
+        // Entry rows and unknown pages never deep-link.
+        assert_eq!(
+            reaction_for("action", "settings:launcher/hotkey"),
+            ShellReaction::None
+        );
+        assert_eq!(reaction_for("action", "settings:nope"), ShellReaction::None);
         // Typing and launching anything else must not open Settings.
         assert_eq!(reaction_for("action", "toggle-hdr"), ShellReaction::None);
         assert_eq!(reaction_for("key", "enter"), ShellReaction::None);

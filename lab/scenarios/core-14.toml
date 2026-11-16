@@ -1,0 +1,51 @@
+# CORE-14 — Automatically show the taskbar while open
+#
+# The taskbar reveal itself never touches the real taskbar in lab mode
+# (lab is always dry-run: `query_appbar_state` reports "not auto-hide",
+# so the controller's `on_launcher_open` is a deliberate no-op — the
+# release/restore evidence is unit-tested in
+# `crates/zug-app/src/taskbar.rs`: exact `ShowWindow`/`FindWindowW`
+# dry-run intents, paired reveal/restore, idempotency, disabled-setting
+# precedence). The production wiring is in `main.rs` (non-lab only):
+# the hotkey show calls `on_launcher_open`, the hide calls
+# `on_launcher_close`.
+#
+# What this scenario proves on a live lab instance: the launcher opens
+# and searches cleanly with the taskbar controller owns the auto-show
+# lifecycle compiled in, staying lint-clean within budget.
+# Run: cargo xtask lab --filter core-14
+
+id = "core-14"
+title = "Taskbar reveal: launcher opens and searches while the auto-show controller owns the taskbar lifecycle"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "launcher-open"
+
+[[step]]
+close = true
+
+[[step]]
+sleep_ms = 200
+
+[[step]]
+shot = "after-hide"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

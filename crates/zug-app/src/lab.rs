@@ -40,10 +40,16 @@ pub mod layout;
 
 /// Whether `name` gets the unified `zug-search` evaluator.
 ///
-/// Search-family labs (`srch-01`, …) rank live; every other name keeps
-/// the 6-fixture shape so LAB-02/04/05/08 behaviour is unchanged.
+/// Search-family labs (`srch-01`, …) rank live; the shell-feature labs
+/// whose assertions read the unified catalog surface (`core-14`,
+/// `core-18`, `core-24`) do too — their rows (app catalog, Settings
+/// deep links) do not exist in the legacy 6-fixture shape. Every other
+/// name keeps the 6-fixture shape so LAB-02/04/05/08 behaviour is
+/// unchanged.
 pub fn should_install_unified_search(name: &str) -> bool {
-    name.starts_with("srch-") || name.starts_with("app-")
+    name.starts_with("srch-")
+        || name.starts_with("app-")
+        || matches!(name, "core-14" | "core-18" | "core-24")
 }
 
 /// A running lab instance plus the app-side handles it needs.
