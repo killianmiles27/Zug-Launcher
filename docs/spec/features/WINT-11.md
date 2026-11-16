@@ -4,7 +4,7 @@ title: "Focus sessions (block apps & sites)"
 area: Windows integration
 priority: P2
 phase: 5
-status: in-review
+status: blocked
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse
@@ -33,7 +33,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Done when
 - [x] lab/scenarios/wint-11.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
 - [x] ui-lint clean
 - [x] no Perf Budget regression
 

@@ -23,5 +23,8 @@ Items that require human intervention (admin/UAC, real-Windows checks conflictin
 
 - **SNIP-01 (Snippet keyword expansion — system-wide `WH_KEYBOARD_LL` + UIA `IsPassword`)**: Code + 73 `zug-snip` unit tests (`expander`, `hook`, `placeholders`, `store`, `import_export`) + all 7 `zug-oracle` review fixes (`LLKHF_INJECTED` early return, returned TID + `wFlags=0x4` dead-key-safe `ToUnicodeEx`, off-hook STA `ComGuard` UIA check failing closed + handler dispatch thread, `GlobalFree` guard, non-panicking chrono format/calc recursion depth) + scenarios `snip-02..04` (`SNIP-02/03/04` in `in-review` waiting only on `SNIP-01` dependency) merged on `main`. Marked `blocked` pending one safe real-Windows verification pass with **Raycast closed** (verify physical expansion + password-field suppression), after which tick `one real run on Windows works with Raycast closed` in `docs/spec/features/SNIP-01.md` and mark `SNIP-01..04` `done`.
 
+- **WINT-11 (Focus sessions — block apps & sites)**: State machine (`FocusSession`, Pomodoro presets, `BlockPolicy`, dry-run-gated `enforce_block`/`guard_tick`) + `lab/scenarios/wint-11.toml` + `browser.rs`/`dictation.rs` `RUN_SWITCH` race fix merged on `main` (`crates/zug-win/src/focus_session.rs`). Needs_admin (`hosts` file write): `hosts_block.rs` generator/staging still needs completion (blocked under Pi auto-mode; slated for Terra) plus elevated admin execution by user to write `%SystemRoot%\System32\drivers\etc\hosts`. Marked `blocked` pending elevated hosts-block helper completion and user admin run.
+
+
 
 
