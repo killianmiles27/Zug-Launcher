@@ -6,7 +6,9 @@ publish.workspace = true
 description = "Safe wrappers over Win32, with dry-run support"
 
 [target.'cfg(windows)'.dependencies]
-# windows-rs is the Win32 binding named by docs/spec/stack.md. LAB-01 only needs
+# windows-rs is the Win32 binding named by docs/spec/stack.md. LAB-01 needs
 # window styles/geometry (WS_EX_NOACTIVATE, SetWindowPos, EnumWindows) so lab
-# windows can never steal focus; the feature list stays minimal on purpose.
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+# windows can never steal focus. LAB-09 adds the side-effect surface
+# (registry, process, shell launch, synthetic input) so the dry-run wrappers
+# have a real Win32 call to suppress.
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse"] }

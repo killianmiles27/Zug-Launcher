@@ -96,12 +96,13 @@ impl DryRunLog {
         }
     }
 
-    /// Appends one suppressed side effect.
+    /// Appends one suppressed side effect and notifies dry-run subscribers.
     pub fn record(&self, effect: SideEffect) {
         self.entries
             .lock()
             .expect("dry-run log mutex poisoned")
-            .push(effect);
+            .push(effect.clone());
+        notify_dry_run_hooks(&effect);
     }
 
     /// Convenience form of [`DryRunLog::record`].
@@ -159,6 +160,287 @@ pub fn skip_if_dry_run(api: impl Into<String>, detail: impl Into<String>) -> boo
     } else {
         false
     }
+}
+
+/// A dry-run subscriber: invoked once per entry recorded through [`log`].
+///
+/// `zug-lab` registers one so `lab.log` receives dry-run lines as they happen
+/// (the file remains the assertion surface; [`LabLog::drain_platform_logs`]
+/// in `zug-lab` also drains the buffer). Hooks run synchronously on the
+/// recording thread after the entry is stored. A hook may read a snapshot via
+/// [`DryRunLog::entries`]; it must not call wrappers or mutate the log.
+pub type DryRunHook = std::sync::Arc<dyn Fn(&SideEffect) + Send + Sync>;
+
+static DRY_RUN_HOOKS: Mutex<Vec<DryRunHook>> = Mutex::new(Vec::new());
+
+/// Registers a dry-run subscriber; returns how many hooks are now registered.
+pub fn register_dry_run_hook<I>(hook: I) -> usize
+where
+    I: Fn(&SideEffect) + Send + Sync + 'static,
+{
+    let mut hooks = DRY_RUN_HOOKS.lock().expect("dry-run hooks mutex poisoned");
+    hooks.push(std::sync::Arc::new(hook));
+    hooks.len()
+}
+
+/// Removes every registered dry-run subscriber (test hygiene).
+pub fn clear_dry_run_hooks() {
+    DRY_RUN_HOOKS
+        .lock()
+        .expect("dry-run hooks mutex poisoned")
+        .clear();
+}
+
+/// How many dry-run subscribers are registered.
+pub fn dry_run_hook_count() -> usize {
+    DRY_RUN_HOOKS
+        .lock()
+        .expect("dry-run hooks mutex poisoned")
+        .len()
+}
+
+fn notify_dry_run_hooks(effect: &SideEffect) {
+    let hooks: Vec<DryRunHook> = DRY_RUN_HOOKS
+        .lock()
+        .expect("dry-run hooks mutex poisoned")
+        .clone();
+    for hook in &hooks {
+        hook(effect);
+    }
+}
+
+/// Launches an executable or document through ShellExecuteW.
+pub fn run_system_command(file: &str, parameters: &str) -> std::io::Result<()> {
+    if file.contains('\0') || parameters.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL in command",
+        ));
+    }
+    if skip_if_dry_run("ShellExecuteW", format!("hwnd=NULL operation=open file={file:?} parameters={parameters:?} directory=NULL show=SW_SHOWNORMAL")) { return Ok(()); }
+    #[cfg(windows)]
+    {
+        use windows::{
+            core::{w, PCWSTR},
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        };
+        let file: Vec<u16> = file.encode_utf16().chain(Some(0)).collect();
+        let params: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: both strings are terminated and remain alive during the call.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32 {
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW failed: {}",
+                result.0 as isize
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
+/// Moves and resizes a window, without changing its z-order or activation.
+pub fn move_window(hwnd: isize, x: i32, y: i32, width: i32, height: i32) -> std::io::Result<()> {
+    if skip_if_dry_run("SetWindowPos", format!("hwnd=0x{hwnd:X} insert_after=NULL x={x} y={y} cx={width} cy={height} flags=SWP_NOZORDER|SWP_NOACTIVATE")) { return Ok(()); }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
+        };
+        // SAFETY: Win32 validates the supplied window handle.
+        unsafe {
+            SetWindowPos(
+                HWND(hwnd as *mut _),
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .map_err(std::io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
+/// One virtual-key input event for SendInput.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyInput {
+    pub virtual_key: u16,
+    pub key_up: bool,
+}
+
+/// Injects keyboard events in order, or records every event in dry-run mode.
+pub fn inject_input(inputs: &[KeyInput]) -> std::io::Result<()> {
+    let detail = format!(
+        "inputs={inputs:?} count={} cbSize={}",
+        inputs.len(),
+        input_size()
+    );
+    if skip_if_dry_run("SendInput", detail) {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+            KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        };
+        let native: Vec<INPUT> = inputs
+            .iter()
+            .map(|key| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(key.virtual_key),
+                        dwFlags: if key.key_up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        ..Default::default()
+                    },
+                },
+            })
+            .collect();
+        if native.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: native contains initialized INPUT records and the size matches their type.
+        let sent = unsafe { SendInput(&native, input_size() as i32) };
+        if sent as usize != native.len() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
+#[cfg(windows)]
+fn input_size() -> usize {
+    std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>()
+}
+#[cfg(not(windows))]
+fn input_size() -> usize {
+    0
+}
+
+/// Injects one virtual-key press or release.
+pub fn inject_key(virtual_key: u16, key_up: bool) -> std::io::Result<()> {
+    inject_input(&[KeyInput {
+        virtual_key,
+        key_up,
+    }])
+}
+
+/// Writes raw registry bytes under HKCU\Software\ZugLab only.
+pub fn write_registry_hkcu(
+    subkey: &str,
+    value_name: &str,
+    value_type: u32,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let mut parts = subkey.split('\\');
+    let valid = parts
+        .next()
+        .is_some_and(|p| p.eq_ignore_ascii_case("Software"))
+        && parts
+            .next()
+            .is_some_and(|p| p.eq_ignore_ascii_case("ZugLab"))
+        && parts.all(|p| !p.is_empty() && p != "." && p != "..");
+    if !valid || subkey.contains('\0') || value_name.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "registry path must be under HKCU\\Software\\ZugLab",
+        ));
+    }
+    if skip_if_dry_run("RegCreateKeyW", format!("hKey=HKEY_CURRENT_USER subKey={subkey:?}; RegSetValueExW valueName={value_name:?} type={value_type} data={data:?}")) { return Ok(()); }
+    #[cfg(windows)]
+    {
+        use windows::{
+            core::PCWSTR,
+            Win32::System::Registry::{
+                RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_VALUE_TYPE,
+            },
+        };
+        let path: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+        let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+        let mut key = HKEY::default();
+        // SAFETY: the strings are terminated and key points to valid output storage.
+        unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), &mut key) }
+            .ok()
+            .map_err(std::io::Error::other)?;
+        // SAFETY: key is open, name is terminated, and data is valid for the call.
+        let result = unsafe {
+            RegSetValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                REG_VALUE_TYPE(value_type),
+                Some(data),
+            )
+        };
+        // SAFETY: key was returned by RegCreateKeyW and is closed exactly once.
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        result.ok().map_err(std::io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
+/// Terminates a process using the minimum access right.
+pub fn kill_process(pid: u32, exit_code: u32) -> std::io::Result<()> {
+    if skip_if_dry_run("OpenProcess", format!("access=PROCESS_TERMINATE inherit=false pid={pid}; TerminateProcess exitCode={exit_code}; CloseHandle")) { return Ok(()); }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE},
+        };
+        // SAFETY: Win32 validates the process ID and returns an owned handle.
+        let handle =
+            unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map_err(std::io::Error::other)?;
+        // SAFETY: handle is a valid process handle until closed below.
+        let result = unsafe { TerminateProcess(handle, exit_code) };
+        // SAFETY: handle was returned by OpenProcess and is closed once.
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        result.map_err(std::io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(windows))]
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only")
 }
 
 /// Side effects that are *executed* (never suppressed) but still recorded, so
@@ -546,6 +828,77 @@ mod tests {
         assert_eq!(log().len(), 1);
         log().clear();
 
+        set_lab_mode(false);
+    }
+
+    #[test]
+    fn wrappers_log_exact_calls_and_reject_outside_registry_paths() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch mutex");
+        set_lab_mode(true);
+        let captured = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        register_dry_run_hook(move |entry| {
+            if entry.detail.contains("lab-test.exe")
+                || entry.detail.contains("hwnd=0x123 ")
+                || entry.detail.contains("virtual_key: 65")
+                || entry.detail.contains("virtual_key: 66")
+                || entry.detail.contains("ZugLab\\\\Tests")
+                || entry.detail.contains("pid=12345;")
+            {
+                sink.lock().unwrap().push(entry.clone());
+            }
+        });
+        run_system_command("lab-test.exe", "--example 2").unwrap();
+        move_window(0x123, -10, 20, 300, 400).unwrap();
+        inject_input(&[
+            KeyInput {
+                virtual_key: 65,
+                key_up: false,
+            },
+            KeyInput {
+                virtual_key: 65,
+                key_up: true,
+            },
+        ])
+        .unwrap();
+        inject_key(66, true).unwrap();
+        write_registry_hkcu(r"Software\ZugLab\Tests", "Example", 4, &[1, 0, 0, 0]).unwrap();
+        kill_process(12345, 7).unwrap();
+        for path in [
+            r"Software\ZugLabEvil",
+            r"Software\Other",
+            r"Software\ZugLab\..\Other",
+            r"HKCU\Software\ZugLab",
+            r"Software\ZugLab\\Other",
+            "Software\\ZugLab\0bad",
+        ] {
+            assert_eq!(
+                write_registry_hkcu(path, "x", 1, &[]).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{path:?}"
+            );
+        }
+        assert!(run_system_command("bad\0file", "").is_err());
+        assert!(write_registry_hkcu(r"Software\ZugLab", "bad\0name", 1, &[]).is_err());
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(entries[0], SideEffect::new("ShellExecuteW", "hwnd=NULL operation=open file=\"lab-test.exe\" parameters=\"--example 2\" directory=NULL show=SW_SHOWNORMAL"));
+        assert_eq!(entries[1], SideEffect::new("SetWindowPos", "hwnd=0x123 insert_after=NULL x=-10 y=20 cx=300 cy=400 flags=SWP_NOZORDER|SWP_NOACTIVATE"));
+        assert_eq!(entries[2], SideEffect::new("SendInput", format!("inputs=[KeyInput {{ virtual_key: 65, key_up: false }}, KeyInput {{ virtual_key: 65, key_up: true }}] count=2 cbSize={}", input_size())));
+        assert_eq!(
+            entries[3],
+            SideEffect::new(
+                "SendInput",
+                format!(
+                    "inputs=[KeyInput {{ virtual_key: 66, key_up: true }}] count=1 cbSize={}",
+                    input_size()
+                )
+            )
+        );
+        assert_eq!(entries[4], SideEffect::new("RegCreateKeyW", "hKey=HKEY_CURRENT_USER subKey=\"Software\\\\ZugLab\\\\Tests\"; RegSetValueExW valueName=\"Example\" type=4 data=[1, 0, 0, 0]"));
+        assert_eq!(entries[5], SideEffect::new("OpenProcess", "access=PROCESS_TERMINATE inherit=false pid=12345; TerminateProcess exitCode=7; CloseHandle"));
+        drop(entries);
+        clear_dry_run_hooks();
         set_lab_mode(false);
     }
 
