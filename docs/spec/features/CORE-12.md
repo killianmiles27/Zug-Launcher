@@ -39,3 +39,6 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+
+- Implementation remains incomplete: standalone zug-platform needs the windows Win32_System_Ole feature for ITaskService Connect and RegisterTaskDefinition; Cargo.toml is outside this task's owned paths. The General settings UI is also outside the owned paths. The scenario currently captures the launcher only and does not verify the toggle.
+- Lab smoke: core-12 passed ui-lint; target/lab/run-17296/contact-sheet.png shows an empty launcher frame and does not verify the settings toggle. Acceptance remains pending.

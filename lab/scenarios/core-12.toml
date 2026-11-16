@@ -1,0 +1,12 @@
+id = "core-12"
+title = "CORE-12 launcher in isolated lab mode"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "launcher"
+
+[[assert]]
+lint = "clean"
