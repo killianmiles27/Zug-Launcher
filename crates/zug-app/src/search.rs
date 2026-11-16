@@ -23,7 +23,36 @@ use zug_search::{flatten_sections, group_into_sections, rank, SearchItem, MAX_DI
 /// Deterministic and in-memory; built once and shared via
 /// [`catalog_arc`].
 pub fn search_catalog() -> Vec<SearchItem> {
-    let mut items: Vec<SearchItem> = realistic_pc_apps().iter().map(catalog_item).collect();
+    let fixtures = realistic_pc_apps();
+    let lab_apps: Vec<_> = fixtures
+        .iter()
+        .filter(|item| item.kind == FixtureKind::App)
+        .map(|item| zug_apps::index::App {
+            title: item.title.clone(),
+            target: Some(format!("fixture:{}", item.id)),
+            aumid: None,
+        })
+        .collect();
+    let discovered = if cfg!(test) {
+        zug_apps::index::deduplicate(lab_apps)
+    } else {
+        zug_apps::index::discover(&lab_apps, false)
+    };
+    let mut items: Vec<SearchItem> = fixtures
+        .iter()
+        .filter(|item| item.kind != FixtureKind::App)
+        .map(catalog_item)
+        .collect();
+    if cfg!(test) || zug_platform::dry_run_enabled() {
+        items.extend(discovered.iter().filter_map(|app| {
+            fixtures
+                .iter()
+                .find(|item| item.title == app.title)
+                .map(catalog_item)
+        }));
+    } else {
+        items.extend(discovered.iter().map(zug_apps::index::App::search_item));
+    }
     // Built-ins the root shell promises (task: Toggle HDR, Search Files,
     // Quick AI, Clipboard History, Settings). Toggle HDR, Search Files
     // and Open Settings already ship in the catalog; Quick AI and

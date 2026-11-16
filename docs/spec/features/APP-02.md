@@ -4,7 +4,7 @@ title: "App icons (high-res, cached)"
 area: Applications
 priority: P0
 phase: 1
-status: not-started
+status: in-progress
 depends_on: [SRCH-01]
 crate: zug-apps
 lane: muse

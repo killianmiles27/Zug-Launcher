@@ -1,1 +1,5 @@
-//! `zug-apps` — Installed Win32 + Store/MSIX app indexer (APP-01) and cached icons (APP-02).
+//! Installed application indexing and icon caching.
+pub mod icons;
+pub mod index;
+pub mod lnk;
+pub mod windows_enum;

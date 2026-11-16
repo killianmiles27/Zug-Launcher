@@ -43,7 +43,7 @@ pub mod layout;
 /// Search-family labs (`srch-01`, …) rank live; every other name keeps
 /// the 6-fixture shape so LAB-02/04/05/08 behaviour is unchanged.
 pub fn should_install_unified_search(name: &str) -> bool {
-    name.starts_with("srch-")
+    name.starts_with("srch-") || name.starts_with("app-")
 }
 
 /// A running lab instance plus the app-side handles it needs.
@@ -75,6 +75,7 @@ impl LabRuntime {
         // cold start (process start -> ready) is measurable at `ready`.
         perf::start_probe();
         let instance = LabInstance::start(config)?;
+        crate::app_icons::set_lab_name(&instance.config().name);
         let tokens = Tokens::get();
         instance.set_font(LabFontPolicy::pinned(
             tokens.type_.family.clone(),
