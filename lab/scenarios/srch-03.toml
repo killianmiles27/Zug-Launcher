@@ -1,0 +1,48 @@
+# SRCH-03 — Search sensitivity (High / Medium / Low)
+#
+# Executed end to end by `cargo xtask lab --filter srch-03`. The lab
+# instance (name `srch-03`) runs the default Medium preset live through
+# `zug-search` over the `apps:realistic-pc` catalog; the scattered-letter
+# noise check below is the lab-visible half of the spec. The full preset
+# table (min scores 0.55 / 0.40 / 0.25, max typos 0 / table / table+1) and
+# the High/Medium suppression are proven by the `zug-search` unit tests
+# (`sensitivity_presets_match_the_spec_table`,
+# `sensitivity_max_typos_match_the_spec_table`,
+# `sleep_suppresses_scattered_letters_in_high_and_medium`,
+# `typo_budget_follows_sensitivity`): High allows zero typos, Medium the
+# length table, Low the table + 1, and "sleep" never answers
+# "Show or Hide File Extensions" in High/Medium.
+
+id = "srch-03"
+title = "Medium sensitivity suppresses scattered-letter noise for sleep"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "sleep"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "sleep-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Sleep"
+query = "sleep"
+visible = true
+selection = 0
+not_in_top = { n = 10, titles = ["Show or Hide File Extensions"] }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

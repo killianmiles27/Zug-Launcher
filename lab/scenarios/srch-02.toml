@@ -1,0 +1,48 @@
+# SRCH-02 — Learned frecency per query (single-char ranks by frecency)
+#
+# Executed end to end by `cargo xtask lab --filter srch-02`. The lab
+# instance (name `srch-02`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog plus the Quick AI / Clipboard History
+# built-ins; the store half (SQLite WAL, per-query prefix learning,
+# decay, resets) is proven by the `zug-search` unit tests in
+# `crates/zug-search/src/store.rs` and `rank.rs`
+# (`learned_pick_flips_single_char_winner_and_reset_restores_it`,
+# `pick_on_te_boosts_both_te_and_t`, `frecency_half_life_is_seven_days`,
+# `query_learning_half_life_is_thirty_days`). This scenario proves the
+# lab-visible cold-start half: a single-letter query ranks by frecency +
+# popularity prior, not alphabet, so Arc beats the obscure system tools
+# Raycast put first for "a".
+
+id = "srch-02"
+title = "Single-letter query ranks by frecency, not alphabet"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "a"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "a-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "a"
+visible = true
+selection = 0
+not_in_top = { n = 5, titles = ["Application Verifier (WOW)", "Application Verifier (X64)", "Authorization Manager", "Windows App Cert Kit"] }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

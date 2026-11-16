@@ -2,7 +2,7 @@
 //! blended score assembly, tiers, and the special query modes (calculator,
 //! `%ENV%` path mode, `ext:` file filters).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use frizbee::{CaseMatching, Config as FrizbeeConfig, Matcher as FrizbeeMatcher};
 
@@ -11,19 +11,78 @@ use crate::matching::{
     acronym, expand_token, match_acronym, match_token_against_field, max_typos_for_len, normalize,
 };
 use crate::score::{FieldKind, ScoreBreakdown, Sensitivity};
+use crate::store::Store;
 
 /// Ranking configuration. Defaults to Medium sensitivity (spec default).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RankConfig {
+///
+/// The optional [`Store`] adds learned signals (SRCH-02): the ranker reads
+/// two bulk maps once per keystroke (`frecency_map` + `query_learning_map`
+/// at [`RankConfig::now_epoch_secs`]) and adds them to the blended score.
+/// Without a store the config is exactly the LAB-07 ranking.
+#[derive(Clone)]
+pub struct RankConfig<'a> {
     /// Sensitivity (min score + typo budget).
     pub sensitivity: Sensitivity,
+    /// Learned-signal store, if any.
+    pub store: Option<&'a Store>,
+    /// `now_epoch_secs` for decay math (`FakeClock` in lab, never wall time).
+    pub now_epoch_secs: i64,
 }
 
-impl RankConfig {
-    /// Medium sensitivity, the spec default.
-    pub fn new() -> Self {
+impl std::fmt::Debug for RankConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RankConfig")
+            .field("sensitivity", &self.sensitivity)
+            .field("has_store", &self.store.is_some())
+            .field("now_epoch_secs", &self.now_epoch_secs)
+            .finish()
+    }
+}
+
+impl Default for RankConfig<'_> {
+    fn default() -> Self {
         Self {
             sensitivity: Sensitivity::Medium,
+            store: None,
+            now_epoch_secs: 0,
+        }
+    }
+}
+
+impl<'a> RankConfig<'a> {
+    /// Medium sensitivity without learned signals, the spec default.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sensitivity without learned signals.
+    pub fn with_sensitivity(sensitivity: Sensitivity) -> Self {
+        Self {
+            sensitivity,
+            store: None,
+            now_epoch_secs: 0,
+        }
+    }
+
+    /// Medium sensitivity with learned signals at `now_epoch_secs`.
+    pub fn with_store(store: &'a Store, now_epoch_secs: i64) -> Self {
+        Self {
+            sensitivity: Sensitivity::Medium,
+            store: Some(store),
+            now_epoch_secs,
+        }
+    }
+
+    /// Sensitivity plus learned signals at `now_epoch_secs`.
+    pub fn with_store_and_sensitivity(
+        store: &'a Store,
+        now_epoch_secs: i64,
+        sensitivity: Sensitivity,
+    ) -> Self {
+        Self {
+            sensitivity,
+            store: Some(store),
+            now_epoch_secs,
         }
     }
 }
@@ -58,7 +117,13 @@ pub fn rank(query: &str, items: &[SearchItem]) -> Vec<ScoredItem> {
 
 /// Ranks `items` for `query`, best first (Tier 0, then 1, then 2 by blended
 /// score; deterministic title/id tie-breaks).
-pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig) -> Vec<ScoredItem> {
+///
+/// When `config.store` is present, two bulk maps are read once per call at
+/// `config.now_epoch_secs` (one scan each of the store tables, not one
+/// query per item) and their per-item contributions are added to the
+/// blended total. DB errors degrade to empty signals: the store can never
+/// take search down.
+pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> Vec<ScoredItem> {
     let sensitivity = config.sensitivity;
     let parsed = parse_query(query);
     let min_score = sensitivity.min_score();
@@ -68,14 +133,17 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig) -> Vec<S
         return vec![calculator_row(&parsed.raw, min_score)];
     }
 
+    // Learned signals (one scan each, only when a store is configured).
+    let (frecency_map, query_map) = learned_maps(query, &parsed, &config);
+
     // `%ENV%` path mode searches file-tree folders first.
     if let Some(term) = parsed.path_mode.as_deref() {
-        return rank_path_mode(term, items, min_score);
+        return rank_path_mode(term, items, min_score, &frecency_map);
     }
 
     // Empty query: recents, catalog only, by frecency + priors.
     if parsed.tokens.is_empty() && parsed.ext_filter.is_none() {
-        return rank_empty(items, min_score);
+        return rank_empty(items, min_score, &frecency_map);
     }
 
     let short = parsed.is_short();
@@ -116,6 +184,8 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig) -> Vec<S
 
     let mut results: Vec<ScoredItem> = Vec::new();
     for &index in &candidate_idx {
+        let learned_frecency = frecency_map.get(&items[index].id).copied().unwrap_or(0.0);
+        let learned_query = query_map.get(&items[index].id).copied().unwrap_or(0.0);
         if let Some(breakdown) = score_item(
             &items[index],
             &item_fields[index],
@@ -125,6 +195,8 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig) -> Vec<S
             short,
             sensitivity,
             min_score,
+            learned_frecency,
+            learned_query,
         ) {
             results.push(ScoredItem {
                 item: items[index].clone(),
@@ -222,6 +294,27 @@ fn group_fields_by_item(item_count: usize, fields: &[FlatField]) -> Vec<Vec<usiz
     grouped
 }
 
+/// Reads the two bulk learned maps for `parsed.raw`, or empty maps without
+/// a store. Errors degrade to empty (search must survive a broken DB).
+fn learned_maps(
+    query: &str,
+    _parsed: &ParsedQuery,
+    config: &RankConfig<'_>,
+) -> (HashMap<String, f64>, HashMap<String, f64>) {
+    match config.store {
+        Some(store) => {
+            let frecency = store
+                .frecency_map(config.now_epoch_secs)
+                .unwrap_or_default();
+            let learning = store
+                .query_learning_map(query, config.now_epoch_secs)
+                .unwrap_or_default();
+            (frecency, learning)
+        }
+        None => (HashMap::new(), HashMap::new()),
+    }
+}
+
 /// Scores one item against the query, or returns `None` when any token has
 /// no match (multi-token AND, Pipeline 5).
 #[allow(clippy::too_many_arguments)]
@@ -234,6 +327,8 @@ fn score_item(
     short: bool,
     sensitivity: Sensitivity,
     min_score: f64,
+    learned_frecency: f64,
+    learned_query: f64,
 ) -> Option<ScoreBreakdown> {
     let mut total_match = 0.0;
     let mut total_pos = 0.0;
@@ -299,7 +394,8 @@ fn score_item(
     let length_penalty = total_len / n;
 
     let tier = tier_of(item, query);
-    let frecency_contrib = (item.frecency as f64 * 0.35).min(0.35);
+    let base_frecency = (item.frecency as f64 * 0.35).min(0.35);
+    let frecency_contrib = base_frecency + learned_frecency;
     let type_prior = item.kind.type_prior();
     let popularity = item.popularity_prior as f64;
     let vendor_penalty = if item.is_under_vendor_dir() {
@@ -313,6 +409,7 @@ fn score_item(
         + gap_penalty
         + length_penalty
         + frecency_contrib
+        + learned_query
         + type_prior
         + popularity
         + vendor_penalty;
@@ -333,7 +430,7 @@ fn score_item(
         gap_penalty,
         length_penalty,
         frecency: frecency_contrib,
-        query_learning: 0.0,
+        query_learning: learned_query,
         type_prior,
         popularity_prior: popularity,
         vendor_penalty,
@@ -447,7 +544,12 @@ fn calculator_row(query: &str, min_score: f64) -> ScoredItem {
 
 /// `%ENV%` path mode: folders (and files) whose full path contains the
 /// expanded term; folders always before files.
-fn rank_path_mode(term: &str, items: &[SearchItem], min_score: f64) -> Vec<ScoredItem> {
+fn rank_path_mode(
+    term: &str,
+    items: &[SearchItem],
+    min_score: f64,
+    frecency_map: &HashMap<String, f64>,
+) -> Vec<ScoredItem> {
     let needle = normalize(term);
     let mut out: Vec<ScoredItem> = Vec::new();
     for item in items {
@@ -476,7 +578,8 @@ fn rank_path_mode(term: &str, items: &[SearchItem], min_score: f64) -> Vec<Score
             0.0
         };
         let match_score = FieldKind::Path.weight() * 0.85;
-        let total = match_score + 0.20 + folder_bonus + vendor_penalty;
+        let learned = frecency_map.get(&item.id).copied().unwrap_or(0.0);
+        let total = match_score + 0.20 + folder_bonus + vendor_penalty + learned;
         out.push(ScoredItem {
             item: item.clone(),
             breakdown: ScoreBreakdown {
@@ -489,7 +592,7 @@ fn rank_path_mode(term: &str, items: &[SearchItem], min_score: f64) -> Vec<Score
                 typo_penalty: 0.0,
                 gap_penalty: 0.0,
                 length_penalty: 0.0,
-                frecency: 0.0,
+                frecency: learned,
                 query_learning: 0.0,
                 type_prior: item.kind.type_prior(),
                 popularity_prior: item.popularity_prior as f64,
@@ -503,13 +606,18 @@ fn rank_path_mode(term: &str, items: &[SearchItem], min_score: f64) -> Vec<Score
 }
 
 /// Empty query: catalog recents sorted by frecency + priors (no files).
-fn rank_empty(items: &[SearchItem], min_score: f64) -> Vec<ScoredItem> {
+fn rank_empty(
+    items: &[SearchItem],
+    min_score: f64,
+    frecency_map: &HashMap<String, f64>,
+) -> Vec<ScoredItem> {
     let mut out: Vec<ScoredItem> = Vec::new();
     for item in items {
         if item.kind.is_file_tree() {
             continue;
         }
-        let frecency_contrib = (item.frecency as f64 * 0.35).min(0.35);
+        let base = (item.frecency as f64 * 0.35).min(0.35);
+        let frecency_contrib = base + frecency_map.get(&item.id).copied().unwrap_or(0.0);
         let total = frecency_contrib + item.kind.type_prior() + item.popularity_prior as f64;
         out.push(ScoredItem {
             item: item.clone(),
@@ -699,5 +807,122 @@ mod tests {
         assert_eq!(parsed.tokens, vec!["invoice".to_owned()]);
         let parsed = parse_query("%appdata%");
         assert_eq!(parsed.path_mode.as_deref(), Some("appdata"));
+    }
+
+    /// SRCH-02: a learned pick on `"a"` flips the single-char winner, and
+    /// `'Reset Ranking'` restores the cold-start (frecency + priors) order.
+    #[test]
+    fn learned_pick_flips_single_char_winner_and_reset_restores_it() {
+        let set = vec![
+            SearchItem::new("arc", "Arc", ItemKind::App)
+                .frecency(1.0)
+                .popularity_prior(0.10),
+            SearchItem::new("av", "Application Verifier (WOW)", ItemKind::App)
+                .popularity_prior(-0.15),
+        ];
+        let store = Store::open_in_memory().unwrap();
+        let config = RankConfig::with_store(&store, 10_000);
+        // Cold start: Arc wins (frecency + popularity prior).
+        assert_eq!(rank_with("a", &set, config.clone())[0].title(), "Arc");
+        // One pick on "a" saturates both learned caps (0.35 + 0.50).
+        store.record_pick("a", "av", 10_000).unwrap();
+        let learned = rank_with("a", &set, config.clone());
+        assert_eq!(learned[0].title(), "Application Verifier (WOW)");
+        assert!((learned[0].breakdown.query_learning - 0.50).abs() < 1e-9);
+        assert!((learned[0].breakdown.frecency - 0.35).abs() < 1e-9);
+        // Per-item reset restores Arc; the store is the only thing that moved.
+        store.reset_item("av").unwrap();
+        assert_eq!(rank_with("a", &set, config)[0].title(), "Arc");
+    }
+
+    /// SRCH-02: picking `X` on `"te"` boosts `X` for both `"te"` and `"t"`
+    /// (prefix propagation through the store).
+    #[test]
+    fn pick_on_te_boosts_both_te_and_t() {
+        let set = vec![
+            SearchItem::new("teams", "Teams", ItemKind::App)
+                .frecency(0.5)
+                .popularity_prior(0.10),
+            SearchItem::new("terminal", "Terminal", ItemKind::App)
+                .frecency(0.5)
+                .popularity_prior(0.10),
+        ];
+        let store = Store::open_in_memory().unwrap();
+        let config = RankConfig::with_store(&store, 5_000);
+        // Equal baselines: deterministic title order (Teams < Terminal).
+        assert_eq!(rank_with("t", &set, config.clone())[0].title(), "Teams");
+        store.record_pick("te", "terminal", 5_000).unwrap();
+        assert_eq!(rank_with("te", &set, config.clone())[0].title(), "Terminal");
+        assert_eq!(rank_with("t", &set, config.clone())[0].title(), "Terminal");
+        store.reset_all().unwrap();
+        assert_eq!(rank_with("t", &set, config)[0].title(), "Teams");
+    }
+
+    /// SRCH-02: learned frecency/decay moves the empty-query (recents) order.
+    #[test]
+    fn learned_frecency_moves_empty_recents() {
+        let set = vec![
+            SearchItem::new("arc", "Arc", ItemKind::App)
+                .frecency(0.5)
+                .popularity_prior(0.10),
+            SearchItem::new("other", "Other App", ItemKind::App)
+                .frecency(0.0)
+                .popularity_prior(0.10),
+        ];
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("", "other", 0).unwrap();
+        let ranked = rank_with("", &set, RankConfig::with_store(&store, 0));
+        // "Other App" (0 + 0.35 learned) beats Arc (0.175 baseline).
+        assert_eq!(ranked[0].title(), "Other App");
+        // At day 14 the learned push halves (0.175) and Arc wins again.
+        let decayed = rank_with("", &set, RankConfig::with_store(&store, 14 * 86_400));
+        assert_eq!(decayed[0].title(), "Arc");
+    }
+
+    /// SRCH-03: `"sleep"` never answers scattered letters in High/Medium.
+    #[test]
+    fn sleep_suppresses_scattered_letters_in_high_and_medium() {
+        let set = vec![
+            SearchItem::new("sleep", "Sleep", ItemKind::Command).frecency(0.6),
+            SearchItem::new(
+                "extensions",
+                "Show or Hide File Extensions",
+                ItemKind::Command,
+            )
+            .keywords(["extensions".to_owned(), "files".to_owned()]),
+        ];
+        for sensitivity in [Sensitivity::High, Sensitivity::Medium] {
+            let config = RankConfig::with_sensitivity(sensitivity);
+            let results = rank_with("sleep", &set, config);
+            assert_eq!(results[0].title(), "Sleep", "{sensitivity}");
+            assert!(
+                !results
+                    .iter()
+                    .any(|row| row.title() == "Show or Hide File Extensions"),
+                "{sensitivity} must suppress scattered-letter match"
+            );
+        }
+    }
+
+    /// SRCH-03: a one-typo query (`"tems"`) matches in Medium/Low but not High.
+    #[test]
+    fn typo_budget_follows_sensitivity() {
+        let set = vec![SearchItem::new("teams", "Microsoft Teams", ItemKind::App)
+            .keywords(["teams".to_owned(), "chat".to_owned()])
+            .frecency(0.5)];
+        for sensitivity in [Sensitivity::Medium, Sensitivity::Low] {
+            let results = rank_with("tems", &set, RankConfig::with_sensitivity(sensitivity));
+            assert_eq!(results.len(), 1, "{sensitivity} should allow one typo");
+            assert_eq!(results[0].title(), "Microsoft Teams");
+        }
+        let strict = rank_with(
+            "tems",
+            &set,
+            RankConfig::with_sensitivity(Sensitivity::High),
+        );
+        assert!(
+            strict.is_empty(),
+            "High (0 typos) must suppress the one-typo match, got {strict:?}"
+        );
     }
 }

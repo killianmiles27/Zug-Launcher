@@ -1,14 +1,14 @@
-//! `zug-search` — blended fuzzy ranking (LAB-07).
+//! `zug-search` — blended fuzzy ranking (LAB-07, SRCH-02/03).
 //!
 //! Implements the scoring model from `docs/spec/fuzzy-search.md`:
 //!
 //! * Pipeline 3 candidate generation via [`frizbee`] (SIMD Smith-Waterman
-//!   with typo tolerance: `0` typos for tokens of length <= 3, `1` for 4-7,
-//!   `2` for 8+; sensitivity `Low` adds one). Frizbee only gates which
-//!   fields are candidates — the blended score below is computed
-//!   deterministically from string checks (exact / word-prefix / substring /
-//!   acronym / edit-distance), so results and [`ScoreBreakdown`] dumps are
-//!   stable across CPUs.
+//!   with typo tolerance: `High` forces `0`, `Medium` uses `0` typos for
+//!   tokens of length <= 3, `1` for 4-7, `2` for 8+, `Low` adds one). Frizbee
+//!   only gates which fields are candidates \u2014 the blended score below is
+//!   computed deterministically from string checks (exact / word-prefix /
+//!   substring / acronym / edit-distance), so results and [`ScoreBreakdown`]
+//!   dumps are stable across CPUs.
 //! * Rerank tiers: Tier 0 exact alias, Tier 1 exact title, Tier 2 everything
 //!   else by blended score. (A hard "alias prefix" tier is deliberately not
 //!   a tier: a long alias such as `nextcloud` must never shadow the intended
@@ -21,10 +21,14 @@
 //!   prefix and word-start bonuses describe the same event and never stack.
 //! * Penalties: typo `-0.20` each, gap `-0.01` per skipped character inside
 //!   the matched span (capped `-0.10`), length `-0.002` per extra character.
-//! * Frecency (capped contribution `0.35`), type prior (app `0.10`,
-//!   command `0.08`, setting `0.04`, file/folder `0.0`), per-item popularity
-//!   prior (obscure Windows tools carry `-0.15`), and a `-0.20` vendor-dir
-//!   penalty for anything under `build`/`target`/`node_modules`-style paths.
+//! * Frecency (capped contribution `0.35`, 7-day half-life), query learning
+//!   (capped `0.50`, 30-day half-life, per query prefix) via the SQLite
+//!   [`store`] when a [`RankConfig`] carries one, type prior (app `0.10`,
+//!   command `0.08`, setting `0.04`, file/folder `0.0`), per-item
+//!   popularity prior (obscure Windows tools carry `-0.15`), and a `-0.20`
+//!   vendor-dir penalty for anything under `build`/`target`/`node_modules`-
+//!   style paths. Sensitivity presets (`High` `0.55` / `Medium` `0.40` /
+//!   `Low` `0.25` min score) gate Tier 2 rows.
 //! * Short queries (single token, length <= 2): only prefix / word-start /
 //!   acronym matches count, and files are excluded (ranked mostly by
 //!   frecency, per the spec).
@@ -42,6 +46,7 @@
 mod matching;
 mod rank;
 mod score;
+pub mod store;
 
 pub mod item;
 pub mod sections;
@@ -50,3 +55,7 @@ pub use item::{ItemKind, SearchItem};
 pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
 pub use score::{FieldKind, ScoreBreakdown, Sensitivity};
 pub use sections::{flatten_sections, group_into_sections, SearchSection, MAX_DISPLAY_ROWS};
+pub use store::{
+    Store, StoreError, FRECENCY_CAP, FRECENCY_HALF_LIFE_DAYS, QUERY_LEARNING_CAP,
+    QUERY_LEARNING_HALF_LIFE_DAYS,
+};
