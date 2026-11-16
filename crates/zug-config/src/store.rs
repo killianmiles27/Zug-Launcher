@@ -34,7 +34,10 @@ impl std::fmt::Debug for ConfigStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfigStore")
             .field("paths", &self.paths)
-            .field("listeners", &self.listeners.read().map(|l| l.len()).unwrap_or(usize::MAX))
+            .field(
+                "listeners",
+                &self.listeners.read().map(|l| l.len()).unwrap_or(usize::MAX),
+            )
             .finish()
     }
 }

@@ -233,8 +233,9 @@ impl ConfigKey {
             (Self::CloudSync, SettingValue::Bool(on)) => cfg.cloud_sync_enabled = *on,
             (Self::KeyboardNavigation, SettingValue::Bool(on)) => cfg.keyboard_navigation = *on,
             (Self::WindowGap, SettingValue::Pixels(px)) => cfg.window_gap_px = *px,
-            (Self::SearchSensitivity, SettingValue::Percent(pct)) =>
-                cfg.search_sensitivity_pct = *pct,
+            (Self::SearchSensitivity, SettingValue::Percent(pct)) => {
+                cfg.search_sensitivity_pct = *pct
+            }
             (Self::InterfaceScale, SettingValue::Percent(pct)) => cfg.interface_scale_pct = *pct,
             _ => return false,
         }
@@ -342,7 +343,13 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         page: SettingsPage::Launcher,
         title: "Open Zug hotkey",
         description: "Global hotkey that opens Zug (e.g. Alt+Space)",
-        keywords: &["hotkey", "keyboard shortcut", "open zug", "global hotkey", "shortcut"],
+        keywords: &[
+            "hotkey",
+            "keyboard shortcut",
+            "open zug",
+            "global hotkey",
+            "shortcut",
+        ],
         key: ConfigKey::Hotkey,
     },
     SettingEntry {
@@ -350,7 +357,13 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         page: SettingsPage::Launcher,
         title: "Open at login",
         description: "Start Zug automatically at Windows logon",
-        keywords: &["open at login", "launch at login", "startup", "boot", "autostart"],
+        keywords: &[
+            "open at login",
+            "launch at login",
+            "startup",
+            "boot",
+            "autostart",
+        ],
         key: ConfigKey::LaunchAtLogin,
     },
     SettingEntry {
@@ -366,7 +379,13 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         page: SettingsPage::Launcher,
         title: "Search sensitivity",
         description: "Fuzzy match tolerance in percent, 1 to 100",
-        keywords: &["sensitivity", "search sensitivity", "fuzzy", "tolerance", "strict"],
+        keywords: &[
+            "sensitivity",
+            "search sensitivity",
+            "fuzzy",
+            "tolerance",
+            "strict",
+        ],
         key: ConfigKey::SearchSensitivity,
     },
     // Shortcuts
@@ -424,7 +443,12 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         page: SettingsPage::Keyboard,
         title: "Keyboard navigation",
         description: "Navigate the result list with the keyboard",
-        keywords: &["keyboard navigation", "arrow keys", "navigation", "keyboard"],
+        keywords: &[
+            "keyboard navigation",
+            "arrow keys",
+            "navigation",
+            "keyboard",
+        ],
         key: ConfigKey::KeyboardNavigation,
     },
     SettingEntry {
@@ -569,7 +593,11 @@ pub fn search_entries(query: &str) -> Vec<&'static SettingEntry> {
 pub fn pages_with_matches(query: &str) -> Vec<SettingsPage> {
     SettingsPage::ALL
         .into_iter()
-        .filter(|page| entries_for_page(*page).iter().any(|entry| entry_matches(entry, query)))
+        .filter(|page| {
+            entries_for_page(*page)
+                .iter()
+                .any(|entry| entry_matches(entry, query))
+        })
         .collect()
 }
 
@@ -599,7 +627,10 @@ impl Default for SettingsModel {
 impl SettingsModel {
     /// Model over `config` on the General page with no query.
     pub fn new(config: AppConfig) -> Self {
-        Self { config: config.clamped(), ..Self::default() }
+        Self {
+            config: config.clamped(),
+            ..Self::default()
+        }
     }
 
     /// Selects a sidebar page.
@@ -705,7 +736,10 @@ mod tests {
         );
         assert!(SettingsPage::from_id("account").is_none());
         assert!(SettingsPage::from_id("organizations").is_none());
-        assert_eq!(SettingsPage::from_id("cloud-sync"), Some(SettingsPage::CloudSync));
+        assert_eq!(
+            SettingsPage::from_id("cloud-sync"),
+            Some(SettingsPage::CloudSync)
+        );
         assert_eq!(SettingsPage::from_id("nope"), None);
     }
 
@@ -769,7 +803,10 @@ mod tests {
         assert_eq!(model.page, SettingsPage::General);
         assert_eq!(model.visible_entries().len(), 5);
         model.set_query("hotkey");
-        assert!(model.visible_entries().iter().any(|entry| entry.id == "hotkey"));
+        assert!(model
+            .visible_entries()
+            .iter()
+            .any(|entry| entry.id == "hotkey"));
         model.set_query("");
         model.select_page(SettingsPage::CloudSync);
         assert_eq!(model.visible_entries().len(), 2);
@@ -782,7 +819,10 @@ mod tests {
         assert!(model.apply_text(hotkey, "Ctrl+Space"));
         assert_eq!(model.config.hotkey, "Ctrl+Space");
         assert_eq!(model.value_text(hotkey), "Ctrl+Space");
-        assert!(!model.apply_bool(hotkey, true), "bool must not fit a text key");
+        assert!(
+            !model.apply_bool(hotkey, true),
+            "bool must not fit a text key"
+        );
         assert_eq!(model.config.hotkey, "Ctrl+Space");
 
         let gap = entry_by_id("window-gap").unwrap();

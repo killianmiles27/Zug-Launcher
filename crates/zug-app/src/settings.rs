@@ -30,12 +30,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use gpui::{div, px, App, Context, FontWeight, IntoElement, ParentElement, Render, Styled, Window};
 use zug_config::{
-    ConfigStore,
-    SettingValue,
-    SettingsModel,
-    SettingsPage,
-    entries_for_page,
-    entry_by_id,
+    entries_for_page, entry_by_id, ConfigStore, SettingValue, SettingsModel, SettingsPage,
     SETTING_ENTRIES,
 };
 use zug_search::{ItemKind, SearchItem};
@@ -82,17 +77,26 @@ impl SettingsState {
 
     /// Selects a sidebar page.
     pub fn select_page(&self, page: SettingsPage) {
-        self.model.write().expect("settings model lock").select_page(page);
+        self.model
+            .write()
+            .expect("settings model lock")
+            .select_page(page);
     }
 
     /// Sets the search field text.
     pub fn set_query(&self, query: impl Into<String>) {
-        self.model.write().expect("settings model lock").set_query(query);
+        self.model
+            .write()
+            .expect("settings model lock")
+            .set_query(query);
     }
 
     /// Rows the pane shows right now.
     pub fn visible_entries(&self) -> Vec<&'static zug_config::SettingEntry> {
-        self.model.read().expect("settings model lock").visible_entries()
+        self.model
+            .read()
+            .expect("settings model lock")
+            .visible_entries()
     }
 
     /// Whether the last apply persisted successfully.
@@ -153,7 +157,9 @@ pub struct SettingsView {
 impl SettingsView {
     /// Window over `store` (lab: the isolated lab config dir).
     pub fn new(store: Arc<ConfigStore>) -> Self {
-        Self { state: SettingsState::new(store) }
+        Self {
+            state: SettingsState::new(store),
+        }
     }
 
     /// The state behind the view (for tests driving the model).
@@ -203,8 +209,11 @@ pub fn settings_search_items() -> Vec<SearchItem> {
             .frecency(0.55),
         );
         for entry in entries_for_page(page) {
-            let mut entry_keywords: Vec<String> =
-                entry.keywords.iter().map(|word| (*word).to_string()).collect();
+            let mut entry_keywords: Vec<String> = entry
+                .keywords
+                .iter()
+                .map(|word| (*word).to_string())
+                .collect();
             entry_keywords.push(page.title().to_ascii_lowercase());
             entry_keywords.push("settings".to_string());
             // Canonical pages outrank aliasing pages (Advanced repeats
@@ -273,7 +282,10 @@ fn settings_search_header(state: &SettingsState) -> impl IntoElement {
     let input = &tokens.type_.search_input;
     let model = state.model_snapshot();
     let (text, color) = if model.query.is_empty() {
-        ("Search Zug settings…".to_string(), tokens.color.text_tertiary)
+        (
+            "Search Zug settings…".to_string(),
+            tokens.color.text_tertiary,
+        )
     } else {
         (model.query.clone(), tokens.color.text_primary)
     };
@@ -327,7 +339,11 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     let title_style = &tokens.type_.row_title;
     let tag_style = &tokens.type_.type_tag;
     let searching = !model.query.trim().is_empty();
-    let hits = if searching { zug_config::search_entries(&model.query) } else { Vec::new() };
+    let hits = if searching {
+        zug_config::search_entries(&model.query)
+    } else {
+        Vec::new()
+    };
     let mut sidebar = div()
         .flex()
         .flex_col()
@@ -425,18 +441,13 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             "No editable settings on this page".to_string()
         };
         return pane.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_1()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child(message),
-                ),
+            div().flex().items_center().justify_center().flex_1().child(
+                div()
+                    .text_size(px(tokens.type_.row_subtitle.size))
+                    .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .child(message),
+            ),
         );
     }
     let mut current_page: Option<SettingsPage> = None;
@@ -461,9 +472,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
 /// One-line help for pages without control bindings.
 fn page_info(page: SettingsPage) -> Option<&'static str> {
     match page {
-        SettingsPage::About => Some(
-            "Zug settings · stored in config.toml · changes apply without restart",
-        ),
+        SettingsPage::About => {
+            Some("Zug settings · stored in config.toml · changes apply without restart")
+        }
         SettingsPage::Applications => Some("Applications are managed by the Zug apps index"),
         SettingsPage::Browser => Some("Browser behaviour is managed by the system"),
         SettingsPage::Extensions => Some("Extensions are managed by the extensions catalog"),
@@ -590,10 +601,8 @@ mod tests {
 
     /// A store in a unique temp dir (std only, no extra dev-dep).
     fn temp_store(tag: &str) -> (Arc<ConfigStore>, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "zug-settings-view-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("zug-settings-view-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp config dir");
         (Arc::new(ConfigStore::new(&dir)), dir)
@@ -656,7 +665,10 @@ mod tests {
         assert!(state.last_error().is_none());
 
         let rendered = std::fs::read_to_string(&config_path).unwrap();
-        assert!(rendered.contains("# Keep this header comment"), "{rendered}");
+        assert!(
+            rendered.contains("# Keep this header comment"),
+            "{rendered}"
+        );
         assert!(rendered.contains("unknown_future_key"), "{rendered}");
         assert!(rendered.contains("hotkey = \"Ctrl+Space\""), "{rendered}");
         assert!(rendered.contains("window_gap_px"), "{rendered}");
@@ -689,7 +701,11 @@ mod tests {
         state.store.reload().expect("watcher-style reload");
         assert_eq!(state.model_snapshot().config.hotkey, "Alt+Shift+Space");
         assert!(state.model_snapshot().config.compact_mode);
-        assert_eq!(state.model_snapshot().config.window_gap_px, 8, "defaults survive");
+        assert_eq!(
+            state.model_snapshot().config.window_gap_px,
+            8,
+            "defaults survive"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -699,10 +715,17 @@ mod tests {
         assert_eq!(items.len(), SettingsPage::ALL.len() + SETTING_ENTRIES.len());
         for page in SettingsPage::ALL {
             let id = format!("settings:{}", page.id());
-            assert!(items.iter().any(|item| item.id == id), "missing page item {id}");
+            assert!(
+                items.iter().any(|item| item.id == id),
+                "missing page item {id}"
+            );
         }
-        assert!(items.iter().any(|item| item.id == "settings:launcher/hotkey"));
-        assert!(items.iter().any(|item| item.id == "settings:launcher/window-gap"));
+        assert!(items
+            .iter()
+            .any(|item| item.id == "settings:launcher/hotkey"));
+        assert!(items
+            .iter()
+            .any(|item| item.id == "settings:launcher/window-gap"));
         assert!(items.iter().all(|item| item.kind == ItemKind::Command));
 
         // The spec's root-search terms rank the right Zug rows first.
@@ -749,4 +772,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

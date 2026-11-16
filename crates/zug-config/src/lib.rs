@@ -31,17 +31,8 @@ pub use paths::{atomic_write, ConfigFile, ConfigPaths, APP_NAME, CONFIG_DIR_ENV,
 pub use store::{ConfigStore, ReloadListener};
 // CORE-22: see `settings` module docs.
 pub use settings::{
-    ConfigKey,
-    SettingEntry,
-    SettingKind,
-    SettingValue,
-    SettingsModel,
-    SettingsPage,
-    entries_for_page,
-    entry_by_id,
-    pages_with_matches,
-    search_entries,
-    SETTING_ENTRIES,
+    entries_for_page, entry_by_id, pages_with_matches, search_entries, ConfigKey, SettingEntry,
+    SettingKind, SettingValue, SettingsModel, SettingsPage, SETTING_ENTRIES,
 };
 pub use types::{
     AppConfig, ConfigSnapshot, Provider, ProvidersFile, Quicklink, QuicklinksFile, Snippet,
