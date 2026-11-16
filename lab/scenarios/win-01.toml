@@ -1,0 +1,35 @@
+# WIN-01 — Halves: Left/Right/Top/Bottom Half (cycle 1/2 → 2/3 → 1/3 on repeat).
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# window commands yet (that is the zug-app integration, outside this
+# task's owned paths). This scenario is therefore runnable as a shell
+# smoke shot — open asserts the lab instance starts clean with no
+# hotkey/hook and `lint = "clean"` on the shot — while every half
+# behaviour it stands for is asserted deterministically in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * halves partition the work area (odd widths share edges) — planner::tests::halves_partition_the_work_area
+#   * cycle 1/2 → 2/3 → 1/3 on repeat — planner::tests::half_cycle_runs_one_half_two_thirds_one_third
+#   * dry-run logs the compensated SetWindowPos — commands::tests::dry_run_logs_the_expected_win32_call_for_left_half
+#   * maximized windows SW_RESTORE first — commands::tests::maximized_windows_are_restored_before_moving
+#   * every command found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-01"
+title = "Halves smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "halves"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

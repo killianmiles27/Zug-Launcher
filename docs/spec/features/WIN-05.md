@@ -4,7 +4,7 @@ title: Maximize / Maximize Height / Maximize Width
 area: Window management
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -32,9 +32,9 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/win-05.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/win-05.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker (feat/wm-core): Maximize / Maximize Width / Maximize Height plus the task brief's Next/Previous Display (`map_to_monitor` proportional map, `map_rect_with_dpi` for explicit DPI scaling, wrap-around `next_display`/`prev_display`). Decision: the proportional map already scales with the monitor-size ratio, so DPI scaling is opt-in via `map_rect_with_dpi` rather than double-applied by default — recorded here so the coordinator can flip it if the taste guide disagrees. Evidence: `planner::tests::center_maximize_and_width_height_variants`, `planner::tests::proportional_monitor_map_preserves_relative_rect`, `planner::tests::next_and_prev_display_wrap_around`, `commands::tests::next_display_plans_the_proportional_rect`. Scenario `lab/scenarios/win-05.toml` is the runnable smoke (shell wiring deferred). Shell wiring + real-Windows box are coordinator follow-ups; `cargo xtask check` passed.

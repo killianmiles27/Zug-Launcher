@@ -1,1 +1,76 @@
-//! Window management crate (`zug-wm`), populated by `WIN-*` features.
+//! Window management crate (`zug-wm`, WIN-01…07 + WIN-17).
+//!
+//! Pure layout planner plus dry-run-aware executors:
+//!
+//! * [`planner`] — pure grid math (halves with the `1/2 → 2/3 → 1/3`
+//!   repeat cycle, thirds, quarters, sixths, centre, maximize variants,
+//!   fullscreen, reasonable size, move/resize steps and proportional
+//!   multi-display mapping). Total and side-effect free, so it is
+//!   unit-tested over injected fixtures on any host.
+//! * [`types`] — [`MonitorWorkArea`] (`rcWork` coordinates),
+//!   [`WindowRect`], [`DesktopWindow`] and the DWM frame-inset
+//!   compensation (`frame_inset` + `compensate`).
+//! * [`commands`] — the command catalogue (`all_wm_commands`), fuzzy
+//!   command search through `zug-search`, and the executor
+//!   (`plan_command` → `apply_layout` / `execute`).
+//! * [`restore`] — per-HWND restore stack (WIN-07 multi-level undo)
+//!   and fullscreen toggle state.
+//! * [`switcher`] — WIN-17 fuzzy window switcher: real-window filter,
+//!   MRU order, fuzzy search, focus/minimize/close/fullscreen/
+//!   minimize-to-tray actions.
+//! * [`win32`] — live `EnumWindows` enumeration plus gated Win32
+//!   writers. Every writer consults `zug_platform::skip_if_dry_run`
+//!   first and records through `zug_platform::applied()` (AGENTS.md
+//!   §2.4): maximized windows are `SW_RESTORE`d first and placement
+//!   is frame-inset compensated. UIPI-elevated targets are refused
+//!   before any call ([`errors::check_uipi`]).
+//! * [`config`] — planner tunables (Almost Maximize percent,
+//!   Reasonable Size cap, move/resize steps).
+
+pub mod commands;
+pub mod config;
+pub mod errors;
+pub mod planner;
+pub mod restore;
+pub mod switcher;
+pub mod types;
+pub mod win32;
+
+pub use commands::{
+    all_wm_commands, apply_layout, command_by_id, execute, find_commands, plan_command, CommandHit,
+    ExecContext, LayoutOutcome, WmAction, WmCommand,
+};
+pub use config::WmConfig;
+pub use errors::{check_uipi, WmError};
+pub use planner::{
+    almost_maximize_rect, center_rect, fullscreen_rect, half_fraction_rect, half_rect, make_larger,
+    make_smaller, map_rect_with_dpi, map_to_monitor, maximize_height_rect, maximize_rect,
+    maximize_width_rect, move_rect, needs_restore, next_display, next_half_step, plan_half_cyclic,
+    prev_display, quarter_rect, reasonable_rect, resize_height, resize_width, scale_rect,
+    sixth_rect, third_rect, Fourth, HalfSide, HalfStep, MoveDirection, Quarter, Sixth, ThirdKind,
+    HALF_CYCLE,
+};
+pub use restore::{FullscreenTracker, RestoreStack};
+pub use switcher::{
+    action_id, apply_switcher_action, filter_real_windows, mru_order, search_windows, ScoredWindow,
+    SwitcherAction, SwitcherContext, SWITCHER_ACTION_IDS,
+};
+pub use types::{
+    compensate, frame_inset, ApplyOutcome, DesktopWindow, FrameInset, MonitorWorkArea, Placement,
+    WindowRect, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, WS_EX_TOOLWINDOW,
+};
+pub use win32::{
+    check_uipi_elevation, destroy_window_gated, enumerate_windows, fixture_monitors,
+    fixture_windows, frame_inset_for, move_window_gated, restore_window_gated,
+    set_foreground_gated, show_window_gated,
+};
+
+// `zug_platform::lab_mode()` and `ZUG_DRY_RUN` are process-wide, so every
+// test that toggles either takes this one lock (see zug-clip).
+#[cfg(test)]
+static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    TEST_ENV.lock().expect("zug-wm env lock poisoned")
+}

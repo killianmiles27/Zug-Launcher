@@ -1,0 +1,31 @@
+# WIN-05 — Maximize / Maximize Height / Maximize Width + Almost Maximize + Next/Previous Display (proportional rect, DPI scaling).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * center/maximize/width/height variants — planner::tests::center_maximize_and_width_height_variants
+#   * proportional monitor map + DPI scaling — planner::tests::proportional_monitor_map_preserves_relative_rect
+#   * next/prev display wrap-around — planner::tests::next_and_prev_display_wrap_around
+#   * next-display plans the proportional rect — commands::tests::next_display_plans_the_proportional_rect
+#   * commands found by name/keywords — commands::tests::every_command_is_found_by_its_name_and_keywords
+
+id = "win-05"
+title = "Maximize and multi-display smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "maximize"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

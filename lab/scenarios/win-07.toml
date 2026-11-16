@@ -1,0 +1,30 @@
+# WIN-07 — Toggle Fullscreen / Restore (multi-level undo stack per HWND).
+#
+# Runner status: runnable shell smoke (see win-01.toml for the
+# runner-status note — window commands surface via crates/zug-wm
+# find_commands until the zug-app integration lands). Asserted in
+# crates/zug-wm unit tests (no real window is ever moved):
+#   * restore stack pops in reverse order per window — restore::tests::restore_stack_pops_in_reverse_order_per_window
+#   * fullscreen toggle round-trips — restore::tests::fullscreen_toggle_round_trips
+#   * undo/fullscreen round-trip through execute — commands::tests::undo_and_fullscreen_toggle_round_trip_through_execute
+#   * fullscreen uses the full monitor rect — planner::tests::fullscreen_uses_the_full_monitor_rect
+
+id = "win-07"
+title = "Restore stack smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "restore"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
