@@ -15,6 +15,10 @@ description = "Blended fuzzy ranking (tiers, field weights, frecency, popularity
 frizbee = "0.13"
 # SRCH-02: persistent frecency + query-learning SQLite WAL store (docs/spec/stack.md).
 rusqlite = { version = "0.32", features = ["bundled"] }
+# SRCH-13: URL detection and scheme inference.
+url = "2"
+# SRCH-07 / SRCH-13: dry-run safe Win32 hotkey and shell execution hooks.
+zug-platform = { workspace = true }
 
 [dev-dependencies]
 # Integration tests rank the lab fixture catalog (fixtures in zug-lab, LAB-10)

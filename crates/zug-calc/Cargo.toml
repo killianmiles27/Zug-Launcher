@@ -7,6 +7,10 @@ description = "Inline calculator and unit conversions (CALC-01, CALC-02)"
 
 [dependencies]
 fend-core = "1.5"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { workspace = true }
+serde_json = "1"
 zug-search = { workspace = true }
 zug-lab = { workspace = true }

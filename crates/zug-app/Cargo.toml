@@ -20,6 +20,8 @@ zug-lab = { workspace = true }
 zug-platform = { workspace = true }
 zug-search = { workspace = true }
 zug-apps = { workspace = true }
+zug-calc = { workspace = true }
+zug-clip = { workspace = true }
 zug-config = { workspace = true }
 # LAB-03: frame capture (`zugctl shot`). `image` encodes the PNG in
 # crates/zug-app/src/capture.rs (same 0.25 line `gpui` uses); PNG only.

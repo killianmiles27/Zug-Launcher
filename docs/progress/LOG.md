@@ -45,3 +45,10 @@
 - Merged `[APP-01, APP-02]` (`zug-apps` StartMenu/Desktop/`FOLDERID_AppsFolder` COM enumeration + `.lnk` parser + 64px `IShellItemImageFactory` icons + `icons.atlas` disk cache + GPUI `RenderImage` badges) from Codex Terra (`c019639`); verified `cargo xtask lab --filter app` (`run-22284`, `top="Arc"`) and full `cargo xtask check` green on `main`.
 - Marked `APP-01` and `APP-02` `done` (`25` features `done`); regenerated `docs/spec/INDEX.md`; pre-wired Batch 8 deps/stubs (`notify`, `Win32_System_Threading` in `zug-apps`, `zug-config` in `zug-app`, `ime` & `settings` modules).
 - Next: dispatch Batch 8 across 4 Muse workers (`[SRCH-04,06,10]`, `[APP-03,04,05,09]`, `[CORE-22]`, `[CORE-17]`) + 1 Codex Terra worker (`[CORE-12]`) with `$env:CARGO_TARGET_DIR` isolation.
+
+
+## Batch 8 Merge & Batch 9 Dispatch (2026-11-16 19:31)
+- Reviewed contact sheets and merged all 5 Batch 8 slices to `main`: `[SRCH-04,06,10]`, `[CORE-22]`, `[APP-03,04,05,09]`, `[CORE-17]`, and `[CORE-12]` (HKCU Run + dry-run controller).
+- Verified `cargo xtask check` green on `main`; marked `CORE-17`, `APP-03`, `APP-05`, `APP-09` `done` (`29` features done); kept `APP-04` (debug keystroke latency 11.1ms due to redundant `evaluated_parts` in `zug-lab`), `CORE-12` (needs `Win32_System_Ole` + `ITaskService`), and `CORE-22`/`SRCH-04/06/10` (`LauncherView` live wiring) open for dedicated Codex Terra consolidation.
+- Pre-scaffolded Batch 9 deps + `crates/zug-clip` (`Win32_System_Ole`/`DataExchange`/`Memory`/`Registry`, `url`, `chrono`, `chrono-tz`, `reqwest`, `sysinfo`, `clipboard-win`) and verified `cargo check --workspace` green.
+- Next: spawn Batch 9 (`[SRCH-07,08,09,13]`, `[CALC-03,04]`, `[APP-06,07,08]`, `[CLIP-01]`) + Codex Terra consolidation across 5 strictly disjoint worktrees.

@@ -1,0 +1,24 @@
+[package]
+name = "zug-clip"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Clipboard history capture, storage, and search (CLIP-*)"
+
+[dependencies]
+clipboard-win = "5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = "1"
+zug-lab = { workspace = true }
+zug-platform = { workspace = true }
+zug-search = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_WindowsAndMessaging",
+] }
