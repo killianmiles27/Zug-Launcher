@@ -98,6 +98,22 @@ pub fn window_radius() -> f32 {
     Tokens::get().layout.window_radius
 }
 
+/// Hairline thickness in logical px: the CORE-08 1 px top rim and the
+/// outer hairline border. Derived from the token grid as
+/// `layout.spacing[0] / lint.grid` (4 px / 4 px = 1.0 at 100%) so no
+/// bare `1.0` literal remains — if the grid ever changes, the hairline
+/// follows it instead of silently staying 1 px.
+pub fn hairline_thickness() -> f32 {
+    let tokens = Tokens::get();
+    tokens
+        .layout
+        .spacing
+        .first()
+        .copied()
+        .unwrap_or(tokens.lint.grid)
+        / tokens.lint.grid
+}
+
 /// Specular sweep duration from `[motion]`.
 pub fn rim_sweep_duration_ms() -> u32 {
     Tokens::get().motion.rim_sweep_ms
@@ -180,7 +196,7 @@ fn top_rim_line() -> Div {
         .top_0()
         .left_0()
         .right_0()
-        .h(px(1.0))
+        .h(px(hairline_thickness()))
         .bg(gpui_color(rim_top()))
 }
 
@@ -238,7 +254,7 @@ pub fn glass_root() -> Div {
         .relative()
         .size_full()
         .bg(gpui_color(tokens.color.window_tint))
-        .border_1()
+        .border(px(hairline_thickness()))
         .border_color(gpui_color(tokens.color.glass_border))
         .rounded(px(tokens.layout.window_radius))
         .overflow_hidden()
@@ -268,21 +284,16 @@ pub fn glass_config() -> platform_glass::GlassConfig {
     )
 }
 
-/// Applies the DWM backdrop to this process's `Zug` window, once.
+/// Finds this process's `Zug` window (`None` in headless tests).
 ///
-/// Finds the window by the same title match `lab::attach_lab_window`
-/// uses (falling back to the first window this process owns), then calls
-/// [`platform_glass::apply_glass`]. Returns the outcome on success, or
-/// `None` when no window exists yet (headless tests) or no window owner
-/// is found; the caller (`LauncherView`) retries on the next frame.
-///
-/// In lab mode the platform call is suppressed and logged, so the exact
-/// `DwmSetWindowAttribute` / `DwmExtendFrameIntoClientArea` calls land in
-/// `lab.log` as dry-run evidence.
-pub fn try_apply_glass() -> Option<platform_glass::GlassOutcome> {
+/// The same title match `lab::attach_lab_window` uses, falling back to
+/// the first window this process owns. Returns the raw HWND so
+/// `LauncherView` can tell "no window yet, retry next frame" apart from
+/// "window present but `apply_glass` failed, latch and do not spin".
+pub fn find_glass_window() -> Option<isize> {
     #[cfg(windows)]
     {
-        try_apply_glass_windows()
+        find_glass_window_windows()
     }
     #[cfg(not(windows))]
     {
@@ -291,7 +302,7 @@ pub fn try_apply_glass() -> Option<platform_glass::GlassOutcome> {
 }
 
 #[cfg(windows)]
-fn try_apply_glass_windows() -> Option<platform_glass::GlassOutcome> {
+fn find_glass_window_windows() -> Option<isize> {
     let hwnds = zug_platform::process_windows(std::process::id());
     let mut main = None;
     for hwnd in &hwnds {
@@ -300,8 +311,30 @@ fn try_apply_glass_windows() -> Option<platform_glass::GlassOutcome> {
             break;
         }
     }
-    let hwnd = main.or_else(|| hwnds.first().copied())?;
-    platform_glass::apply_glass(hwnd, glass_config()).ok()
+    main.or_else(|| hwnds.first().copied())
+}
+
+/// Applies the DWM backdrop to this process's `Zug` window, once.
+///
+/// Returns the outcome on success, or `None` when no window exists
+/// yet (headless tests) or [`platform_glass::apply_glass`] failed. The
+/// caller (`LauncherView`) uses [`find_glass_window`] to latch: retry
+/// only while no HWND exists, never spin DWM/WCA calls on a failed
+/// attempt once an HWND was present.
+///
+/// In lab mode the platform call is suppressed and logged, so the exact
+/// `DwmSetWindowAttribute` / `DwmExtendFrameIntoClientArea` calls land in
+/// `lab.log` as dry-run evidence.
+pub fn try_apply_glass() -> Option<platform_glass::GlassOutcome> {
+    #[cfg(windows)]
+    {
+        let hwnd = find_glass_window_windows()?;
+        platform_glass::apply_glass(hwnd, glass_config()).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +352,27 @@ mod tests {
         assert_eq!(gpui_color(window_tint()), gpui::rgba(0x060A_16B8));
         assert_eq!(gpui_color(rim_top()), gpui::rgba(0xAAC8_FF38));
         assert_eq!(gpui_color(glass_border()), gpui::rgba(0x7896_DC29));
+    }
+
+    #[test]
+    fn hairline_is_token_derived_not_a_bare_literal() {
+        let tokens = Tokens::get();
+        // `spacing[0] / lint.grid` = 4 / 4 = 1.0: the CORE-08 1 px rim
+        // and hairline, following the grid if it ever changes.
+        assert_eq!(
+            hairline_thickness(),
+            tokens.layout.spacing[0] / tokens.lint.grid
+        );
+        assert_eq!(hairline_thickness(), 1.0);
+        assert_eq!(tokens.lint.grid, 4.0);
+    }
+
+    #[test]
+    fn no_glass_window_headlessly() {
+        // The test binary owns no `Zug` window, so both probes are `None`;
+        // `LauncherView` must keep retrying while this is the case.
+        assert!(find_glass_window().is_none());
+        assert!(try_apply_glass().is_none());
     }
 
     #[test]

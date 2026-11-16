@@ -63,7 +63,25 @@ pub const DWMSBT_TRANSIENTWINDOW: i32 = 3;
 pub const DWMWCP_ROUND: i32 = 2;
 
 /// `ACCENT_ENABLE_ACRYLICBLURBEHIND` (undocumented Win10 accent state).
-pub const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 3;
+/// NB: `4`, not `3` — `3` is `ACCENT_ENABLE_BLURBEHIND` (verified
+/// against the undocumented `ACCENT_STATE` enum).
+pub const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+/// HRESULT for `E_INVALIDARG` (`0x80070057`): the Win11 backdrop
+/// attribute is unknown on Win10, so `DwmSetWindowAttribute` fails with
+/// this. Only this — and [`ERROR_NOT_SUPPORTED_HRESULT`] — means
+/// "try the Win10 fallback".
+pub const E_INVALIDARG_HRESULT: i32 = 0x80070057u32 as i32;
+/// HRESULT for `ERROR_NOT_SUPPORTED` (`HRESULT_FROM_WIN32(50)` =
+/// `0x80070032`): the other accepted "attribute unsupported" signal.
+pub const ERROR_NOT_SUPPORTED_HRESULT: i32 = 0x80070032u32 as i32;
+
+/// Whether a `DwmSetWindowAttribute` HRESULT means the Win11 backdrop
+/// attribute is unsupported (Win10 → run the accent fallback) rather
+/// than a genuine failure such as an invalid HWND or OOM, which must
+/// surface as an error and must not trigger the fallback.
+pub fn is_unsupported_backdrop_error(hr: i32) -> bool {
+    hr == E_INVALIDARG_HRESULT || hr == ERROR_NOT_SUPPORTED_HRESULT
+}
 /// `WCA_ACCENT_POLICY` (undocumented composition attribute).
 pub const WCA_ACCENT_POLICY: u32 = 19;
 
@@ -258,7 +276,7 @@ pub fn apply_glass(hwnd: isize, config: GlassConfig) -> Result<GlassOutcome, Gla
 
 #[cfg(windows)]
 fn apply_glass_windows(hwnd: isize, config: GlassConfig) -> Result<GlassOutcome, GlassError> {
-    use windows::Win32::Foundation::{GetLastError, HWND};
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR as WIN_DWMWA_BORDER_COLOR,
         DWMWA_SYSTEMBACKDROP_TYPE as WIN_DWMWA_SYSTEMBACKDROP_TYPE,
@@ -288,9 +306,22 @@ fn apply_glass_windows(hwnd: isize, config: GlassConfig) -> Result<GlassOutcome,
             applied().record(plan[0].api.clone(), plan[0].detail.clone());
             (GlassBackend::AcrylicTransient, false, 1)
         }
-        Err(_) => {
+        Err(err) => {
+            // `DwmSetWindowAttribute` fails with an HRESULT, NOT a
+            // `SetLastError` Win32 code: reading `GetLastError()` here
+            // could record 0 or a stale value. Take the HRESULT straight
+            // from the error, and only fall back to Win10 when it says
+            // "attribute unsupported" (Win10 has no `DWMSBT_*`); any
+            // other HRESULT (bad HWND, OOM, ...) is a real error.
+            let backdrop_hr = err.code().0;
+            let backdrop_code = backdrop_hr as u32;
+            if !is_unsupported_backdrop_error(backdrop_hr) {
+                return Err(GlassError::Win32 {
+                    api: "DwmSetWindowAttribute".to_owned(),
+                    win32_code: backdrop_code,
+                });
+            }
             // Win10 fallback: undocumented acrylic policy.
-            let backdrop_code = unsafe { GetLastError() }.0;
             match apply_accent_fallback_windows(handle, config) {
                 Ok(()) => {
                     let fallback = glass_fallback_side_effect(hwnd, config);
@@ -422,7 +453,26 @@ fn apply_accent_fallback_windows(
 /// crate never needs `user32.lib` to export it.
 #[cfg(windows)]
 mod ffi {
+    use std::sync::OnceLock;
+
     use windows::Win32::Foundation::{HMODULE, HWND};
+
+    /// Undocumented `user32.dll` entry point, resolved at most once per
+    /// process and cached here. `option` is `None` when the export is
+    /// not available (very old Windows) or loading failed.
+    pub type SetComposition = unsafe extern "system" fn(HWND, *const WinCompAttrData) -> i32;
+
+    /// Process-wide cache for [`SetComposition`]. `user32.dll` is already
+    /// loaded by every window, so the resolver prefers
+    /// `GetModuleHandleW` (no ref-count bump, no leak) and only falls
+    /// back to `LoadLibraryW` when the module is somehow absent.
+    static SET_WCA: OnceLock<Option<SetComposition>> = OnceLock::new();
+
+    /// Returns the cached `SetWindowCompositionAttribute`, resolving it
+    /// on first use.
+    pub fn cached_set_wca() -> Option<SetComposition> {
+        *SET_WCA.get_or_init(resolve_set_wca)
+    }
 
     /// `MARGINS` from `Win32::UI::Controls`, mirrored so the crate does
     /// not need the `Win32_UI_Controls` feature for one struct.
@@ -458,36 +508,51 @@ mod ffi {
         pub fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const Margins) -> i32;
     }
 
-    /// Calls `SetWindowCompositionAttribute` via `LoadLibraryW` /
-    /// `GetProcAddress`, because the static import library does not
-    /// export the undocumented entry point. `user32.dll` is already
-    /// loaded for the process; the handle is deliberately not freed so
-    /// the function pointer stays valid for the process lifetime.
-    pub fn set_window_composition_attribute(hwnd: HWND, data: *const WinCompAttrData) -> bool {
+    /// Resolves `SetWindowCompositionAttribute` once: `GetModuleHandleW`
+    /// first (the module is already loaded for any window owner), then
+    /// `LoadLibraryW` as a fallback. The static import library does not
+    /// export the undocumented entry point, so it cannot be linked.
+    /// The function pointer is cached by [`cached_set_wca`]; no handle
+    /// is freed, so it stays valid for the process lifetime.
+    fn resolve_set_wca() -> Option<SetComposition> {
         // SAFETY: the library name and export name are NUL-terminated and
-        // live for the whole call; the resolved pointer is called with
-        // the documented `HWND` / `WINCOMPATTRDATA*` shape and the same
-        // `extern "system"` convention it was declared with.
+        // live for the whole call; the resolved pointer is transmuted
+        // to the documented `HWND` / `WINCOMPATTRDATA*` shape with the
+        // same `extern "system"` convention it was declared with.
         unsafe {
             let dll: Vec<u16> = "user32.dll".encode_utf16().chain(Some(0)).collect();
-            let module: HMODULE = LoadLibraryW(dll.as_ptr());
+            let mut module: HMODULE = GetModuleHandleW(dll.as_ptr());
             if module.0.is_null() {
-                return false;
+                module = LoadLibraryW(dll.as_ptr());
+                if module.0.is_null() {
+                    return None;
+                }
             }
             let proc_name = b"SetWindowCompositionAttribute\0";
             let proc = GetProcAddress(module, proc_name.as_ptr() as *const i8);
             if proc.is_null() {
-                return false;
+                return None;
             }
-            type SetComposition = unsafe extern "system" fn(HWND, *const WinCompAttrData) -> i32;
-            let set_attribute: SetComposition = core::mem::transmute(proc);
-            set_attribute(hwnd, data) != 0
+            Some(core::mem::transmute::<*mut core::ffi::c_void, SetComposition>(proc))
         }
+    }
+
+    /// Calls `SetWindowCompositionAttribute` through the cached
+    /// resolver ([`cached_set_wca`]).
+    pub fn set_window_composition_attribute(hwnd: HWND, data: *const WinCompAttrData) -> bool {
+        // SAFETY: `data` points at a live `WinCompAttrData` for the
+        // whole call; the cached pointer was resolved with the matching
+        // `extern "system"` shape.
+        let Some(set_attribute) = cached_set_wca() else {
+            return false;
+        };
+        unsafe { set_attribute(hwnd, data) != 0 }
     }
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(library: *const u16) -> HMODULE;
+        fn GetModuleHandleW(library: *const u16) -> HMODULE;
         fn GetProcAddress(module: HMODULE, name: *const i8) -> *mut core::ffi::c_void;
     }
 }
@@ -516,7 +581,15 @@ mod tests {
         assert_eq!(DWMWA_BORDER_COLOR, 34);
         assert_eq!(DWMSBT_TRANSIENTWINDOW, 3);
         assert_eq!(DWMWCP_ROUND, 2);
-        assert_eq!(ACCENT_ENABLE_ACRYLICBLURBEHIND, 3);
+        assert_eq!(ACCENT_ENABLE_ACRYLICBLURBEHIND, 4);
+        assert_eq!(E_INVALIDARG_HRESULT, 0x80070057u32 as i32);
+        assert_eq!(ERROR_NOT_SUPPORTED_HRESULT, 0x80070032u32 as i32);
+        assert!(is_unsupported_backdrop_error(E_INVALIDARG_HRESULT));
+        assert!(is_unsupported_backdrop_error(ERROR_NOT_SUPPORTED_HRESULT));
+        // Genuine failures (bad HWND, OOM, empty) must NOT fall back.
+        assert!(!is_unsupported_backdrop_error(0x80004005u32 as i32));
+        assert!(!is_unsupported_backdrop_error(0x80070006u32 as i32));
+        assert!(!is_unsupported_backdrop_error(0));
         assert_eq!(WCA_ACCENT_POLICY, 19);
         assert_eq!(FULL_FRAME_MARGIN, -1);
     }
@@ -554,7 +627,7 @@ mod tests {
         assert!(fallback.detail.contains("WCA_ACCENT_POLICY(19)"));
         assert!(fallback
             .detail
-            .contains("ACCENT_ENABLE_ACRYLICBLURBEHIND(3)"));
+            .contains("ACCENT_ENABLE_ACRYLICBLURBEHIND(4)"));
         assert!(fallback.detail.contains("gradient=0xB8160A06"));
     }
 

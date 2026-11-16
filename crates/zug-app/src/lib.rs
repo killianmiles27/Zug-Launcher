@@ -55,16 +55,21 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// It is intentionally empty for now: every colour and size below comes from
 /// [`Tokens`] through [`glass`], so ui-lint can trust it once LAB-* adds the
 /// linter. The view paints the CORE-08 glass surface ([`glass::glass_root`])
-/// and applies the DWM backdrop once on first render ([`glass::try_apply_glass`]).
+/// and applies the DWM backdrop once per window ([`glass::try_apply_glass`]):
+/// it retries only while no HWND exists yet, and latches once an attempt
+/// succeeded or an HWND was present but failed, so DWM/WCA calls never
+/// spin on every render frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LauncherView {
     glass_applied: bool,
+    glass_attempted: bool,
 }
 
 impl LauncherView {
     pub fn new() -> Self {
         Self {
             glass_applied: false,
+            glass_attempted: false,
         }
     }
 
@@ -88,12 +93,28 @@ impl LauncherView {
     pub fn glass_applied(&self) -> bool {
         self.glass_applied
     }
+
+    /// Whether a glass attempt has been made and latched for this window:
+    /// either it succeeded, or an HWND was present but applying failed.
+    /// While no HWND exists yet the view keeps retrying, but a failed
+    /// attempt against a present HWND is never repeated.
+    pub fn glass_attempted(&self) -> bool {
+        self.glass_attempted
+    }
 }
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.glass_applied && glass::try_apply_glass().is_some() {
-            self.glass_applied = true;
+        if !self.glass_attempted {
+            if glass::try_apply_glass().is_some() {
+                self.glass_applied = true;
+                self.glass_attempted = true;
+            } else if glass::find_glass_window().is_some() {
+                // An HWND was present but the DWM calls failed: latch
+                // once per window instead of spinning on every frame.
+                self.glass_attempted = true;
+            }
+            // No HWND yet (headless / window not created): retry next frame.
         }
         glass::glass_root()
     }
@@ -166,8 +187,14 @@ mod tests {
     fn launcher_starts_without_the_glass_backdrop_applied() {
         let view = LauncherView::new();
         assert!(!view.glass_applied());
+        assert!(!view.glass_attempted());
         assert_eq!(view.background(), glass::window_tint());
         assert_eq!(view.border(), glass::glass_border());
         assert_eq!(view.radius(), glass::window_radius());
+        // The hairline is token-derived: spacing[0] / lint.grid.
+        assert_eq!(
+            glass::hairline_thickness(),
+            Tokens::get().layout.spacing[0] / Tokens::get().lint.grid
+        );
     }
 }
