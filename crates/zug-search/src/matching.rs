@@ -289,7 +289,7 @@ pub fn match_token_against_field(
                     }
                 }
             }
-            offset += word.len();
+            offset = byte_at + word.len();
         }
     }
     if let Some(at) = word_prefix_at {
@@ -428,5 +428,19 @@ mod tests {
         assert!(is_vendor_path(r"C:\x\target\release\a.h"));
         assert!(is_vendor_path(r"C:\x\node_modules\a.js"));
         assert!(!is_vendor_path(r"C:\Users\dev\Documents\notes.md"));
+    }
+
+    #[test]
+    fn multibyte_cldr_separators_never_panic() {
+        let matched = match_token_against_field(
+            "person\u{2019}s flag — naïve’s smile",
+            "smile",
+            "Person’s Flag — Naïve’s Smile",
+            "smile",
+            1,
+            false,
+            true,
+        );
+        assert!(matched.is_some());
     }
 }
