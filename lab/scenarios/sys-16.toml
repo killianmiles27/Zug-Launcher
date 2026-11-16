@@ -1,0 +1,53 @@
+# SYS-16 — Toggle HDR (+ Auto HDR for games)
+#
+# Executed end to end by `cargo xtask lab --filter sys-16`. Lab name
+# `srch-sys-16` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/display.rs`
+# (`toggle_hdr_native` via `DisplayConfigSetDeviceInfo` with
+# `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE` per display
+# target, reading the current state first so Enters flip;
+# `toggle_auto_hdr_native` reports unsupported on windows-rs 0.61,
+# which does not expose the 24H2 `SET_HDR_STATE` packet — see the
+# feature Notes) with `toggle_hdr` / `toggle_auto_hdr` wrappers in
+# `crates/zug-sys/src/exec.rs`, proven by the `zug-sys` unit tests
+# (`dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `DisplayConfigSetDeviceInfo` intents and the OS display never
+# changes). Catalog/keyword finding (`hdr`, `auto hdr`, `high
+# dynamic range`) is proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `toggle hdr` query
+# ranks the fixture `Toggle HDR` row first, lint-clean in budget.
+
+id = "srch-sys-16"
+title = "Toggle HDR: toggle hdr query ranks Toggle HDR first, DisplayConfig advanced color proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "toggle hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toggle-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "toggle hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

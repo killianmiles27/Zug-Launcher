@@ -5,7 +5,9 @@
 //! to cancel` (the unit tests pin this copy), and only a second `Enter` on
 //! the *same* command executes. `Esc` disarms. Switching the selection to
 //! another destructive command re-arms for the new command (the previous
-//! arm is discarded). Non-destructive commands never arm.
+//! arm is discarded). Non-destructive commands never arm. The armed set
+//! is the SYS-04 trio (Restart / Shut Down / Log Out), SYS-19 Empty
+//! Recycle Bin and SYS-22 Quit All Apps (see [`SystemCommand::is_destructive`]).
 //!
 //! The state machine is pure (no Win32, no clock), so the two-step flow is
 //! proven by unit tests; [`crate::exec::execute`] consumes
@@ -196,6 +198,13 @@ mod tests {
             SystemCommand::ShowDesktop,
             SystemCommand::ToggleSystemAppearance,
             SystemCommand::EnableAutoDarkMode,
+            SystemCommand::ToggleHdr,
+            SystemCommand::ToggleNightLight,
+            SystemCommand::BrightnessUp,
+            SystemCommand::OpenRecycleBin,
+            SystemCommand::EjectAllDisks,
+            SystemCommand::ToggleHiddenFiles,
+            SystemCommand::HideAllApps,
         ] {
             let mut fresh = ConfirmationState::new();
             assert_eq!(
@@ -213,6 +222,8 @@ mod tests {
             SystemCommand::Restart,
             SystemCommand::ShutDown,
             SystemCommand::LogOut,
+            SystemCommand::EmptyRecycleBin,
+            SystemCommand::QuitAllApps,
         ] {
             let mut state = ConfirmationState::new();
             state.on_enter(command);

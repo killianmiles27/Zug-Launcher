@@ -395,6 +395,85 @@ pub fn enable_auto_dark_mode() -> Outcome {
     run_immediate(SystemCommand::EnableAutoDarkMode)
 }
 
+/// SYS-16: toggle HDR (advanced color per display target).
+pub fn toggle_hdr() -> Outcome {
+    run_immediate(SystemCommand::ToggleHdr)
+}
+
+/// SYS-16: toggle Auto HDR for games (24H2 `SET_HDR_STATE` packet).
+pub fn toggle_auto_hdr() -> Outcome {
+    run_immediate(SystemCommand::ToggleAutoHdr)
+}
+
+/// SYS-17: toggle Night Light (CloudStore state blob).
+pub fn toggle_night_light() -> Outcome {
+    run_immediate(SystemCommand::ToggleNightLight)
+}
+
+/// SYS-18: raise brightness by 10 %.
+pub fn brightness_up() -> Outcome {
+    run_immediate(SystemCommand::BrightnessUp)
+}
+
+/// SYS-18: lower brightness by 10 %.
+pub fn brightness_down() -> Outcome {
+    run_immediate(SystemCommand::BrightnessDown)
+}
+
+/// SYS-18: set brightness to a preset (`0/25/50/75/100`).
+pub fn set_brightness(percent: u8) -> Outcome {
+    use crate::brightness::is_brightness_preset;
+    match SystemCommand::set_brightness_for(percent) {
+        Some(command) if is_brightness_preset(percent) => run_immediate(command),
+        _ => Outcome {
+            command: SystemCommand::BrightnessUp,
+            executed: false,
+            armed: false,
+            dry_run: false,
+            effects: Vec::new(),
+            toast: None,
+            error: Some(format!(
+                "brightness preset must be 0/25/50/75/100, got {percent}"
+            )),
+        },
+    }
+}
+
+/// SYS-19: open the Recycle Bin folder.
+pub fn open_recycle_bin() -> Outcome {
+    run_immediate(SystemCommand::OpenRecycleBin)
+}
+
+/// SYS-19: empty the Recycle Bin (armed: two Enters via `state`).
+pub fn empty_recycle_bin(state: &mut ConfirmationState) -> Outcome {
+    execute(SystemCommand::EmptyRecycleBin, state)
+}
+
+/// SYS-20: eject all removable disks.
+pub fn eject_all_disks() -> Outcome {
+    run_immediate(SystemCommand::EjectAllDisks)
+}
+
+/// SYS-21: toggle hidden-file visibility.
+pub fn toggle_hidden_files() -> Outcome {
+    run_immediate(SystemCommand::ToggleHiddenFiles)
+}
+
+/// SYS-21: toggle file-extension visibility.
+pub fn toggle_file_extensions() -> Outcome {
+    run_immediate(SystemCommand::ToggleFileExtensions)
+}
+
+/// SYS-22: hide all apps except the frontmost (minimize).
+pub fn hide_all_apps() -> Outcome {
+    run_immediate(SystemCommand::HideAllApps)
+}
+
+/// SYS-22: quit all apps except the frontmost (armed).
+pub fn quit_all_apps(state: &mut ConfirmationState) -> Outcome {
+    execute(SystemCommand::QuitAllApps, state)
+}
+
 /// SYS-15 low-level: apply `dark` per the solar clock at (`lat`, `lon`).
 ///
 /// `utc_offset_minutes` is the local offset east of UTC. Returns the
@@ -683,6 +762,36 @@ fn perform_native(command: SystemCommand) -> std::io::Result<()> {
             );
             set_appearance(dark)
         }
+        SystemCommand::ToggleHdr => crate::display::toggle_hdr_native().map(|_| ()),
+        SystemCommand::ToggleAutoHdr => crate::display::toggle_auto_hdr_native().map(|_| ()),
+        SystemCommand::ToggleNightLight => {
+            crate::nightlight::toggle_night_light_native().map(|_| ())
+        }
+        SystemCommand::BrightnessUp => {
+            crate::brightness::adjust_brightness_native(crate::brightness::BRIGHTNESS_STEP_PERCENT)
+        }
+        SystemCommand::BrightnessDown => {
+            crate::brightness::adjust_brightness_native(-crate::brightness::BRIGHTNESS_STEP_PERCENT)
+        }
+        SystemCommand::SetBrightness0
+        | SystemCommand::SetBrightness25
+        | SystemCommand::SetBrightness50
+        | SystemCommand::SetBrightness75
+        | SystemCommand::SetBrightness100 => {
+            let percent = command.brightness_percent().expect("preset arm");
+            crate::brightness::set_brightness_native(percent)
+        }
+        SystemCommand::OpenRecycleBin => crate::storage::open_recycle_bin_native(),
+        SystemCommand::EmptyRecycleBin => crate::storage::empty_recycle_bin_native(),
+        SystemCommand::EjectAllDisks => crate::storage::eject_all_disks_native().map(|_| ()),
+        SystemCommand::ToggleHiddenFiles => {
+            crate::explorer::toggle_hidden_files_native().map(|_| ())
+        }
+        SystemCommand::ToggleFileExtensions => {
+            crate::explorer::toggle_file_extensions_native().map(|_| ())
+        }
+        SystemCommand::HideAllApps => crate::windowmgmt::hide_all_apps_native().map(|_| ()),
+        SystemCommand::QuitAllApps => crate::windowmgmt::quit_all_apps_native().map(|_| ()),
     }
 }
 
@@ -1447,6 +1556,28 @@ mod tests {
         check(set_dark_mode(), SystemCommand::SetDarkMode);
         check(set_light_mode(), SystemCommand::SetLightMode);
         check(enable_auto_dark_mode(), SystemCommand::EnableAutoDarkMode);
+        check(toggle_hdr(), SystemCommand::ToggleHdr);
+        check(toggle_auto_hdr(), SystemCommand::ToggleAutoHdr);
+        check(toggle_night_light(), SystemCommand::ToggleNightLight);
+        check(brightness_up(), SystemCommand::BrightnessUp);
+        check(brightness_down(), SystemCommand::BrightnessDown);
+        check(set_brightness(0), SystemCommand::SetBrightness0);
+        check(set_brightness(25), SystemCommand::SetBrightness25);
+        check(set_brightness(50), SystemCommand::SetBrightness50);
+        check(set_brightness(75), SystemCommand::SetBrightness75);
+        check(set_brightness(100), SystemCommand::SetBrightness100);
+        // Non-preset brightness: failed outcome, no dispatch.
+        let bad_brightness = set_brightness(30);
+        assert!(!bad_brightness.executed, "non-preset must not execute");
+        assert!(bad_brightness.error.is_some(), "non-preset must explain");
+        check(open_recycle_bin(), SystemCommand::OpenRecycleBin);
+        check(eject_all_disks(), SystemCommand::EjectAllDisks);
+        check(toggle_hidden_files(), SystemCommand::ToggleHiddenFiles);
+        check(
+            toggle_file_extensions(),
+            SystemCommand::ToggleFileExtensions,
+        );
+        check(hide_all_apps(), SystemCommand::HideAllApps);
         // Non-preset volume: failed outcome, no dispatch.
         let bad = set_volume(30);
         assert!(!bad.executed, "non-preset must not execute");
@@ -1473,6 +1604,18 @@ mod tests {
         assert!(!log_out(&mut state).executed);
         zug_platform::log().clear();
         check(log_out(&mut state), SystemCommand::LogOut);
+        // New destructive wrappers: first Enter arms, second confirms.
+        let mut state = ConfirmationState::new();
+        assert!(!empty_recycle_bin(&mut state).executed);
+        zug_platform::log().clear();
+        check(
+            empty_recycle_bin(&mut state),
+            SystemCommand::EmptyRecycleBin,
+        );
+        let mut state = ConfirmationState::new();
+        assert!(!quit_all_apps(&mut state).executed);
+        zug_platform::log().clear();
+        check(quit_all_apps(&mut state), SystemCommand::QuitAllApps);
         restore_env(prior);
         zug_platform::log().clear();
     }

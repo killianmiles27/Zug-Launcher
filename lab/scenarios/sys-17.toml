@@ -1,0 +1,54 @@
+# SYS-17 — Toggle Night Light (CloudStore BlueLightReductionState)
+#
+# Executed end to end by `cargo xtask lab --filter sys-17`. Lab name
+# `srch-sys-17` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/nightlight.rs`
+# (Bond CompactBinary v1 parser for the undocumented CloudStore
+# `BlueLightReductionState` blob — field 0 present means on-now,
+# manual cause, FILETIME, envelope timestamp advanced; unknown fields
+# preserved, malformed blobs rejected) with the `toggle_night_light`
+# wrapper in `crates/zug-sys/src/exec.rs`, proven by the `zug-sys`
+# unit tests (`nightlight::tests`: documented on/off blobs parse,
+# toggle round-trips, timestamp never goes backwards, usable +
+# unknown fields survive, malformed blobs error;
+# `dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `RegSetValueExW ... BlueLightReductionState` intent, no registry
+# write in lab). Catalog/keyword finding (`blue light`, `night
+# light`) is proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `toggle night light`
+# query ranks the fixture `Toggle Night Light` row first.
+
+id = "srch-sys-17"
+title = "Toggle Night Light: toggle night light query ranks Toggle Night Light first, CloudStore blob proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "toggle night light"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toggle-night-light-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle Night Light"
+query = "toggle night light"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,0 +1,55 @@
+# SYS-18 — Brightness up/down/set (DDC/CI SetVCPFeature 0x10)
+#
+# Executed end to end by `cargo xtask lab --filter sys-18`. Lab name
+# `srch-sys-18` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/brightness.rs`
+# (preset/step helpers + native DDC/CI via hand-declared dxva2
+# `GetPhysicalMonitorsFromHMONITOR` / `SetVCPFeature(0x10)`; internal
+# laptop panels need WMI `WmiMonitorBrightnessMethods`, which this
+# crate's feature set cannot reach — see the feature Notes) with
+# `brightness_up` / `brightness_down` / `set_brightness` wrappers in
+# `crates/zug-sys/src/exec.rs`, proven by the `zug-sys` unit tests
+# (`brightness::tests`: presets pin 0/25/50/75/100, step clamp, VCP
+# 0x10; `dry_run_dispatch_covers_every_sys_command`: dry-run records
+# the `SetVCPFeature` intents and the OS brightness never changes).
+# Catalog/keyword finding (`brighter`, `dimmer`, `brightness 50`,
+# `max brightness`) is proven by `catalog::tests`.
+#
+# The fixture catalog has no brightness row; the closest lab-visible
+# row is `Toggle HDR`, whose keyword list carries `brightness`. The
+# `brightness` query ranks that fixture row first (same pattern as
+# `sys-13.toml`).
+
+id = "srch-sys-18"
+title = "Brightness: brightness query ranks Toggle HDR (fixture carries the brightness keyword), DDC/CI proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "brightness"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "brightness-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "brightness"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

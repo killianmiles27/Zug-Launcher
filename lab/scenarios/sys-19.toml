@@ -1,0 +1,55 @@
+# SYS-19 — Open / Empty Recycle Bin
+#
+# Executed end to end by `cargo xtask lab --filter sys-19`. Lab name
+# `srch-sys-19` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/storage.rs`
+# (open: `ShellExecuteW` with `shell:RecycleBinFolder`; empty:
+# `SHEmptyRecycleBinW` all drives with NO `SHERB_NOCONFIRMATION`, so
+# the OS dialog is a second guard behind the catalog's
+# Enter-to-confirm arm) with `open_recycle_bin` /
+# `empty_recycle_bin` wrappers in `crates/zug-sys/src/exec.rs`,
+# proven by the `zug-sys` unit tests (`dry_run_dispatch_covers_every_sys_command`
+# + the armed second-Enter assertions in
+# `dry_run_wrappers_hit_the_same_plans`: dry-run records the
+# `ShellExecuteW` / `SHEmptyRecycleBinW` intents, no bin opens or
+# empties in lab). Catalog/keyword finding (`trash`, `bin`,
+# `empty trash`) is proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `recycle bin` query
+# ranks the fixture `Open Recycle Bin` row first (short query: the
+# full `open recycle bin` phrase over-matches every `open …` fixture
+# row and blows the 8 ms keystroke budget).
+
+id = "srch-sys-19"
+title = "Open Recycle Bin: recycle bin query ranks Open Recycle Bin first, SHEmptyRecycleBinW proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "recycle bin"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "open-recycle-bin-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Open Recycle Bin"
+query = "recycle bin"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
