@@ -19,10 +19,11 @@
 //! [`install_snippet_hook`] from tests outside lab mode: it would
 //! install a real global hook.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex, OnceLock,
 };
 use std::thread::JoinHandle;
 
@@ -98,15 +99,34 @@ pub struct SnippetExpansion {
     pub injection_delay_ms: u64,
 }
 
-/// Push hook the shell wires to actually expand + type. Runs on the
-/// hook thread: must be non-blocking (post a message / channel send).
+const MAX_QUEUED_EXPANSIONS: usize = 512;
+
+fn shared_expansions() -> &'static Mutex<VecDeque<SnippetExpansion>> {
+    static EXPANSIONS: OnceLock<Mutex<VecDeque<SnippetExpansion>>> = OnceLock::new();
+    EXPANSIONS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn push_expansion_nonblocking(item: SnippetExpansion) {
+    if let Ok(mut queue) = shared_expansions().try_lock() {
+        if queue.len() >= MAX_QUEUED_EXPANSIONS {
+            queue.pop_front();
+        }
+        queue.push_back(item);
+    }
+}
+
+/// Push hook the shell wires to actually expand + type. Runs on a
+/// dedicated dispatcher thread (not on the hook thread).
 pub type SnippetHandler = Arc<dyn Fn(SnippetExpansion) + Send + Sync>;
 
 /// Owns the snippet hook thread; dropping it unhooks and joins.
 pub struct SnippetHookHandle {
     config: ExpanderConfig,
     shutdown: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
+    handler_tx: Option<std::sync::mpsc::SyncSender<SnippetExpansion>>,
+    handler_thread: Option<JoinHandle<()>>,
     handler: Arc<Mutex<Option<SnippetHandler>>>,
     keywords: Arc<Mutex<Vec<KeywordEntry>>>,
     keywords_version: Arc<std::sync::atomic::AtomicU64>,
@@ -118,9 +138,13 @@ impl SnippetHookHandle {
         &self.config
     }
 
+    /// Drains all buffered expansions queued since the last drain.
+    pub fn drain_expansions(&self) -> Vec<SnippetExpansion> {
+        drain_expansions()
+    }
+
     /// Wires the push hook invoked on every expansion (in addition
-    /// to [`drain_expansions`]). The handler runs on the hook
-    /// thread and must be non-blocking.
+    /// to [`drain_expansions`]). Invoked off the hook thread.
     pub fn set_handler(&self, handler: SnippetHandler) {
         *self.handler.lock().expect("snippet handler lock poisoned") = Some(handler);
     }
@@ -138,19 +162,40 @@ impl SnippetHookHandle {
 
     /// Explicit shutdown (also happens on drop).
     pub fn close(mut self) {
+        self.shutdown_threads();
+    }
+
+    fn shutdown_threads(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        {
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+                // SAFETY: `tid` is the Win32 thread id recorded when the hook pump started.
+                let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+        }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+        drop(self.handler_tx.take());
+        if let Some(handler_thread) = self.handler_thread.take() {
+            let _ = handler_thread.join();
         }
     }
 }
 
 impl Drop for SnippetHookHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown_threads();
     }
 }
 
@@ -254,41 +299,64 @@ pub fn perform_replacement(
 
 #[cfg(windows)]
 fn install_snippet_hook_windows(config: &ExpanderConfig) -> Result<SnippetHookHandle, HookError> {
+    let return_config = config.clone();
     let config = config.clone();
     let handler: Arc<Mutex<Option<SnippetHandler>>> = Arc::new(Mutex::new(None));
     let keywords: Arc<Mutex<Vec<KeywordEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let keywords_version = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), HookError>>();
     let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_id = Arc::new(AtomicU32::new(0));
+    let (handler_tx, handler_rx) = std::sync::mpsc::sync_channel::<SnippetExpansion>(256);
+
+    let dispatch_handler = Arc::clone(&handler);
+    let handler_thread = std::thread::spawn(move || {
+        while let Ok(item) = handler_rx.recv() {
+            let cb = dispatch_handler.lock().ok().and_then(|guard| guard.clone());
+            if let Some(cb) = cb {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(item)));
+            }
+        }
+    });
+
     let thread_shutdown = Arc::clone(&shutdown);
-    let thread_handler = Arc::clone(&handler);
+    let hook_tid = Arc::clone(&thread_id);
     let thread_keywords = Arc::clone(&keywords);
     let thread_version = Arc::clone(&keywords_version);
+    let hook_handler_tx = handler_tx.clone();
     let thread = std::thread::spawn(move || {
         snippet_hook_thread(
             config,
-            thread_handler,
+            hook_handler_tx,
             thread_keywords,
             thread_version,
             thread_shutdown,
+            hook_tid,
             ready_tx,
         );
     });
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(SnippetHookHandle {
-            config: ExpanderConfig::default(),
+            config: return_config,
             shutdown,
+            thread_id,
             thread: Some(thread),
+            handler_tx: Some(handler_tx),
+            handler_thread: Some(handler_thread),
             handler,
             keywords,
             keywords_version,
         }),
         Ok(Err(err)) => {
+            drop(handler_tx);
             let _ = thread.join();
+            let _ = handler_thread.join();
             Err(err)
         }
         Err(_) => {
+            drop(handler_tx);
             let _ = thread.join();
+            let _ = handler_thread.join();
             Err(HookError::ThreadFailed {
                 detail: "snippet hook thread exited before reporting readiness".to_owned(),
             })
@@ -297,21 +365,61 @@ fn install_snippet_hook_windows(config: &ExpanderConfig) -> Result<SnippetHookHa
 }
 
 #[cfg(windows)]
+struct UiaWorker {
+    req_tx: std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<bool>>,
+    _thread: JoinHandle<()>,
+}
+
+#[cfg(windows)]
+impl UiaWorker {
+    fn spawn() -> Self {
+        let (req_tx, req_rx) =
+            std::sync::mpsc::sync_channel::<std::sync::mpsc::SyncSender<bool>>(4);
+        let thread = std::thread::spawn(move || {
+            let _com = ComGuard::init_apartment();
+            while let Ok(reply) = req_rx.recv() {
+                let is_pw = query_is_password_on_sta();
+                let _ = reply.send(is_pw);
+            }
+        });
+        Self {
+            req_tx,
+            _thread: thread,
+        }
+    }
+
+    /// Bounded check executed off the hook callback's thread; fails closed (`true`)
+    /// if the queue is full or UIA does not answer within `timeout`.
+    fn check_password(&self, timeout: std::time::Duration) -> bool {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self.req_tx.try_send(reply_tx).is_err() {
+            return true;
+        }
+        reply_rx.recv_timeout(timeout).unwrap_or(true)
+    }
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn snippet_hook_thread(
     config: ExpanderConfig,
-    handler: Arc<Mutex<Option<SnippetHandler>>>,
+    handler_tx: std::sync::mpsc::SyncSender<SnippetExpansion>,
     keywords: Arc<Mutex<Vec<KeywordEntry>>>,
     keywords_version: Arc<std::sync::atomic::AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    thread_id: Arc<AtomicU32>,
     ready_tx: std::sync::mpsc::Sender<Result<(), HookError>>,
 ) {
     use windows::core::w;
     use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SetWindowsHookExW, HWND_MESSAGE, WH_KEYBOARD_LL,
         WINDOW_EX_STYLE, WINDOW_STYLE,
     };
+
+    // SAFETY: returns current Win32 thread identifier.
+    thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -353,18 +461,20 @@ fn snippet_hook_thread(
     };
     let initial_keywords = keywords
         .lock()
-        .expect("snippet keywords lock poisoned")
-        .clone();
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     let initial_version = keywords_version.load(Ordering::Relaxed);
     HOOK_CTX.with(|cell| {
         *cell.borrow_mut() = Some(HookCtx {
             machine: crate::expander::Expander::with_config(config),
-            handler: Arc::clone(&handler),
+            handler_tx,
             keywords: Arc::clone(&keywords),
             keywords_version: Arc::clone(&keywords_version),
             keywords_cached_version: initial_version,
             initial_keywords,
-            expansions: Vec::new(),
+            uia: UiaWorker::spawn(),
+            last_hwnd: 0,
+            cached_exe: None,
         });
     });
     // Seed the first keyword set before reporting readiness.
@@ -418,20 +528,22 @@ fn run_pump(shutdown: &Arc<AtomicBool>, hook: windows::Win32::UI::WindowsAndMess
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     // SAFETY: `hook` was returned by SetWindowsHookExW on this thread.
-    unsafe {
-        let _ = UnhookWindowsHookEx(hook);
+    if let Err(err) = unsafe { UnhookWindowsHookEx(hook) } {
+        eprintln!("zug-snip: UnhookWindowsHookEx failed: {err}");
     }
 }
 
 #[cfg(windows)]
 struct HookCtx {
     machine: crate::expander::Expander,
-    handler: Arc<Mutex<Option<SnippetHandler>>>,
+    handler_tx: std::sync::mpsc::SyncSender<SnippetExpansion>,
     keywords: Arc<Mutex<Vec<KeywordEntry>>>,
     keywords_version: Arc<std::sync::atomic::AtomicU64>,
     keywords_cached_version: u64,
     initial_keywords: Vec<KeywordEntry>,
-    expansions: Vec<SnippetExpansion>,
+    uia: UiaWorker,
+    last_hwnd: isize,
+    cached_exe: Option<String>,
 }
 
 #[cfg(windows)]
@@ -440,56 +552,52 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Drains expansions recorded by the hook thread (the shell polls
-/// this instead of a callback, keeping the hook proc < 300 ms).
-#[cfg(windows)]
+/// Drains expansions recorded by the snippet hook (pollable from any thread).
 pub fn drain_expansions() -> Vec<SnippetExpansion> {
-    let mut out = Vec::new();
-    HOOK_CTX.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            if let Some(ctx) = slot.as_mut() {
-                out = std::mem::take(&mut ctx.expansions);
-            }
-        }
-    });
-    out
-}
-
-/// Microsecond-resolution? No — this simply returns the current
-/// recorded-but-undrained expansions (see [`drain_expansions`]).
-#[cfg(not(windows))]
-pub fn drain_expansions() -> Vec<SnippetExpansion> {
-    Vec::new()
+    match shared_expansions().lock() {
+        Ok(mut queue) => queue.drain(..).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Translates one key into a character with `ToUnicodeEx` using the
-/// *foreground* window's thread layout. Returns `None` for keys
-/// that produce no text (modifiers, dead keys, ...).
-///
-/// Best-effort by design: it never panics and never blocks.
+/// *foreground* window's thread layout, without mutating keyboard /
+/// dead-key state (`wFlags = 0x4`).
 #[cfg(windows)]
 pub fn translate_key(vk: u32) -> Option<char> {
+    translate_key_scan(vk, 0)
+}
+
+#[cfg(windows)]
+fn translate_key_scan(vk: u32, scan_code: u32) -> Option<char> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardLayout, GetKeyboardState, ToUnicodeEx,
+        GetKeyboardLayout, GetKeyboardState, MapVirtualKeyW, ToUnicodeEx, MAPVK_VK_TO_VSC,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     // SAFETY: reads only; HWND 0 means "no foreground window".
     let hwnd = unsafe { GetForegroundWindow() };
-    let mut tid = 0u32;
-    // SAFETY: tid points at valid output storage.
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut tid as *mut u32));
-    }
-    // SAFETY: tid is a thread id, 0 when there is no window.
+    // SAFETY: `GetWindowThreadProcessId` returns the thread identifier directly.
+    let tid = if hwnd.0.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(hwnd, None) }
+    };
+    // SAFETY: tid is a thread id, 0 means current/default thread layout.
     let layout = unsafe { GetKeyboardLayout(tid) };
     let mut state = [0u8; 256];
     // SAFETY: state is valid output storage for 256 bytes.
     let _ = unsafe { GetKeyboardState(&mut state) };
+    let sc = if scan_code != 0 {
+        scan_code
+    } else {
+        // SAFETY: pure lookup of scan code for vk.
+        unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) }
+    };
     let mut buffer = [0u16; 4];
-    // SAFETY: buffer is valid output storage; a negative return means
-    // dead key / control / no text.
-    let count = unsafe { ToUnicodeEx(vk, vk & 0xFF, &state, &mut buffer, 0, Some(layout)) };
+    // SAFETY: `wFlags = 0x4` (bit 2, Windows 10 1607+) keeps kernel keyboard /
+    // dead-key state untouched; buffer is valid output storage.
+    let count = unsafe { ToUnicodeEx(vk, sc, &state, &mut buffer, 0x4, Some(layout)) };
     if !(1..=4).contains(&count) {
         return None;
     }
@@ -504,41 +612,85 @@ pub fn translate_key(_vk: u32) -> Option<char> {
     None
 }
 
-/// Whether the focused UI element is a password field, via UIA:
-/// `IUIAutomation` (CLSID_CUIAutomation) -> `GetFocusedElement` ->
-/// `GetCurrentPropertyValue(UIA_IsPasswordPropertyId)` -> `VARIANT`
-/// bool. Returns `false` (expand normally) whenever UIA is
-/// unavailable, so a missing COM registration never blocks typing
-/// expansions everywhere.
 #[cfg(windows)]
-pub fn is_password_field() -> bool {
+struct ComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init_apartment() -> Result<Self, windows::core::Error> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        // SAFETY: standard COM apartment init on the calling thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(windows::core::Error::from_hresult(hr))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: matches our `CoInitializeEx` `Ok` result.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_is_password_on_sta() -> bool {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, UIA_IsPasswordPropertyId,
     };
-    // SAFETY: CLSCTX_ALL + CUIAutomation is the documented UIA
-    // client construction; the returned interface owns the
-    // reference.
     let automation: IUIAutomation = unsafe {
         match CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL) {
             Ok(value) => value,
-            Err(_) => return false,
+            Err(_) => return true,
         }
     };
     let element = unsafe {
         match automation.GetFocusedElement() {
             Ok(element) => element,
-            Err(_) => return false,
+            Err(_) => return true,
         }
     };
-    // SAFETY: GetCurrentPropertyValue returns a caller-owned VARIANT.
     let variant = unsafe {
         match element.GetCurrentPropertyValue(UIA_IsPasswordPropertyId) {
             Ok(variant) => variant,
-            Err(_) => return false,
+            Err(_) => return true,
         }
     };
-    bool::try_from(&variant).unwrap_or(false)
+    bool::try_from(&variant).unwrap_or(true)
+}
+
+/// Whether the focused UI element is a password field, via UIA:
+/// `IUIAutomation` (CLSID_CUIAutomation) -> `GetFocusedElement` ->
+/// `GetCurrentPropertyValue(UIA_IsPasswordPropertyId)` -> `VARIANT` bool.
+///
+/// Always returns `false` under dry-run/lab (no COM touched). On live
+/// Windows, initializes COM safely (`RPC_E_CHANGED_MODE`-aware) and fails
+/// **closed** (`true`, blocking expansion) if UIA cannot confirm non-password.
+#[cfg(windows)]
+pub fn is_password_field() -> bool {
+    if zug_platform::dry_run_enabled() {
+        return false;
+    }
+    let Ok(_com) = ComGuard::init_apartment() else {
+        return true;
+    };
+    query_is_password_on_sta()
 }
 
 #[cfg(not(windows))]
@@ -715,9 +867,11 @@ fn paste_via_clipboard(body: &str) -> Result<(), HookError> {
     // SAFETY: handle is valid, wide.len()*2 bytes were allocated.
     let ptr = unsafe { GlobalLock(handle) };
     if ptr.is_null() {
+        let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+        let _ = unsafe { GlobalFree(Some(handle)) };
         return Err(HookError::Win32 {
             api: "GlobalLock".to_owned(),
-            win32_code: unsafe { windows::Win32::Foundation::GetLastError() }.0,
+            win32_code: code,
         });
     }
     // SAFETY: ptr points at wide.len()*2 writable bytes.
@@ -751,83 +905,93 @@ fn paste_via_clipboard(body: &str) -> Result<(), HookError> {
     Ok(())
 }
 
-/// `WH_KEYBOARD_LL` callback: translate + feed the thread-local
-/// [`crate::expander::Expander`], record any expansion for the
-/// shell, and always chain (expansion never swallows a keystroke).
-/// Must return well within the ~300 ms LowLevelHooksTimeout.
+/// `WH_KEYBOARD_LL` callback: ignores injected events immediately, translates
+/// without mutating dead-key state, offloads UIA checks + handler execution,
+/// and always chains (expansion never swallows a keystroke).
 #[cfg(windows)]
 unsafe extern "system" fn low_level_proc(
     code: i32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::CallNextHookEx;
     use windows::Win32::UI::WindowsAndMessaging::{
-        KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        CallNextHookEx, GetForegroundWindow, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
+    const LLKHF_INJECTED_FLAG: u32 = 0x10;
+    const LLKHF_LOWER_IL_INJECTED_FLAG: u32 = 0x02;
+
     if code != 0 || lparam.0 == 0 {
         // SAFETY: not HC_ACTION — chain without touching lparam.
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
     // SAFETY: HC_ACTION per the hook contract; struct outlives the call.
     let ks = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    // Ignore injected keystrokes immediately before translating or locking.
+    if (ks.flags.0 & (LLKHF_INJECTED_FLAG | LLKHF_LOWER_IL_INJECTED_FLAG)) != 0 {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     let down = match wparam.0 {
         x if x == WM_KEYDOWN as usize || x == WM_SYSKEYDOWN as usize => true,
         x if x == WM_KEYUP as usize || x == WM_SYSKEYUP as usize => false,
         _ => return unsafe { CallNextHookEx(None, code, wparam, lparam) },
     };
-    let event = crate::expander::KeyEvent {
-        vk: ks.vkCode,
-        flags: ks.flags.0,
-        down,
-    };
-    let ch = if down { translate_key(ks.vkCode) } else { None };
-    // The password check runs only for character keydowns (every
-    // keystroke would otherwise pay a UIA round-trip). When it
-    // succeeds the machine never buffers the keys.
-    let password = down && ch.is_some() && is_password_field();
-    HOOK_CTX.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            if let Some(ctx) = slot.as_mut() {
-                let version = ctx.keywords_version.load(Ordering::Relaxed);
-                if version != ctx.keywords_cached_version {
-                    let entries = ctx
-                        .keywords
-                        .lock()
-                        .expect("snippet keywords lock poisoned")
-                        .clone();
+    let vk = ks.vkCode;
+    let scan_code = ks.scanCode;
+    let flags = ks.flags.0;
+
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let event = crate::expander::KeyEvent { vk, flags, down };
+        let ch = if down {
+            translate_key_scan(vk, scan_code)
+        } else {
+            None
+        };
+        HOOK_CTX.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return;
+            };
+            let Some(ctx) = slot.as_mut() else {
+                return;
+            };
+            let version = ctx.keywords_version.load(Ordering::Relaxed);
+            if version != ctx.keywords_cached_version {
+                if let Ok(guard) = ctx.keywords.try_lock() {
+                    let entries = guard.clone();
+                    drop(guard);
                     ctx.machine.set_keywords(entries);
                     ctx.keywords_cached_version = version;
                 }
-                ctx.machine.set_password_field(password);
-                ctx.machine.set_foreground_app(foreground_exe_name());
-                if let crate::expander::ExpandOutcome::Expand(expansion) =
-                    ctx.machine.feed(event, ch)
-                {
-                    let fired = SnippetExpansion {
-                        snippet_id: expansion.snippet_id,
-                        keyword: expansion.keyword,
-                        backspace_count: expansion.backspace_count,
-                        delimiter: expansion.delimiter,
-                        retype_delimiter: expansion.retype_delimiter,
-                        injection_delay_ms: expansion.injection_delay_ms,
-                    };
-                    ctx.expansions.push(fired.clone());
-                    // Clone the handler out of the lock, then call it
-                    // unlocked so a handler that re-enters the handle
-                    // cannot deadlock the hook.
-                    let handler = ctx
-                        .handler
-                        .lock()
-                        .expect("snippet handler lock poisoned")
-                        .clone();
-                    if let Some(handler) = handler {
-                        handler(fired);
-                    }
-                }
             }
-        }
-    });
+            let password = if down && ch.is_some() {
+                ctx.uia.check_password(std::time::Duration::from_millis(12))
+            } else {
+                false
+            };
+            ctx.machine.set_password_field(password);
+
+            let hwnd = unsafe { GetForegroundWindow() }.0 as isize;
+            if hwnd != ctx.last_hwnd {
+                ctx.last_hwnd = hwnd;
+                ctx.cached_exe = foreground_exe_name();
+            }
+            ctx.machine.set_foreground_app(ctx.cached_exe.clone());
+
+            if let crate::expander::ExpandOutcome::Expand(expansion) = ctx.machine.feed(event, ch) {
+                let fired = SnippetExpansion {
+                    snippet_id: expansion.snippet_id,
+                    keyword: expansion.keyword,
+                    backspace_count: expansion.backspace_count,
+                    delimiter: expansion.delimiter,
+                    retype_delimiter: expansion.retype_delimiter,
+                    injection_delay_ms: expansion.injection_delay_ms,
+                };
+                push_expansion_nonblocking(fired.clone());
+                let _ = ctx.handler_tx.try_send(fired);
+            }
+        });
+    }));
+
     // SAFETY: always chain — expansion never swallows a keystroke.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -836,20 +1000,27 @@ unsafe extern "system" fn low_level_proc(
 mod tests {
     use super::*;
 
+    static LAB_SWITCH: Mutex<()> = Mutex::new(());
+
     #[test]
     fn lab_or_dry_run_never_installs_a_hook() {
-        // Only assert the refusal when dry-run is actually enabled;
-        // otherwise this test could install a real hook.
-        if !zug_platform::dry_run_enabled() {
-            return;
-        }
+        let _guard = LAB_SWITCH.lock().expect("lab switch lock");
+        let prior = zug_platform::dry_run_enabled();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
         let config = ExpanderConfig::default();
         match install_snippet_hook(&config) {
             Err(HookError::SuppressedInLab { api }) => {
                 assert_eq!(api, "SetWindowsHookExW");
             }
-            Err(other) => panic!("expected SuppressedInLab, got {other:?}"),
-            Ok(handle) => panic!("hook installed in dry-run mode: {handle:?}"),
+            Err(other) => {
+                zug_platform::set_lab_mode(prior);
+                panic!("expected SuppressedInLab, got {other:?}");
+            }
+            Ok(handle) => {
+                zug_platform::set_lab_mode(prior);
+                panic!("hook installed in dry-run mode: {handle:?}");
+            }
         }
         let entries = zug_platform::log().entries();
         assert!(
@@ -858,6 +1029,7 @@ mod tests {
             "the refusal must be recorded: {entries:?}"
         );
         zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
     }
 
     #[test]
@@ -873,6 +1045,10 @@ mod tests {
 
     #[test]
     fn perform_replacement_in_dry_run_only_logs_intents() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch lock");
+        let prior = zug_platform::dry_run_enabled();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
         let expansion = SnippetExpansion {
             snippet_id: "s1".to_owned(),
             keyword: "sig".to_owned(),
@@ -883,20 +1059,40 @@ mod tests {
         };
         let count = match perform_replacement(&expansion, "Best regards", true) {
             Ok(()) => zug_platform::log().len(),
-            Err(err) => panic!("dry-run replacement must succeed: {err}"),
+            Err(err) => {
+                zug_platform::set_lab_mode(prior);
+                panic!("dry-run replacement must succeed: {err}");
+            }
         };
-        if zug_platform::dry_run_enabled() {
-            assert!(count > 0, "the dry-run log must record the intent");
-            let detail = zug_platform::log()
-                .entries()
-                .last()
-                .expect("entry")
-                .detail
-                .clone();
-            assert!(detail.contains("backspaces=3"), "{detail}");
-            assert!(detail.contains("mode=Unicode"), "{detail}");
-            zug_platform::log().clear();
-        }
+        assert!(count > 0, "the dry-run log must record the intent");
+        let detail = zug_platform::log()
+            .entries()
+            .last()
+            .expect("entry")
+            .detail
+            .clone();
+        assert!(detail.contains("backspaces=3"), "{detail}");
+        assert!(detail.contains("mode=Unicode"), "{detail}");
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
+    }
+
+    #[test]
+    fn shared_expansions_drain_from_calling_thread() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch lock");
+        let _ = drain_expansions();
+        push_expansion_nonblocking(SnippetExpansion {
+            snippet_id: "s1".into(),
+            keyword: "br".into(),
+            backspace_count: 2,
+            delimiter: Some(' '),
+            retype_delimiter: true,
+            injection_delay_ms: 0,
+        });
+        let drained = drain_expansions();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].keyword, "br");
+        assert!(drain_expansions().is_empty());
     }
 
     #[test]

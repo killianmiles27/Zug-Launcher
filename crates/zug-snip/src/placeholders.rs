@@ -212,10 +212,14 @@ impl Params {
 /// Evaluates a small arithmetic expression (`+ - * / % ^`,
 /// parentheses, unary minus, decimals). No functions, no variables:
 /// the input is user text from the snippet context, never code.
+const MAX_CALC_DEPTH: usize = 64;
+
+/// Evaluates an arithmetic snippet expression safely (bounded recursion).
 pub fn evaluate_calculator(input: &str) -> Result<String, PlaceError> {
     let mut parser = CalcParser {
         chars: input.chars().filter(|ch| !ch.is_whitespace()).collect(),
         pos: 0,
+        depth: 0,
     };
     let value = parser.expression()?;
     if parser.pos != parser.chars.len() {
@@ -249,9 +253,21 @@ fn format_number(value: f64) -> String {
 struct CalcParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl CalcParser {
+    fn enter(&mut self) -> Result<(), PlaceError> {
+        if self.depth >= MAX_CALC_DEPTH {
+            return Err(self.error("calculator expression exceeds maximum nesting depth"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -271,20 +287,25 @@ impl CalcParser {
     }
 
     fn expression(&mut self) -> Result<f64, PlaceError> {
-        let mut value = self.term()?;
-        loop {
-            match self.peek() {
-                Some('+') => {
-                    self.bump();
-                    value += self.term()?;
+        self.enter()?;
+        let res = (|| {
+            let mut value = self.term()?;
+            loop {
+                match self.peek() {
+                    Some('+') => {
+                        self.bump();
+                        value += self.term()?;
+                    }
+                    Some('-') => {
+                        self.bump();
+                        value -= self.term()?;
+                    }
+                    _ => return Ok(value),
                 }
-                Some('-') => {
-                    self.bump();
-                    value -= self.term()?;
-                }
-                _ => return Ok(value),
             }
-        }
+        })();
+        self.exit();
+        res
     }
 
     fn term(&mut self) -> Result<f64, PlaceError> {
@@ -309,19 +330,34 @@ impl CalcParser {
     }
 
     fn factor(&mut self) -> Result<f64, PlaceError> {
-        let base = self.atom()?;
-        if self.peek() == Some('^') {
-            self.bump();
-            let exponent = self.factor()?;
-            return Ok(base.powf(exponent));
-        }
-        Ok(base)
+        self.enter()?;
+        let res = (|| {
+            let base = self.atom()?;
+            if self.peek() == Some('^') {
+                self.bump();
+                let exponent = self.factor()?;
+                return Ok(base.powf(exponent));
+            }
+            Ok(base)
+        })();
+        self.exit();
+        res
     }
 
     fn atom(&mut self) -> Result<f64, PlaceError> {
         match self.bump() {
-            Some('-') => Ok(-self.atom()?),
-            Some('+') => self.atom(),
+            Some('-') => {
+                self.enter()?;
+                let res = self.atom().map(|v| -v);
+                self.exit();
+                res
+            }
+            Some('+') => {
+                self.enter()?;
+                let res = self.atom();
+                self.exit();
+                res
+            }
             Some('(') => {
                 let value = self.expression()?;
                 if self.bump() != Some(')') {
@@ -496,7 +532,13 @@ fn format_date(kind: &str, params: &Params, at: DateTime<Utc>) -> Result<String,
         _ => "%Y-%m-%d",
     };
     let format = params.get("format").unwrap_or(default_format);
-    let mut text = at.format(format).to_string();
+    let mut text = String::new();
+    if std::fmt::write(&mut text, format_args!("{}", at.format(format))).is_err() {
+        return Err(PlaceError::BadArgs {
+            name: kind.to_owned(),
+            detail: format!("invalid date format {format:?}"),
+        });
+    }
     if let Some(locale) = params.get("locale") {
         let Some((months, weekdays)) = locale_names(locale) else {
             return Err(PlaceError::BadArgs {
@@ -550,7 +592,10 @@ fn parse_offset(params: &Params, kind: &str) -> Result<Duration, PlaceError> {
         name: kind.to_owned(),
         detail: format!("offset must be whole days, got {raw:?}"),
     })?;
-    Ok(Duration::days(days))
+    Duration::try_days(days).ok_or_else(|| PlaceError::BadArgs {
+        name: kind.to_owned(),
+        detail: format!("day offset out of range: {raw:?}"),
+    })
 }
 
 // ── Expansion ──
@@ -757,7 +802,15 @@ impl<'a> Expansion<'a> {
     }
 
     fn date_value(&self, kind: &str, params: &Params) -> Result<String, PlaceError> {
-        let at = self.ctx.now + parse_offset(params, kind)?;
+        let delta = parse_offset(params, kind)?;
+        let at = self
+            .ctx
+            .now
+            .checked_add_signed(delta)
+            .ok_or_else(|| PlaceError::BadArgs {
+                name: kind.to_owned(),
+                detail: "date with offset out of representable range".to_owned(),
+            })?;
         format_date(kind, params, at)
     }
 }
@@ -1069,5 +1122,28 @@ mod tests {
         let mut c = ctx();
         c.now = now;
         assert_eq!(expand_text("{date}", &mut c).unwrap(), "2024-01-16");
+    }
+
+    #[test]
+    fn malformed_date_format_offset_and_deep_calc_do_not_panic() {
+        let mut c = ctx();
+        assert!(matches!(
+            expand_text("{date format=%Q}", &mut c),
+            Err(PlaceError::BadArgs { .. })
+        ));
+        assert!(matches!(
+            expand_text("{date offset=999999999999}", &mut c),
+            Err(PlaceError::BadArgs { .. })
+        ));
+        let deep = format!("{}1{}", "(".repeat(128), ")".repeat(128));
+        assert!(matches!(
+            evaluate_calculator(&deep),
+            Err(PlaceError::Calculator { .. })
+        ));
+        let deep_pow = "2^".repeat(128) + "2";
+        assert!(matches!(
+            evaluate_calculator(&deep_pow),
+            Err(PlaceError::Calculator { .. })
+        ));
     }
 }
