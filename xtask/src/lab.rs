@@ -14,6 +14,9 @@
 //! 3. **lab-02-zugctl** — a live `zug.exe --lab selftest-zugctl` is driven
 //!    through `zugctl` (open, key, select, type, action, state, wait, logs,
 //!    close, esc) and every command is asserted against the state snapshot.
+//! 4. **lab-03-shot** — `zugctl shot` writes a valid PNG of the window's own
+//!    surface (750x474 at `--scale 1`, 1500x948 at `--scale 2`) while the
+//!    window is unfocused, without moving the foreground window.
 //!
 //! The scenario runner, frame capture and golden diffs are LAB-03…LAB-06; they
 //! will start instances through the same [`LabRun`] helper.
@@ -111,6 +114,7 @@ fn selftest() -> Result<SelftestReport, String> {
         single_instance(&root, &exe)?,
         concurrent_instances(&root, &exe)?,
         lab_02_zugctl(&root, &exe, &ctl)?,
+        lab_03_shot(&root, &exe, &ctl)?,
     ];
     let report = SelftestReport { root, scenarios };
     write_report(&report)?;
@@ -515,6 +519,181 @@ fn lab_02_zugctl(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, 
     })
 }
 
+/// Scenario 4 (LAB-03): `zugctl shot` writes a real PNG of the window's own
+/// surface while the window is unfocused.
+///
+/// Sequence: start → `shot scale-1.png --scale 1` (750x474) →
+/// `shot scale-2.png --scale 2` (1500x948) → overwrite `shot` again → verify
+/// the foreground window never moved and the log carries the shot record.
+/// PNGs are verified by header (magic + IHDR dimensions), file size and
+/// responsive metadata, so the check does not need an image decoder.
+fn lab_03_shot(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, String> {
+    println!("\n== scenario lab-03-shot ==");
+    let run_dir = root.join("shot");
+    std::fs::create_dir_all(&run_dir).map_err(|err| format!("{err}"))?;
+    let mut checks = Checks::default();
+
+    let mut run = LabRun::start(exe, &run_dir, "selftest-shot")?;
+    let status = run.wait_ready()?;
+    let localappdata = run.localappdata.clone();
+    let lab_name = "selftest-shot";
+    let window = status
+        .window
+        .clone()
+        .ok_or_else(|| "status.json has no window report".to_string())?;
+    let hwnd = parse_hwnd(&window.hwnd)?;
+    let before = live_window(run.pid(), hwnd);
+    checks.expect("window starts unfocused", !before.is_foreground);
+    checks.expect("window carries WS_EX_NOACTIVATE", before.no_activate);
+
+    let ctl_out = |args: Vec<String>| -> Result<(Option<i32>, String, String), String> {
+        let output = Command::new(ctl)
+            .arg("--lab")
+            .arg(lab_name)
+            .args(&args)
+            .env("LOCALAPPDATA", &localappdata)
+            .env_remove("ZUG_DRY_RUN")
+            .output()
+            .map_err(|err| format!("cannot run zugctl {}: {err}", args.join(" ")))?;
+        Ok((
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    };
+
+    // Helper: shot one PNG and return (exit, envelope). The path is relative
+    // to this process's working directory (the repo root when `cargo` runs
+    // xtask), so shots land next to the artifacts instead of the data dir.
+    let shot_path = |name: &str| -> Result<String, String> {
+        Ok(run_dir
+            .join(name)
+            .canonicalize()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| run_dir.join(name).display().to_string()))
+    };
+
+    let check_shot = |checks: &mut Checks,
+                      code: Option<i32>,
+                      out: &str,
+                      path: &str,
+                      want: (u32, u32),
+                      scale: u64| {
+        let reply = parse_json(out).unwrap_or(serde_json::Value::Null);
+        let shot = reply
+            .get("shot")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        checks.expect(format!("shot --scale {scale} succeeds"), code == Some(0));
+        checks.expect(
+            format!(
+                "shot metadata reports {}x{} at scale {scale}",
+                want.0, want.1
+            ),
+            json_usize(&shot, "pixel_width").map(|w| w as u32) == Some(want.0)
+                && json_usize(&shot, "pixel_height").map(|h| h as u32) == Some(want.1),
+        );
+        checks.expect(
+            "shot metadata names the d3d11 readback",
+            json_str(&shot, "source").as_deref() == Some("d3d11-graphics-capture"),
+        );
+        let bytes = std::fs::read(path).unwrap_or_default();
+        checks.expect(
+            format!("shot writes a valid PNG of {}x{}", want.0, want.1),
+            png_dimensions(&bytes) == Some(want),
+        );
+        checks.expect(
+            "shot PNG is non-empty",
+            bytes.len() > 64 && json_usize(&shot, "bytes") == Some(bytes.len()),
+        );
+    };
+
+    // 1. scale 1 → 750x474.
+    let shot1 = shot_path("scale-1.png")?;
+    let (code, out, _err) = ctl_out(vec![
+        "shot".into(),
+        shot1.clone(),
+        "--scale".into(),
+        "1".into(),
+    ])?;
+    check_shot(&mut checks, code, &out, &shot1, (750, 474), 1);
+
+    // 2. scale 2 → 1500x948, a different file than scale 1.
+    let shot2 = shot_path("scale-2.png")?;
+    let (code, out, _err) = ctl_out(vec![
+        "shot".into(),
+        shot2.clone(),
+        "--scale".into(),
+        "2".into(),
+    ])?;
+    check_shot(&mut checks, code, &out, &shot2, (1500, 948), 2);
+    checks.expect(
+        "scales produce different PNG files",
+        std::fs::read(&shot1).unwrap_or_default() != std::fs::read(&shot2).unwrap_or_default(),
+    );
+
+    // 3. Overwriting an existing shot works.
+    let (code, _out, _err) = ctl_out(vec![
+        "shot".into(),
+        shot1.clone(),
+        "--scale".into(),
+        "1".into(),
+    ])?;
+    checks.expect("shot overwrites an existing PNG", code == Some(0));
+    checks.expect(
+        "overwritten PNG is still 750x474",
+        png_dimensions(&std::fs::read(&shot1).unwrap_or_default()) == Some((750, 474)),
+    );
+
+    // 4. The window never took focus, and the shot was logged.
+    let after = live_window(run.pid(), hwnd);
+    checks.expect(
+        "shot never moved the foreground window",
+        !after.is_foreground,
+    );
+    checks.expect(
+        "foreground was preserved across shots",
+        run.read_status().map(|s| s.foreground_preserved) == Ok(Some(true)),
+    );
+    let log = std::fs::read_to_string(run.private_dir().join("lab.log"))
+        .map_err(|err| format!("cannot read lab.log: {err}"))?;
+    checks.expect("log records the shots", log.contains("info shot"));
+    checks.expect(
+        "log names the d3d11 readback",
+        log.contains("d3d11-graphics-capture"),
+    );
+
+    // 5. Clean exit.
+    let exit_code = run.quit_and_wait()?;
+    checks.expect("instance exits cleanly on quit", exit_code == Some(0));
+    checks.expect("no process left behind", !run.is_running());
+    checks.finish("lab-03-shot")?;
+    Ok(ScenarioResult {
+        name: "lab-03-shot",
+        checks: checks.entries,
+        run_dir,
+    })
+}
+
+/// PNG magic + IHDR dimensions (`None` when the bytes are not a PNG).
+///
+/// Only the fixed header is parsed (magic + the big-endian width/height
+/// in the IHDR chunk), so the selftest needs no image decoder.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 33 || bytes[..8] != MAGIC {
+        return None;
+    }
+    // First chunk: 4-byte big-endian length, 4-byte type, then 13 bytes of
+    // IHDR data (width, height, bit depth, color type, …).
+    if &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
 fn parse_json(text: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(text).map_err(|err| format!("zugctl output is not JSON ({err}): {text}"))
 }
@@ -639,7 +818,7 @@ impl Checks {
 fn write_report(report: &SelftestReport) -> Result<(), String> {
     let mut file = std::fs::File::create(report.root.join("report.md"))
         .map_err(|err| format!("cannot write report: {err}"))?;
-    writeln!(file, "# Lab self-test (LAB-01, LAB-02)\n").map_err(|err| err.to_string())?;
+    writeln!(file, "# Lab self-test (LAB-01, LAB-02, LAB-03)\n").map_err(|err| err.to_string())?;
     writeln!(file, "- binary: `zug.exe --lab <name>`").map_err(|err| err.to_string())?;
     writeln!(file, "- driver: `zugctl --lab <name> …`").map_err(|err| err.to_string())?;
     writeln!(file, "- date: {} ms\n", zug_lab::log::epoch_millis())

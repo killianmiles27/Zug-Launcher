@@ -77,6 +77,16 @@ enum Commands {
         #[arg(long, value_name = "DUR")]
         since: Option<String>,
     },
+    /// Write a PNG of the window's last presented frame (own surface,
+    /// no focus, occlusion-independent). The path resolves against this
+    /// process's working directory; the lab instance writes the file.
+    Shot {
+        /// PNG destination.
+        path: String,
+        /// Logical scale: 1 → 750x474, 2 → 1500x948.
+        #[arg(long, default_value_t = 1)]
+        scale: u8,
+    },
 }
 
 fn main() -> ExitCode {
@@ -134,6 +144,17 @@ fn run(cli: &Cli) -> Result<u8, String> {
             RpcRequest {
                 since_ms,
                 ..request("logs")
+            }
+        }
+        Commands::Shot { path, scale } => {
+            if !matches!(scale, 1 | 2) {
+                eprintln!("zugctl: shot --scale must be 1 or 2");
+                return Ok(2);
+            }
+            RpcRequest {
+                path: Some(resolve_shot_path(path)?),
+                scale: Some(*scale),
+                ..request("shot")
             }
         }
     };
@@ -196,7 +217,23 @@ fn request(cmd: &str) -> RpcRequest {
         id: None,
         since_ms: None,
         timeout_ms: None,
+        path: None,
+        scale: None,
     }
+}
+
+/// Resolves a `shot` path against this process's working directory, so
+/// the relative form (`shot out.png`) lands where the caller ran
+/// `zugctl`, even though the lab instance process is the one writing it.
+fn resolve_shot_path(path: &str) -> Result<String, String> {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        return Ok(path.display().to_string());
+    }
+    let absolute = std::env::current_dir()
+        .map_err(|err| format!("cannot read the working directory: {err}"))?
+        .join(path);
+    Ok(absolute.display().to_string())
 }
 
 #[cfg(test)]
@@ -239,5 +276,29 @@ mod tests {
                 since: Some(ref s)
             } if s == "30s"
         ));
+
+        let cli = Cli::try_parse_from([
+            "zugctl", "--lab", "srch-02", "shot", "me.png", "--scale", "2",
+        ])
+        .expect("parse shot");
+        assert!(matches!(
+            cli.command,
+            Commands::Shot { ref path, scale: 2 } if path == "me.png"
+        ));
+    }
+
+    #[test]
+    fn shot_paths_resolve_against_the_callers_working_directory() {
+        let absolute = std::env::temp_dir()
+            .join("zugctl-shot-me.png")
+            .display()
+            .to_string();
+        assert_eq!(
+            resolve_shot_path(&absolute).expect("absolute path"),
+            absolute
+        );
+        let relative = resolve_shot_path("me.png").expect("relative path");
+        assert!(relative.ends_with("me.png"), "{relative}");
+        assert!(std::path::Path::new(&relative).is_absolute(), "{relative}");
     }
 }

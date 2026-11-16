@@ -7462,7 +7462,9 @@ name = "zug-app"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "image",
  "serde_json",
+ "windows 0.61.3",
  "zug-lab",
  "zug-platform",
  "zug-ui",
