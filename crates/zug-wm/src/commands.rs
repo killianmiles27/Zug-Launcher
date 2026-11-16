@@ -1575,6 +1575,71 @@ impl ExecContext {
         self
     }
 
+    /// Queries the live Windows desktop snapshot via [`win32::desktop_snapshot_gated`]
+    /// and attaches it to this context so production callers start with current
+    /// desktop counts, active index, and window occupancy instead of defaults.
+    pub fn refresh_desktops(&mut self) -> Result<(), WmError> {
+        let model = win32::desktop_snapshot_gated(&self.windows)?;
+        self.desktop_model = Some(model);
+        self.sync_desktop_fields_from_model();
+        Ok(())
+    }
+
+    /// Builder: attaches a live/dry-run desktop snapshot immediately.
+    pub fn with_live_desktop_snapshot(mut self) -> Result<Self, WmError> {
+        self.refresh_desktops()?;
+        Ok(self)
+    }
+
+    /// Updates the attached [`desktops::DesktopModel`] (and scalar mirrors)
+    /// after a virtual-desktop [`WmAction`] succeeds so sequential actions
+    /// observe coherent desktop count, active desktop, names, and pins.
+    pub fn record_desktop_action(&mut self, action: &WmAction) {
+        let Some(model) = self.desktop_model.as_mut() else {
+            return;
+        };
+        match action {
+            WmAction::OpenDesktop(index) => {
+                let _ = model.open_desktop(*index);
+            }
+            WmAction::CloseDesktop(index) => {
+                let _ = model.close_desktop(*index);
+            }
+            WmAction::CloseActiveDesktop => {
+                let _ = model.close_active_desktop();
+            }
+            WmAction::RenameDesktop { index, name } => {
+                let _ = model.rename_desktop(*index, name);
+            }
+            WmAction::RenameActiveDesktop(name) => {
+                let _ = model.rename_active_desktop(name);
+            }
+            WmAction::SwitchDesktop(index) => {
+                let _ = model.switch_desktop(*index);
+            }
+            WmAction::SwitchNextDesktop => {
+                let _ = model.switch_next();
+            }
+            WmAction::SwitchPrevDesktop => {
+                let _ = model.switch_prev();
+            }
+            WmAction::MoveWindowToDesktop(index) => {
+                let _ = model.move_window(self.hwnd, *index);
+            }
+            WmAction::PinWindowToAllDesktops => {
+                let _ = model.pin_window(self.hwnd);
+            }
+            WmAction::UnpinWindowFromAllDesktops => {
+                let _ = model.unpin_window(self.hwnd);
+            }
+            WmAction::AutoCloseEmptyDesktops => {
+                let _ = model.auto_close_empty_desktops();
+            }
+            _ => {}
+        }
+        self.sync_desktop_fields_from_model();
+    }
+
     /// Re-syncs the scalar mirrors from the stored model. Call
     /// after mutating the model outside [`execute`] (execute
     /// itself never mutates the context).
@@ -2069,6 +2134,40 @@ pub fn execute(
             apply_layout(&outcome, ctx, stack)
         }
     }
+}
+
+/// Production-aware wrapper over [`execute`] that lazily ensures
+/// `ctx.desktop_model` is populated via [`ExecContext::refresh_desktops`] and
+/// advances the model state after every virtual-desktop command succeeds.
+pub fn execute_session(
+    command: &WmCommand,
+    ctx: &mut ExecContext,
+    stack: &mut RestoreStack,
+    fullscreen: &mut FullscreenTracker,
+    half_cycle: Option<HalfStep>,
+) -> Result<ApplyOutcome, WmError> {
+    if ctx.desktop_model.is_none()
+        && matches!(
+            command.action,
+            WmAction::OpenDesktop(_)
+                | WmAction::CloseDesktop(_)
+                | WmAction::CloseActiveDesktop
+                | WmAction::RenameDesktop { .. }
+                | WmAction::RenameActiveDesktop(_)
+                | WmAction::SwitchDesktop(_)
+                | WmAction::SwitchNextDesktop
+                | WmAction::SwitchPrevDesktop
+                | WmAction::MoveWindowToDesktop(_)
+                | WmAction::PinWindowToAllDesktops
+                | WmAction::UnpinWindowFromAllDesktops
+                | WmAction::AutoCloseEmptyDesktops
+        )
+    {
+        ctx.refresh_desktops()?;
+    }
+    let outcome = execute(command, ctx, stack, fullscreen, half_cycle)?;
+    ctx.record_desktop_action(&command.action);
+    Ok(outcome)
 }
 
 // Env lock is the crate-root `env_lock` (process-wide lab mode).
@@ -2948,6 +3047,15 @@ mod tests {
         live.sync_desktop_fields_from_model();
         assert_eq!(live.desktop_window_counts, vec![1, 0]);
         assert_eq!(live.effective_desktop_window_counts(), vec![1, 0]);
+        // Production session execution refreshes and advances model state cleanly.
+        let open2 = command_by_id("open-desktop-2").unwrap();
+        let next_d = command_by_id("switch-next-desktop").unwrap();
+        let mut session = fixture_ctx();
+        execute_session(&open2, &mut session, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(session.effective_desktop_count(), 2);
+        assert_eq!(session.effective_active_desktop(), 2);
+        execute_session(&next_d, &mut session, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(session.effective_active_desktop(), 1);
         zug_platform::log().clear();
         zug_platform::set_lab_mode(prior);
     }

@@ -592,12 +592,20 @@ const IID_VIEW_COLLECTION_OLD: windows::core::GUID =
 const IID_INTERNAL2_WIN10: windows::core::GUID =
     windows::core::GUID::from_u128(0x0f3a72b0_4566_487e_9a33_4ed302f6d6ce);
 
-/// `IID_IUnknown` (for `IObjectArray::GetAt`, which returns an
-/// `IUnknown` pointer to the same COM object; slot 4 is then read
-/// as `IVirtualDesktop::GetID` — the object's vtable is shared).
+/// `IID_IVirtualDesktop` for Windows 11 23H2/24H2 (`{3F07F4BE-B107-441A-AF0F-39D82529072C}`).
 #[cfg(windows)]
-const IID_IUNKNOWN: windows::core::GUID =
-    windows::core::GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+const IID_IVIRTUAL_DESKTOP_WIN11_23H2: windows::core::GUID =
+    windows::core::GUID::from_u128(0x3f07f4be_b107_441a_af0f_39d82529072c);
+
+/// `IID_IVirtualDesktop` for Windows 11 21H2/22H2 (`{536D3495-B208-4CC9-AE26-FD81192FD5F6}`).
+#[cfg(windows)]
+const IID_IVIRTUAL_DESKTOP_WIN11_21H2: windows::core::GUID =
+    windows::core::GUID::from_u128(0x536d3495_b208_4cc9_ae26_fd81192fd5f6);
+
+/// `IID_IVirtualDesktop` for Windows 10 (`{FF72FFDD-BE7E-43FC-9C03-AD81681E88E4}`).
+#[cfg(windows)]
+const IID_IVIRTUAL_DESKTOP_WIN10: windows::core::GUID =
+    windows::core::GUID::from_u128(0xff72ffdd_be7e_43fc_9c03_ad81681e88e4);
 
 /// Which internal-manager vtable applies. The matched IID decides
 /// the layout; dispatch is per-IID, matching
@@ -609,6 +617,30 @@ enum InternalKind {
     Win11_22000,
     Win11_22631,
     Win11_26100,
+}
+
+#[cfg(windows)]
+impl InternalKind {
+    /// Ordered candidate `IID_IVirtualDesktop` identifiers for this build.
+    fn desktop_iids(self) -> [windows::core::GUID; 3] {
+        match self {
+            Self::Win11_26100 | Self::Win11_22631 => [
+                IID_IVIRTUAL_DESKTOP_WIN11_23H2,
+                IID_IVIRTUAL_DESKTOP_WIN11_21H2,
+                IID_IVIRTUAL_DESKTOP_WIN10,
+            ],
+            Self::Win11_22000 => [
+                IID_IVIRTUAL_DESKTOP_WIN11_21H2,
+                IID_IVIRTUAL_DESKTOP_WIN11_23H2,
+                IID_IVIRTUAL_DESKTOP_WIN10,
+            ],
+            Self::Win10 => [
+                IID_IVIRTUAL_DESKTOP_WIN10,
+                IID_IVIRTUAL_DESKTOP_WIN11_21H2,
+                IID_IVIRTUAL_DESKTOP_WIN11_23H2,
+            ],
+        }
+    }
 }
 
 /// Known `IVirtualDesktopManagerInternal` (IID, kind) pairs,
@@ -1035,7 +1067,8 @@ impl InternalManager {
         Ok(unsafe { windows::core::IUnknown::from_raw(array_raw) })
     }
 
-    /// Desktop at zero-based `slot`, via `IObjectArray::GetAt`.
+    /// Desktop at zero-based `slot`, via `IObjectArray::GetAt` requesting
+    /// the build-specific `IVirtualDesktop` IID (no `IUnknown` cast).
     fn desktop_at(&self, slot: u32) -> Result<windows::core::IUnknown, WmError> {
         let array = self.desktops_array()?;
         let array_raw: *mut std::ffi::c_void = {
@@ -1044,18 +1077,21 @@ impl InternalManager {
         };
         // SAFETY: `array` is a live `IObjectArray` owned here.
         let vtbl = unsafe { *(array_raw as *const *const ObjectArrayVtbl) };
-        let mut desktop_raw: *mut std::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: `array` stays alive across the call; `desktop_raw`
-        // is valid out-storage for the AddRef'd desktop.
-        let hr = unsafe { ((*vtbl).get_at)(array_raw, slot, &IID_IUNKNOWN, &mut desktop_raw) };
-        if hr.is_err() || desktop_raw.is_null() {
-            return Err(WmError::Win32(format!(
-                "IObjectArray::GetAt({slot}) failed: {hr:?}"
-            )));
+        let mut last_hr = windows::core::HRESULT(0);
+        for iid in self.kind.desktop_iids() {
+            let mut desktop_raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `array` stays alive across the call; `desktop_raw`
+            // receives an AddRef'd pointer for the concrete `IVirtualDesktop` IID.
+            let hr = unsafe { ((*vtbl).get_at)(array_raw, slot, &iid, &mut desktop_raw) };
+            if hr.is_ok() && !desktop_raw.is_null() {
+                use windows::core::Interface;
+                return Ok(unsafe { windows::core::IUnknown::from_raw(desktop_raw) });
+            }
+            last_hr = hr;
         }
-        // SAFETY: `desktop_raw` owns the AddRef from GetAt.
-        use windows::core::Interface;
-        Ok(unsafe { windows::core::IUnknown::from_raw(desktop_raw) })
+        Err(WmError::Win32(format!(
+            "IObjectArray::GetAt({slot}) failed for all IVirtualDesktop IIDs: {last_hr:?}"
+        )))
     }
 
     /// Desktop GUID for 1-based `index`.
@@ -1265,16 +1301,16 @@ pub(crate) fn fallback_desktop(total: u32, index: u8) -> Option<u8> {
     }
 }
 
-/// Creates the shell `IServiceProvider` provider. Caller holds a
+/// Creates the shell `IServiceProvider` interface explicitly (requests
+/// `IID_IServiceProvider` instead of casting an `IUnknown`). Caller holds a
 /// [`ComGuard`].
 #[cfg(windows)]
-fn create_immersive_shell() -> Result<windows::core::IUnknown, WmError> {
+fn create_immersive_shell() -> Result<windows::Win32::System::Com::IServiceProvider, WmError> {
     use windows::core::IUnknown;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
-    // SAFETY: documented coclass + `CLSCTX_LOCAL_SERVER` (the shell
-    // service provider is an in-proc/local-server object).
-    let shell: IUnknown = unsafe {
-        CoCreateInstance::<Option<&IUnknown>, IUnknown>(
+    use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_LOCAL_SERVER};
+    // SAFETY: documented coclass + `CLSCTX_LOCAL_SERVER` requesting `IServiceProvider`.
+    let shell: IServiceProvider = unsafe {
+        CoCreateInstance::<Option<&IUnknown>, IServiceProvider>(
             &CLSID_IMMERSIVE_SHELL,
             None,
             CLSCTX_LOCAL_SERVER,
@@ -1288,13 +1324,13 @@ fn create_immersive_shell() -> Result<windows::core::IUnknown, WmError> {
 /// riid)` adds an interface ref to `*mut c_void`.
 #[cfg(windows)]
 fn query_service_raw(
-    provider: &windows::core::IUnknown,
+    provider: &windows::Win32::System::Com::IServiceProvider,
     service: &windows::core::GUID,
     riid: &windows::core::GUID,
 ) -> Result<windows::core::IUnknown, WmError> {
     use windows::core::Interface;
     let raw = provider.as_raw();
-    // SAFETY: `provider` is a live `IServiceProvider`.
+    // SAFETY: `provider` is a verified `IServiceProvider` interface pointer.
     let vtbl = unsafe { *(raw as *const *const ServiceProviderVtbl) };
     let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: `provider` stays alive; `out` is valid out-storage.
@@ -1506,6 +1542,67 @@ fn desktop_index(index: u8) -> Result<u8, WmError> {
 /// Records `IVirtualDesktopManagerInternal::CreateDesktop` with
 /// `desktop=<index> action=open-ensure-switch`.
 ///
+/// Collects a production [`crate::desktops::DesktopModel`] snapshot from the
+/// active virtual-desktop managers and `windows`. Dry-run aware (returns a
+/// deterministic 1-desktop fixture model hosting `windows` in lab/dry-run).
+pub fn desktop_snapshot_gated(
+    windows: &[DesktopWindow],
+) -> Result<crate::desktops::DesktopModel, WmError> {
+    let api = "IVirtualDesktopManagerInternal::GetDesktops";
+    let detail = format!("snapshot windows={}", windows.len());
+    if zug_platform::skip_if_dry_run(api, detail) {
+        let mut model = crate::desktops::DesktopModel::new();
+        for win in windows {
+            let _ = model.move_window(win.hwnd, 1);
+        }
+        return Ok(model);
+    }
+    #[cfg(windows)]
+    {
+        let _com = ComGuard::init().map_err(|err| WmError::Win32(err.to_string()))?;
+        let manager = create_internal_manager()?;
+        let public = create_public_manager()?;
+        let count = manager.get_count().unwrap_or(1).clamp(1, 9) as u8;
+        let mut ids = Vec::with_capacity(count as usize);
+        for idx in 1..=count {
+            ids.push(manager.desktop_guid(idx).ok());
+        }
+        let mut model = crate::desktops::DesktopModel::with_desktops(usize::from(count));
+        let mut detected_active = None;
+        for win in windows {
+            let hwnd = windows::Win32::Foundation::HWND(win.hwnd as *mut _);
+            if let Ok(on_current) = unsafe { public.IsWindowOnCurrentVirtualDesktop(hwnd) } {
+                if on_current.as_bool() {
+                    if let Ok(win_guid) = unsafe { public.GetWindowDesktopId(hwnd) } {
+                        if let Some(pos) = ids.iter().position(|g| g.as_ref() == Some(&win_guid)) {
+                            detected_active = Some((pos + 1) as u8);
+                        }
+                    }
+                }
+            }
+            if let Ok(win_guid) = unsafe { public.GetWindowDesktopId(hwnd) } {
+                if let Some(pos) = ids.iter().position(|g| g.as_ref() == Some(&win_guid)) {
+                    let _ = model.move_window(win.hwnd, (pos + 1) as u8);
+                    continue;
+                }
+            }
+            let _ = model.move_window(win.hwnd, 1);
+        }
+        if let Some(active) = detected_active {
+            let _ = model.switch_desktop(active);
+        }
+        Ok(model)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut model = crate::desktops::DesktopModel::new();
+        for win in windows {
+            let _ = model.move_window(win.hwnd, 1);
+        }
+        Ok(model)
+    }
+}
+
 /// # Errors
 ///
 /// Returns [`WmError::InvalidDesktop`] for `index` outside `1..=9`.
