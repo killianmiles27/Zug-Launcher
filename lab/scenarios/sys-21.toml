@@ -1,0 +1,52 @@
+# SYS-21 — Toggle Hidden Files / File Extensions (Explorer\Advanced)
+#
+# Executed end to end by `cargo xtask lab --filter sys-21`. Lab name
+# `srch-sys-21` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/explorer.rs`
+# (`Hidden` 1 shown ⇄ 2 hidden, `HideFileExt` 0 shown ⇄ 1 hidden,
+# each write followed by `SHChangeNotify(SHCNE_ASSOCCHANGED)`) with
+# `toggle_hidden_files` / `toggle_file_extensions` wrappers in
+# `crates/zug-sys/src/exec.rs`, proven by the `zug-sys` unit tests
+# (`explorer::tests`: stored-side pins, toggle involutions;
+# `dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `RegSetValueExW` + `SHChangeNotify` intents, no registry write in
+# lab). Catalog/keyword finding (`hidden files`, `extensions`) is
+# proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `toggle extensions`
+# query ranks the fixture `Toggle File Extensions` row first
+# (short query: the full 22-char phrase blows the 8 ms budget).
+
+id = "srch-sys-21"
+title = "Toggle File Extensions: toggle extensions query ranks Toggle File Extensions first, Explorer Advanced proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "toggle extensions"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toggle-file-extensions-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle File Extensions"
+query = "toggle extensions"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

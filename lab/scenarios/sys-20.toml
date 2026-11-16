@@ -1,0 +1,55 @@
+# SYS-20 — Eject All Disks (CM_Request_Device_EjectW)
+#
+# Executed end to end by `cargo xtask lab --filter sys-20`. Lab name
+# `srch-sys-20` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/storage.rs`
+# (`eject_all_disks_native`: removable volumes via
+# `GetDriveTypeW = DRIVE_REMOVABLE`, devnodes via
+# `CM_Get_Device_ID_ListW` filtered to the `USBSTOR` service +
+# `CM_Locate_DevNodeW`, eject via `CM_Request_Device_EjectW`; a
+# removable drive with no ejectable devnode is an error, never
+# faked) with the `eject_all_disks` wrapper in
+# `crates/zug-sys/src/exec.rs`, proven by the `zug-sys` unit tests
+# (`storage::tests`: drive roots, removable pin, bin flags;
+# `dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `CM_Request_Device_EjectW` intent, no device is ejected in lab).
+# Catalog/keyword finding (`usb`, `safely remove`, `eject`) is
+# proven by `catalog::tests`.
+#
+# The fixture catalog has no eject row; the closest lab-visible row
+# is the `USB` settings page. The `usb` query ranks that fixture row
+# first (same pattern as `sys-13.toml`).
+
+id = "srch-sys-20"
+title = "Eject All Disks: usb query ranks USB first, CM_Request_Device_EjectW proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "usb"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "usb-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "USB"
+query = "usb"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

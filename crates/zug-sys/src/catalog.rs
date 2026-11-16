@@ -103,6 +103,47 @@ pub enum SystemCommand {
     SetLightMode,
     /// SYS-15: dark when the local solar calc says night.
     EnableAutoDarkMode,
+    /// SYS-16: `DisplayConfigSetDeviceInfo` with
+    /// `DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE` toggled
+    /// per display target.
+    ToggleHdr,
+    /// SYS-16: Auto HDR for games (24H2 `SET_HDR_STATE` packet;
+    /// native reports unsupported on bindings without it).
+    ToggleAutoHdr,
+    /// SYS-17: CloudStore `BlueLightReductionState` blob toggle
+    /// (field 0 present = on) + `RegSetValueExW`.
+    ToggleNightLight,
+    /// SYS-18: `SetVCPFeature(0x10)` / WMI brightness +10 %.
+    BrightnessUp,
+    /// SYS-18: `SetVCPFeature(0x10)` / WMI brightness -10 %.
+    BrightnessDown,
+    /// SYS-18: `SetVCPFeature(0x10)` to 0 %.
+    SetBrightness0,
+    /// SYS-18: `SetVCPFeature(0x10)` to 25 %.
+    SetBrightness25,
+    /// SYS-18: `SetVCPFeature(0x10)` to 50 %.
+    SetBrightness50,
+    /// SYS-18: `SetVCPFeature(0x10)` to 75 %.
+    SetBrightness75,
+    /// SYS-18: `SetVCPFeature(0x10)` to 100 %.
+    SetBrightness100,
+    /// SYS-19: `ShellExecuteW(shell:RecycleBinFolder)` — opens the bin.
+    OpenRecycleBin,
+    /// SYS-19: `SHEmptyRecycleBinW` (all drives). Destructive
+    /// (Enter-to-confirm).
+    EmptyRecycleBin,
+    /// SYS-20: `CM_Request_Device_EjectW` on removable volumes.
+    EjectAllDisks,
+    /// SYS-21: `Explorer\Advanced Hidden` toggle + `SHChangeNotify`.
+    ToggleHiddenFiles,
+    /// SYS-21: `Explorer\Advanced HideFileExt` toggle + `SHChangeNotify`.
+    ToggleFileExtensions,
+    /// SYS-22: `EnumWindows` + `ShowWindow(SW_MINIMIZE)` except the
+    /// frontmost window.
+    HideAllApps,
+    /// SYS-22: `EnumWindows` + `PostMessageW(WM_CLOSE)` except the
+    /// frontmost window. Destructive (Enter-to-confirm).
+    QuitAllApps,
 }
 
 impl SystemCommand {
@@ -142,6 +183,23 @@ impl SystemCommand {
             Self::SetDarkMode => "set-dark-mode",
             Self::SetLightMode => "set-light-mode",
             Self::EnableAutoDarkMode => "enable-auto-dark-mode",
+            Self::ToggleHdr => "toggle-hdr",
+            Self::ToggleAutoHdr => "toggle-auto-hdr",
+            Self::ToggleNightLight => "toggle-night-light",
+            Self::BrightnessUp => "raise-brightness",
+            Self::BrightnessDown => "lower-brightness",
+            Self::SetBrightness0 => "set-brightness-0",
+            Self::SetBrightness25 => "set-brightness-25",
+            Self::SetBrightness50 => "set-brightness-50",
+            Self::SetBrightness75 => "set-brightness-75",
+            Self::SetBrightness100 => "set-brightness-100",
+            Self::OpenRecycleBin => "open-recycle-bin",
+            Self::EmptyRecycleBin => "empty-recycle-bin",
+            Self::EjectAllDisks => "eject-all-disks",
+            Self::ToggleHiddenFiles => "toggle-hidden-files",
+            Self::ToggleFileExtensions => "toggle-file-extensions",
+            Self::HideAllApps => "hide-all-apps",
+            Self::QuitAllApps => "quit-all-apps",
         }
     }
 
@@ -181,6 +239,23 @@ impl SystemCommand {
             Self::SetDarkMode => "Set Dark Mode",
             Self::SetLightMode => "Set Light Mode",
             Self::EnableAutoDarkMode => "Enable Auto Dark Mode",
+            Self::ToggleHdr => "Toggle HDR",
+            Self::ToggleAutoHdr => "Toggle Auto HDR",
+            Self::ToggleNightLight => "Toggle Night Light",
+            Self::BrightnessUp => "Raise Brightness",
+            Self::BrightnessDown => "Lower Brightness",
+            Self::SetBrightness0 => "Set Brightness 0%",
+            Self::SetBrightness25 => "Set Brightness 25%",
+            Self::SetBrightness50 => "Set Brightness 50%",
+            Self::SetBrightness75 => "Set Brightness 75%",
+            Self::SetBrightness100 => "Set Brightness 100%",
+            Self::OpenRecycleBin => "Open Recycle Bin",
+            Self::EmptyRecycleBin => "Empty Recycle Bin",
+            Self::EjectAllDisks => "Eject All Disks",
+            Self::ToggleHiddenFiles => "Toggle Hidden Files",
+            Self::ToggleFileExtensions => "Toggle File Extensions",
+            Self::HideAllApps => "Hide All Apps",
+            Self::QuitAllApps => "Quit All Apps",
         }
     }
 
@@ -217,6 +292,19 @@ impl SystemCommand {
             | Self::SetDarkMode
             | Self::SetLightMode
             | Self::EnableAutoDarkMode => "Personalization",
+            Self::ToggleHdr | Self::ToggleAutoHdr => "Display",
+            Self::ToggleNightLight => "Display",
+            Self::BrightnessUp
+            | Self::BrightnessDown
+            | Self::SetBrightness0
+            | Self::SetBrightness25
+            | Self::SetBrightness50
+            | Self::SetBrightness75
+            | Self::SetBrightness100 => "Display",
+            Self::OpenRecycleBin | Self::EmptyRecycleBin => "Files",
+            Self::EjectAllDisks => "Storage",
+            Self::ToggleHiddenFiles | Self::ToggleFileExtensions => "Files",
+            Self::HideAllApps | Self::QuitAllApps => "Windows",
         }
     }
 
@@ -253,6 +341,19 @@ impl SystemCommand {
             | Self::SetDarkMode
             | Self::SetLightMode
             | Self::EnableAutoDarkMode => "SYS-15",
+            Self::ToggleHdr | Self::ToggleAutoHdr => "SYS-16",
+            Self::ToggleNightLight => "SYS-17",
+            Self::BrightnessUp
+            | Self::BrightnessDown
+            | Self::SetBrightness0
+            | Self::SetBrightness25
+            | Self::SetBrightness50
+            | Self::SetBrightness75
+            | Self::SetBrightness100 => "SYS-18",
+            Self::OpenRecycleBin | Self::EmptyRecycleBin => "SYS-19",
+            Self::EjectAllDisks => "SYS-20",
+            Self::ToggleHiddenFiles | Self::ToggleFileExtensions => "SYS-21",
+            Self::HideAllApps | Self::QuitAllApps => "SYS-22",
         }
     }
 
@@ -501,6 +602,137 @@ impl SystemCommand {
                 "dark mode",
                 "theme",
             ],
+            Self::ToggleHdr => &[
+                "toggle hdr",
+                "hdr",
+                "high dynamic range",
+                "hdr on",
+                "hdr off",
+                "display",
+                "monitor",
+            ],
+            Self::ToggleAutoHdr => &[
+                "toggle auto hdr",
+                "auto hdr",
+                "hdr games",
+                "hdr",
+                "auto hdr games",
+            ],
+            Self::ToggleNightLight => &[
+                "toggle night light",
+                "night light",
+                "blue light",
+                "nightlight",
+                "warm screen",
+                "eye strain",
+            ],
+            Self::BrightnessUp => &[
+                "raise brightness",
+                "brightness up",
+                "brighter",
+                "brightness",
+                "brighter screen",
+                "display brightness",
+            ],
+            Self::BrightnessDown => &[
+                "lower brightness",
+                "brightness down",
+                "dimmer",
+                "brightness",
+                "dim screen",
+                "display brightness",
+            ],
+            Self::SetBrightness0 => &[
+                "set brightness",
+                "brightness 0",
+                "0%",
+                "brightness",
+                "display",
+            ],
+            Self::SetBrightness25 => &[
+                "set brightness",
+                "brightness 25",
+                "25%",
+                "brightness",
+                "display",
+            ],
+            Self::SetBrightness50 => &[
+                "set brightness",
+                "brightness 50",
+                "50%",
+                "brightness",
+                "display",
+            ],
+            Self::SetBrightness75 => &[
+                "set brightness",
+                "brightness 75",
+                "75%",
+                "brightness",
+                "display",
+            ],
+            Self::SetBrightness100 => &[
+                "set brightness",
+                "brightness 100",
+                "100%",
+                "max brightness",
+                "brightness",
+                "display",
+            ],
+            Self::OpenRecycleBin => &[
+                "open recycle bin",
+                "recycle bin",
+                "trash",
+                "bin",
+                "open trash",
+                "deleted files",
+            ],
+            Self::EmptyRecycleBin => &[
+                "empty recycle bin",
+                "recycle bin",
+                "trash",
+                "bin",
+                "empty trash",
+                "clear bin",
+                "delete bin",
+            ],
+            Self::EjectAllDisks => &[
+                "eject all disks",
+                "eject",
+                "usb",
+                "remove disk",
+                "safely remove",
+                "eject usb",
+            ],
+            Self::ToggleHiddenFiles => &[
+                "toggle hidden files",
+                "hidden files",
+                "hidden",
+                "show hidden",
+                "hide hidden",
+                "dotfiles",
+            ],
+            Self::ToggleFileExtensions => &[
+                "toggle file extensions",
+                "file extensions",
+                "extensions",
+                "show extensions",
+                "hide extensions",
+                "extension",
+            ],
+            Self::HideAllApps => &[
+                "hide all apps",
+                "hide all windows",
+                "minimize all",
+                "hide windows",
+                "minimize all apps",
+            ],
+            Self::QuitAllApps => &[
+                "quit all apps",
+                "close all apps",
+                "quit all windows",
+                "close all windows",
+                "kill all apps",
+            ],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
@@ -541,13 +773,38 @@ impl SystemCommand {
             Self::SetDarkMode => &["dark"],
             Self::SetLightMode => &["light"],
             Self::EnableAutoDarkMode => &["auto dark"],
+            Self::ToggleHdr => &["hdr"],
+            Self::ToggleAutoHdr => &["auto hdr"],
+            Self::ToggleNightLight => &["blue light"],
+            Self::BrightnessUp => &["brighter", "brightness up"],
+            Self::BrightnessDown => &["dimmer", "brightness down"],
+            Self::SetBrightness0 => &["brightness 0"],
+            Self::SetBrightness25 => &["brightness 25"],
+            Self::SetBrightness50 => &["brightness 50"],
+            Self::SetBrightness75 => &["brightness 75"],
+            Self::SetBrightness100 => &["max brightness"],
+            Self::OpenRecycleBin => &["trash"],
+            Self::EmptyRecycleBin => &["empty trash"],
+            Self::EjectAllDisks => &["usb", "safely remove"],
+            Self::ToggleHiddenFiles => &["hidden files"],
+            Self::ToggleFileExtensions => &["extensions"],
+            Self::HideAllApps => &["minimize all"],
+            Self::QuitAllApps => &["close all"],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
 
-    /// Whether the command needs Enter-to-confirm (SYS-04 trio).
+    /// Whether the command needs Enter-to-confirm (SYS-04 trio,
+    /// SYS-19 Empty Recycle Bin, SYS-22 Quit All Apps).
     pub fn is_destructive(self) -> bool {
-        matches!(self, Self::Restart | Self::ShutDown | Self::LogOut)
+        matches!(
+            self,
+            Self::Restart
+                | Self::ShutDown
+                | Self::LogOut
+                | Self::EmptyRecycleBin
+                | Self::QuitAllApps
+        )
     }
 
     /// Lowercase comparison tokens for [`matches_query`].
@@ -566,6 +823,30 @@ impl SystemCommand {
             50 => Some(Self::SetVolume50),
             75 => Some(Self::SetVolume75),
             100 => Some(Self::SetVolume100),
+            _ => None,
+        }
+    }
+
+    /// Maps a brightness preset percent to its catalog command.
+    pub fn set_brightness_for(percent: u8) -> Option<SystemCommand> {
+        match percent {
+            0 => Some(Self::SetBrightness0),
+            25 => Some(Self::SetBrightness25),
+            50 => Some(Self::SetBrightness50),
+            75 => Some(Self::SetBrightness75),
+            100 => Some(Self::SetBrightness100),
+            _ => None,
+        }
+    }
+
+    /// `SYS-18` preset level (`Some(0 | 25 | 50 | 75 | 100)`), else `None`.
+    pub fn brightness_percent(self) -> Option<u8> {
+        match self {
+            Self::SetBrightness0 => Some(0),
+            Self::SetBrightness25 => Some(25),
+            Self::SetBrightness50 => Some(50),
+            Self::SetBrightness75 => Some(75),
+            Self::SetBrightness100 => Some(100),
             _ => None,
         }
     }
@@ -652,6 +933,23 @@ pub fn catalog() -> Vec<SystemCommand> {
         SystemCommand::SetDarkMode,
         SystemCommand::SetLightMode,
         SystemCommand::EnableAutoDarkMode,
+        SystemCommand::ToggleHdr,
+        SystemCommand::ToggleAutoHdr,
+        SystemCommand::ToggleNightLight,
+        SystemCommand::BrightnessUp,
+        SystemCommand::BrightnessDown,
+        SystemCommand::SetBrightness0,
+        SystemCommand::SetBrightness25,
+        SystemCommand::SetBrightness50,
+        SystemCommand::SetBrightness75,
+        SystemCommand::SetBrightness100,
+        SystemCommand::OpenRecycleBin,
+        SystemCommand::EmptyRecycleBin,
+        SystemCommand::EjectAllDisks,
+        SystemCommand::ToggleHiddenFiles,
+        SystemCommand::ToggleFileExtensions,
+        SystemCommand::HideAllApps,
+        SystemCommand::QuitAllApps,
     ]
 }
 
@@ -696,6 +994,23 @@ pub fn search_item(command: SystemCommand) -> SearchItem {
         SystemCommand::SetDarkMode => (0.15, 0.02),
         SystemCommand::SetLightMode => (0.15, 0.02),
         SystemCommand::EnableAutoDarkMode => (0.08, 0.01),
+        SystemCommand::ToggleHdr => (0.35, 0.04),
+        SystemCommand::ToggleAutoHdr => (0.08, 0.01),
+        SystemCommand::ToggleNightLight => (0.30, 0.04),
+        SystemCommand::BrightnessUp => (0.35, 0.04),
+        SystemCommand::BrightnessDown => (0.35, 0.04),
+        SystemCommand::SetBrightness0 => (0.10, 0.01),
+        SystemCommand::SetBrightness25 => (0.10, 0.01),
+        SystemCommand::SetBrightness50 => (0.10, 0.01),
+        SystemCommand::SetBrightness75 => (0.10, 0.01),
+        SystemCommand::SetBrightness100 => (0.10, 0.01),
+        SystemCommand::OpenRecycleBin => (0.30, 0.04),
+        SystemCommand::EmptyRecycleBin => (0.20, 0.02),
+        SystemCommand::EjectAllDisks => (0.15, 0.02),
+        SystemCommand::ToggleHiddenFiles => (0.20, 0.03),
+        SystemCommand::ToggleFileExtensions => (0.20, 0.03),
+        SystemCommand::HideAllApps => (0.20, 0.03),
+        SystemCommand::QuitAllApps => (0.15, 0.02),
     };
     SearchItem::new(command.id(), command.title(), ItemKind::Command)
         .subtitle(command.subtitle())
@@ -915,6 +1230,86 @@ pub fn plan_effects(command: SystemCommand) -> Vec<SideEffect> {
                 "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
             ),
         ],
+        SystemCommand::ToggleHdr => vec![SideEffect::new(
+            "DisplayConfigSetDeviceInfo",
+            "type=DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE operation=toggle state=enableAdvancedColor 24H2-type=DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE",
+        )],
+        SystemCommand::ToggleAutoHdr => vec![SideEffect::new(
+            "DisplayConfigSetDeviceInfo",
+            "type=DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE operation=toggle autoHdr=toggle(0|1)",
+        )],
+        SystemCommand::ToggleNightLight => vec![SideEffect::new(
+            "RegSetValueExW",
+            r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate valueName=Data type=REG_BINARY data=BlueLightReductionState blob toggle(field0 int32 0 present=on, cause manual, filetime=now, envelope timestamp advanced)",
+        )],
+        SystemCommand::BrightnessUp => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical step(current,+10%) fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::BrightnessDown => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical step(current,-10%) fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::SetBrightness0 => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical level_percent=0 fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::SetBrightness25 => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical level_percent=25 fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::SetBrightness50 => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical level_percent=50 fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::SetBrightness75 => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical level_percent=75 fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::SetBrightness100 => vec![SideEffect::new(
+            "SetVCPFeature",
+            "vcpCode=0x10 monitor=physical level_percent=100 fallback=WmiMonitorBrightnessMethods",
+        )],
+        SystemCommand::OpenRecycleBin => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=shell:RecycleBinFolder parameters empty directory=NULL show=SW_SHOWNORMAL",
+        )],
+        SystemCommand::EmptyRecycleBin => vec![SideEffect::new(
+            "SHEmptyRecycleBinW",
+            "hwnd=NULL lpRootPath=NULL(all drives) flags=0(no SHERB_NOCONFIRMATION)",
+        )],
+        SystemCommand::EjectAllDisks => vec![SideEffect::new(
+            "CM_Request_Device_EjectW",
+            "volumes=enumerate(GetLogicalDrives, GetDriveTypeW=DRIVE_REMOVABLE) devnode=CM_Locate_DevNode(USBSTOR)",
+        )],
+        SystemCommand::ToggleHiddenFiles => vec![
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced valueName=Hidden type=REG_DWORD data=toggle(1|2)",
+            ),
+            SideEffect::new(
+                "SHChangeNotify",
+                "event=SHCNE_ASSOCCHANGED flags=SHCNF_IDLIST pidl=NULL psz=NULL",
+            ),
+        ],
+        SystemCommand::ToggleFileExtensions => vec![
+            SideEffect::new(
+                "RegSetValueExW",
+                r"hKey=HKEY_CURRENT_USER subKey=Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced valueName=HideFileExt type=REG_DWORD data=toggle(0|1)",
+            ),
+            SideEffect::new(
+                "SHChangeNotify",
+                "event=SHCNE_ASSOCCHANGED flags=SHCNF_IDLIST pidl=NULL psz=NULL",
+            ),
+        ],
+        SystemCommand::HideAllApps => vec![SideEffect::new(
+            "ShowWindow",
+            "windows=EnumWindows visible-except-frontmost-not-self-not-shell cmd=SW_MINIMIZE",
+        )],
+        SystemCommand::QuitAllApps => vec![SideEffect::new(
+            "PostMessageW",
+            "msg=WM_CLOSE windows=EnumWindows visible-except-frontmost-not-self-not-shell",
+        )],
     }
     // Placeholder anchor replaced below
 }
@@ -927,26 +1322,33 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_unique() {
         let all = catalog();
-        assert_eq!(all.len(), 33);
-        assert_eq!(catalog_len(), 33);
+        assert_eq!(all.len(), 50);
+        assert_eq!(catalog_len(), 50);
         let ids: HashSet<&str> = all.iter().map(|c| c.id()).collect();
-        assert_eq!(ids.len(), 33, "ids must be unique");
+        assert_eq!(ids.len(), 50, "ids must be unique");
         let titles: HashSet<&str> = all.iter().map(|c| c.title()).collect();
-        assert_eq!(titles.len(), 33, "titles must be unique");
+        assert_eq!(titles.len(), 50, "titles must be unique");
         // Every SYS id is covered.
         let sys: HashSet<&str> = all.iter().map(|c| c.sys_id()).collect();
         for id in [
             "SYS-01", "SYS-02", "SYS-03", "SYS-04", "SYS-05", "SYS-06", "SYS-07", "SYS-08",
-            "SYS-09", "SYS-10", "SYS-11", "SYS-12", "SYS-13", "SYS-14", "SYS-15",
+            "SYS-09", "SYS-10", "SYS-11", "SYS-12", "SYS-13", "SYS-14", "SYS-15", "SYS-16",
+            "SYS-17", "SYS-18", "SYS-19", "SYS-20", "SYS-21", "SYS-22",
         ] {
             assert!(sys.contains(id), "missing {id}");
         }
         // SYS-04 carries three commands, SYS-08 carries five, SYS-09
-        // carries nine (raise/lower, 5 presets, mute, unmute).
+        // carries nine (raise/lower, 5 presets, mute, unmute), SYS-18
+        // carries seven (raise/lower + 5 presets), SYS-15 carries four.
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-04").count(), 3);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-08").count(), 5);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-09").count(), 9);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-15").count(), 4);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-16").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-18").count(), 7);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-19").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-21").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-22").count(), 2);
         for command in all {
             assert!(!command.title().is_empty(), "{command:?}");
             assert!(!command.id().is_empty(), "{command:?}");
@@ -959,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn destructive_set_is_the_sys04_trio() {
+    fn destructive_set_is_the_sys04_trio_plus_empty_and_quit() {
         let destructive: Vec<SystemCommand> = catalog()
             .into_iter()
             .filter(|c| c.is_destructive())
@@ -969,7 +1371,9 @@ mod tests {
             vec![
                 SystemCommand::Restart,
                 SystemCommand::ShutDown,
-                SystemCommand::LogOut
+                SystemCommand::LogOut,
+                SystemCommand::EmptyRecycleBin,
+                SystemCommand::QuitAllApps,
             ]
         );
         for command in catalog().into_iter().filter(|c| !c.is_destructive()) {
@@ -1015,6 +1419,20 @@ mod tests {
             ("dark mode", SystemCommand::SetDarkMode),
             ("light mode", SystemCommand::SetLightMode),
             ("theme", SystemCommand::ToggleSystemAppearance),
+            ("hdr", SystemCommand::ToggleHdr),
+            ("auto hdr", SystemCommand::ToggleAutoHdr),
+            ("blue light", SystemCommand::ToggleNightLight),
+            ("brighter", SystemCommand::BrightnessUp),
+            ("dimmer", SystemCommand::BrightnessDown),
+            ("brightness 50", SystemCommand::SetBrightness50),
+            ("trash", SystemCommand::OpenRecycleBin),
+            ("empty trash", SystemCommand::EmptyRecycleBin),
+            ("usb", SystemCommand::EjectAllDisks),
+            ("safely remove", SystemCommand::EjectAllDisks),
+            ("hidden files", SystemCommand::ToggleHiddenFiles),
+            ("extensions", SystemCommand::ToggleFileExtensions),
+            ("minimize all", SystemCommand::HideAllApps),
+            ("close all", SystemCommand::QuitAllApps),
         ];
         for (query, want) in cases {
             assert!(
@@ -1048,7 +1466,7 @@ mod tests {
     #[test]
     fn search_items_rank_by_keyword_with_zug_search() {
         let items = search_items();
-        assert_eq!(items.len(), 33);
+        assert_eq!(items.len(), 50);
         // Rank each SYS keyword over the merged catalogue: the owning
         // command must be in the ranked set (fuzzy tier-2 gate admits it).
         let cases: &[(&str, &str)] = &[
@@ -1074,6 +1492,19 @@ mod tests {
             ("webcam", "toggle-camera-mute"),
             ("show desktop", "show-desktop"),
             ("toggle system appearance", "toggle-system-appearance"),
+            ("toggle hdr", "toggle-hdr"),
+            ("toggle auto hdr", "toggle-auto-hdr"),
+            ("blue light", "toggle-night-light"),
+            ("brighter", "raise-brightness"),
+            ("dimmer", "lower-brightness"),
+            ("brightness 50", "set-brightness-50"),
+            ("open recycle bin", "open-recycle-bin"),
+            ("empty trash", "empty-recycle-bin"),
+            ("safely remove", "eject-all-disks"),
+            ("hidden files", "toggle-hidden-files"),
+            ("extensions", "toggle-file-extensions"),
+            ("hide all apps", "hide-all-apps"),
+            ("quit all apps", "quit-all-apps"),
         ];
         for (query, want_id) in cases {
             let ranked = zug_search::rank(query, &items);
@@ -1208,8 +1639,75 @@ mod tests {
         assert_eq!(plan_effects(SystemCommand::EnableAutoDarkMode).len(), 4);
         // Non-presets and non-volume commands map to nothing.
         assert_eq!(SystemCommand::set_volume_for(30), None);
+        assert_eq!(SystemCommand::set_brightness_for(30), None);
         assert_eq!(SystemCommand::VolumeUp.volume_percent(), None);
         assert_eq!(SystemCommand::ToggleCameraMute.volume_percent(), None);
+        // SYS-16..22 plans name the exact Win32 seam.
+        assert_eq!(
+            plan_effects(SystemCommand::ToggleHdr)[0].api,
+            "DisplayConfigSetDeviceInfo"
+        );
+        assert!(plan_effects(SystemCommand::ToggleHdr)[0]
+            .detail
+            .contains("SET_ADVANCED_COLOR_STATE"));
+        assert!(plan_effects(SystemCommand::ToggleAutoHdr)[0]
+            .detail
+            .contains("SET_HDR_STATE"));
+        assert!(plan_effects(SystemCommand::ToggleNightLight)[0]
+            .detail
+            .contains("BlueLightReductionState"));
+        assert!(plan_effects(SystemCommand::BrightnessUp)[0]
+            .detail
+            .contains("0x10"));
+        assert!(plan_effects(SystemCommand::BrightnessUp)[0]
+            .detail
+            .contains("step(current,+10%)"));
+        for preset in [0u8, 25, 50, 75, 100] {
+            let command = SystemCommand::set_brightness_for(preset).expect("preset");
+            assert_eq!(command.brightness_percent(), Some(preset));
+            assert!(plan_effects(command)[0]
+                .detail
+                .contains(&format!("level_percent={preset}")));
+        }
+        assert_eq!(
+            plan_effects(SystemCommand::OpenRecycleBin)[0].api,
+            "ShellExecuteW"
+        );
+        assert!(plan_effects(SystemCommand::OpenRecycleBin)[0]
+            .detail
+            .contains("shell:RecycleBinFolder"));
+        assert_eq!(
+            plan_effects(SystemCommand::EmptyRecycleBin)[0].api,
+            "SHEmptyRecycleBinW"
+        );
+        assert_eq!(
+            plan_effects(SystemCommand::EjectAllDisks)[0].api,
+            "CM_Request_Device_EjectW"
+        );
+        assert_eq!(plan_effects(SystemCommand::ToggleHiddenFiles).len(), 2);
+        assert!(plan_effects(SystemCommand::ToggleHiddenFiles)[0]
+            .detail
+            .contains("valueName=Hidden"));
+        assert!(plan_effects(SystemCommand::ToggleHiddenFiles)[1]
+            .detail
+            .contains("SHCNE_ASSOCCHANGED"));
+        assert!(plan_effects(SystemCommand::ToggleFileExtensions)[0]
+            .detail
+            .contains("valueName=HideFileExt"));
+        assert_eq!(
+            plan_effects(SystemCommand::HideAllApps)[0].api,
+            "ShowWindow"
+        );
+        assert!(plan_effects(SystemCommand::HideAllApps)[0]
+            .detail
+            .contains("SW_MINIMIZE"));
+        assert_eq!(
+            plan_effects(SystemCommand::QuitAllApps)[0].api,
+            "PostMessageW"
+        );
+        assert!(plan_effects(SystemCommand::QuitAllApps)[0]
+            .detail
+            .contains("WM_CLOSE"));
     }
 
     #[test]
