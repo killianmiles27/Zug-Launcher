@@ -39,3 +39,11 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator design (`hydrogen-design`, 2026-11-16):
+  - Load every timing/curve constant from `zug_ui::Tokens::motion` (`docs/spec/design-tokens.toml` `[motion]`):
+    - Open: `open_ms = 110` ms fade (`alpha 0 -> 1`) + scale `open_scale_from = 0.98 -> 1.0`, cubic ease-out (`1 - (1 - t)^3`).
+    - Close: `close_ms = 80` ms fade (`alpha 1 -> 0`) + reverse scale `1.0 -> 0.98`.
+    - Selection highlight: spring (`selection_spring = { stiffness = 500, damping = 40 }`) interpolating active row vertical `y` offset cleanly without overshoot jitter.
+    - Compact -> expanded reveal: `compact_expand_ms = 180` ms + `list_fade_delay_ms = 60` ms stagger on rows.
+    - Specular rim sweep (`rim_sweep_ms = 450`, `rim_sweep_opacity = 0.06`) off by default behind setting toggle.
+  - Reduced motion & lab mode: query `zug_platform` safe wrapper around `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` (returning `bool`; dry-run/test override supported) AND force instant `t = 1.0` when `ZugMode::Lab` (`FakeClock` deterministic snap unless stepped explicitly by lab scenario/clock advance). Zero background animation ticks when idle/hidden so idle GPU/CPU stays 0%.

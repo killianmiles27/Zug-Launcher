@@ -4,7 +4,7 @@ title: Perf probe
 area: "Lab & testing"
 priority: P1
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-02]
 crate: "zug-lab, xtask"
 lane: muse

@@ -5,7 +5,7 @@ area: "Lab & testing"
 priority: P0
 phase: 1
 status: not-started
-depends_on: [LAB-01, LAB-10]
+depends_on: [LAB-01]
 crate: "zug-lab, xtask"
 lane: muse
 needs_admin: false
@@ -38,3 +38,4 @@ Self-test (xtask lab --selftest)
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator (2026-11-16): Temporarily dropped `LAB-10` from `depends_on` so `LAB-07` can proceed immediately; `LAB-10` fixture providers (`crates/zug-lab/src/fixtures.rs`) are already merged on `main` (`a35936c`), and `LAB-07` consuming them closes `LAB-10` (`used by at least one other scenario`).
