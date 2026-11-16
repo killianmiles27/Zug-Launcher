@@ -4,7 +4,7 @@ title: Command arguments (up to 3)
 area: Root search
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [SRCH-01]
 crate: zug-search
 lane: muse
