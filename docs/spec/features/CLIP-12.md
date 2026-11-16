@@ -4,7 +4,7 @@ title: Replace Win+V (optional)
 area: Clipboard history
 priority: P3
 phase: 5
-status: in-review
+status: blocked
 depends_on: [CLIP-01]
 crate: zug-clip
 lane: muse
