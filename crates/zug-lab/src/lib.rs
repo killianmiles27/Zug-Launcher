@@ -12,6 +12,9 @@
 //! * animations are stepped by a [`FakeClock`], never by wall time;
 //! * lifecycle is observable from outside through `status.json` + `lab.log`,
 //!   which is what `cargo xtask lab --selftest` asserts on.
+//! * a JSON-RPC automation pipe (LAB-02) lets `zugctl` open/close/type/key/
+//!   select/action and read [`StateSnapshot`]s through [`call_pipe`], served
+//!   by [`rpc::spawn_pipe_server`].
 //!
 //! [`LabInstance`] is the entry point used by `zug.exe`; the rest of the crate
 //! is the small, testable pieces it is built from.
@@ -19,6 +22,9 @@
 pub mod clock;
 pub mod instance;
 pub mod log;
+pub mod pipe;
+pub mod rpc;
+pub mod state;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -26,6 +32,11 @@ use std::path::{Path, PathBuf};
 pub use clock::{FakeClock, MotionClock, FRAME_STEP};
 pub use instance::{ClockStatus, LabFontPolicy, LabInstance, LabState, LabStatus, WindowReport};
 pub use log::LabLog;
+pub use rpc::{
+    call_pipe, handle_request, parse_duration_ms, read_logs_since, spawn_pipe_server, RpcRequest,
+    RpcResponse,
+};
+pub use state::{LabAppState, LabEvent, Row, ScoreBreakdown, Section, StateSnapshot, Toast};
 
 /// Environment variable naming the lab instance (workers set it to their worktree).
 pub const LAB_ENV: &str = "ZUG_LAB";

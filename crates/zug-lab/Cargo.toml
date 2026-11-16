@@ -12,3 +12,10 @@ zug-platform = { workspace = true }
 # status.json is the contract between zug.exe --lab and `cargo xtask lab`.
 serde = { workspace = true }
 serde_json = "1"
+
+# LAB-02: the `zugctl` automation pipe (JSON-RPC over `CreateNamedPipeW`).
+# Only the pipe/msg features are needed: a current-user message-mode pipe plus
+# the file read/write calls that move JSON over it. The pipe is never
+# elevated and uses the default (current-user) security descriptor.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }

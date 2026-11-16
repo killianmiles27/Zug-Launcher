@@ -1,6 +1,6 @@
-//! `cargo xtask lab` — the lab self-test (LAB-01).
+//! `cargo xtask lab` — the lab self-test (LAB-01 + LAB-02).
 //!
-//! Today: `cargo xtask lab --selftest` proves the lab-mode contract on real
+//! `cargo xtask lab --selftest` proves the lab-mode contract on real
 //! processes, with nothing stealing focus and nothing left behind:
 //!
 //! 1. **single-instance** — `zug.exe --lab selftest-single` starts from an
@@ -11,6 +11,9 @@
 //! 2. **concurrent-instances** — two instances with different names run at the
 //!    same time in their own data dirs and pipes, both keep focus, and both exit
 //!    cleanly.
+//! 3. **lab-02-zugctl** — a live `zug.exe --lab selftest-zugctl` is driven
+//!    through `zugctl` (open, key, select, type, action, state, wait, logs,
+//!    close, esc) and every command is asserted against the state snapshot.
 //!
 //! The scenario runner, frame capture and golden diffs are LAB-03…LAB-06; they
 //! will start instances through the same [`LabRun`] helper.
@@ -99,12 +102,15 @@ fn selftest() -> Result<SelftestReport, String> {
         .map_err(|err| format!("cannot create {}: {err}", root.display()))?;
 
     let exe = zug_exe()?;
+    let ctl = zugctl_exe()?;
     println!("lab selftest: {}", exe.display());
+    println!("zugctl:       {}", ctl.display());
     println!("artifacts:     {}", root.display());
 
     let scenarios = vec![
         single_instance(&root, &exe)?,
         concurrent_instances(&root, &exe)?,
+        lab_02_zugctl(&root, &exe, &ctl)?,
     ];
     let report = SelftestReport { root, scenarios };
     write_report(&report)?;
@@ -295,6 +301,306 @@ fn concurrent_instances(root: &Path, exe: &Path) -> Result<ScenarioResult, Strin
     })
 }
 
+/// Scenario 3 (LAB-02): drive a live lab instance through `zugctl`.
+///
+/// Sequence: state (closed) → open → key down → select 0 → type "hdr" →
+/// key ctrl+k → action toggle-hdr → state (combined asserts) → wait --idle →
+/// logs --since 30s → close → open → key esc → quit.
+///
+/// Every step is a real `zugctl` process talking to the instance's named
+/// pipe; the state snapshot JSON is parsed and asserted, so the check fails
+/// when the pipe, the protocol or the state model drifts.
+fn lab_02_zugctl(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, String> {
+    println!("\n== scenario lab-02-zugctl ==");
+    let run_dir = root.join("zugctl");
+    std::fs::create_dir_all(&run_dir).map_err(|err| format!("{err}"))?;
+    let mut checks = Checks::default();
+
+    let mut run = LabRun::start(exe, &run_dir, "selftest-zugctl")?;
+    let _status = run.wait_ready()?;
+    let localappdata = run.localappdata.clone();
+    let lab_name = "selftest-zugctl";
+
+    // Helper: run `zugctl --lab <name> <args>` and return (exit, stdout, stderr).
+    let ctl_out = |args: &[&str]| -> Result<(Option<i32>, String, String), String> {
+        let output = Command::new(ctl)
+            .arg("--lab")
+            .arg(lab_name)
+            .args(args)
+            .env("LOCALAPPDATA", &localappdata)
+            .env_remove("ZUG_DRY_RUN")
+            .output()
+            .map_err(|err| format!("cannot run zugctl {}: {err}", args.join(" ")))?;
+        Ok((
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    };
+
+    // 1. state before open: closed, empty query, full fixture list.
+    let (code, out, _err) = ctl_out(&["state", "--json"])?;
+    let initial = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect("state --json succeeds before open", code == Some(0));
+    checks.expect(
+        "initial state is closed",
+        json_bool(&initial, "visible") == Some(false),
+    );
+    checks.expect(
+        "initial query is empty",
+        json_str(&initial, "query").as_deref() == Some(""),
+    );
+    checks.expect("initial rows are ranked", rows_len(&initial) >= 6);
+    checks.expect("initial sections exist", sections_len(&initial) >= 1);
+
+    // 2. open shows the launcher.
+    let (code, out, _err) = ctl_out(&["open"])?;
+    let opened = envelope_state(&out);
+    checks.expect("open succeeds", code == Some(0));
+    checks.expect(
+        "open shows the launcher",
+        json_bool(&opened, "visible") == Some(true),
+    );
+    checks.expect(
+        "open starts a fresh query",
+        json_str(&opened, "query").as_deref() == Some(""),
+    );
+
+    // 3. key down moves the selection.
+    let (code, out, _err) = ctl_out(&["key", "down"])?;
+    let after_down = envelope_state(&out);
+    checks.expect("key down succeeds", code == Some(0));
+    checks.expect(
+        "key down selects the next row",
+        json_usize(&after_down, "selection") == Some(1),
+    );
+
+    // 4. select 0 moves it back.
+    let (code, out, _err) = ctl_out(&["select", "0"])?;
+    let after_select = envelope_state(&out);
+    checks.expect("select 0 succeeds", code == Some(0));
+    checks.expect(
+        "select moves the selection to row 0",
+        json_usize(&after_select, "selection") == Some(0),
+    );
+
+    // 5. type "hdr" ranks Toggle HDR first with a score.
+    let (code, out, _err) = ctl_out(&["type", "hdr"])?;
+    let after_type = envelope_state(&out);
+    checks.expect("type hdr succeeds", code == Some(0));
+    checks.expect(
+        "query is hdr",
+        json_str(&after_type, "query").as_deref() == Some("hdr"),
+    );
+    checks.expect(
+        "Toggle HDR is ranked first for hdr",
+        top_row_title(&after_type).as_deref() == Some("Toggle HDR"),
+    );
+    checks.expect(
+        "top row carries a score",
+        top_row_score(&after_type).is_some_and(|s| s > 0.0),
+    );
+    checks.expect(
+        "type resets the selection",
+        json_usize(&after_type, "selection") == Some(0),
+    );
+
+    // 6. ctrl+k opens the actions view.
+    let (code, out, _err) = ctl_out(&["key", "ctrl+k"])?;
+    let after_ctrl_k = envelope_state(&out);
+    checks.expect("key ctrl+k succeeds", code == Some(0));
+    checks.expect(
+        "ctrl+k opens the actions view",
+        json_str(&after_ctrl_k, "view").as_deref() == Some("actions"),
+    );
+    checks.expect(
+        "ctrl+k sets actions_open",
+        json_bool(&after_ctrl_k, "actions_open") == Some(true),
+    );
+
+    // 7. action toggle-hdr records an action event + toast.
+    let (code, out, _err) = ctl_out(&["action", "toggle-hdr"])?;
+    let after_action = envelope_state(&out);
+    checks.expect("action toggle-hdr succeeds", code == Some(0));
+    checks.expect(
+        "action records an event",
+        has_event(&after_action, "action", "toggle-hdr"),
+    );
+    checks.expect("action leaves a toast", toast_count(&after_action) >= 1);
+
+    // 8. combined state snapshot.
+    let (code, out, _err) = ctl_out(&["state", "--json"])?;
+    let combined = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect("state --json after actions succeeds", code == Some(0));
+    checks.expect(
+        "combined query is hdr",
+        json_str(&combined, "query").as_deref() == Some("hdr"),
+    );
+    checks.expect(
+        "combined view is actions",
+        json_str(&combined, "view").as_deref() == Some("actions"),
+    );
+    checks.expect(
+        "combined rows contain Toggle HDR",
+        rows_contain(&combined, "Toggle HDR"),
+    );
+    checks.expect(
+        "combined events include ctrl+k",
+        has_event(&combined, "key", "ctrl+k"),
+    );
+    checks.expect(
+        "combined events include the action",
+        has_event(&combined, "action", "toggle-hdr"),
+    );
+    checks.expect("combined toasts exist", toast_count(&combined) >= 1);
+    checks.expect(
+        "combined is idle",
+        json_bool(&combined, "idle") == Some(true),
+    );
+
+    // 9. wait --idle.
+    let (code, out, _err) = ctl_out(&["wait", "--idle"])?;
+    let waited = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect("wait --idle succeeds", code == Some(0));
+    checks.expect(
+        "wait --idle reports idle",
+        json_bool(&waited, "idle") == Some(true),
+    );
+
+    // 10. logs --since 30s carries the RPC transcript.
+    let (code, out, _err) = ctl_out(&["logs", "--since", "30s"])?;
+    checks.expect("logs --since 30s succeeds", code == Some(0));
+    checks.expect("logs record the type RPC", out.contains("cmd=type"));
+    checks.expect("logs record the action RPC", out.contains("cmd=action"));
+
+    // 11. close hides the launcher.
+    let (code, out, _err) = ctl_out(&["close"])?;
+    let closed = envelope_state(&out);
+    checks.expect("close succeeds", code == Some(0));
+    checks.expect(
+        "close hides the launcher",
+        json_bool(&closed, "visible") == Some(false),
+    );
+
+    // 12. reopen + esc hides it again.
+    let (code, out, _err) = ctl_out(&["open"])?;
+    let reopened = envelope_state(&out);
+    checks.expect("reopen succeeds", code == Some(0));
+    checks.expect(
+        "reopen shows the launcher",
+        json_bool(&reopened, "visible") == Some(true),
+    );
+    let (code, out, _err) = ctl_out(&["key", "esc"])?;
+    let escaped = envelope_state(&out);
+    checks.expect("key esc succeeds", code == Some(0));
+    checks.expect(
+        "esc hides the launcher",
+        json_bool(&escaped, "visible") == Some(false),
+    );
+
+    // 13. clean exit.
+    let exit_code = run.quit_and_wait()?;
+    checks.expect("instance exits cleanly on quit", exit_code == Some(0));
+    checks.expect(
+        "final state is stopped",
+        run.read_status().map(|s| s.state) == Ok(LabState::Stopped),
+    );
+    checks.expect("no process left behind", !run.is_running());
+
+    checks.finish("lab-02-zugctl")?;
+    Ok(ScenarioResult {
+        name: "lab-02-zugctl",
+        checks: checks.entries,
+        run_dir,
+    })
+}
+
+fn parse_json(text: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(text).map_err(|err| format!("zugctl output is not JSON ({err}): {text}"))
+}
+
+/// `zugctl` envelope (`{"ok":true,"state":{…}}`) → its state object (or null).
+fn envelope_state(out: &str) -> serde_json::Value {
+    match parse_json(out) {
+        Ok(value) => value.get("state").cloned().unwrap_or(value),
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+fn json_str(value: &serde_json::Value, key: &str) -> Option<String> {
+    value.get(key)?.as_str().map(str::to_owned)
+}
+
+fn json_bool(value: &serde_json::Value, key: &str) -> Option<bool> {
+    value.get(key)?.as_bool()
+}
+
+fn json_usize(value: &serde_json::Value, key: &str) -> Option<usize> {
+    value.get(key)?.as_u64().map(|n| n as usize)
+}
+
+fn rows(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    value
+        .get("rows")
+        .and_then(|rows| rows.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn rows_len(value: &serde_json::Value) -> usize {
+    rows(value).len()
+}
+
+fn sections_len(value: &serde_json::Value) -> usize {
+    value
+        .get("sections")
+        .and_then(|sections| sections.as_array())
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
+fn top_row_title(value: &serde_json::Value) -> Option<String> {
+    rows(value)
+        .first()
+        .and_then(|row| row.get("title"))
+        .and_then(|title| title.as_str())
+        .map(str::to_owned)
+}
+
+fn top_row_score(value: &serde_json::Value) -> Option<f64> {
+    rows(value)
+        .first()
+        .and_then(|row| row.get("score"))
+        .and_then(|score| score.get("total"))
+        .and_then(|total| total.as_f64())
+}
+
+fn rows_contain(value: &serde_json::Value, title: &str) -> bool {
+    rows(value)
+        .iter()
+        .any(|row| row.get("title").and_then(|t| t.as_str()) == Some(title))
+}
+
+fn has_event(value: &serde_json::Value, kind: &str, detail: &str) -> bool {
+    value
+        .get("events")
+        .and_then(|events| events.as_array())
+        .is_some_and(|events| {
+            events.iter().any(|event| {
+                event.get("kind").and_then(|k| k.as_str()) == Some(kind)
+                    && event.get("detail").and_then(|d| d.as_str()) == Some(detail)
+            })
+        })
+}
+
+fn toast_count(value: &serde_json::Value) -> usize {
+    value
+        .get("toasts")
+        .and_then(|toasts| toasts.as_array())
+        .map(Vec::len)
+        .unwrap_or(0)
+}
+
 /// Collects the `ok`/`FAIL` lines of one scenario.
 #[derive(Default)]
 struct Checks {
@@ -333,8 +639,9 @@ impl Checks {
 fn write_report(report: &SelftestReport) -> Result<(), String> {
     let mut file = std::fs::File::create(report.root.join("report.md"))
         .map_err(|err| format!("cannot write report: {err}"))?;
-    writeln!(file, "# Lab self-test (LAB-01)\n").map_err(|err| err.to_string())?;
+    writeln!(file, "# Lab self-test (LAB-01, LAB-02)\n").map_err(|err| err.to_string())?;
     writeln!(file, "- binary: `zug.exe --lab <name>`").map_err(|err| err.to_string())?;
+    writeln!(file, "- driver: `zugctl --lab <name> …`").map_err(|err| err.to_string())?;
     writeln!(file, "- date: {} ms\n", zug_lab::log::epoch_millis())
         .map_err(|err| err.to_string())?;
     for scenario in &report.scenarios {
@@ -537,6 +844,32 @@ fn zug_exe() -> Result<PathBuf, String> {
         .map_err(|err| format!("cannot run cargo build -p zug-app: {err}"))?;
     if !status.success() {
         return Err("cargo build -p zug-app failed".to_owned());
+    }
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(format!("{} was not produced", candidate.display()))
+    }
+}
+
+fn zugctl_exe() -> Result<PathBuf, String> {
+    let current =
+        std::env::current_exe().map_err(|err| format!("cannot locate xtask.exe: {err}"))?;
+    let dir = current
+        .parent()
+        .ok_or_else(|| "xtask.exe has no parent directory".to_string())?;
+    let candidate = dir.join(exe_name("zugctl"));
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    println!("building zugctl.exe ({} missing)", candidate.display());
+    let status = Command::new("cargo")
+        .args(["build", "-p", "zugctl"])
+        .current_dir(workspace_root())
+        .status()
+        .map_err(|err| format!("cannot run cargo build -p zugctl: {err}"))?;
+    if !status.success() {
+        return Err("cargo build -p zugctl failed".to_owned());
     }
     if candidate.is_file() {
         Ok(candidate)
