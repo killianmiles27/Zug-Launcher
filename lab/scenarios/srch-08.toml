@@ -1,0 +1,52 @@
+# SRCH-08 — Command arguments (up to 3, inline in the search bar)
+#
+# Executed end to end by `cargo xtask lab --filter srch-08`. The lab
+# instance (name `srch-08`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The argument-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/args.rs`
+# (`at_most_three_args_and_dropdowns_need_options`,
+# `left_right_moves_between_args_and_wraps`,
+# `tab_from_plain_goes_to_quick_ai_but_tab_from_arg_stays_in_args`,
+# `password_is_masked_and_dropdown_cycles`,
+# `required_args_gate_completion_and_reset_restores_defaults`): Text /
+# Password / Dropdown kinds, at most 3 args, Left/Right wrapping between
+# args, Tab from the plain query to Quick AI but Tab from an arg staying
+# in the args, masked password display and dropdown cycling. This
+# scenario proves the shell side on a live instance: a normal `hdr`
+# query still ranks `Toggle HDR` first, lint-clean within budget. The
+# GPUI inline-arg rendering (including the Tab-between-args focus) lands
+# with the `LauncherView` wiring after Batch 8 (render from
+# `ArgsSession::defs` / `values` / `focus`).
+
+id = "srch-08"
+title = "Command args: inline arguments keep ranking clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
