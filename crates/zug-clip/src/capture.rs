@@ -170,12 +170,35 @@ pub fn read_clipboard_formats() -> Result<Vec<FormatBlob>, ClipError> {
 }
 
 #[cfg(windows)]
+fn is_hglobal_clipboard_format(format: u32) -> bool {
+    // Only HGLOBAL-backed standard formats (TEXT=1, OEMTEXT=7, DIB=8,
+    // RIFF=11, WAVE=12, UNICODETEXT=13, HDROP=15, LOCALE=16, DIBV5=17) and
+    // registered private/named formats (>= 0xC000) may be passed to
+    // GlobalSize/GlobalLock; GDI handle formats (CF_BITMAP, CF_PALETTE,
+    // CF_ENHMETAFILE, etc.) are excluded.
+    matches!(
+        format,
+        1 | 7 | 8 | 11 | 12 | 13 | 15 | 16 | 17 | 0xC000..=0xFFFF
+    )
+}
+
+#[cfg(windows)]
 fn read_clipboard_formats_real() -> Result<Vec<FormatBlob>, ClipError> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
     };
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only immediately after OpenClipboard succeeded.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
 
     // OpenClipboard fails while another app holds the clipboard; brief
     // retry is the standard practice before giving up for this update.
@@ -192,6 +215,7 @@ fn read_clipboard_formats_real() -> Result<Vec<FormatBlob>, ClipError> {
     if !opened {
         return Err(ClipError::NoData);
     }
+    let _clipboard_guard = ClipboardGuard;
     let mut formats: Vec<FormatBlob> = Vec::new();
     let mut format: u32 = 0;
     loop {
@@ -201,15 +225,17 @@ fn read_clipboard_formats_real() -> Result<Vec<FormatBlob>, ClipError> {
         if format == 0 {
             break;
         }
+        if !is_hglobal_clipboard_format(format) {
+            continue;
+        }
         // SAFETY: the format id came from EnumClipboardFormats on the
-        // open clipboard; GetClipboardData returns an owned handle or 0.
+        // open clipboard and is guaranteed to back an HGLOBAL handle.
         let handle = unsafe { GetClipboardData(format) }.unwrap_or_default();
         if handle.0.is_null() {
             continue;
         }
         let global = HGLOBAL(handle.0);
-        // SAFETY: handle is a live global handle on the open clipboard;
-        // the lock is released before CloseClipboard below.
+        // SAFETY: handle is a live HGLOBAL handle on the open clipboard.
         let size = unsafe { GlobalSize(global) };
         if size == 0 {
             continue;
@@ -240,11 +266,7 @@ fn read_clipboard_formats_real() -> Result<Vec<FormatBlob>, ClipError> {
         };
         formats.push(FormatBlob::new(name, data));
     }
-    // SAFETY: the clipboard was opened above; closed exactly once even
-    // on the early-continue paths inside the loop.
-    unsafe {
-        let _ = CloseClipboard();
-    }
+    drop(_clipboard_guard);
     let _ = (FORMAT_HTML_ID, FORMAT_RTF_ID, FORMAT_PNG_ID);
     if formats.is_empty() {
         Err(ClipError::NoData)

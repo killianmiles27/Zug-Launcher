@@ -4,7 +4,7 @@ title: Clipboard capture (all formats)
 area: Clipboard history
 priority: P0
 phase: 2
-status: in-review
+status: done
 depends_on: [CORE-21, LAB-10]
 crate: zug-clip
 lane: muse+sol-review
@@ -33,7 +33,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Done when
 - [x] lab/scenarios/clip-01.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
 - [x] ui-lint clean
 - [x] no Perf Budget regression
 
