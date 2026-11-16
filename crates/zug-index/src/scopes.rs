@@ -163,55 +163,121 @@ pub const DBT_DEVICEARRIVAL: u32 = 0x8000;
 pub const DBT_DEVICEREMOVECOMPLETE: u32 = 0x8004;
 /// `DBT_VOLUMEREMOVED` (volume removed, older).
 pub const DBT_VOLUMEREMOVED: u32 = 0x8001;
+/// `DBT_DEVTYP_VOLUME` (`dbch_devicetype` for volume broadcasts).
+pub const DBT_DEVTYP_VOLUME: u32 = 2;
+/// `DEV_BROADCAST_HDR` size (size + type + reserved).
+pub const DEV_BROADCAST_HDR_SIZE: usize = 12;
+/// `DEV_BROADCAST_VOLUME` size (HDR + unitmask + flags + size).
+pub const DEV_BROADCAST_VOLUME_SIZE: usize = 20;
 
 /// A device-change event (`WM_DEVICECHANGE` wParam + lParam volume).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A broadcast may carry several drives at once (unit mask), so
+/// arrivals/removals are vectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceChange {
-    /// `DBT_DEVICEARRIVAL`: `letter` became available.
-    Arrived { letter: char },
-    /// `DBT_DEVICEREMOVECOMPLETE` / `DBT_VOLUMEREMOVED`.
-    Removed { letter: char },
+    /// `DBT_DEVICEARRIVAL`: these drives became available.
+    Arrived { letters: Vec<char> },
+    /// `DBT_DEVICEREMOVECOMPLETE` / `DBT_VOLUMEREMOVED`: these drives
+    /// were removed.
+    Removed { letters: Vec<char> },
     /// Any other device change (ignored).
     Other,
 }
 
+impl DeviceChange {
+    /// Single-drive arrival helper (tests / forwarding).
+    pub fn arrived(letter: char) -> Self {
+        Self::Arrived {
+            letters: vec![letter],
+        }
+    }
+
+    /// Single-drive removal helper.
+    pub fn removed(letter: char) -> Self {
+        Self::Removed {
+            letters: vec![letter],
+        }
+    }
+}
+
+/// Expands a unit mask (bit 0 = `A:`) into drive letters (bits 0..26).
+pub fn unit_mask_letters(mask: u32) -> Vec<char> {
+    (0..26u32)
+        .filter(|&bit| mask & (1u32 << bit) != 0)
+        .map(|bit| (b'A' + bit as u8) as char)
+        .collect()
+}
+
 /// Parses a `WM_DEVICECHANGE` message into a [`DeviceChange`].
-/// `w_param` is the DBT constant; `l_param` is a `DEV_BROADCAST_HDR`
-/// whose `dbch_deviceType` is 2 (volume) and whose `dbch_data`
-/// starts with the drive unit mask (bit 0 = `A:`).
+/// `w_param` is the DBT constant; `l_param_units` is the
+/// `dbcv_unitmask` (bit 0 = `A:`). Iterates ALL set bits.
 pub fn parse_device_change(w_param: u32, l_param_units: u32) -> DeviceChange {
+    let letters = unit_mask_letters(l_param_units);
     match w_param {
         DBT_DEVICEARRIVAL => {
-            // Lowest set unit bit names the arrived volume.
-            if l_param_units == 0 {
+            if letters.is_empty() {
                 DeviceChange::Other
             } else {
-                let bit = l_param_units.trailing_zeros() as u8;
-                if bit >= 26 {
-                    DeviceChange::Other
-                } else {
-                    DeviceChange::Arrived {
-                        letter: (b'A' + bit) as char,
-                    }
-                }
+                DeviceChange::Arrived { letters }
             }
         }
         DBT_DEVICEREMOVECOMPLETE | DBT_VOLUMEREMOVED => {
-            if l_param_units == 0 {
+            if letters.is_empty() {
                 DeviceChange::Other
             } else {
-                let bit = l_param_units.trailing_zeros() as u8;
-                if bit >= 26 {
-                    DeviceChange::Other
-                } else {
-                    DeviceChange::Removed {
-                        letter: (b'A' + bit) as char,
-                    }
-                }
+                DeviceChange::Removed { letters }
             }
         }
         _ => DeviceChange::Other,
     }
+}
+
+/// Parses a full `WM_DEVICECHANGE` lParam (`DEV_BROADCAST_HDR` /
+/// `DEV_BROADCAST_VOLUME`) into a [`DeviceChange`]. Validates
+/// `dbch_size` and `dbch_devicetype == DBT_DEVTYP_VOLUME`, then
+/// reads `dbcv_unitmask` at offset 12. Returns `Other` for
+/// non-volume or truncated headers.
+pub fn parse_device_change_hdr(w_param: u32, l_param: &[u8]) -> DeviceChange {
+    if l_param.len() < DEV_BROADCAST_HDR_SIZE {
+        return DeviceChange::Other;
+    }
+    let devicetype = u32::from_le_bytes([l_param[4], l_param[5], l_param[6], l_param[7]]);
+    if devicetype != DBT_DEVTYP_VOLUME {
+        return DeviceChange::Other;
+    }
+    let dbch_size = u32::from_le_bytes([l_param[0], l_param[1], l_param[2], l_param[3]]) as usize;
+    // The header must claim the full volume struct and fit the buffer.
+    if dbch_size < DEV_BROADCAST_VOLUME_SIZE || l_param.len() < DEV_BROADCAST_VOLUME_SIZE {
+        return DeviceChange::Other;
+    }
+    let unitmask = u32::from_le_bytes([l_param[12], l_param[13], l_param[14], l_param[15]]);
+    parse_device_change(w_param, unitmask)
+}
+
+/// Drive kind for one letter via `GetDriveTypeW` on `X:` (real call
+/// outside dry-run; lab returns `Fixed`).
+pub fn drive_kind_for(letter: char) -> DriveKind {
+    if zug_platform::dry_run_enabled() {
+        return DriveKind::Fixed;
+    }
+    #[cfg(windows)]
+    {
+        drive_kind_for_windows(letter)
+    }
+    #[cfg(not(windows))]
+    {
+        DriveKind::Fixed
+    }
+}
+
+#[cfg(windows)]
+fn drive_kind_for_windows(letter: char) -> DriveKind {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let root = format!("{letter}:\\");
+    let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and alive for the call.
+    let code = unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) };
+    DriveKind::from_win32(code)
 }
 
 /// Enumerates logical drives (`GetLogicalDrives` + `GetDriveTypeW`).
@@ -289,35 +355,41 @@ pub fn is_auto_excluded(scopes: &IndexScope, path: &str) -> bool {
 }
 
 /// Applies a [`DeviceChange`] to the known volumes: arrivals add a
-/// fixed volume, removals mark it unavailable (or drop it when the
-/// scope purges removed volumes).
+/// volume classified by `GetDriveTypeW`, removals mark it unavailable
+/// (or drop it when the scope purges removed volumes).
 pub fn apply_device_change(
     volumes: &mut Vec<VolumeInfo>,
     change: DeviceChange,
     scopes: &IndexScope,
 ) {
     match change {
-        DeviceChange::Arrived { letter } => {
-            if !volumes.iter().any(|v| v.letter == letter) {
-                volumes.push(VolumeInfo {
-                    letter,
-                    kind: DriveKind::Fixed,
-                    available: true,
-                    label: String::new(),
-                });
-            } else if let Some(volume) = volumes.iter_mut().find(|v| v.letter == letter) {
-                volume.available = true;
+        DeviceChange::Arrived { letters } => {
+            for letter in letters {
+                if !volumes.iter().any(|v| v.letter == letter) {
+                    volumes.push(VolumeInfo {
+                        letter,
+                        kind: drive_kind_for(letter),
+                        available: true,
+                        label: String::new(),
+                    });
+                } else if let Some(volume) = volumes.iter_mut().find(|v| v.letter == letter) {
+                    volume.available = true;
+                }
             }
         }
-        DeviceChange::Removed { letter } => {
+        DeviceChange::Removed { letters } => {
             if scopes.keep_removed_volumes {
-                if let Some(volume) = volumes.iter_mut().find(|v| v.letter == letter) {
-                    volume.available = false;
+                for letter in letters {
+                    if let Some(volume) = volumes.iter_mut().find(|v| v.letter == letter) {
+                        volume.available = false;
+                    }
                 }
-                // Keep-removed-volumes cache: the volume row stays so
-                // its indexed files remain searchable.
+                // Keep-removed-volumes cache: rows stay so their
+                // indexed files remain searchable.
             } else {
-                volumes.retain(|v| v.letter != letter);
+                for letter in letters {
+                    volumes.retain(|v| v.letter != letter);
+                }
             }
         }
         DeviceChange::Other => {}
@@ -377,14 +449,14 @@ mod tests {
         }];
         // Arrival of D: (bit 3).
         let change = parse_device_change(DBT_DEVICEARRIVAL, 1 << 3);
-        assert_eq!(change, DeviceChange::Arrived { letter: 'D' });
+        assert_eq!(change, DeviceChange::Arrived { letters: vec!['D'] });
         apply_device_change(&mut volumes, change, &scopes);
         assert_eq!(volumes.len(), 2);
         assert!(volumes.iter().any(|v| v.letter == 'D' && v.available));
 
         // Removal keeps the row when keep-removed-volumes is on.
         let removed = parse_device_change(DBT_DEVICEREMOVECOMPLETE, 1 << 3);
-        assert_eq!(removed, DeviceChange::Removed { letter: 'D' });
+        assert_eq!(removed, DeviceChange::Removed { letters: vec!['D'] });
         apply_device_change(&mut volumes, removed, &scopes);
         assert_eq!(volumes.len(), 2);
         assert!(
@@ -400,12 +472,65 @@ mod tests {
             keep_removed_volumes: false,
             ..IndexScope::fixed_only()
         };
-        apply_device_change(&mut volumes, DeviceChange::Removed { letter: 'C' }, &purge);
+        apply_device_change(&mut volumes, DeviceChange::removed('C'), &purge);
         assert!(!volumes.iter().any(|v| v.letter == 'C'));
 
         assert_eq!(parse_device_change(0x9999, 0), DeviceChange::Other);
         assert_eq!(
             parse_device_change(DBT_DEVICEARRIVAL, 0),
+            DeviceChange::Other
+        );
+    }
+
+    #[test]
+    fn device_change_iterates_all_unit_mask_bits() {
+        // D + F + Z arrive together (bits 3, 5, 25).
+        let change = parse_device_change(DBT_DEVICEARRIVAL, (1 << 3) | (1 << 5) | (1 << 25));
+        assert_eq!(
+            change,
+            DeviceChange::Arrived {
+                letters: vec!['D', 'F', 'Z']
+            }
+        );
+        let removed = parse_device_change(DBT_VOLUMEREMOVED, (1 << 0) | (1 << 1));
+        assert_eq!(
+            removed,
+            DeviceChange::Removed {
+                letters: vec!['A', 'B']
+            }
+        );
+        assert_eq!(unit_mask_letters(0), Vec::<char>::new());
+        assert_eq!(unit_mask_letters(1 << 25), vec!['Z']);
+    }
+
+    #[test]
+    fn device_change_hdr_validates_type_and_size() {
+        // Build a DEV_BROADCAST_VOLUME header for D+E.
+        let mut hdr = vec![0u8; DEV_BROADCAST_VOLUME_SIZE];
+        hdr[0..4].copy_from_slice(&(DEV_BROADCAST_VOLUME_SIZE as u32).to_le_bytes());
+        hdr[4..8].copy_from_slice(&DBT_DEVTYP_VOLUME.to_le_bytes());
+        hdr[12..16].copy_from_slice(&((1u32 << 3) | (1u32 << 4)).to_le_bytes());
+        assert_eq!(
+            parse_device_change_hdr(DBT_DEVICEARRIVAL, &hdr),
+            DeviceChange::Arrived {
+                letters: vec!['D', 'E']
+            }
+        );
+        assert_eq!(
+            parse_device_change_hdr(DBT_DEVICEREMOVECOMPLETE, &hdr),
+            DeviceChange::Removed {
+                letters: vec!['D', 'E']
+            }
+        );
+        // Truncated / wrong type / small size are Other.
+        assert_eq!(
+            parse_device_change_hdr(DBT_DEVICEARRIVAL, &hdr[..8]),
+            DeviceChange::Other
+        );
+        let mut wrong_type = hdr;
+        wrong_type[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_device_change_hdr(DBT_DEVICEARRIVAL, &wrong_type),
             DeviceChange::Other
         );
     }

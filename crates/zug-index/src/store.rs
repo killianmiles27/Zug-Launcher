@@ -8,7 +8,7 @@
 use rusqlite::{Connection, Error as SqliteError};
 
 use crate::entry::{FileEntry, IndexSnapshot};
-use crate::usn::{UsnRecord, USN_REASON_CLOSE_DELETE};
+use crate::usn::UsnRecord;
 
 /// The persistent file index.
 pub struct IndexStore {
@@ -144,7 +144,7 @@ impl IndexStore {
         let mut changed = 0usize;
         let volume_prefix = volume.trim_end_matches(':');
         for record in records {
-            if record.reason & USN_REASON_CLOSE_DELETE != 0 {
+            if record.is_delete() {
                 if let Some(path) = crate::usn::resolve_path(record.frn, &by_frn) {
                     let full = format!("{volume_prefix}:{path}");
                     let deleted = self.conn.execute(
@@ -186,6 +186,7 @@ impl IndexStore {
         )?;
         let row = stmt.query_row(rusqlite::params![path], |row| {
             let path_string: String = row.get(0)?;
+            let volume: String = row.get(8)?;
             Ok(FileEntry::with_times(
                 std::path::Path::new(&path_string),
                 if row.get::<_, i64>(2)? != 0 {
@@ -196,9 +197,9 @@ impl IndexStore {
                 row.get::<_, i64>(3)? as u64,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
-                row.get::<_, u64>(6).unwrap_or(0),
-                row.get::<_, u64>(7).unwrap_or(0),
-                row.get::<_, String>(8).unwrap_or_default(),
+                row.get::<_, i64>(6)? as u64,
+                row.get::<_, i64>(7)? as u64,
+                volume,
             ))
         });
         match row {
@@ -259,6 +260,7 @@ impl IndexStore {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params, |row| {
             let path_string: String = row.get(0)?;
+            let volume: String = row.get(8)?;
             Ok(FileEntry::with_times(
                 std::path::Path::new(&path_string),
                 if row.get::<_, i64>(2)? != 0 {
@@ -269,9 +271,9 @@ impl IndexStore {
                 row.get::<_, i64>(3)? as u64,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
-                row.get::<_, u64>(6).unwrap_or(0),
-                row.get::<_, u64>(7).unwrap_or(0),
-                row.get::<_, String>(8).unwrap_or_default(),
+                row.get::<_, i64>(6)? as u64,
+                row.get::<_, i64>(7)? as u64,
+                volume,
             ))
         })?;
         let mut out = Vec::new();
@@ -291,14 +293,11 @@ impl IndexStore {
     /// keep-removed-volumes cache is on (then the removal is recorded).
     pub fn remove_volume(&mut self, volume: &str, keep: bool) -> Result<usize, SqliteError> {
         if keep {
-            let count: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM files WHERE volume = ?1 COLLATE NOCASE",
-                    rusqlite::params![volume],
-                    |row| row.get(0),
-                )
-                .unwrap_or(0);
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM files WHERE volume = ?1 COLLATE NOCASE",
+                rusqlite::params![volume],
+                |row| row.get(0),
+            )?;
             self.conn.execute(
                 "INSERT INTO removed_volumes (volume, removed_at_unix, entry_count)
                  VALUES (?1, ?2, ?3)

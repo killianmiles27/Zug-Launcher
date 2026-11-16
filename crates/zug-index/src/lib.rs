@@ -37,10 +37,11 @@ pub mod walker;
 
 pub use actions::{
     actions_for, compress_plan, copy_path_forward, copy_path_quoted, copy_path_wsl, crc32,
-    execute_plan, plan_action, run_action, zip_archive_name, FileAction, FileActionPlan,
-    ACTION_COMPRESS, ACTION_COPY_FILE, ACTION_COPY_PATH, ACTION_COPY_PATH_FORWARD,
-    ACTION_COPY_PATH_WSL, ACTION_OPEN, ACTION_OPEN_WITH, ACTION_PROPERTIES, ACTION_QUICKLINK,
-    ACTION_RECYCLE, ACTION_RENAME, ACTION_REVEAL, ACTION_SEND_AI, ACTION_TERMINAL, ACTION_VSCODE,
+    execute_plan, plan_action, rename_entry, run_action, stored_zip_member, zip_archive_name,
+    FileAction, FileActionPlan, ACTION_COMPRESS, ACTION_COPY_FILE, ACTION_COPY_PATH,
+    ACTION_COPY_PATH_FORWARD, ACTION_COPY_PATH_WSL, ACTION_OPEN, ACTION_OPEN_WITH,
+    ACTION_PROPERTIES, ACTION_QUICKLINK, ACTION_RECYCLE, ACTION_RENAME, ACTION_REVEAL,
+    ACTION_SEND_AI, ACTION_TERMINAL, ACTION_VSCODE,
 };
 pub use drag::{begin_drag, decode_cf_hdrop, drag_effects, serialize_cf_hdrop, DragPayload};
 pub use entry::{extension_of, is_vendor_path, parent_dir_of, EntryKind, FileEntry, IndexSnapshot};
@@ -51,9 +52,10 @@ pub use metadata::{
 };
 pub use preview::{mp4_duration_secs, preview_for, render_markdown, PreviewKind, QuickLookPreview};
 pub use protocol::{
-    answer_request, decode_request, decode_response, encode_request, encode_response, read_frame,
-    write_frame, IndexHit, IndexRequest, IndexResponse, ProtocolError, MAX_FRAME_BYTES, PIPE_NAME,
-    PROTOCOL_VERSION,
+    answer_request, decode_request, decode_response, encode_request, encode_response,
+    handle_stream, pipe_client_query, read_frame, serve_one_client, write_frame, IndexHit,
+    IndexRequest, IndexResponse, ProtocolError, MAX_FRAME_BYTES, MAX_LIMIT, MAX_QUERY_BYTES,
+    PIPE_NAME, PROTOCOL_VERSION,
 };
 pub use query::{
     is_audio_ext, is_doc_ext, is_image_ext, is_video_ext, parse_query, parse_size_bytes,
@@ -61,20 +63,23 @@ pub use query::{
 };
 pub use root_rank::{depth_penalty, files_above_commands, root_files_for_query, RootSearchConfig};
 pub use scopes::{
-    enumerate_volumes, parse_device_change, parse_logical_drives, DeviceChange, DriveKind,
-    IndexScope, VolumeInfo,
+    drive_kind_for, enumerate_volumes, parse_device_change, parse_device_change_hdr,
+    parse_logical_drives, unit_mask_letters, DeviceChange, DriveKind, IndexScope, VolumeInfo,
 };
 pub use search::{
     apply_scopes, search_files, search_files_with_headers, SearchFilesHit, SearchFilesOptions,
 };
-pub use service::{install_service, is_elevated, ServiceInstallPlan, SERVICE_NAME};
+pub use service::{
+    install_service, is_elevated, uninstall_service, ServiceInstallPlan, SERVICE_NAME,
+};
 pub use store::IndexStore;
 pub use usn::{
-    filetime_to_unix, index_by_frn, parse_usn_buffer, parse_usn_record, resolve_all_paths,
-    resolve_path, unix_to_filetime, UsnParseError, UsnRecord, ROOT_FRN,
+    filetime_to_unix, index_by_frn, normalize_frn, parse_usn_buffer, parse_usn_record,
+    resolve_all_paths, resolve_path, unix_to_filetime, UsnParseError, UsnRecord, ROOT_FRN,
 };
 pub use volume::{
-    enumerate_volume_usn, query_usn_journal, read_usn_journal, JournalInfo, VolumeError,
+    enumerate_volume_usn, parse_journal_data_v0, query_usn_journal, read_usn_journal, JournalInfo,
+    VolumeError,
 };
 pub use walker::{fixture_tree_snapshot, walk_roots, watch_paths, WalkOptions};
 

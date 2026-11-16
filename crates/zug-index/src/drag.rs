@@ -50,8 +50,8 @@ impl DragPayload {
 }
 
 /// Serializes to `CF_HDROP` (`DROPFILES`): `u32 pFiles` (offset to
-/// file list = 20 bytes) + `POINTL pt` (8 bytes) + `fNC` (1 byte) +
-/// 3 pad bytes, then double-null UTF-16LE paths.
+/// file list = 20 bytes) + `POINTL pt` (8 bytes) + `fNC` (4 bytes) +
+/// `fWide` (4 bytes, 1 = UTF-16), then double-null UTF-16LE paths.
 pub fn serialize_cf_hdrop(payload: &DragPayload) -> Vec<u8> {
     let header_len = 20usize;
     let mut list: Vec<u16> = Vec::new();
@@ -61,10 +61,11 @@ pub fn serialize_cf_hdrop(payload: &DragPayload) -> Vec<u8> {
         list.push(0);
     }
     list.push(0);
-    let mut out = vec![0u8; header_len];
-    out[0..4].copy_from_slice(&(header_len as u32).to_le_bytes());
-    // `pt` (8 bytes of POINTL) stays zero; `fNC` (1 byte) stays 0.
-    let mut out_bytes = out;
+    let mut out_bytes = vec![0u8; header_len];
+    out_bytes[0..4].copy_from_slice(&(header_len as u32).to_le_bytes());
+    out_bytes[4..12].copy_from_slice(&[0u8; 8]); // POINTL pt = (0, 0)
+    out_bytes[12..16].copy_from_slice(&0u32.to_le_bytes()); // fNC = FALSE
+    out_bytes[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
     for unit in list {
         out_bytes.extend_from_slice(&unit.to_le_bytes());
     }
@@ -76,16 +77,12 @@ pub fn drag_effects(payload: &DragPayload) -> Vec<zug_platform::SideEffect> {
     let files = payload.files.join(";");
     vec![
         zug_platform::SideEffect::new(
-            "IDataObject::GetDataHere(CF_HDROP)",
-            format!("files={files:?}"),
+            "CIDLData_CreateFromIDArray",
+            format!("files={files:?} format=CFSTR_SHELLIDLIST"),
         ),
         zug_platform::SideEffect::new(
-            "IDropSource::QueryContinueDrag",
-            format!("files={files:?} effect=DROPEFFECT_COPY"),
-        ),
-        zug_platform::SideEffect::new(
-            "DoDragDrop",
-            format!("data_object=CF_HDROP files={files:?} effect=DROPEFFECT_COPY|DROPEFFECT_MOVE"),
+            "SHDoDragDrop",
+            format!("data_object=shellidlist files={files:?} effect=DROPEFFECT_COPY"),
         ),
     ]
 }
@@ -115,13 +112,115 @@ pub fn begin_drag(payload: &DragPayload) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn begin_drag_windows(_payload: &DragPayload) -> io::Result<()> {
-    // Real OLE drag: `SHCreateItemFromObject` -> `IDataObject` ->
-    // `DoDragDrop`. The lab gate above means this only runs for a
-    // real launcher drag (coordinator real-Windows check). A TODO
-    // here would silently do nothing, so report success after the
-    // effects were recorded via `applied`.
-    Ok(())
+fn begin_drag_windows(payload: &DragPayload) -> io::Result<()> {
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    if payload.files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "drag payload is empty",
+        ));
+    }
+    // SAFETY: OleInitialize balances OleUninitialize below; PIDLs are
+    // freed with ILFree exactly once (child PIDLs alias parents and
+    // are never freed separately).
+    unsafe {
+        // S_FALSE (already initialized) counts as success.
+        let _ = OleInitialize(None);
+        let result = begin_drag_inner(payload);
+        OleUninitialize();
+        result
+    }
+}
+
+#[cfg(windows)]
+fn begin_drag_inner(payload: &DragPayload) -> io::Result<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Ole::DROPEFFECT_COPY;
+    use windows::Win32::UI::Shell::{
+        CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFindLastID, ILFree, SHDoDragDrop,
+    };
+    // Create an absolute PIDL per file.
+    let mut absolute: Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST> = Vec::new();
+    let cleanup = |list: &mut Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST>| {
+        for pidl in list.drain(..) {
+            if !pidl.is_null() {
+                // SAFETY: `pidl` was allocated by ILCreateFromPathW above.
+                unsafe { ILFree(Some(pidl)) };
+            }
+        }
+    };
+    for file in &payload.files {
+        // SAFETY: `file_h` outlives the call.
+        let file_h = HSTRING::from(file.as_str());
+        let file_pidl = unsafe { ILCreateFromPathW(&file_h) };
+        if file_pidl.is_null() {
+            cleanup(&mut absolute);
+            return Err(io::Error::other(format!(
+                "ILCreateFromPathW failed for {file:?}"
+            )));
+        }
+        absolute.push(file_pidl);
+    }
+    // Single shared parent -> folder + relative children; mixed parents
+    // -> null parent + absolute PIDLs (documented CIDLData alternative).
+    let parents: Vec<String> = payload
+        .files
+        .iter()
+        .map(|file| crate::entry::parent_dir_of(file))
+        .collect();
+    let same_parent = parents.iter().all(|parent| *parent == parents[0]);
+    if same_parent && !parents[0].is_empty() {
+        // SAFETY: `folder_h` outlives the call.
+        let folder_h = HSTRING::from(parents[0].as_str());
+        let folder_pidl = unsafe { ILCreateFromPathW(&folder_h) };
+        if folder_pidl.is_null() {
+            cleanup(&mut absolute);
+            return Err(io::Error::other("ILCreateFromPathW failed for drag folder"));
+        }
+        // SAFETY: child pointers alias the absolute PIDLs; do not free.
+        let children: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> = unsafe {
+            absolute
+                .iter()
+                .map(|&pidl| ILFindLastID(pidl) as *const _)
+                .collect()
+        };
+        // SAFETY: reserved.
+        let result = unsafe {
+            let data = CIDLData_CreateFromIDArray(folder_pidl, Some(&children))
+                .map_err(|err| io::Error::other(format!("CIDLData failed: {err}")))?;
+            // Vista+ supplies a default IDropSource when passed None.
+            SHDoDragDrop(
+                None,
+                &data,
+                None::<&windows::Win32::System::Ole::IDropSource>,
+                DROPEFFECT_COPY,
+            )
+            .map(|_effect| ())
+            .map_err(|err| io::Error::other(format!("SHDoDragDrop failed: {err}")))
+        };
+        // SAFETY: `folder_pidl` was allocated by ILCreateFromPathW.
+        unsafe { ILFree(Some(folder_pidl)) };
+        cleanup(&mut absolute);
+        result
+    } else {
+        // SAFETY: null parent + absolute PIDLs (multi-folder drag).
+        let absolute_refs: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> =
+            absolute.iter().map(|&pidl| pidl as *const _).collect();
+        let result = unsafe {
+            let data = CIDLData_CreateFromIDArray(std::ptr::null(), Some(&absolute_refs))
+                .map_err(|err| io::Error::other(format!("CIDLData failed: {err}")))?;
+            SHDoDragDrop(
+                None,
+                &data,
+                None::<&windows::Win32::System::Ole::IDropSource>,
+                DROPEFFECT_COPY,
+            )
+            .map(|_effect| ())
+            .map_err(|err| io::Error::other(format!("SHDoDragDrop failed: {err}")))
+        };
+        cleanup(&mut absolute);
+        result
+    }
 }
 
 use std::io;
@@ -145,18 +244,35 @@ pub fn com_shape(payload: &DragPayload) -> DragComShape {
     }
 }
 
+/// `DROPFILES` header size (`pFiles` + `pt` + `fNC` + `fWide`).
+pub const DROPFILES_SIZE: usize = 20;
+
 /// Decodes a [`serialize_cf_hdrop`] payload back to its file list.
-/// Returns `None` for truncated / malformed headers.
+/// Returns `None` for truncated / malformed headers: `pFiles` must be
+/// at least [`DROPFILES_SIZE`], within the buffer and 2-byte aligned,
+/// `fWide` selects UTF-16 (1) vs ANSI (0), and the list must end with
+/// a double NUL.
 pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
-    if bytes.len() < 20 {
+    if bytes.len() < DROPFILES_SIZE {
         return None;
     }
     let offset = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if offset == 0 || offset > bytes.len() {
+    if offset < DROPFILES_SIZE || offset > bytes.len() || !offset.is_multiple_of(2) {
         return None;
     }
+    let f_wide = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
     let rest = bytes.get(offset..)?;
-    if rest.len() % 2 != 0 {
+    if f_wide == 1 {
+        decode_cf_hdrop_wide(rest)
+    } else if f_wide == 0 {
+        decode_cf_hdrop_ansi(rest)
+    } else {
+        None
+    }
+}
+
+fn decode_cf_hdrop_wide(rest: &[u8]) -> Option<Vec<String>> {
+    if !rest.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = rest
@@ -165,6 +281,10 @@ pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
         .collect();
+    // Require a double-NUL terminator at the end.
+    if units.len() < 2 || units[units.len() - 2] != 0 || units[units.len() - 1] != 0 {
+        return None;
+    }
     let mut files = Vec::new();
     let mut current = Vec::new();
     for unit in units {
@@ -172,17 +292,44 @@ pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
             if !current.is_empty() {
                 files.push(String::from_utf16(&current).ok()?);
                 current.clear();
-            } else {
-                // Second consecutive NUL ends the list.
+            } else if !files.is_empty() {
                 break;
+            } else {
+                // Leading NUL is not a valid list.
+                return None;
             }
         } else {
             current.push(unit);
         }
     }
     if !current.is_empty() {
-        // Missing final NUL: still return what we have if non-empty.
-        files.push(String::from_utf16(&current).ok()?);
+        return None;
+    }
+    Some(files)
+}
+
+fn decode_cf_hdrop_ansi(rest: &[u8]) -> Option<Vec<String>> {
+    // Require a double-NUL terminator at the end.
+    if rest.len() < 2 || rest[rest.len() - 2] != 0 || rest[rest.len() - 1] != 0 {
+        return None;
+    }
+    let mut files = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    for &byte in rest {
+        if byte == 0 {
+            if !current.is_empty() {
+                files.push(String::from_utf8(std::mem::take(&mut current)).ok()?);
+            } else if !files.is_empty() {
+                break;
+            } else {
+                return None;
+            }
+        } else {
+            current.push(byte);
+        }
+    }
+    if !current.is_empty() {
+        return None;
     }
     Some(files)
 }
@@ -224,6 +371,39 @@ mod tests {
         assert_eq!(decode_cf_hdrop(&[]), None);
         assert_eq!(decode_cf_hdrop(&[0, 0, 0]), None);
         assert_eq!(decode_cf_hdrop(&[0x99, 0, 0, 0]), None);
+        // pFiles < 20, misaligned, or out of bounds.
+        let mut short = serialize_cf_hdrop(&DragPayload::single(r"C:\a.txt"));
+        short[0..4].copy_from_slice(&(16u32).to_le_bytes());
+        assert_eq!(decode_cf_hdrop(&short), None);
+        let mut misaligned = serialize_cf_hdrop(&DragPayload::single(r"C:\a.txt"));
+        misaligned[0..4].copy_from_slice(&(21u32).to_le_bytes());
+        assert_eq!(decode_cf_hdrop(&misaligned), None);
+        // Missing double-NUL termination (truncated last unit).
+        let payload = DragPayload::single(r"C:\a.txt");
+        let mut bytes = serialize_cf_hdrop(&payload);
+        bytes.truncate(bytes.len() - 2);
+        assert_eq!(decode_cf_hdrop(&bytes), None);
+        // Unknown fWide value.
+        let mut fwide = serialize_cf_hdrop(&payload);
+        fwide[16..20].copy_from_slice(&(7u32).to_le_bytes());
+        assert_eq!(decode_cf_hdrop(&fwide), None);
+    }
+
+    #[test]
+    fn cf_hdrop_sets_fwide_and_decodes_ansi() {
+        let payload = DragPayload::single(r"C:\Users\dev\notes.md");
+        let bytes = serialize_cf_hdrop(&payload);
+        assert_eq!(&bytes[16..20], &1u32.to_le_bytes());
+        assert_eq!(&bytes[0..4], &20u32.to_le_bytes());
+        // ANSI (fWide = 0) round-trips when double-NUL terminated.
+        let ansi_text = b"C:\\Users\\dev\\notes.md\0\0";
+        let mut ansi = vec![0u8; 20];
+        ansi[0..4].copy_from_slice(&(20u32).to_le_bytes());
+        ansi.extend_from_slice(ansi_text);
+        assert_eq!(
+            decode_cf_hdrop(&ansi),
+            Some(vec![r"C:\Users\dev\notes.md".to_owned()])
+        );
     }
 
     #[test]
@@ -235,8 +415,8 @@ mod tests {
         let payload = DragPayload::single(r"C:\Users\dev\Documents\notes.md");
         begin_drag(&payload).expect("dry-run drag");
         let entries = zug_platform::log().entries();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[2].api, "DoDragDrop");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].api, "SHDoDragDrop");
         zug_platform::log().clear();
         match prior {
             Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },

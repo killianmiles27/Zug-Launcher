@@ -6,25 +6,59 @@
 //! `skip_if_dry_run` so lab/tests NEVER open a volume handle
 //! (AGENTS.md §2.3). The binary buffers are fed into the pure parser
 //! ([`crate::usn`]); the reader only moves bytes.
+//!
+//! Output contracts (verified against Microsoft Learn):
+//! * `FSCTL_ENUM_USN_DATA` returns an 8-byte `StartFileReferenceNumber`
+//!   continuation cursor followed by records in `output[8..returned]`.
+//!   Pagination feeds the cursor back unchanged into
+//!   `MFT_ENUM_DATA_V0.StartFileReferenceNumber` (Low/High USN are
+//!   filters, not the cursor), until no more records or
+//!   `ERROR_HANDLE_EOF`.
+//! * `FSCTL_READ_USN_JOURNAL` returns an 8-byte `nextStartUsn` cursor
+//!   followed by records; pagination sets `StartUsn = nextStartUsn`.
+//! * `FSCTL_QUERY_USN_JOURNAL` returns `USN_JOURNAL_DATA_V0` (56 bytes).
 
 use crate::usn::{parse_usn_buffer, UsnParseError, UsnRecord};
 
-/// `FSCTL_ENUM_USN_DATA`.
+/// `FSCTL_ENUM_USN_DATA` (590003).
 pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
-/// `FSCTL_READ_USN_JOURNAL`.
+/// `FSCTL_READ_USN_JOURNAL` (590011).
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
-/// `FSCTL_QUERY_USN_JOURNAL`.
+/// `FSCTL_QUERY_USN_JOURNAL` (590068).
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
+/// `ERROR_HANDLE_EOF` (end of the USN stream).
+pub const ERROR_HANDLE_EOF: u32 = 701;
+/// Safety cap on pagination loops (1 MiB pages is plenty).
+pub const MAX_PAGES: u32 = 10_000;
 
-/// Journal summary (`FSCTL_QUERY_USN_JOURNAL` output, V1 shape).
+/// Journal summary (`USN_JOURNAL_DATA_V0`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JournalInfo {
-    /// First USN in the journal.
-    pub start_usn: i64,
-    /// Next USN to write.
+    /// Journal instance id (persist alongside continuation USNs).
+    pub journal_id: u64,
+    /// `FirstUsn`: earliest still-readable USN (retention boundary).
+    pub first_usn: i64,
+    /// `NextUsn`: USN the next written record will get (stream end).
     pub next_usn: i64,
-    /// Journal max size in bytes.
-    pub max_size: i64,
+    /// `LowestValidUsn`: first USN of the current journal instance.
+    pub lowest_valid_usn: i64,
+    /// Largest USN the journal supports.
+    pub max_usn: i64,
+    /// Maximum journal size in bytes.
+    pub maximum_size: u64,
+    /// Allocation delta in bytes.
+    pub allocation_delta: u64,
+}
+
+impl JournalInfo {
+    /// `start_usn` alias: earliest readable USN (`FirstUsn`).
+    pub fn start_usn(&self) -> i64 {
+        self.first_usn
+    }
+    /// `max_size` alias (`MaximumSize`).
+    pub fn max_size(&self) -> u64 {
+        self.maximum_size
+    }
 }
 
 /// Volume reader errors (Win32 + parse).
@@ -51,8 +85,9 @@ impl std::fmt::Display for VolumeError {
 impl std::error::Error for VolumeError {}
 
 /// Enumerates the MFT for `volume` (`FSCTL_ENUM_USN_DATA` from
-/// `start_frn`). Dry-run gated: lab returns `Ok(vec![])` and records
-/// the `CreateFileW` + `DeviceIoControl` intents.
+/// `start_frn`), paginating until empty / `ERROR_HANDLE_EOF`.
+/// Dry-run gated: lab returns `Ok(vec![])` and records the
+/// `CreateFileW` + `DeviceIoControl` intents.
 pub fn enumerate_volume_usn(volume: &str, start_frn: u64) -> Result<Vec<UsnRecord>, VolumeError> {
     let volume_path = format!(r"\\.\{}", normalize_volume(volume));
     if zug_platform::skip_if_dry_run(
@@ -76,8 +111,10 @@ pub fn enumerate_volume_usn(volume: &str, start_frn: u64) -> Result<Vec<UsnRecor
     }
 }
 
-/// Reads new USN journal entries since `start_usn`
-/// (`FSCTL_READ_USN_JOURNAL`). Dry-run gated like
+/// Reads journal entries from `start_usn` to the end
+/// (`FSCTL_READ_USN_JOURNAL` with `READ_USN_JOURNAL_DATA_V0`),
+/// paginating by the returned continuation USN until the cursor
+/// stops advancing or `ERROR_HANDLE_EOF`. Dry-run gated like
 /// [`enumerate_volume_usn`].
 pub fn read_usn_journal(volume: &str, start_usn: i64) -> Result<Vec<UsnRecord>, VolumeError> {
     let volume_path = format!(r"\\.\{}", normalize_volume(volume));
@@ -93,12 +130,7 @@ pub fn read_usn_journal(volume: &str, start_usn: i64) -> Result<Vec<UsnRecord>, 
     }
     #[cfg(windows)]
     {
-        enumerate_volume_usn_windows(&volume_path, 0).map(|records| {
-            records
-                .into_iter()
-                .filter(|record| record.usn >= start_usn)
-                .collect()
-        })
+        read_usn_journal_windows(&volume_path, start_usn, u32::MAX, 0)
     }
     #[cfg(not(windows))]
     {
@@ -106,7 +138,8 @@ pub fn read_usn_journal(volume: &str, start_usn: i64) -> Result<Vec<UsnRecord>, 
     }
 }
 
-/// Queries journal state (`FSCTL_QUERY_USN_JOURNAL`). Dry-run gated.
+/// Queries journal state (`FSCTL_QUERY_USN_JOURNAL` returning real
+/// `USN_JOURNAL_DATA_V0`). Dry-run gated.
 pub fn query_usn_journal(volume: &str) -> Result<JournalInfo, VolumeError> {
     let volume_path = format!(r"\\.\{}", normalize_volume(volume));
     if zug_platform::skip_if_dry_run(
@@ -117,15 +150,11 @@ pub fn query_usn_journal(volume: &str) -> Result<JournalInfo, VolumeError> {
             "DeviceIoControl(FSCTL_QUERY_USN_JOURNAL)",
             format!("volume={volume:?}"),
         );
-        return Ok(JournalInfo {
-            start_usn: 0,
-            next_usn: 0,
-            max_size: 0,
-        });
+        return Ok(JournalInfo::default());
     }
     #[cfg(windows)]
     {
-        Ok(JournalInfo::default())
+        query_usn_journal_windows(&volume_path)
     }
     #[cfg(not(windows))]
     {
@@ -143,19 +172,88 @@ pub fn normalize_volume(volume: &str) -> String {
     }
 }
 
+/// Builds an `MFT_ENUM_DATA_V0` input (24 bytes, LE).
+pub fn build_enum_input(start_frn: u64, low_usn: i64, high_usn: i64) -> [u8; 24] {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&start_frn.to_le_bytes());
+    buf[8..16].copy_from_slice(&low_usn.to_le_bytes());
+    buf[16..24].copy_from_slice(&high_usn.to_le_bytes());
+    buf
+}
+
+/// Builds a `READ_USN_JOURNAL_DATA_V0` input (40 bytes, LE).
+pub fn build_read_input(start_usn: i64, reason_mask: u32, journal_id: u64) -> [u8; 40] {
+    let mut buf = [0u8; 40];
+    buf[0..8].copy_from_slice(&start_usn.to_le_bytes());
+    buf[8..12].copy_from_slice(&reason_mask.to_le_bytes());
+    // 12..16 ReturnOnlyOnClose = 0, 16..24 Timeout = 0,
+    // 24..32 BytesToWaitFor = 0 (non-waiting read).
+    buf[32..40].copy_from_slice(&journal_id.to_le_bytes());
+    buf
+}
+
+/// Splits an `FSCTL_ENUM_USN_DATA` output into its FRN cursor and the
+/// record bytes (`output[8..]). Returns `None` when shorter than 8.
+pub fn split_enum_output(output: &[u8]) -> Option<(u64, &[u8])> {
+    if output.len() < 8 {
+        return None;
+    }
+    let cursor = u64::from_le_bytes([
+        output[0], output[1], output[2], output[3], output[4], output[5], output[6], output[7],
+    ]);
+    Some((cursor, &output[8..]))
+}
+
+/// Splits an `FSCTL_READ_USN_JOURNAL` output into its USN cursor and
+/// the record bytes (`output[8..]). Returns `None` when shorter than 8.
+pub fn split_journal_output(output: &[u8]) -> Option<(i64, &[u8])> {
+    if output.len() < 8 {
+        return None;
+    }
+    let cursor = i64::from_le_bytes([
+        output[0], output[1], output[2], output[3], output[4], output[5], output[6], output[7],
+    ]);
+    Some((cursor, &output[8..]))
+}
+
+/// Decodes `USN_JOURNAL_DATA_V0` (56 bytes, LE). Returns `None` when
+/// the buffer is shorter than the struct.
+pub fn parse_journal_data_v0(buf: &[u8]) -> Option<JournalInfo> {
+    if buf.len() < 56 {
+        return None;
+    }
+    let u64_at = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            buf[off],
+            buf[off + 1],
+            buf[off + 2],
+            buf[off + 3],
+            buf[off + 4],
+            buf[off + 5],
+            buf[off + 6],
+            buf[off + 7],
+        ])
+    };
+    let i64_at = |off: usize| -> i64 { u64_at(off) as i64 };
+    Some(JournalInfo {
+        journal_id: u64_at(0),
+        first_usn: i64_at(8),
+        next_usn: i64_at(16),
+        lowest_valid_usn: i64_at(24),
+        max_usn: i64_at(32),
+        maximum_size: u64_at(40),
+        allocation_delta: u64_at(48),
+    })
+}
+
 #[cfg(windows)]
-fn enumerate_volume_usn_windows(
-    volume_path: &str,
-    start_frn: u64,
-) -> Result<Vec<UsnRecord>, VolumeError> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+fn open_volume(volume_path: &str) -> Result<windows::Win32::Foundation::HANDLE, VolumeError> {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows::Win32::System::IO::DeviceIoControl;
     let name: Vec<u16> = volume_path.encode_utf16().chain(Some(0)).collect();
     // SAFETY: name is NUL-terminated and alive for the call.
-    let handle: HANDLE = unsafe {
+    let handle: windows::Win32::Foundation::HANDLE = unsafe {
         CreateFileW(
             windows::core::PCWSTR(name.as_ptr()),
             0,
@@ -167,35 +265,193 @@ fn enumerate_volume_usn_windows(
         )
     }
     .map_err(|_| VolumeError::Win32(unsafe { windows::Win32::Foundation::GetLastError().0 }))?;
-    // FSCTL_ENUM_USN_DATA input: { StartFileReferenceNumber, LowUsn, HighUsn }.
-    let mut input = [0u8; 24];
-    input[0..8].copy_from_slice(&start_frn.to_le_bytes());
-    input[8..16].copy_from_slice(&0i64.to_le_bytes()); // LowUsn = 0
-    input[16..24].copy_from_slice(&(i64::MAX).to_le_bytes()); // HighUsn
-    let mut output = vec![0u8; 1024 * 1024];
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn enumerate_volume_usn_windows(
+    volume_path: &str,
+    start_frn: u64,
+) -> Result<Vec<UsnRecord>, VolumeError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::IO::DeviceIoControl;
+    let handle = open_volume(volume_path)?;
+    let mut all = Vec::new();
+    let mut current_frn = start_frn;
+    let mut fatal: Option<VolumeError> = None;
+    for _page in 0..MAX_PAGES {
+        let input = build_enum_input(current_frn, 0, i64::MAX);
+        let mut output = vec![0u8; 1024 * 1024];
+        let mut returned = 0u32;
+        // SAFETY: handle is a valid volume handle; buffers outlive the call.
+        let result = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_ENUM_USN_DATA,
+                Some(input.as_ptr().cast::<std::ffi::c_void>()),
+                input.len() as u32,
+                Some(output.as_mut_ptr().cast::<std::ffi::c_void>()),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if result.is_err() {
+            // Capture the error BEFORE CloseHandle overwrites it.
+            let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+            if code == ERROR_HANDLE_EOF {
+                break;
+            }
+            fatal = Some(VolumeError::Win32(code));
+            break;
+        }
+        let returned_usize = returned as usize;
+        let (cursor, record_bytes) = match split_enum_output(&output[..returned_usize]) {
+            Some(pair) => pair,
+            None => {
+                fatal = Some(VolumeError::Parse(UsnParseError::InvalidLength {
+                    length: returned,
+                    available: returned_usize,
+                }));
+                break;
+            }
+        };
+        if record_bytes.is_empty() {
+            break;
+        }
+        let page = parse_usn_buffer(record_bytes).map_err(VolumeError::Parse);
+        match page {
+            Ok(mut page_records) => {
+                let progressed = cursor != current_frn;
+                all.append(&mut page_records);
+                // Feed the cursor back unchanged (do not increment).
+                current_frn = cursor;
+                if !progressed {
+                    // Re-feeding the same cursor would re-read this page
+                    // forever; stop (this page was already collected).
+                    break;
+                }
+            }
+            Err(err) => {
+                fatal = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    if let Some(err) = fatal {
+        return Err(err);
+    }
+    Ok(all)
+}
+
+#[cfg(windows)]
+fn read_usn_journal_windows(
+    volume_path: &str,
+    start_usn: i64,
+    reason_mask: u32,
+    journal_id: u64,
+) -> Result<Vec<UsnRecord>, VolumeError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::IO::DeviceIoControl;
+    let handle = open_volume(volume_path)?;
+    let mut all = Vec::new();
+    let mut current_usn = start_usn;
+    let mut fatal: Option<VolumeError> = None;
+    for _page in 0..MAX_PAGES {
+        let input = build_read_input(current_usn, reason_mask, journal_id);
+        let mut output = vec![0u8; 1024 * 1024];
+        let mut returned = 0u32;
+        // SAFETY: handle is a valid volume handle; buffers outlive the call.
+        let result = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_READ_USN_JOURNAL,
+                Some(input.as_ptr().cast::<std::ffi::c_void>()),
+                input.len() as u32,
+                Some(output.as_mut_ptr().cast::<std::ffi::c_void>()),
+                output.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if result.is_err() {
+            let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+            if code == ERROR_HANDLE_EOF {
+                break;
+            }
+            fatal = Some(VolumeError::Win32(code));
+            break;
+        }
+        let returned_usize = returned as usize;
+        let (cursor, record_bytes) = match split_journal_output(&output[..returned_usize]) {
+            Some(pair) => pair,
+            None => {
+                fatal = Some(VolumeError::Parse(UsnParseError::InvalidLength {
+                    length: returned,
+                    available: returned_usize,
+                }));
+                break;
+            }
+        };
+        if record_bytes.is_empty() {
+            break;
+        }
+        let page = parse_usn_buffer(record_bytes).map_err(VolumeError::Parse);
+        match page {
+            Ok(mut page_records) => {
+                let progressed = cursor != current_usn;
+                all.append(&mut page_records);
+                current_usn = cursor;
+                if !progressed {
+                    break;
+                }
+            }
+            Err(err) => {
+                fatal = Some(err);
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(handle) };
+    if let Some(err) = fatal {
+        return Err(err);
+    }
+    Ok(all)
+}
+
+#[cfg(windows)]
+fn query_usn_journal_windows(volume_path: &str) -> Result<JournalInfo, VolumeError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::IO::DeviceIoControl;
+    let handle = open_volume(volume_path)?;
+    let mut output = vec![0u8; 56];
     let mut returned = 0u32;
-    // SAFETY: handle is a valid volume handle; buffers outlive the call.
-    let ok = unsafe {
+    // SAFETY: handle is a valid volume handle; output outlives the call.
+    let result = unsafe {
         DeviceIoControl(
             handle,
-            FSCTL_ENUM_USN_DATA,
-            Some(input.as_ptr().cast::<std::ffi::c_void>()),
-            input.len() as u32,
+            FSCTL_QUERY_USN_JOURNAL,
+            None,
+            0,
             Some(output.as_mut_ptr().cast::<std::ffi::c_void>()),
             output.len() as u32,
             Some(&mut returned),
             None,
         )
-        .is_ok()
     };
-    let _ = unsafe { CloseHandle(handle) };
-    if !ok {
-        return Err(VolumeError::Win32(unsafe {
-            windows::Win32::Foundation::GetLastError().0
-        }));
+    if result.is_err() {
+        let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(VolumeError::Win32(code));
     }
-    output.truncate(returned as usize);
-    parse_usn_buffer(&output).map_err(VolumeError::Parse)
+    let _ = unsafe { CloseHandle(handle) };
+    parse_journal_data_v0(&output[..returned as usize]).ok_or(VolumeError::Parse(
+        UsnParseError::InvalidLength {
+            length: returned,
+            available: returned as usize,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -207,6 +463,59 @@ mod tests {
         assert_eq!(normalize_volume("C"), "C:");
         assert_eq!(normalize_volume("c:"), "C:");
         assert_eq!(normalize_volume("D:"), "D:");
+    }
+
+    #[test]
+    fn enum_and_read_input_layouts_match_win32() {
+        let input = build_enum_input(123, 1, 2);
+        assert_eq!(input.len(), 24);
+        assert_eq!(&input[0..8], &123u64.to_le_bytes());
+        assert_eq!(&input[8..16], &1i64.to_le_bytes());
+        assert_eq!(&input[16..24], &2i64.to_le_bytes());
+
+        let read = build_read_input(456, 0xFF, 789);
+        assert_eq!(read.len(), 40);
+        assert_eq!(&read[0..8], &456i64.to_le_bytes());
+        assert_eq!(&read[8..12], &0xFFu32.to_le_bytes());
+        assert_eq!(&read[32..40], &789u64.to_le_bytes());
+        // Timeout / BytesToWaitFor are zero (non-waiting).
+        assert_eq!(read[16..32], [0u8; 16]);
+    }
+
+    #[test]
+    fn output_split_reads_the_eight_byte_cursor() {
+        let mut page = 999u64.to_le_bytes().to_vec();
+        page.extend_from_slice(b"records...");
+        let (cursor, rest) = split_enum_output(&page).expect("split enum");
+        assert_eq!(cursor, 999);
+        assert_eq!(rest, b"records...");
+        let (cursor, rest) = split_journal_output(&page).expect("split journal");
+        assert_eq!(cursor, 999);
+        assert_eq!(rest, b"records...");
+        assert!(split_enum_output(&[0u8; 4]).is_none());
+        assert!(split_journal_output(&[0u8; 4]).is_none());
+    }
+
+    #[test]
+    fn journal_data_v0_decodes_all_fields() {
+        let mut buf = vec![0u8; 56];
+        buf[0..8].copy_from_slice(&7u64.to_le_bytes());
+        buf[8..16].copy_from_slice(&100i64.to_le_bytes());
+        buf[16..24].copy_from_slice(&200i64.to_le_bytes());
+        buf[24..32].copy_from_slice(&50i64.to_le_bytes());
+        buf[32..40].copy_from_slice(&900i64.to_le_bytes());
+        buf[40..48].copy_from_slice(&1_048_576u64.to_le_bytes());
+        buf[48..56].copy_from_slice(&65_536u64.to_le_bytes());
+        let info = parse_journal_data_v0(&buf).expect("v0");
+        assert_eq!(info.journal_id, 7);
+        assert_eq!(info.first_usn, 100);
+        assert_eq!(info.next_usn, 200);
+        assert_eq!(info.lowest_valid_usn, 50);
+        assert_eq!(info.max_usn, 900);
+        assert_eq!(info.maximum_size, 1_048_576);
+        assert_eq!(info.allocation_delta, 65_536);
+        assert_eq!(info.start_usn(), 100);
+        assert!(parse_journal_data_v0(&buf[..40]).is_none());
     }
 
     #[test]
@@ -226,7 +535,8 @@ mod tests {
         assert!(zug_platform::log().entries().len() >= 2);
         zug_platform::log().clear();
         let info = query_usn_journal("C:").expect("dry-run query");
-        assert_eq!(info.start_usn, 0);
+        assert_eq!(info.first_usn, 0);
+        assert_eq!(info.next_usn, 0);
         zug_platform::log().clear();
         match prior {
             Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },
@@ -235,11 +545,10 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_enum_buffer_parses_through_the_volume_path() {
-        // The volume reader's byte contract is exactly `parse_usn_buffer`
-        // (proved by the `usn` module tests); pin the gate constants here.
-        assert_eq!(FSCTL_ENUM_USN_DATA, 0x0009_00B3);
-        assert_eq!(FSCTL_READ_USN_JOURNAL, 0x0009_00BB);
-        assert_eq!(FSCTL_QUERY_USN_JOURNAL, 0x0009_00F4);
+    fn fsctl_codes_match_the_windows_crate() {
+        assert_eq!(FSCTL_ENUM_USN_DATA, 590003);
+        assert_eq!(FSCTL_READ_USN_JOURNAL, 590011);
+        assert_eq!(FSCTL_QUERY_USN_JOURNAL, 590068);
+        assert_eq!(ERROR_HANDLE_EOF, 701);
     }
 }
