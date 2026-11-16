@@ -73,3 +73,11 @@
 - Reviewed contact sheets and merged Batch 13: `[WINT-01,02,04,09]` (Settings catalog, Run/RunMRU, Hyper Key state machine, Emoji picker) and `[WIN-01..07,17]` (`zug-wm` planner/switcher/dry-run Win32, 41 tests).
 - Marked `APP-10`, `CALC-05`, `CLIP-04/07/08/09/10/11`, `WINT-01`, `WINT-02`, `WINT-09` `done` (**73 features done**); logged `WINT-04` as `blocked` in `NEEDS-USER.md` for human Raycast-closed verification; kept `WIN-01..07,17` `in-review` pending real-Windows check.
 - Pre-wired `zug-sys`, `zug-links`, `zug-config` (`serde_json`), and `zug-ai` (`eventsource-stream`, `serde_yaml`, `reqwest`, `Win32_Security_Credentials`); dispatched `sys-core` (`[SYS-01..08]`) + `links-core` (`[QL-01..03]`) in `run_ca4836e4eb42`.
+
+
+## Batch 15/16 Closeout & Long-Tail Pre-Scaffolding (2026-11-16 22:42)
+- Fixed `SYS-11` (`devices.rs` `IPolicyConfig` IID `{F8679F50-850A-41CF-9C72-430F290290C8}`, slot-13 `SetDefaultEndpoint`, `QueryInterface`, all 3 `ERole`s, `ComGuard`, `IMMDevice::Activate`), merged `sys-more` (`SYS-09..15`), and appended real-Windows check to `NEEDS-USER.md`.
+- Ran `zug-oracle` on `CORE-02,14` (`app-core`), fixed all 5 findings (`IsWindowVisible` check on `ShowWindow`, `Drop` restore, `SendInput` suppression gate, both `Win+Shift+F23` & `LCtrl+LWin+F23` Copilot chords, 2s readiness timeout & unhook error log), merged `app-core` (`CORE-02,14,18,24`) to `main`.
+- Merged `ext-core` (`EXT-01,03,04,05,06`, 67 unit tests, 5 scenarios, `wasmtime 29` runtime + UI tree + git store); marked `CORE-14,18,24`, `EXT-01,03..06` `done` (**108 / 180 done**) and `CORE-02` `blocked` in `NEEDS-USER.md`.
+- Pre-wired `zug-sys` (`SYS-16..28`), `zug-wm` (`WIN-18`), `zug-win` (`WINT-06,15`), `zug-ext` (`EXT-07`), and scaffolded `crates/zug-index` (`FILE-01..10`) and `crates/zug-snip` (`SNIP-01..04`); dispatched `clip-winv` (`CLIP-12`), `win-vd` (`WIN-18`), and `sys-tail` (`SYS-16..22`).
+- Next: run `cargo xtask check` on `main`, dispatch `file-core` (`zug-index`), `snip-core` (`zug-snip`), and Terra `wint-terra` (`WINT-06,15`).

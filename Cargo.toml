@@ -17,6 +17,8 @@ members = [
     "crates/zug-wm",
     "crates/zug-ai",
     "crates/zug-ext",
+    "crates/zug-index",
+    "crates/zug-snip",
     "crates/zugctl",
 ]
 
@@ -61,3 +63,5 @@ zug-win = { path = "crates/zug-win" }
 zug-wm = { path = "crates/zug-wm" }
 zug-ai = { path = "crates/zug-ai" }
 zug-ext = { path = "crates/zug-ext" }
+zug-index = { path = "crates/zug-index" }
+zug-snip = { path = "crates/zug-snip" }

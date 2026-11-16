@@ -9,6 +9,7 @@ description = "Windows Settings catalog, Control Panel, Emoji picker, and OS int
 emojis = "0.6"
 pulldown-cmark = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "process", "rt-multi-thread", "time"] }
@@ -24,6 +25,7 @@ windows = { version = "0.61", features = [
     "Media_Ocr",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_JobObjects",
     "Win32_System_Power",

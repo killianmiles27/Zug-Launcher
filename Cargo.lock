@@ -8640,13 +8640,34 @@ name = "zug-ext"
 version = "0.1.0"
 dependencies = [
  "cron",
+ "reqwest",
  "serde",
  "serde_json",
  "toml 0.8.23",
  "wasmtime",
+ "windows 0.61.3",
  "zug-lab",
  "zug-platform",
  "zug-search",
+]
+
+[[package]]
+name = "zug-index"
+version = "0.1.0"
+dependencies = [
+ "frizbee",
+ "image",
+ "notify",
+ "pulldown-cmark",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
+ "zug-ui",
 ]
 
 [[package]]
@@ -8698,6 +8719,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zug-snip"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "windows 0.61.3",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
+]
+
+[[package]]
 name = "zug-sys"
 version = "0.1.0"
 dependencies = [
@@ -8723,6 +8759,7 @@ dependencies = [
  "emojis",
  "pulldown-cmark",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",
