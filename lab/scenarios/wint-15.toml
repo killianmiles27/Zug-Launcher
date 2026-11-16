@@ -1,0 +1,34 @@
+# WINT-15 — Dictation (speech to text)
+
+id = "srch-wint-15"
+title = "Dictation: search shell + WASAPI/STT/paste/note unit proof"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "powershell"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "dictation-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "PowerShell 7"
+query = "powershell"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -46,3 +46,7 @@ pub mod scripts;
 pub mod selection;
 pub mod settings;
 pub mod translator;
+
+pub mod browser;
+pub mod catalog;
+pub mod dictation;
