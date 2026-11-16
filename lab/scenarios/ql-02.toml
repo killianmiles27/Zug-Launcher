@@ -1,0 +1,40 @@
+# QL-02 — Quicklink import/export (smoke).
+#
+# Runner status: same shell-smoke contract as ql-01 (the unified search
+# does not surface quicklink rows yet; the coordinator wires them after
+# Batch 7 merges). The Raycast JSON `{name, link, iconName, openWith}`
+# behaviour — golden-array parse, exact export/import round-trip, config
+# conversion, malformed-JSON rejection — is asserted deterministically in
+# crates/zug-links/src/import_export.rs tests (`parses_raycast_golden_array`,
+# `export_and_import_round_trip_exactly`, `config_quicklinks_convert_both_ways`)
+# plus the preset round-trip in presets::tests. No filesystem or network
+# import happens inside a scenario, so nothing here imports real files.
+
+id = "ql-02"
+title = "Import/export smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "import-empty"
+
+[[step]]
+type = "github"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "import-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

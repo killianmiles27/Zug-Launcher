@@ -1,0 +1,54 @@
+# QL-01 — Quicklinks with arguments (smoke).
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# quicklink rows yet (that is the coordinator-owned integration point in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shots — while every quicklink behaviour it stands for is asserted
+# deterministically in crates/zug-links unit tests (no host browser or
+# network is ever touched: launch is FakeRunner / dry-run gated, see
+# launch.rs, and favicon fetches use FakeFetcher, see favicon.rs):
+#
+#   * positional {argument}, named {arg}, defaults {arg|default:...} and
+#     dynamic {clipboard}/{date}/{time}/{uuid} placeholders — template::tests
+#   * percent-encoding + URL validation with `url` — template + launch tests
+#   * browser-profile / Open With command building — launch::tests
+#   * preset library (Google, GitHub, YouTube, MDN, Rust Docs, …) — presets::tests
+#   * favicon cache + dry-run-gated HTTP seam — favicon::tests
+#
+# Proposed quicklink steps for the runner once the coordinator wires
+# quicklink rows into LauncherView (unsupported keys today, so kept as
+# comments, following clip-01's pattern):
+#   [[step]] type = "google"
+#   [[step]] key = "enter"   # renders + dry-run-launches the Google preset
+
+id = "ql-01"
+title = "Quicklinks smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "quicklinks-empty"
+
+[[step]]
+type = "google"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "quicklinks-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
