@@ -23,3 +23,9 @@
 - Marked `LAB-05`, `LAB-06`, `LAB-07`, `LAB-10` `done` (9/10 `LAB-*` done; `LAB-09` awaiting consumer); marked `CORE-01` `blocked` in `NEEDS-USER.md` for manual Raycast-closed smoke check; unblocked `CORE-03` (`depends_on: [LAB-01]`) and prepped `CORE-08` design notes.
 - Verified full `cargo xtask check` green on `main` (fmt, clippy, workspace tests incl. `tests/ranking.toml` + 71 `xtask` tests, 169 selftest checks across 7 scenarios, `ui-lint clean`).
 - Next: dispatch Batch 5 (`CORE-03`, `CORE-04`, `CORE-08`, `CORE-16`) in parallel across 4 Muse workers.
+
+## 2026-11-16 18:00 — Batch 5 Complete (`CORE-03`, `CORE-04`, `CORE-08`, `CORE-16`) & GPUI Capture Fix
+- Merged `CORE-03` (`window_lifecycle`), `CORE-04` (`monitor` + `placement`), `CORE-16` (`instance_lock` + `zug://` `deeplink`), and `CORE-08` (`glass` DWM acrylic + GPUI tint/1px top rim/sheen/border/noise after 4 `zug-oracle` fixes + `APPROVE` re-review). Marked `LAB-09`, `CORE-03`, `CORE-04`, `CORE-08`, `CORE-16` `done` (all 10 `LAB-*` now `done`, 14 total `done`).
+- Diagnosed & fixed `[0,0,0,0]` GPUI capture frames in `crates/zug-app/src/lab.rs` (defer `place_lab_window` via `cx.spawn` outside `&mut App` borrow so `WM_SIZE` -> `bounds_changed` updates `viewport_size`/`content_mask` to `750x474`); serialized `zug-app` `set_lab_mode` tests via `lab_test_guard()`.
+- Verified real rendered `CORE-08` `contact-sheet.png` (`target/lab/run-10336/contact-sheet.png`) and full `cargo xtask check` green on `main` (169/169 selftest checks, `ui-lint` 40 nodes clean).
+- Next: dispatch Batch 6 (`SRCH-01`, `CORE-05`, `CORE-06`, `CORE-07`) in parallel across 4 Muse workers with disjoint file ownership.

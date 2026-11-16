@@ -4,7 +4,7 @@ title: Liquid-glass backdrop (dark blue/black)
 area: Core shell
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review
@@ -33,7 +33,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Done when
 - [x] lab/scenarios/core-08.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
 - [x] ui-lint clean
 - [x] no Perf Budget regression
 
@@ -53,3 +53,7 @@ Lab scenario + ui-lint + golden shot
   3. `SetWindowCompositionAttribute` is cached in `static SET_WCA: OnceLock<Option<SetComposition>>` (`cached_set_wca`), resolving `user32.dll` once per process (`GetModuleHandleW` first, `LoadLibraryW` fallback); `LauncherView` gained `glass_attempted` + public `find_glass_window()` so it retries only while no HWND exists and latches once an HWND was present (success or failure) instead of spinning DWM/WCA calls every frame. Tests: `no_glass_window_headlessly`, `launcher_starts_without...` asserts `!attempted`.
   4. Bare `px(1.0)`/`.border_1()` replaced with `glass::hairline_thickness()` = `layout.spacing[0] / lint.grid` (`1.0` at 100% today) used by both the top-rim height `.h(px(hairline_thickness()))` and the root `.border(px(hairline_thickness()))`. Test: `hairline_is_token_derived_not_a_bare_literal`.
   - Evidence after fixes: `cargo xtask check` PASS (fmt/clippy/test/spec/perf-smoke/lab-selftest/ui-lint 40 nodes, `xtask check passed`); `cargo xtask lab --filter core-08` PASS (`run-352`, `top Toggle HDR row_count=1 lint clean 15 nodes keystroke 0.016 ms`), `target/lab/run-352/contact-sheet.png`.
+- Coordinator review & closeout (`2026-11-16`, `done`):
+  - `zug-oracle` (`gpt-6.1-sol`) re-review verdict: `APPROVE` (all 4 fixes verified).
+  - Fixed root cause of `[0,0,0,0]` GPUI capture frames in `crates/zug-app/src/lab.rs` (placed lab window via `cx.spawn` outside `&mut App` borrow so `WM_SIZE` -> `bounds_changed` updates `viewport_size` to `750x474`); re-ran `cargo xtask lab --filter core-08` (`target/lab/run-10336/contact-sheet.png`) and visually verified the navy tint (`window_tint`), 1 px top rim (`glass_rim_top`), diagonal sheen (`glass_sheen`), rounded corners, and hairline border (`glass_border`).
+  - `cargo xtask check` passed on `main` post-merge (`lab-selftest` 169 checks, `ui-lint` 40 nodes clean).

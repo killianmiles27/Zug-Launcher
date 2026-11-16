@@ -18,6 +18,7 @@ zug-ui = { workspace = true }
 # clock) and applies its window guarantees through zug-platform.
 zug-lab = { workspace = true }
 zug-platform = { workspace = true }
+zug-search = { workspace = true }
 # LAB-03: frame capture (`zugctl shot`). `image` encodes the PNG in
 # crates/zug-app/src/capture.rs (same 0.25 line `gpui` uses); PNG only.
 image = { workspace = true }
