@@ -99,12 +99,12 @@ fn yiq_delta(a: [u8; 4], b: [u8; 4]) -> f32 {
     let bg = f32::from(bg) * f32::from(ba) / 255.0;
     let bb = f32::from(bb) * f32::from(ba) / 255.0;
 
-    let dy = (ar * 0.298_895_31 + ag * 0.586_622_47 + ab * 0.114_482_23)
-        - (br * 0.298_895_31 + bg * 0.586_622_47 + bb * 0.114_482_23);
-    let di = (ar * 0.595_977_99 - ag * 0.274_176_10 - ab * 0.321_801_89)
-        - (br * 0.595_977_99 - bg * 0.274_176_10 - bb * 0.321_801_89);
-    let dq = (ar * 0.211_470_17 + ag * 0.522_617_11 - ab * 0.734_087_28)
-        - (br * 0.211_470_17 + bg * 0.522_617_11 - bb * 0.734_087_28);
+    let dy = (ar * 0.298_895_3 + ag * 0.586_622_5 + ab * 0.114_482_2)
+        - (br * 0.298_895_3 + bg * 0.586_622_5 + bb * 0.114_482_2);
+    let di = (ar * 0.595_978 - ag * 0.274_176_1 - ab * 0.321_801_9)
+        - (br * 0.595_978 - bg * 0.274_176_1 - bb * 0.321_801_9);
+    let dq = (ar * 0.211_470_2 + ag * 0.522_617_1 - ab * 0.734_087_3)
+        - (br * 0.211_470_2 + bg * 0.522_617_1 - bb * 0.734_087_3);
     0.505_3 * dy * dy + 0.299 * di * di + 0.195_7 * dq * dq
 }
 
@@ -114,11 +114,14 @@ struct ImageDiff {
     /// Mean normalised YIQ delta in [0, 1]; 0 is identical.
     score: f32,
     /// Pixels whose delta exceeds [`DIFFERENT_DELTA_CUTOFF`].
+    #[cfg_attr(not(test), allow(dead_code, reason = "asserted by golden unit tests"))]
     differing_pixels: u64,
     /// Differing pixels as a fraction of the max-dimension frame.
     differing_fraction: f32,
     /// Frame size compared (elementwise maximum when sizes differ).
+    #[cfg_attr(not(test), allow(dead_code, reason = "asserted by golden unit tests"))]
     width: u32,
+    #[cfg_attr(not(test), allow(dead_code, reason = "asserted by golden unit tests"))]
     height: u32,
     /// The two frames have different dimensions.
     dimension_mismatch: bool,
@@ -288,9 +291,7 @@ fn collect_candidates(candidate: &Path) -> Vec<PathBuf> {
 }
 
 fn file_name_key(path: &Path) -> Option<String> {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned)
+    path.file_name().and_then(|n| n.to_str()).map(str::to_owned)
 }
 
 fn modified(path: &Path) -> SystemTime {
@@ -392,10 +393,8 @@ fn run_compare(cfg: &GoldenConfig) -> Result<GoldenReport, String> {
     }
     let candidates = collect_candidates(&cfg.candidate);
     let index = index_candidates(&candidates);
-    let golden_names: std::collections::HashSet<String> = goldens
-        .iter()
-        .filter_map(|p| file_name_key(p))
-        .collect();
+    let golden_names: std::collections::HashSet<String> =
+        goldens.iter().filter_map(|p| file_name_key(p)).collect();
 
     let mut entries = Vec::new();
     for golden in &goldens {
@@ -502,8 +501,13 @@ fn bless_file(src: &Path, golden_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(golden_dir)
         .map_err(|err| format!("cannot create {}: {err}", golden_dir.display()))?;
     let dest = golden_dir.join(name);
-    std::fs::copy(src, &dest)
-        .map_err(|err| format!("cannot bless {} -> {}: {err}", src.display(), dest.display()))?;
+    std::fs::copy(src, &dest).map_err(|err| {
+        format!(
+            "cannot bless {} -> {}: {err}",
+            src.display(),
+            dest.display()
+        )
+    })?;
     Ok(dest)
 }
 
@@ -611,8 +615,8 @@ fn bless_directory(src_dir: &Path, golden_dir: &Path) -> Result<Vec<PathBuf>, St
         let Some(fname) = file_name_key(src) else {
             continue;
         };
-        let bytes = std::fs::read(src)
-            .map_err(|err| format!("cannot read {}: {err}", src.display()))?;
+        let bytes =
+            std::fs::read(src).map_err(|err| format!("cannot read {}: {err}", src.display()))?;
         match by_name.get(&fname) {
             Some(existing) if *existing == bytes => {}
             Some(_) => {
@@ -740,16 +744,14 @@ fn parse_args(root: &Path, args: &[String]) -> Result<ParsedArgs, String> {
                 cfg.threshold = threshold;
             }
             "--bless" => {
-                let value = it
-                    .next()
-                    .ok_or_else(|| "--bless needs a name".to_owned())?;
+                let value = it.next().ok_or_else(|| "--bless needs a name".to_owned())?;
                 cfg.bless = Some(value.clone());
             }
             other if !other.starts_with('-') => {
                 if positional.is_some() {
                     return Err(format!("unexpected argument {other:?}"));
                 }
-                positional = Some(other.clone());
+                positional = Some(other.to_owned());
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -1011,14 +1013,21 @@ mod tests {
             &solid(16, 16, [100, 100, 100, 255]),
             &solid(16, 16, [101, 100, 100, 255]),
         );
-        assert!(diff.score > 0.0 && diff.score < 0.001, "score {}", diff.score);
+        assert!(
+            diff.score > 0.0 && diff.score < 0.001,
+            "score {}",
+            diff.score
+        );
         assert!(diff.passes(DEFAULT_THRESHOLD));
         assert!(!diff.passes(0.0));
     }
 
     #[test]
     fn compare_dimension_mismatch_fails_and_counts_overshoot() {
-        let diff = compare_images(&solid(8, 4, [50, 50, 50, 255]), &solid(4, 8, [50, 50, 50, 255]));
+        let diff = compare_images(
+            &solid(8, 4, [50, 50, 50, 255]),
+            &solid(4, 8, [50, 50, 50, 255]),
+        );
         assert!(diff.dimension_mismatch);
         assert_eq!((diff.width, diff.height), (8, 8));
         // Overlapping 4x4 matches; the remaining 48 pixels overshoot.
@@ -1035,10 +1044,7 @@ mod tests {
 
     #[test]
     fn passes_respects_the_threshold_boundary() {
-        let mut diff = compare_images(
-            &solid(2, 2, [0, 0, 0, 255]),
-            &solid(2, 2, [0, 0, 0, 255]),
-        );
+        let mut diff = compare_images(&solid(2, 2, [0, 0, 0, 255]), &solid(2, 2, [0, 0, 0, 255]));
         diff.score = 0.02;
         assert!(diff.passes(0.02));
         assert!(!diff.passes(0.019));
@@ -1076,7 +1082,10 @@ mod tests {
 
     #[test]
     fn heatmap_paints_dimension_overshoot_magenta() {
-        let heat = create_heatmap(&solid(6, 2, [50, 50, 50, 255]), &solid(2, 6, [50, 50, 50, 255]));
+        let heat = create_heatmap(
+            &solid(6, 2, [50, 50, 50, 255]),
+            &solid(2, 6, [50, 50, 50, 255]),
+        );
         assert_eq!(heat.dimensions(), (6, 6));
         assert_eq!(heat.get_pixel(5, 5).0, OVERSHOOT_MAGENTA.0);
         assert_eq!(heat.get_pixel(1, 1).0, [0, 0, 0, 255]);
@@ -1117,7 +1126,10 @@ mod tests {
     #[test]
     fn list_pngs_finds_nested_pngs_sorted_and_ignores_the_rest() {
         let dir = TempDir::new("listing");
-        write_png(&dir.0.join("b").join("two.png"), &solid(2, 2, [0, 0, 0, 255]));
+        write_png(
+            &dir.0.join("b").join("two.png"),
+            &solid(2, 2, [0, 0, 0, 255]),
+        );
         write_png(&dir.0.join("a.png"), &solid(2, 2, [0, 0, 0, 255]));
         write_png(&dir.0.join("UPPER.PNG"), &solid(2, 2, [0, 0, 0, 255]));
         std::fs::write(dir.0.join("notes.txt"), b"not a png").expect("writes txt");
@@ -1129,7 +1141,7 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["a.png", "two.png", "UPPER.PNG"]
+            ["UPPER.PNG", "a.png", "two.png"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<Vec<_>>()
@@ -1173,7 +1185,10 @@ mod tests {
     fn compare_with_no_goldens_passes() {
         let dir = TempDir::new("no-goldens");
         let cfg = config_in(&dir);
-        write_png(&dir.0.join("candidates").join("a.png"), &solid(4, 4, [9, 9, 9, 255]));
+        write_png(
+            &dir.0.join("candidates").join("a.png"),
+            &solid(4, 4, [9, 9, 9, 255]),
+        );
         let report = run_compare(&cfg).expect("compare runs");
         assert_eq!(report.goldens_found, 0);
         assert!(report.entries.is_empty());
@@ -1260,7 +1275,10 @@ mod tests {
     fn compare_golden_without_candidate_fails() {
         let dir = TempDir::new("missing-candidate");
         let cfg = config_in(&dir);
-        write_png(&dir.0.join("golden").join("win.png"), &solid(4, 4, [1, 1, 1, 255]));
+        write_png(
+            &dir.0.join("golden").join("win.png"),
+            &solid(4, 4, [1, 1, 1, 255]),
+        );
         let report = run_compare(&cfg).expect("compare runs");
         assert!(!report.is_pass());
         assert_eq!(report.entries.len(), 1);
@@ -1273,7 +1291,10 @@ mod tests {
         let cfg = config_in(&dir);
         let img = solid(8, 8, [5, 5, 5, 255]);
         golden_and_candidate(&dir, "win.png", &img, &img);
-        write_png(&dir.0.join("candidates").join("fresh.png"), &solid(8, 8, [9, 9, 9, 255]));
+        write_png(
+            &dir.0.join("candidates").join("fresh.png"),
+            &solid(8, 8, [9, 9, 9, 255]),
+        );
         let report = run_compare(&cfg).expect("compare runs");
         assert!(report.is_pass(), "unblessed candidates never fail");
         let skipped: Vec<_> = report
@@ -1308,9 +1329,15 @@ mod tests {
         let matching = solid(8, 8, [255, 0, 0, 255]);
         let different = solid(8, 8, [0, 0, 255, 255]);
         write_png(&dir.0.join("golden").join("win.png"), &golden);
-        write_png(&dir.0.join("candidates").join("a-old").join("win.png"), &matching);
+        write_png(
+            &dir.0.join("candidates").join("a-old").join("win.png"),
+            &matching,
+        );
         // Newer run's red->blue swap must not be masked by the old match.
-        write_png(&dir.0.join("candidates").join("b-new").join("win.png"), &different);
+        write_png(
+            &dir.0.join("candidates").join("b-new").join("win.png"),
+            &different,
+        );
         let report = run_compare(&cfg).expect("compare runs");
         assert!(!report.is_pass(), "newest candidate decides the run");
         assert!(cfg.diff_dir.join("win.heatmap.png").is_file());
@@ -1340,10 +1367,16 @@ mod tests {
         let cfg = config_in(&dir);
         std::fs::create_dir_all(dir.0.join("golden")).expect("golden creates");
         std::fs::write(dir.0.join("golden").join("broken.png"), b"not a png").expect("writes");
-        write_png(&dir.0.join("candidates").join("broken.png"), &solid(4, 4, [1, 1, 1, 255]));
+        write_png(
+            &dir.0.join("candidates").join("broken.png"),
+            &solid(4, 4, [1, 1, 1, 255]),
+        );
         let report = run_compare(&cfg).expect("compare runs");
         assert!(!report.is_pass());
-        assert!(matches!(report.entries[0].status, EntryStatus::DecodeError(_)));
+        assert!(matches!(
+            report.entries[0].status,
+            EntryStatus::DecodeError(_)
+        ));
     }
 
     #[test]
@@ -1352,9 +1385,15 @@ mod tests {
         let golden = solid(16, 16, [100, 100, 100, 255]);
         let candidate = solid(16, 16, [101, 100, 100, 255]);
         golden_and_candidate(&dir, "win.png", &golden, &candidate);
-        let strict = GoldenConfig { threshold: 0.0, ..config_in(&dir) };
+        let strict = GoldenConfig {
+            threshold: 0.0,
+            ..config_in(&dir)
+        };
         assert!(!run_compare(&strict).expect("strict").is_pass());
-        let lenient = GoldenConfig { threshold: 0.5, ..config_in(&dir) };
+        let lenient = GoldenConfig {
+            threshold: 0.5,
+            ..config_in(&dir)
+        };
         assert!(run_compare(&lenient).expect("lenient").is_pass());
     }
 
@@ -1378,11 +1417,12 @@ mod tests {
     fn bless_accepts_the_extension_and_an_explicit_path() {
         let dir = TempDir::new("bless-ext");
         let cfg = config_in(&dir);
-        let src = dir.0.join("shots").join("win.png");
-        write_png(&src, &solid(6, 6, [1, 2, 3, 255]));
+        write_png(&cfg.candidate.join("win.png"), &solid(6, 6, [1, 2, 3, 255]));
         let by_name = run_bless(&cfg, "win.png").expect("bless with extension");
         assert_eq!(by_name, vec![cfg.golden_dir.join("win.png")]);
         std::fs::remove_file(cfg.golden_dir.join("win.png")).expect("unblesses");
+        let src = dir.0.join("shots").join("win.png");
+        write_png(&src, &solid(6, 6, [1, 2, 3, 255]));
         let by_path = run_bless(&cfg, &src.to_string_lossy()).expect("bless by path");
         assert_eq!(by_path, vec![cfg.golden_dir.join("win.png")]);
     }
@@ -1407,10 +1447,19 @@ mod tests {
         let dir = TempDir::new("bless-collide");
         let cfg = config_in(&dir);
         let scn = dir.0.join("candidates").join("scn");
-        write_png(&scn.join("one").join("win.png"), &solid(4, 4, [255, 0, 0, 255]));
-        write_png(&scn.join("two").join("win.png"), &solid(4, 4, [0, 0, 255, 255]));
+        write_png(
+            &scn.join("one").join("win.png"),
+            &solid(4, 4, [255, 0, 0, 255]),
+        );
+        write_png(
+            &scn.join("two").join("win.png"),
+            &solid(4, 4, [0, 0, 255, 255]),
+        );
         let err = run_bless(&cfg, "scn").expect_err("colliding names refuse");
-        assert!(err.contains("duplicate"), "error explains the collision: {err}");
+        assert!(
+            err.contains("duplicate"),
+            "error explains the collision: {err}"
+        );
         assert!(!cfg.golden_dir.join("win.png").exists());
     }
 
@@ -1418,9 +1467,15 @@ mod tests {
     fn bless_unknown_name_errors() {
         let dir = TempDir::new("bless-unknown");
         let cfg = config_in(&dir);
-        write_png(&dir.0.join("candidates").join("win.png"), &solid(4, 4, [1, 1, 1, 255]));
+        write_png(
+            &dir.0.join("candidates").join("win.png"),
+            &solid(4, 4, [1, 1, 1, 255]),
+        );
         let err = run_bless(&cfg, "nope").expect_err("unknown names refuse");
-        assert!(err.contains("no candidate"), "error names the problem: {err}");
+        assert!(
+            err.contains("no candidate"),
+            "error names the problem: {err}"
+        );
         assert!(!cfg.golden_dir.join("nope.png").exists());
     }
 
@@ -1434,23 +1489,42 @@ mod tests {
         let parsed = parse_args(root, &args(&[])).expect("empty args parse");
         assert!(!parsed.help);
         assert!(parsed.cfg.bless.is_none());
-        assert_eq!(parsed.cfg.golden_dir, Path::new("/repo/lab/golden").to_path_buf());
-        assert_eq!(parsed.cfg.candidate, Path::new("/repo/target/lab").to_path_buf());
-        assert_eq!(parsed.cfg.diff_dir, Path::new("/repo/target/lab/golden-diffs").to_path_buf());
+        assert_eq!(
+            parsed.cfg.golden_dir,
+            Path::new("/repo/lab/golden").to_path_buf()
+        );
+        assert_eq!(
+            parsed.cfg.candidate,
+            Path::new("/repo/target/lab").to_path_buf()
+        );
+        assert_eq!(
+            parsed.cfg.diff_dir,
+            Path::new("/repo/target/lab/golden-diffs").to_path_buf()
+        );
         assert_eq!(parsed.cfg.threshold, DEFAULT_THRESHOLD);
     }
 
     #[test]
     fn parse_positional_and_flags() {
         let root = Path::new("/repo");
-        let parsed = parse_args(root, &args(&["out", "--threshold", "0.01", "--bless", "srch-02"]))
-            .expect("bless args parse");
+        let parsed = parse_args(
+            root,
+            &args(&["out", "--threshold", "0.01", "--bless", "srch-02"]),
+        )
+        .expect("bless args parse");
         assert_eq!(parsed.cfg.candidate, Path::new("out").to_path_buf());
         assert_eq!(parsed.cfg.threshold, 0.01);
         assert_eq!(parsed.cfg.bless.as_deref(), Some("srch-02"));
         let parsed = parse_args(
             root,
-            &args(&["--candidate-dir", "shots", "--golden-dir", "g", "--diff-dir", "d"]),
+            &args(&[
+                "--candidate-dir",
+                "shots",
+                "--golden-dir",
+                "g",
+                "--diff-dir",
+                "d",
+            ]),
         )
         .expect("dir flags parse");
         assert_eq!(parsed.cfg.candidate, Path::new("shots").to_path_buf());

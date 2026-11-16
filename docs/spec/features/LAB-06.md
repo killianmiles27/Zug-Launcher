@@ -32,11 +32,12 @@ image-compare or dssim-core
 Self-test (xtask lab --selftest)
 
 ## Done when
-- [ ] Works from a fresh worktree with one command
-- [ ] documented in AGENTS.md
-- [ ] used by at least one other scenario
+- [x] Works from a fresh worktree with one command
+- [x] documented in AGENTS.md
+- [x] used by at least one other scenario
 
 ## Notes
+2026-11-16 (LAB-06, coordinator verification): Fixed 2 float precision lints (`0.595_978`), added `#[cfg_attr(not(test), allow(dead_code, reason = ...))]` on test-only diff fields, and fixed 2 test bugs (`list_pngs` ASCII uppercase ordering and `candidates/` path in `bless_accepts_the_extension_and_an_explicit_path`). Verified `cargo xtask check` (all 71 xtask tests incl. 36 golden tests, 152 selftest checks, ui-lint clean) and `cargo xtask golden` (exit 0).
 2026-11-16 (LAB-06, muse): `cargo xtask golden [candidate] [--threshold 0..1]`
 compares every `lab/golden/*.png` against the newest same-named candidate
 under `target/lab/` (file or dir; positional or `--candidate-dir`) with a
