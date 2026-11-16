@@ -1,11 +1,15 @@
 //! `zug-app` — the `zug.exe` launcher shell.
 //!
-//! **Bootstrap:** one empty, fixed-size glass window whose geometry and colours
-//! come from [`zug_ui::Tokens`]. The search bar, result list and footer arrive
-//! with CORE-*/SRCH-* features. `hotkey` exposes the Alt+Space registration
-//! API but installs nothing on its own: lab mode never installs a hotkey or
-//! hook, so running `zug` during development cannot fight the user's real
-//! launcher (AGENTS.md §2.2).
+//! The window is fixed at the token geometry (750×474) over the CORE-08
+//! liquid-glass surface ([`glass::glass_root`]). On top of the glass the
+//! root shell (SRCH-01) renders the token search bar, sectioned result
+//! rows and footer from the live lab snapshot — or, for the real
+//! window with no lab state, from the unified empty-query catalog —
+//! so `zugctl state`, the layout dump and the presented pixels carry
+//! the same titles, tags and selection. `hotkey` exposes the
+//! Alt+Space registration API but installs nothing on its own: lab mode
+//! never installs a hotkey or hook, so running `zug` during
+//! development cannot fight the user's real launcher (AGENTS.md §2.2).
 
 pub mod capture;
 pub mod deeplink;
@@ -15,13 +19,18 @@ pub mod hotkey;
 pub mod lab;
 pub mod placement;
 pub mod restore_focus;
+pub mod search;
 pub mod window_lifecycle;
 pub mod window_mode;
 
+use std::sync::Arc;
+
 use gpui::{
-    px, size, App, Bounds, Context, IntoElement, Render, SharedString, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    div, px, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render, Styled,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
+use zug_lab::state::{Row, StateSnapshot};
+use zug_lab::LabAppState;
 use zug_ui::{Rgba, Tokens};
 
 /// Window title, also used by the lab layout dump in LAB-02.
@@ -44,8 +53,8 @@ pub fn window_options(cx: &App) -> WindowOptions {
 
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from(WINDOW_TITLE)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(gpui::SharedString::from(WINDOW_TITLE)),
             appears_transparent: false,
             traffic_light_position: None,
         }),
@@ -58,24 +67,38 @@ pub fn window_options(cx: &App) -> WindowOptions {
 
 /// Root view of the launcher window.
 ///
-/// It is intentionally empty for now: every colour and size below comes from
-/// [`Tokens`] through [`glass`], so ui-lint can trust it once LAB-* adds the
-/// linter. The view paints the CORE-08 glass surface ([`glass::glass_root`])
-/// and applies the DWM backdrop once per window ([`glass::try_apply_glass`]):
-/// it retries only while no HWND exists yet, and latches once an attempt
-/// succeeded or an HWND was present but failed, so DWM/WCA calls never
-/// spin on every render frame.
-#[derive(Clone, Copy, Debug, Default)]
+/// Paints the CORE-08 glass surface and applies the DWM backdrop once
+/// per window: it retries only while no HWND exists yet, and latches
+/// once an attempt succeeded or an HWND was present but failed, so
+/// DWM/WCA calls never spin on every render frame.
+///
+/// On top of the glass it renders the SRCH-01 root shell. Lab windows
+/// are created with [`LauncherView::with_app_state`]: the rendered
+/// search bar, rows and footer follow the shared [`LabAppState`], and
+/// the view re-snapshots only when the state's version moves (idle
+/// frames never re-rank). A closed launcher renders as the bare glass,
+/// matching the closed layout dump. The real window ([`LauncherView::new`])
+/// renders the unified empty-query catalog directly.
+#[derive(Clone, Debug, Default)]
 pub struct LauncherView {
     glass_applied: bool,
     glass_attempted: bool,
+    app_state: Option<Arc<LabAppState>>,
+    viewed_version: Option<u64>,
+    viewed_snapshot: Option<StateSnapshot>,
 }
 
 impl LauncherView {
+    /// Standalone window: the unified empty-query root shell.
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lab window sharing `app_state` with the automation pipe.
+    pub fn with_app_state(app_state: Arc<LabAppState>) -> Self {
         Self {
-            glass_applied: false,
-            glass_attempted: false,
+            app_state: Some(app_state),
+            ..Self::default()
         }
     }
 
@@ -107,6 +130,29 @@ impl LauncherView {
     pub fn glass_attempted(&self) -> bool {
         self.glass_attempted
     }
+
+    /// The shared lab state, when this is a lab window.
+    pub fn app_state(&self) -> Option<&Arc<LabAppState>> {
+        self.app_state.as_ref()
+    }
+
+    /// Snapshot for this frame, re-read only on mutation.
+    fn snapshot_for_render(&mut self) -> StateSnapshot {
+        if let Some(state) = &self.app_state {
+            let version = state.version();
+            let fresh = self.viewed_version != Some(version);
+            if fresh || self.viewed_snapshot.is_none() {
+                let snapshot = state.snapshot();
+                self.viewed_version = Some(version);
+                self.viewed_snapshot = Some(snapshot);
+            }
+        } else if self.viewed_snapshot.is_none() {
+            self.viewed_snapshot = Some(search::standalone_snapshot());
+        }
+        self.viewed_snapshot
+            .clone()
+            .expect("render cache is filled")
+    }
 }
 
 impl Render for LauncherView {
@@ -122,8 +168,269 @@ impl Render for LauncherView {
             }
             // No HWND yet (headless / window not created): retry next frame.
         }
-        glass::glass_root()
+        let root = glass::glass_root();
+        let snapshot = self.snapshot_for_render();
+        if !snapshot.visible {
+            // Closed launcher: the bare window (the dump does the same).
+            return root;
+        }
+        root.child(root_shell(snapshot))
     }
+}
+
+/// The token root shell over the glass: search bar, divider, list,
+/// divider, footer. Full-size relative column so it paints above the
+/// absolute glass layers.
+fn root_shell(snapshot: StateSnapshot) -> impl IntoElement {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(search_bar(&snapshot))
+        .child(divider())
+        .child(result_list(&snapshot))
+        .child(divider())
+        .child(footer(&snapshot))
+}
+
+/// 56 px search bar: logo, query/placeholder, Quick AI hint.
+fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let input = &tokens.type_.search_input;
+    let (text, color) = if snapshot.query.is_empty() {
+        (tokens.type_.placeholder.clone(), tokens.color.text_tertiary)
+    } else {
+        (snapshot.query.clone(), tokens.color.text_primary)
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.search_bar_height))
+        .px(px(layout.spacing[3]))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(layout.logo_size))
+                .rounded(px(layout.row_radius))
+                .bg(gpui_color(tokens.color.accent_soft))
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                        .text_color(gpui_color(tokens.color.accent))
+                        .child("Z"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(input.size))
+                .font_weight(FontWeight(input.weight as f32))
+                .text_color(gpui_color(color))
+                .truncate()
+                .child(text),
+        )
+        .child(
+            div()
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child("Quick AI  Tab"),
+        )
+}
+
+/// 1 px divider under the search bar and above the footer.
+fn divider() -> impl IntoElement {
+    div()
+        .h(px(glass::hairline_thickness()))
+        .bg(gpui_color(Tokens::get().color.divider))
+}
+
+/// Sectioned result list: one header per group, 40 px rows.
+fn result_list(snapshot: &StateSnapshot) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_hidden();
+    if snapshot.rows.is_empty() {
+        let title = snapshot
+            .sections
+            .first()
+            .map(|section| section.title.clone())
+            .unwrap_or_else(|| "Commands".to_owned());
+        return list.child(section_header(&title)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(layout.row_height))
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child("No results"),
+                ),
+        );
+    }
+    let mut index = 0_usize;
+    if snapshot.sections.len() <= 1 {
+        let title = snapshot
+            .sections
+            .first()
+            .map(|section| section.title.clone())
+            .unwrap_or_else(|| "Commands".to_owned());
+        list = list.child(section_header(&title));
+        for row in &snapshot.rows {
+            list = list.child(result_row(row, index == snapshot.selection));
+            index += 1;
+        }
+        return list;
+    }
+    // Multi-section snapshot: rows arrive grouped, so a header opens
+    // whenever the row's section changes.
+    let mut current: Option<String> = None;
+    for row in &snapshot.rows {
+        let (_, title) = search::section_for_tag(&row.tag);
+        if current.as_deref() != Some(title.as_str()) {
+            list = list.child(section_header(&title));
+            current = Some(title);
+        }
+        list = list.child(result_row(row, index == snapshot.selection));
+        index += 1;
+    }
+    list
+}
+
+/// `section_header` type token as a header line.
+fn section_header(title: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let style = &tokens.type_.section_header;
+    div()
+        .px(px(tokens.layout.spacing[2]))
+        .py(px(tokens.layout.spacing[0]))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .child(title.to_owned())
+}
+
+/// One 40 px result row: icon badge, title + subtitle, type tag.
+fn result_row(row: &Row, selected: bool) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let initial = row.title.chars().next().unwrap_or('?').to_string();
+    let mut row_div = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .h(px(layout.row_height))
+        .px(px(layout.spacing[1]))
+        .rounded(px(layout.row_radius));
+    if selected {
+        row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+    }
+    row_div
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(layout.row_icon))
+                .rounded(px(layout.row_radius))
+                .bg(gpui_color(tokens.color.tag_bg))
+                .child(
+                    div()
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.tag_text))
+                        .child(initial),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(title_style.size))
+                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .truncate()
+                        .child(row.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .truncate()
+                        .child(row.subtitle.clone()),
+                ),
+        )
+        .child(
+            div()
+                .px(px(layout.spacing[1]))
+                .py(px(layout.spacing[0]))
+                .rounded(px(layout.row_radius))
+                .bg(gpui_color(tokens.color.tag_bg))
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.tag_text))
+                .child(row.tag.clone()),
+        )
+}
+
+/// 40 px footer: toast/context left, actions right.
+fn footer(snapshot: &StateSnapshot) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.row_subtitle;
+    let context = snapshot
+        .toasts
+        .last()
+        .map(|toast| toast.message.clone())
+        .unwrap_or_else(|| "Ready".to_owned());
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.footer_height))
+        .px(px(layout.spacing[3]))
+        .child(
+            div()
+                .text_size(px(style.size))
+                .font_weight(FontWeight(style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .truncate()
+                .child(context),
+        )
+        .child(
+            div()
+                .text_size(px(style.size))
+                .font_weight(FontWeight(style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child("↵ | Actions Ctrl K"),
+        )
 }
 
 #[cfg(test)]
@@ -194,6 +501,7 @@ mod tests {
         let view = LauncherView::new();
         assert!(!view.glass_applied());
         assert!(!view.glass_attempted());
+        assert!(view.app_state().is_none());
         assert_eq!(view.background(), glass::window_tint());
         assert_eq!(view.border(), glass::glass_border());
         assert_eq!(view.radius(), glass::window_radius());
@@ -201,6 +509,19 @@ mod tests {
         assert_eq!(
             glass::hairline_thickness(),
             Tokens::get().layout.spacing[0] / Tokens::get().lint.grid
+        );
+    }
+
+    #[test]
+    fn lab_view_shares_the_pipe_state() {
+        let state = Arc::new(LabAppState::new());
+        let view = LauncherView::with_app_state(Arc::clone(&state));
+        assert!(view.app_state().is_some());
+        state.open();
+        state.type_text("hdr").expect("type hdr");
+        assert_eq!(
+            state.snapshot().rows.first().map(|row| row.id.as_str()),
+            Some("toggle-hdr")
         );
     }
 }
