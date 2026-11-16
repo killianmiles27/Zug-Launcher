@@ -4,7 +4,7 @@ title: Lab mode instance (--lab)
 area: "Lab & testing"
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: []
 crate: "zug-lab, xtask"
 lane: muse
