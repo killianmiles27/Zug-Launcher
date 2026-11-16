@@ -4,7 +4,7 @@ title: Weather / flights / travel time
 area: Calculator
 priority: P3
 phase: 5
-status: in-review
+status: done
 depends_on: [SRCH-01]
 crate: zug-calc
 lane: muse

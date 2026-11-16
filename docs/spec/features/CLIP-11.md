@@ -4,7 +4,7 @@ title: Save clip as snippet / send to AI
 area: Clipboard history
 priority: P1
 phase: 3
-status: in-review
+status: done
 depends_on: [CLIP-01]
 crate: zug-clip
 lane: muse

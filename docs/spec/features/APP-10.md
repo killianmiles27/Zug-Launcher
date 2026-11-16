@@ -4,7 +4,7 @@ title: Browser profiles as separate entries
 area: Applications
 priority: P2
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-01]
 crate: zug-apps
 lane: muse

@@ -4,7 +4,7 @@ title: Pin / rename / edit / delete entries
 area: Clipboard history
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [CLIP-01]
 crate: zug-clip
 lane: muse

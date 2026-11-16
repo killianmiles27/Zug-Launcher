@@ -4,7 +4,7 @@ title: QR code extraction
 area: Clipboard history
 priority: P2
 phase: 2
-status: in-review
+status: done
 depends_on: [CLIP-01]
 crate: zug-clip
 lane: muse

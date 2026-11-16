@@ -4,7 +4,7 @@ title: Clipboard History view (list + preview)
 area: Clipboard history
 priority: P0
 phase: 2
-status: in-review
+status: done
 depends_on: [CLIP-01]
 crate: zug-clip
 lane: muse
