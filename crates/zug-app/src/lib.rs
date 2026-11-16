@@ -8,12 +8,13 @@
 //! launcher (AGENTS.md §2.2).
 
 pub mod capture;
+pub mod glass;
 pub mod hotkey;
 pub mod lab;
 
 use gpui::{
-    div, px, size, App, Bounds, Context, IntoElement, Render, SharedString, Styled,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    px, size, App, Bounds, Context, IntoElement, Render, SharedString, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_ui::{Rgba, Tokens};
 
@@ -52,40 +53,49 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// Root view of the launcher window.
 ///
 /// It is intentionally empty for now: every colour and size below comes from
-/// [`Tokens`], so ui-lint can trust it once LAB-* adds the linter.
+/// [`Tokens`] through [`glass`], so ui-lint can trust it once LAB-* adds the
+/// linter. The view paints the CORE-08 glass surface ([`glass::glass_root`])
+/// and applies the DWM backdrop once on first render ([`glass::try_apply_glass`]).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LauncherView;
+pub struct LauncherView {
+    glass_applied: bool,
+}
 
 impl LauncherView {
     pub fn new() -> Self {
-        Self
+        Self {
+            glass_applied: false,
+        }
     }
 
     /// Navy-black window tint from `[color]`.
     pub fn background(&self) -> Rgba {
-        Tokens::get().color.window_tint
+        glass::window_tint()
     }
 
     /// Outer 1 px hairline from `[color]`.
     pub fn border(&self) -> Rgba {
-        Tokens::get().color.glass_border
+        glass::glass_border()
     }
 
     /// Corner radius from `[layout]`.
     pub fn radius(&self) -> f32 {
-        Tokens::get().layout.window_radius
+        glass::window_radius()
+    }
+
+    /// Whether the DWM backdrop has been applied (dry-run counts, so lab
+    /// proves the call was logged without touching the real window).
+    pub fn glass_applied(&self) -> bool {
+        self.glass_applied
     }
 }
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(gpui_color(self.background()))
-            .border_1()
-            .border_color(gpui_color(self.border()))
-            .rounded(px(self.radius()))
-            .overflow_hidden()
+        if !self.glass_applied && glass::try_apply_glass().is_some() {
+            self.glass_applied = true;
+        }
+        glass::glass_root()
     }
 }
 
@@ -150,5 +160,14 @@ mod tests {
         assert_eq!(view.border(), tokens.color.glass_border);
         assert_eq!(view.radius(), tokens.layout.window_radius);
         assert_eq!(gpui_color(view.background()), gpui::rgba(0x060A_16B8));
+    }
+
+    #[test]
+    fn launcher_starts_without_the_glass_backdrop_applied() {
+        let view = LauncherView::new();
+        assert!(!view.glass_applied());
+        assert_eq!(view.background(), glass::window_tint());
+        assert_eq!(view.border(), glass::glass_border());
+        assert_eq!(view.radius(), glass::window_radius());
     }
 }
