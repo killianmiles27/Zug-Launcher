@@ -198,6 +198,414 @@ pub fn seek_backward() -> Outcome {
     run_immediate(SystemCommand::SeekBackward)
 }
 
+/// SYS-09: raise master volume by 10 %.
+pub fn volume_up() -> Outcome {
+    run_immediate(SystemCommand::VolumeUp)
+}
+
+/// SYS-09: lower master volume by 10 %.
+pub fn volume_down() -> Outcome {
+    run_immediate(SystemCommand::VolumeDown)
+}
+
+/// SYS-09: set master volume to a preset (`0/25/50/75/100`).
+pub fn set_volume(percent: u8) -> Outcome {
+    use crate::audio::is_volume_preset;
+    match SystemCommand::set_volume_for(percent) {
+        Some(command) if is_volume_preset(percent) => run_immediate(command),
+        _ => Outcome {
+            command: SystemCommand::VolumeUp,
+            executed: false,
+            armed: false,
+            dry_run: false,
+            effects: Vec::new(),
+            toast: None,
+            error: Some(format!(
+                "volume preset must be 0/25/50/75/100, got {percent}"
+            )),
+        },
+    }
+}
+
+/// SYS-09: mute the render endpoint.
+pub fn mute_volume() -> Outcome {
+    run_immediate(SystemCommand::MuteVolume)
+}
+
+/// SYS-09: unmute the render endpoint.
+pub fn unmute_volume() -> Outcome {
+    run_immediate(SystemCommand::UnmuteVolume)
+}
+
+/// SYS-10: open the Volume Mixer UI (`sndvol.exe`).
+pub fn open_volume_mixer() -> Outcome {
+    run_immediate(SystemCommand::OpenVolumeMixer)
+}
+
+/// SYS-11: switch the default render output to `device_id`.
+pub fn switch_audio_output(device_id: &str) -> std::io::Result<()> {
+    switch_audio_device(device_id, crate::devices::AudioDeviceKind::Output)
+}
+
+/// SYS-11: switch the default capture input to `device_id`.
+pub fn switch_audio_input(device_id: &str) -> std::io::Result<()> {
+    switch_audio_device(device_id, crate::devices::AudioDeviceKind::Input)
+}
+
+fn switch_audio_device(
+    device_id: &str,
+    kind: crate::devices::AudioDeviceKind,
+) -> std::io::Result<()> {
+    if skip_if_dry_run(
+        "IPolicyConfig::SetDefaultEndpoint",
+        format!(
+            "flow={} role=eConsole device_id={device_id:?}",
+            kind.flow_name()
+        ),
+    ) {
+        return Ok(());
+    }
+    match crate::devices::set_default_device_native(device_id, kind) {
+        Ok(()) => {
+            applied().record(
+                "IPolicyConfig::SetDefaultEndpoint",
+                format!(
+                    "flow={} role=eConsole device_id={device_id:?}",
+                    kind.flow_name()
+                ),
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// SYS-11: enumerate live render/capture devices.
+///
+/// Dry-run returns `Ok(vec![])` after recording the enumeration intent.
+pub fn enumerate_audio_devices(
+    kind: crate::devices::AudioDeviceKind,
+) -> std::io::Result<Vec<crate::devices::AudioDevice>> {
+    if skip_if_dry_run(
+        "IMMDeviceEnumerator::EnumAudioEndpoints",
+        format!("flow={} state=eActive", kind.flow_name()),
+    ) {
+        return Ok(Vec::new());
+    }
+    crate::devices::enumerate_devices_native(kind)
+}
+
+/// SYS-10: set one process's mixer volume.
+///
+/// Dry-run records the `ISimpleAudioVolume::SetMasterVolume` intent.
+pub fn set_app_volume(process: &str, percent: u8) -> std::io::Result<()> {
+    let clamped = crate::audio::clamp_percent(i32::from(percent));
+    if skip_if_dry_run(
+        "ISimpleAudioVolume::SetMasterVolume",
+        format!("process={process:?} level_percent={clamped}"),
+    ) {
+        return Ok(());
+    }
+    let live = crate::mixer::enumerate_sessions_native()?;
+    let mut mixer = crate::mixer::VolumeMixer::new(live);
+    mixer.set_volume(process, clamped)?;
+    let target = mixer
+        .sessions()
+        .iter()
+        .find(|s| s.process_name == process)
+        .cloned()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no mixer session for {process:?}"),
+            )
+        })?;
+    crate::mixer::apply_session_native(&target)?;
+    applied().record(
+        "ISimpleAudioVolume::SetMasterVolume",
+        format!("process={process:?} level_percent={clamped}"),
+    );
+    Ok(())
+}
+
+/// SYS-10: mute/unmute one process's mixer session.
+///
+/// Dry-run records the `ISimpleAudioVolume::SetMute` intent.
+pub fn set_app_muted(process: &str, muted: bool) -> std::io::Result<()> {
+    if skip_if_dry_run(
+        "ISimpleAudioVolume::SetMute",
+        format!("process={process:?} muted={muted}"),
+    ) {
+        return Ok(());
+    }
+    let live = crate::mixer::enumerate_sessions_native()?;
+    let mut mixer = crate::mixer::VolumeMixer::new(live);
+    mixer.set_muted(process, muted)?;
+    let target = mixer
+        .sessions()
+        .iter()
+        .find(|s| crate::mixer::process_matches(&s.process_name, process))
+        .cloned()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no mixer session for {process:?}"),
+            )
+        })?;
+    crate::mixer::apply_session_native(&target)?;
+    applied().record(
+        "ISimpleAudioVolume::SetMute",
+        format!("process={process:?} muted={muted}"),
+    );
+    Ok(())
+}
+
+/// SYS-12: toggle microphone mute on the capture endpoint.
+pub fn toggle_microphone_mute() -> Outcome {
+    run_immediate(SystemCommand::ToggleMicrophoneMute)
+}
+
+/// SYS-13: toggle camera mute (HKCU consent store).
+pub fn toggle_camera_mute() -> Outcome {
+    run_immediate(SystemCommand::ToggleCameraMute)
+}
+
+/// SYS-14: show desktop (`IShellDispatch4::ToggleDesktop`).
+pub fn show_desktop() -> Outcome {
+    run_immediate(SystemCommand::ShowDesktop)
+}
+
+/// SYS-15: flip dark/light (apps + system).
+pub fn toggle_system_appearance() -> Outcome {
+    run_immediate(SystemCommand::ToggleSystemAppearance)
+}
+
+/// SYS-15: force dark.
+pub fn set_dark_mode() -> Outcome {
+    run_immediate(SystemCommand::SetDarkMode)
+}
+
+/// SYS-15: force light.
+pub fn set_light_mode() -> Outcome {
+    run_immediate(SystemCommand::SetLightMode)
+}
+
+/// SYS-15: apply dark when the local solar clock says night.
+pub fn enable_auto_dark_mode() -> Outcome {
+    run_immediate(SystemCommand::EnableAutoDarkMode)
+}
+
+/// SYS-15 low-level: apply `dark` per the solar clock at (`lat`, `lon`).
+///
+/// `utc_offset_minutes` is the local offset east of UTC. Returns the
+/// applied `dark` flag. Dry-run records the intents, never writes.
+pub fn apply_auto_dark_mode(lat: f64, lon: f64, utc_offset_minutes: i32) -> std::io::Result<bool> {
+    let (year, month, day, local_minute) = local_date_and_minute();
+    let dark = crate::sun::desired_dark_at_local(
+        year,
+        month,
+        day,
+        lat,
+        lon,
+        local_minute,
+        utc_offset_minutes,
+    );
+    if skip_if_dry_run(
+        "SunCalendar::desired_dark",
+        format!("source=NOAA solar lat={lat:.4} lon={lon:.4} utc_offset_minutes={utc_offset_minutes} dark={dark} date={year:04}-{month:02}-{day:02} local_minute={local_minute:.0}"),
+    ) {
+        for value in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+            zug_platform::log().record_intent(
+                "RegSetValueExW",
+                format!(
+                    "hKey=HKEY_CURRENT_USER subKey=Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize valueName={value} type=REG_DWORD data={}",
+                    if dark { 0 } else { 1 }
+                ),
+            );
+        }
+        zug_platform::log().record_intent(
+            "SendMessageTimeoutW",
+            "hwnd=HWND_BROADCAST msg=WM_SETTINGCHANGE wparam=0 lparam=\"ImmersiveColorSet\" flags=SMTO_ABORTIFHUNG",
+        );
+        return Ok(dark);
+    }
+    set_appearance(dark)?;
+    Ok(dark)
+}
+
+/// Hand-declared SYSTEMTIME + GetLocalTime/GetSystemTime (kernel32).
+///
+/// The `Win32_System_SystemInformation` feature is not enabled in this
+/// crate's windows features (same reason appearance.rs hand-declares
+/// SystemParametersInfoW): `GetLocalTime` is in
+/// `windows::Win32::System::SystemInformation`, which we cannot enable
+/// without editing Cargo.toml. Layout is the documented SYSTEMTIME
+/// (8×WORD) shape; flat 8-u16 copy matches the OS struct exactly.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct SystemTimeRaw {
+    w_year: u16,
+    w_month: u16,
+    w_day_of_week: u16,
+    w_day: u16,
+    w_hour: u16,
+    w_minute: u16,
+    w_second: u16,
+    w_milliseconds: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLocalTime(st: *mut SystemTimeRaw);
+    fn GetSystemTime(st: *mut SystemTimeRaw);
+}
+
+#[cfg(windows)]
+fn local_date_and_minute() -> (u32, u32, u32, f64) {
+    let mut local = SystemTimeRaw::default();
+    // SAFETY: `local` is valid out-storage for one documented SYSTEMTIME
+    // (8×WORD, 16 bytes) and outlives the call.
+    unsafe {
+        GetLocalTime(&mut local);
+    }
+    let minute = f64::from(local.w_hour) * 60.0 + f64::from(local.w_minute);
+    (
+        u32::from(local.w_year),
+        u32::from(local.w_month),
+        u32::from(local.w_day),
+        minute,
+    )
+}
+
+#[cfg(not(windows))]
+fn local_date_and_minute() -> (u32, u32, u32, f64) {
+    (2024, 3, 20, 720.0)
+}
+
+#[cfg(windows)]
+fn local_utc_offset_minutes() -> i32 {
+    let mut local = SystemTimeRaw::default();
+    let mut utc = SystemTimeRaw::default();
+    // SAFETY: both are valid out-storage for one documented SYSTEMTIME
+    // each and outlive their calls.
+    unsafe {
+        GetLocalTime(&mut local);
+        GetSystemTime(&mut utc);
+    }
+    let local_minutes = (f64::from(local.w_month) * 31.0 + f64::from(local.w_day)) * 1440.0
+        + f64::from(local.w_hour) * 60.0
+        + f64::from(local.w_minute);
+    let utc_minutes = (f64::from(utc.w_month) * 31.0 + f64::from(utc.w_day)) * 1440.0
+        + f64::from(utc.w_hour) * 60.0
+        + f64::from(utc.w_minute);
+    let mut delta = (local_minutes - utc_minutes).round() as i32;
+    delta = delta.rem_euclid(1440);
+    if delta > 720 {
+        delta -= 1440;
+    }
+    delta
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_minutes() -> i32 {
+    0
+}
+
+/// Location for the catalog `EnableAutoDarkMode` command: explicit
+/// `ZUG_LAT`/`ZUG_LON` env, else Seattle (documented default).
+fn auto_dark_location() -> (f64, f64) {
+    let parse = |name: &str, default: f64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(default)
+    };
+    (parse("ZUG_LAT", 47.6062), parse("ZUG_LON", -122.3321))
+}
+
+/// Native SYS-15 write (shared by toggle/set/auto). Caller gates dry-run.
+#[cfg(windows)]
+fn set_appearance(dark: bool) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_DWORD,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let data = if dark { 0u32 } else { 1u32 };
+    let subkey: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is a NUL-terminated string that stays alive for the
+    // call; `key` is valid out-storage for the opened key.
+    unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut key) }
+        .ok()
+        .map_err(std::io::Error::other)?;
+    for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = data.to_le_bytes();
+        // SAFETY: `key` is open, `name_wide` is NUL-terminated and alive
+        // for the call, and `bytes` is exactly 4 bytes for REG_DWORD.
+        let result = unsafe {
+            RegSetValueExW(
+                key,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&bytes),
+            )
+        };
+        if result.is_err() {
+            // SAFETY: `key` was returned by RegCreateKeyW and is closed
+            // exactly once here (even when a set failed).
+            unsafe {
+                let _ = RegCloseKey(key);
+            }
+            return Err(std::io::Error::other("RegSetValueExW failed"));
+        }
+    }
+    // SAFETY: `key` was returned by RegCreateKeyW and is closed exactly once.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    let setting: Vec<u16> = "ImmersiveColorSet"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: HWND_BROADCAST is the documented broadcast handle,
+    // WM_SETTINGCHANGE is well-formed, and the setting string is
+    // NUL-terminated and alive for the call. SMTO_ABORTIFHUNG bounds the
+    // wait. WPARAM/LPARAM carry the broadcast payload: wParam=0 and the
+    // setting-name pointer (documented WM_SETTINGCHANGE lParam shape).
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        // SAFETY: same invariants as above.
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(PCWSTR(setting.as_ptr()).0 as isize),
+                SMTO_ABORTIFHUNG,
+                5000,
+                None,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_appearance(_dark: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Native dispatch (dry-run already handled by `run`).
 // ---------------------------------------------------------------------------
@@ -236,6 +644,45 @@ fn perform_native(command: SystemCommand) -> std::io::Result<()> {
         SystemCommand::PreviousTrack => smtc_transport_native(SmtcAction::SkipPrevious),
         SystemCommand::SeekForward => smtc_transport_native(SmtcAction::Seek(10000)),
         SystemCommand::SeekBackward => smtc_transport_native(SmtcAction::Seek(-10000)),
+        SystemCommand::VolumeUp => {
+            crate::audio::adjust_render_volume(crate::audio::VOLUME_STEP_PERCENT)
+        }
+        SystemCommand::VolumeDown => {
+            crate::audio::adjust_render_volume(-crate::audio::VOLUME_STEP_PERCENT)
+        }
+        SystemCommand::SetVolume0
+        | SystemCommand::SetVolume25
+        | SystemCommand::SetVolume50
+        | SystemCommand::SetVolume75
+        | SystemCommand::SetVolume100 => {
+            let percent = command.volume_percent().expect("preset arm");
+            crate::audio::set_render_volume_percent(percent)
+        }
+        SystemCommand::MuteVolume => crate::audio::set_render_muted(true),
+        SystemCommand::UnmuteVolume => crate::audio::set_render_muted(false),
+        SystemCommand::OpenVolumeMixer => mixer_ui_native(),
+        SystemCommand::SwitchAudioOutput | SystemCommand::SwitchAudioInput => {
+            switch_device_native(command)
+        }
+        SystemCommand::ToggleMicrophoneMute => crate::audio::toggle_capture_muted().map(|_| ()),
+        SystemCommand::ToggleCameraMute => toggle_camera_mute_native(),
+        SystemCommand::ShowDesktop => show_desktop_native(),
+        SystemCommand::ToggleSystemAppearance => toggle_appearance_native(),
+        SystemCommand::SetDarkMode => set_appearance(true),
+        SystemCommand::SetLightMode => set_appearance(false),
+        SystemCommand::EnableAutoDarkMode => {
+            let (lat, lon) = auto_dark_location();
+            let dark = crate::sun::desired_dark_at_local(
+                local_date_and_minute().0,
+                local_date_and_minute().1,
+                local_date_and_minute().2,
+                lat,
+                lon,
+                local_date_and_minute().3,
+                local_utc_offset_minutes(),
+            );
+            set_appearance(dark)
+        }
     }
 }
 
@@ -577,6 +1024,278 @@ fn send_input_fallback(action: &SmtcAction) -> std::io::Result<()> {
     zug_platform::inject_key(virtual_key, true)
 }
 
+// ---------------------------------------------------------------------------
+// SYS-10/11/13/14 native seams (catalog commands whose `run` path calls
+// these only outside dry-run).
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+fn mixer_ui_native() -> std::io::Result<()> {
+    zug_platform::run_system_command("sndvol.exe", "")
+}
+
+#[cfg(not(windows))]
+fn mixer_ui_native() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
+#[cfg(windows)]
+fn switch_device_native(command: SystemCommand) -> std::io::Result<()> {
+    use crate::devices::{enumerate_devices_native, set_default_device_native, AudioDeviceKind};
+    let kind = match command {
+        SystemCommand::SwitchAudioOutput => AudioDeviceKind::Output,
+        SystemCommand::SwitchAudioInput => AudioDeviceKind::Input,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a device switch",
+            ))
+        }
+    };
+    let devices = enumerate_devices_native(kind)?;
+    let default = devices.iter().find(|d| d.is_default);
+    let target = default
+        .and_then(|current| crate::devices::next_device(&devices, &current.id))
+        .or_else(|| devices.first())
+        .ok_or_else(|| std::io::Error::other("no audio devices enumerated"))?;
+    set_default_device_native(&target.id, kind)
+}
+
+#[cfg(not(windows))]
+fn switch_device_native(_command: SystemCommand) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
+/// SYS-13 camera privacy: HKCU `ConsentStore\webcam\Value`
+/// (`Allow`/`Deny`) toggle — the same consent-store value Windows
+/// Settings > Privacy > Camera flips (per-user, reversible, no admin).
+/// A full SetupAPI device disable was considered and rejected: it is
+/// admin-gated, device-wide and harsher than the Settings toggle.
+#[cfg(windows)]
+fn toggle_camera_mute_native() -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ,
+    };
+    const SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam";
+    let subkey: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is a NUL-terminated string that stays alive for the
+    // call; `key` is valid out-storage for the opened key.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    let currently_allowed = if opened.0 != 0 {
+        // Missing key/value: Windows defaults to Allow.
+        true
+    } else {
+        let name: Vec<u16> = "Value".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buffer = [0u16; 32];
+        let mut len = (buffer.len() * 2) as u32;
+        let mut value_type = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+        // SAFETY: `key` is open, `name` is NUL-terminated and alive,
+        // `buffer`/`len`/`value_type` are valid out-storage for one
+        // REG_SZ value.
+        let queried = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut value_type as *mut _),
+                Some(buffer.as_mut_ptr() as *mut u8),
+                Some(&mut len as *mut u32),
+            )
+        };
+        // SAFETY: `key` was returned by RegOpenKeyExW and is closed
+        // exactly once here.
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if queried.0 != 0 || value_type != REG_SZ {
+            true
+        } else {
+            let chars = len as usize / 2;
+            String::from_utf16_lossy(&buffer[..chars.min(buffer.len())]) != "Deny"
+        }
+    };
+    let next = if currently_allowed { "Deny" } else { "Allow" };
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is a NUL-terminated string that stays alive for the
+    // call; `key` is valid out-storage for the created key.
+    unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut key) }
+        .ok()
+        .map_err(std::io::Error::other)?;
+    let name: Vec<u16> = "Value".encode_utf16().chain(std::iter::once(0)).collect();
+    let value: Vec<u16> = next.encode_utf16().chain(std::iter::once(0)).collect();
+    // REG_SZ byte payload: UTF-16LE including the NUL terminator.
+    let bytes: Vec<u8> = value.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    // SAFETY: `key` is open, `name` is NUL-terminated and alive for the
+    // call, and `bytes` is the exact REG_SZ payload for `next`.
+    let result = unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, REG_SZ, Some(&bytes)) };
+    // SAFETY: `key` was returned by RegCreateKeyW and is closed exactly once.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    result.ok().map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+fn toggle_camera_mute_native() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
+/// SYS-14 show desktop: `IShellDispatch4::ToggleDesktop` on
+/// `Shell.Application` (per spec). Falls back to minimizing all windows
+/// when the COM activation fails (older shells without IShellDispatch4).
+#[cfg(windows)]
+fn show_desktop_native() -> std::io::Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+    // SAFETY: thread-local COM init balanced by `CoUninitialize` below.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let result = show_desktop_inner();
+    // SAFETY: balanced with the `CoInitializeEx` above, same thread.
+    unsafe {
+        CoUninitialize();
+    }
+    result.or_else(|_| minimize_all_native())
+}
+
+#[cfg(windows)]
+fn show_desktop_inner() -> std::io::Result<()> {
+    use windows::core::IUnknown;
+    use windows::Win32::System::Com::{CLSIDFromProgID, CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    use windows::Win32::UI::Shell::IShellDispatch4;
+    let prog_id: Vec<u16> = "Shell.Application"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `prog_id` is NUL-terminated and alive for the call.
+    let clsid = unsafe { CLSIDFromProgID(windows::core::PCWSTR(prog_id.as_ptr())) }
+        .map_err(std::io::Error::other)?;
+    // SAFETY: `clsid` was resolved above; CoCreateInstance returns an
+    // AddRef'd IShellDispatch4 (Shell.Application serves it in-proc with
+    // a local-server fallback).
+    let shell: IShellDispatch4 = unsafe {
+        CoCreateInstance::<Option<&IUnknown>, IShellDispatch4>(&clsid, None, CLSCTX_LOCAL_SERVER)
+    }
+    .map_err(std::io::Error::other)?;
+    // SAFETY: `shell` is a live IShellDispatch4; ToggleDesktop takes no
+    // arguments and either toggles or reports failure via HRESULT.
+    unsafe { shell.ToggleDesktop() }.map_err(std::io::Error::other)
+}
+
+#[cfg(windows)]
+fn minimize_all_native() -> std::io::Result<()> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, IsWindowVisible, ShowWindow, SW_MINIMIZE,
+    };
+    extern "system" fn minimize(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        // SAFETY: HWND comes from EnumWindows (valid for the call).
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+        true.into()
+    }
+    // SAFETY: `minimize` is a valid EnumWindows callback; no lParam data.
+    unsafe {
+        let _ = EnumWindows(Some(minimize), LPARAM(0));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_desktop_native() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
+/// SYS-15 toggle: reads `AppsUseLightTheme` and writes the opposite.
+#[cfg(windows)]
+fn toggle_appearance_native() -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let subkey: Vec<u16> = SUBKEY.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key = HKEY::default();
+    // SAFETY: `subkey` is a NUL-terminated string that stays alive for the
+    // call; `key` is valid out-storage for the opened key.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_QUERY_VALUE,
+            &mut key,
+        )
+    };
+    let currently_light = if opened.0 != 0 {
+        false
+    } else {
+        let name: Vec<u16> = "AppsUseLightTheme"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut data: u32 = 0;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let mut value_type = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+        // SAFETY: `key` is open, `name` is NUL-terminated and alive, and
+        // `data`/`len`/`value_type` are valid out-storage for one DWORD.
+        let queried = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut value_type as *mut _),
+                Some(&mut data as *mut u32 as *mut u8),
+                Some(&mut len as *mut u32),
+            )
+        };
+        // SAFETY: `key` was returned by RegOpenKeyExW and is closed exactly
+        // once here.
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        queried.0 == 0 && data == 1
+    };
+    // Light -> dark, dark -> light.
+    set_appearance(currently_light)
+}
+
+#[cfg(not(windows))]
+fn toggle_appearance_native() -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Windows only",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +1424,33 @@ mod tests {
         check(previous_track(), SystemCommand::PreviousTrack);
         check(seek_forward(), SystemCommand::SeekForward);
         check(seek_backward(), SystemCommand::SeekBackward);
+        check(volume_up(), SystemCommand::VolumeUp);
+        check(volume_down(), SystemCommand::VolumeDown);
+        check(set_volume(0), SystemCommand::SetVolume0);
+        check(set_volume(25), SystemCommand::SetVolume25);
+        check(set_volume(50), SystemCommand::SetVolume50);
+        check(set_volume(75), SystemCommand::SetVolume75);
+        check(set_volume(100), SystemCommand::SetVolume100);
+        check(mute_volume(), SystemCommand::MuteVolume);
+        check(unmute_volume(), SystemCommand::UnmuteVolume);
+        check(open_volume_mixer(), SystemCommand::OpenVolumeMixer);
+        check(
+            toggle_microphone_mute(),
+            SystemCommand::ToggleMicrophoneMute,
+        );
+        check(toggle_camera_mute(), SystemCommand::ToggleCameraMute);
+        check(show_desktop(), SystemCommand::ShowDesktop);
+        check(
+            toggle_system_appearance(),
+            SystemCommand::ToggleSystemAppearance,
+        );
+        check(set_dark_mode(), SystemCommand::SetDarkMode);
+        check(set_light_mode(), SystemCommand::SetLightMode);
+        check(enable_auto_dark_mode(), SystemCommand::EnableAutoDarkMode);
+        // Non-preset volume: failed outcome, no dispatch.
+        let bad = set_volume(30);
+        assert!(!bad.executed, "non-preset must not execute");
+        assert!(bad.error.is_some(), "non-preset must explain itself");
         // Destructive wrappers: first Enter arms, second confirms.
         zug_platform::log().clear();
         let mut state = ConfirmationState::new();
@@ -756,6 +1502,95 @@ mod tests {
         let rearmed = execute(SystemCommand::ShutDown, &mut state);
         assert!(!rearmed.executed && rearmed.armed);
         assert!(zug_platform::log().is_empty());
+        restore_env(prior);
+        zug_platform::log().clear();
+    }
+
+    #[test]
+    fn dry_run_mixer_device_and_solar_wrappers_record_intents_only() {
+        let _guard = crate::DRY_RUN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        set_dry_run(true);
+        zug_platform::log().clear();
+        let applied_before = zug_platform::applied().entries().len();
+
+        // SYS-10 per-app: intents only.
+        set_app_volume("Arc.exe", 50).unwrap();
+        assert_eq!(
+            zug_platform::log().entries(),
+            vec![SideEffect::new(
+                "ISimpleAudioVolume::SetMasterVolume",
+                "process=\"Arc.exe\" level_percent=50"
+            )]
+        );
+        zug_platform::log().clear();
+        set_app_muted("Arc.exe", true).unwrap();
+        assert_eq!(
+            zug_platform::log().entries(),
+            vec![SideEffect::new(
+                "ISimpleAudioVolume::SetMute",
+                "process=\"Arc.exe\" muted=true"
+            )]
+        );
+
+        // SYS-11 device switch + enumeration: intents only.
+        zug_platform::log().clear();
+        switch_audio_output("id::speakers").unwrap();
+        switch_audio_input("id::mic").unwrap();
+        let devices = enumerate_audio_devices(crate::devices::AudioDeviceKind::Input).unwrap();
+        assert!(devices.is_empty(), "dry-run has no OS device list");
+        assert_eq!(
+            zug_platform::log().entries(),
+            vec![
+                SideEffect::new(
+                    "IPolicyConfig::SetDefaultEndpoint",
+                    "flow=eRender role=eConsole device_id=\"id::speakers\""
+                ),
+                SideEffect::new(
+                    "IPolicyConfig::SetDefaultEndpoint",
+                    "flow=eCapture role=eConsole device_id=\"id::mic\""
+                ),
+                SideEffect::new(
+                    "IMMDeviceEnumerator::EnumAudioEndpoints",
+                    "flow=eCapture state=eActive"
+                ),
+            ]
+        );
+
+        // SYS-15 Auto Dark Mode: solar decision + registry intents only.
+        zug_platform::log().clear();
+        // The verdict depends on the machine's local time; assert only
+        // that it is a well-formed solar decision and that the registry
+        // data matches the verdict (clock-independent).
+        let dark = apply_auto_dark_mode(0.0, 0.0, 0).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(
+            entries.len(),
+            4,
+            "solar + 2 registry + broadcast: {entries:?}"
+        );
+        assert_eq!(entries[0].api, "SunCalendar::desired_dark");
+        assert!(
+            entries[0].detail.contains(&format!("dark={dark}")),
+            "{}",
+            entries[0].detail
+        );
+        assert_eq!(entries[1].api, "RegSetValueExW");
+        let want_data = if dark { "data=0" } else { "data=1" };
+        assert!(
+            entries[1].detail.contains(want_data),
+            "{}",
+            entries[1].detail
+        );
+        assert_eq!(entries[3].api, "SendMessageTimeoutW");
+
+        assert_eq!(
+            zug_platform::applied().entries().len(),
+            applied_before,
+            "dry-run must never write the applied log"
+        );
         restore_env(prior);
         zug_platform::log().clear();
     }

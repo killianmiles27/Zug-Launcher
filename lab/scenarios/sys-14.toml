@@ -1,0 +1,48 @@
+# SYS-14 — Show Desktop (IShellDispatch4::ToggleDesktop)
+#
+# Executed end to end by `cargo xtask lab --filter sys-14`. Lab name
+# `srch-sys-14` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `show_desktop_native` in
+# `crates/zug-sys/src/exec.rs` (COM `Shell.Application` `ToggleDesktop`,
+# with an EnumWindows minimize fallback when COM activation fails) with
+# the `show_desktop` wrapper, proven by the `zug-sys` unit tests
+# (`dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `IShellDispatch4::ToggleDesktop` intent, no window changes in lab).
+# Catalog/keyword finding (`desktop`) is proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `show desktop` query
+# ranks the fixture `Show Desktop` row first, lint-clean in budget.
+
+id = "srch-sys-14"
+title = "Show Desktop: show desktop query ranks Show Desktop first, ToggleDesktop proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "show desktop"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "show-desktop-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Show Desktop"
+query = "show desktop"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

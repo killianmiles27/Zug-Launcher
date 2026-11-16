@@ -1,0 +1,52 @@
+# SYS-11 — Switch Sound Output / Input Device (IPolicyConfig)
+#
+# Executed end to end by `cargo xtask lab --filter sys-11`. Lab name
+# `srch-sys-11` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/devices.rs`
+# (`AudioDevice` model + `IMMDeviceEnumerator` enumeration +
+# `IPolicyConfig::SetDefaultEndpoint` native switch) with wrappers
+# `switch_audio_output` / `switch_audio_input` /
+# `enumerate_audio_devices` in `crates/zug-sys/src/exec.rs`, proven by
+# the `zug-sys` unit tests (`devices::tests`: next-device cycling,
+# switch validation; `dry_run_mixer_device_and_solar_wrappers_record_intents_only`:
+# dry-run records the `IPolicyConfig::SetDefaultEndpoint` and
+# `IMMDeviceEnumerator::EnumAudioEndpoints` intents, no COM runs in lab).
+# Catalog/keyword finding (`switch audio`, `speakers`, `headphones`,
+# `microphone`) is proven by `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `switch audio` query
+# ranks the fixture `Switch Audio Output` row first, lint-clean in budget.
+
+id = "srch-sys-11"
+title = "Switch Audio Output: switch audio query ranks Switch Audio Output first, IPolicyConfig proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "switch audio"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "switch-audio-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Switch Audio Output"
+query = "switch audio"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

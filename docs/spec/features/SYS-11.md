@@ -4,7 +4,7 @@ title: Switch sound output / input device
 area: System commands
 priority: P2
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10, LAB-09]
 crate: zug-sys
 lane: muse+sol-review
@@ -32,9 +32,27 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/sys-11.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/sys-11.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Implementation (2026-11-16, branch feat/sys-09-audio-ui): `Switch Audio Output`
+  / `Switch Audio Input` rows. Model: `AudioDevice`/`AudioDeviceKind`
+  (`next_device` cycles, `validate_switch` checks kind/existence). Native:
+  `IMMDeviceEnumerator::EnumAudioEndpoints` + `GetDefaultAudioEndpoint`, and
+  the switch via the undocumented `IPolicyConfig` COM interface
+  (`CLSID {870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}`,
+  `IID {F8679F50-9274-4E8A-9CF9-70B7D115395C}`). windows-rs 0.61 has no
+  wrapper, so the native binds only vtable slot 3 (`SetDefaultEndpoint`)
+  through an `IUnknown` created by generic `CoCreateInstance` (the object
+  vtable at that pointer is the IPolicyConfig vtable). `lane: muse+sol-review`:
+  kept the layout/GUID verbatim from EndpointSwitcher/SoundVolumeView and
+  commented it; sol review of the slot-3 layout is outstanding (left for
+  the coordinator). Dry-run gates before COM init. Real-run box stays unticked.
+- Evidence: `devices::tests` (cycle, validation, ids) +
+  `exec::tests::dry_run_mixer_device_and_solar_wrappers_record_intents_only`
+  (`IPolicyConfig::SetDefaultEndpoint` + `IMMDeviceEnumerator::EnumAudioEndpoints`
+  intents recorded, no COM in lab). Scenario `lab/scenarios/sys-11.toml`
+  (id `srch-sys-11`) passed in `target/lab/run-6484` (fixture `Switch Audio
+  Output` top for `switch audio`, lint clean, perf 6.7 ms).

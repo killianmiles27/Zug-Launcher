@@ -1,0 +1,53 @@
+# SYS-15 — Toggle System Appearance + Auto Dark Mode by solar clock
+#
+# Executed end to end by `cargo xtask lab --filter sys-15`. Lab name
+# `srch-sys-15` for the same reason as `sys-09.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/exec.rs`
+# (`set_appearance` registry writes + `WM_SETTINGCHANGE
+# ImmersiveColorSet` broadcast; `apply_auto_dark_mode` via the pure
+# NOAA solar clock in `crates/zug-sys/src/sun.rs`) with the
+# `toggle_system_appearance` / `set_dark_mode` / `set_light_mode` /
+# `enable_auto_dark_mode` wrappers, proven by the `zug-sys` unit tests
+# (`sun::tests` pins equator/NYC/Sydney/polar solar times;
+# `dry_run_mixer_device_and_solar_wrappers_record_intents_only`:
+# dry-run records the `SunCalendar::desired_dark` decision plus the
+# registry + broadcast intents and never writes in lab). Catalog/keyword
+# finding (`dark mode`, `light mode`, `auto dark`) is proven by
+# `catalog::tests`.
+#
+# This scenario proves the lab-visible half: the `system appearance`
+# query ranks the fixture `Toggle System Appearance` row first.
+
+id = "srch-sys-15"
+title = "Toggle System Appearance: system appearance query ranks Toggle System Appearance first, solar auto-dark proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "system appearance"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "system-appearance-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle System Appearance"
+query = "system appearance"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

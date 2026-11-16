@@ -1,0 +1,55 @@
+# SYS-09 — Raise / Lower / Set / Mute Volume (IAudioEndpointVolume)
+#
+# Executed end to end by `cargo xtask lab --filter sys-09`. The lab
+# instance (name `srch-sys-09`, not `sys-09`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-01.toml`).
+#
+# The execution half lives in `crates/zug-sys/src/audio.rs` (endpoint
+# volume helpers + `IAudioEndpointVolume` native) with wrappers
+# `volume_up`/`volume_down`/`set_volume`/`mute_volume`/`unmute_volume`
+# in `crates/zug-sys/src/exec.rs`, proven by the `zug-sys` unit tests
+# (`audio::tests`: presets pin 0/25/50/75/100, step clamp, scalar
+# round-trip; `dry_run_dispatch_covers_every_sys_command`: the dry-run
+# log records the `IAudioEndpointVolume::*` intents and the OS volume
+# never changes). Catalog/keyword finding (`louder`, `quieter`, `mute`,
+# `volume 50`, `max volume`) is proven by `catalog::tests::search_items_rank_by_keyword_with_zug_search`.
+#
+# This scenario proves the lab-visible half: the `raise volume` query
+# ranks the fixture `Raise Volume` row first, lint-clean in budget.
+
+id = "srch-sys-09"
+title = "Raise Volume: volume query ranks Raise Volume first, IAudioEndpointVolume proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "raise volume"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "raise-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Raise Volume"
+query = "raise volume"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

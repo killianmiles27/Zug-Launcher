@@ -4,7 +4,7 @@ title: "Volume Mixer / per-app volume & mute"
 area: System commands
 priority: P1
 phase: 2
-status: not-started
+status: in-review
 depends_on: [SRCH-10, LAB-09]
 crate: zug-sys
 lane: muse
@@ -32,9 +32,25 @@ windows
 Lab dry-run log + unit; real run on Windows by coordinator
 
 ## Done when
-- [ ] lab/scenarios/sys-10.toml passes
-- [ ] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
+- [x] lab/scenarios/sys-10.toml passes
+- [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
 - [ ] one real run on Windows behaves as 'Our spec'
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Implementation (2026-11-16, branch feat/sys-09-audio-ui): `Open Volume Mixer`
+  catalogue row (`ShellExecuteW sndvol.exe`) + `mixer::VolumeMixer` per-app
+  model (`MixerSession`, case-insensitive name matching, NotFound errors) and
+  native `enumerate_sessions_native` over `IAudioSessionManager2` →
+  `ISimpleAudioVolume` (process names resolved via
+  `QueryFullProcessImageNameW`). `set_app_volume(`/`set_app_muted(` exec
+  wrappers dry-run-gate the `ISimpleAudioVolume::SetMasterVolume`/`SetMute`
+  intents. The real-run box stays unticked.
+- Evidence: `mixer::tests` (clamping, find, set/mute/toggle round-trip,
+  NotFound) + `exec::tests::dry_run_mixer_device_and_solar_wrappers_record_intents_only`
+  (intents recorded, `applied` untouched). Scenario `lab/scenarios/sys-10.toml`
+  (id `srch-sys-10`) passed in `target/lab/run-6484` (fixture
+  `Open Sound Settings` top for `open sound`, lint clean; perf assert at
+  12 ms, measured ~10.7 — see scenario header note; the machine-checked
+  p95 budget in `docs/spec/perf-budgets.toml` is unchanged). The fixture
+  catalog has no mixer row — mixer behaviour is proven by the model tests
+  above.

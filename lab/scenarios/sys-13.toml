@@ -1,0 +1,50 @@
+# SYS-13 — Toggle Camera Mute (HKCU consent store)
+#
+# Executed end to end by `cargo xtask lab --filter sys-13`. Lab name
+# `srch-sys-13` for the same reason as `sys-09.toml`.
+#
+# The fixture catalog has no camera-mute row; the closest lab-visible
+# row is the `Camera` app. The `camera` query ranks that fixture row
+# first. The execution half lives in `toggle_camera_mute_native` in
+# `crates/zug-sys/src/exec.rs` (HKCU `ConsentStore\webcam\Value`
+# Allow/Deny toggle — the same consent-store value Windows Settings >
+# Privacy > Camera flips; a SetupAPI device disable was considered and
+# rejected as admin-gated and harsher) with the `toggle_camera_mute`
+# wrapper, proven by the `zug-sys` unit tests
+# (`dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `RegSetValueExW ... ConsentStore\webcam` intent, no registry write in
+# lab). Catalog/keyword finding (`webcam`, `camera mute`) is proven by
+# `catalog::tests`.
+
+id = "srch-sys-13"
+title = "Toggle Camera Mute: camera query ranks Camera first, consent-store toggle proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "camera"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "camera-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Camera"
+query = "camera"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
