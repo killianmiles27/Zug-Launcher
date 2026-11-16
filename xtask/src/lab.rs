@@ -826,50 +826,30 @@ fn live_window(pid: u32, hwnd: isize) -> LiveWindow {
 }
 
 fn zug_exe() -> Result<PathBuf, String> {
-    let current =
-        std::env::current_exe().map_err(|err| format!("cannot locate xtask.exe: {err}"))?;
-    let dir = current
-        .parent()
-        .ok_or_else(|| "xtask.exe has no parent directory".to_string())?;
-    let candidate = dir.join(exe_name("zug"));
-    if candidate.is_file() {
-        return Ok(candidate);
-    }
-
-    println!("building zug.exe ({} missing)", candidate.display());
-    let status = Command::new("cargo")
-        .args(["build", "-p", "zug-app"])
-        .current_dir(workspace_root())
-        .status()
-        .map_err(|err| format!("cannot run cargo build -p zug-app: {err}"))?;
-    if !status.success() {
-        return Err("cargo build -p zug-app failed".to_owned());
-    }
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(format!("{} was not produced", candidate.display()))
-    }
+    build_lab_bin("zug-app", "zug")
 }
 
 fn zugctl_exe() -> Result<PathBuf, String> {
+    build_lab_bin("zugctl", "zugctl")
+}
+
+fn build_lab_bin(package: &str, stem: &str) -> Result<PathBuf, String> {
     let current =
         std::env::current_exe().map_err(|err| format!("cannot locate xtask.exe: {err}"))?;
     let dir = current
         .parent()
         .ok_or_else(|| "xtask.exe has no parent directory".to_string())?;
-    let candidate = dir.join(exe_name("zugctl"));
-    if candidate.is_file() {
-        return Ok(candidate);
-    }
-    println!("building zugctl.exe ({} missing)", candidate.display());
+    let candidate = dir.join(exe_name(stem));
+
+    // Always invoke cargo build so stale binaries from an earlier merge are
+    // rebuilt; cargo is sub-second when nothing changed.
     let status = Command::new("cargo")
-        .args(["build", "-p", "zugctl"])
+        .args(["build", "-q", "-p", package])
         .current_dir(workspace_root())
         .status()
-        .map_err(|err| format!("cannot run cargo build -p zugctl: {err}"))?;
+        .map_err(|err| format!("cannot run cargo build -p {package}: {err}"))?;
     if !status.success() {
-        return Err("cargo build -p zugctl failed".to_owned());
+        return Err(format!("cargo build -p {package} failed"));
     }
     if candidate.is_file() {
         Ok(candidate)

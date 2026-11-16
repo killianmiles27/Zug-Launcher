@@ -783,6 +783,7 @@ mod tests {
 
     #[test]
     fn process_log_is_shared() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch mutex");
         log().clear();
         log().record_intent("MoveWindow", "hwnd=0x2 x=0 y=0");
         assert_eq!(log().len(), 1);
@@ -792,6 +793,7 @@ mod tests {
 
     #[test]
     fn applied_log_is_separate_from_the_dry_run_log() {
+        let _guard = LAB_SWITCH.lock().expect("lab switch mutex");
         applied().take();
         log().clear();
         applied().record("SetWindowLongPtrW", "hwnd=0x1 value=0x08000000");
