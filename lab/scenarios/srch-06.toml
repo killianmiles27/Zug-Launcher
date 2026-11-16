@@ -1,0 +1,52 @@
+# SRCH-06 — Aliases (exact alias wins, alias tag, alias+space focuses arg 1)
+#
+# Executed end to end by `cargo xtask lab --filter srch-06`. The lab
+# instance (name `srch-06`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The alias-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/aliases.rs`
+# (`multiple_aliases_per_item_and_normalized_lookup`,
+# `alias_reassignment_moves_the_owner_last_wins`,
+# `tier_zero_exact_manager_alias_beats_exact_title`,
+# `every_alias_of_an_item_is_tier_zero`,
+# `alias_space_focuses_argument_one`,
+# `matched_alias_names_the_winning_alias_only_on_exact_hits`): multiple
+# aliases per item, one owner per alias (last assignment wins), Tier 0
+# exact-alias beating an exact title, normalized lookup, and the
+# `"alias "` → focus-argument-1 signal (`AliasInvocation`). This
+# scenario proves the lab-visible half: the fixture `vsc` alias + acronym
+# ranks Visual Studio Code first, lint-clean within budget. The alias
+# tag / argument-focus rendering lands with the `LauncherView` wiring
+# after Batch 8 (eat from `matched_alias` / `alias_invocation`).
+
+id = "srch-06"
+title = "Exact alias vsc ranks Visual Studio Code first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "vsc"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "vsc-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Visual Studio Code"
+query = "vsc"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

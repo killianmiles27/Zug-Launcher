@@ -48,8 +48,23 @@ mod rank;
 mod score;
 pub mod store;
 
+pub mod actions;
+pub mod aliases;
+pub mod favorites;
 pub mod item;
 pub mod sections;
+
+pub use actions::{
+    all_action_ids, find_action, primary_action, rank_actions, ActionItem, ActionSlot, RankedAction,
+};
+pub use aliases::{
+    alias_invocation, alias_tag, apply_alias_manager, matched_alias, with_manager_aliases,
+    AliasInvocation, AliasManager,
+};
+pub use favorites::{
+    favorites_sections, split_favorites, FavoriteManager, FavoriteSlot, FAVORITES_SECTION_ID,
+    FAVORITES_SECTION_TITLE, MAX_FAVORITES,
+};
 
 pub use item::{ItemKind, SearchItem};
 pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
