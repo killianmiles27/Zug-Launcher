@@ -201,6 +201,7 @@ Each feature's `lane:` field is its default:
 ```
 TASK [SRCH-02,SRCH-03] Ranking with learned frecency + sensitivity levels
 Lane: muse        Branch: feat/srch-02-frecency        Lab name: srch-02
+Pi model: muse/muse-ember-1.0:max
 Read: AGENTS.md §1–5, §7; `cargo xtask spec show SRCH-02`, `… SRCH-03`; docs/spec/fuzzy-search.md
 Own (only edit these): crates/zug-search/**, lab/scenarios/srch-02.toml, lab/scenarios/srch-03.toml,
                        docs/spec/features/SRCH-02.md + SRCH-03.md (ticks + Notes only)
