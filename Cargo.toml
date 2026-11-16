@@ -57,5 +57,5 @@ zug-config = { path = "crates/zug-config" }
 zug-links = { path = "crates/zug-links" }
 zug-sys = { path = "crates/zug-sys" }
 zug-win = { path = "crates/zug-win" }
-zug-ai = { path = "crates/zug-ai" }
 zug-wm = { path = "crates/zug-wm" }
+zug-ai = { path = "crates/zug-ai" }

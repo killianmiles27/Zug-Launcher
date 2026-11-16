@@ -8,6 +8,7 @@ description = "BYOK AI providers, Quick AI, chat, commands, and models (AI-*)"
 [dependencies]
 eventsource-stream = "0.2"
 futures-util = "0.3"
+image = { workspace = true }
 notify = { workspace = true }
 pulldown-cmark = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
@@ -25,5 +26,8 @@ zug-search = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",
+    "Win32_System_JobObjects",
+    "Win32_UI_Accessibility",
 ] }

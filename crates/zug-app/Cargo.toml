@@ -23,6 +23,12 @@ zug-apps = { workspace = true }
 zug-calc = { workspace = true }
 zug-clip = { workspace = true }
 zug-config = { workspace = true }
+zug-links = { workspace = true }
+zug-sys = { workspace = true }
+zug-win = { workspace = true }
+zug-wm = { workspace = true }
+zug-ai = { workspace = true }
+tracing = "0.1"
 # LAB-03: frame capture (`zugctl shot`). `image` encodes the PNG in
 # crates/zug-app/src/capture.rs (same 0.25 line `gpui` uses); PNG only.
 image = { workspace = true }
@@ -36,6 +42,10 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_System_Memory",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
