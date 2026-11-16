@@ -105,7 +105,10 @@ impl UsageTracker {
 
     /// Tracker with a monthly USD budget.
     pub fn with_budget(monthly_budget_usd: f64) -> Self {
-        Self { records: Vec::new(), monthly_budget_usd: Some(monthly_budget_usd.max(0.0)) }
+        Self {
+            records: Vec::new(),
+            monthly_budget_usd: Some(monthly_budget_usd.max(0.0)),
+        }
     }
 
     /// Sets or clears the monthly budget (`None` = meter only).
@@ -125,8 +128,20 @@ impl UsageTracker {
 
     /// Records one completed response, priced via `registry` (AI-03).
     /// Returns the USD estimate (`None` when the model has no price).
-    pub fn record(&mut self, registry: &ProviderRegistry, provider: &str, model: &str, usage: Usage, at_ms: i64) -> Option<f64> {
-        let cost = registry.estimate_cost_usd(provider, model, usage.prompt_tokens, usage.completion_tokens);
+    pub fn record(
+        &mut self,
+        registry: &ProviderRegistry,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        at_ms: i64,
+    ) -> Option<f64> {
+        let cost = registry.estimate_cost_usd(
+            provider,
+            model,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+        );
         self.push(UsageRecord {
             provider: provider.to_owned(),
             model: model.to_owned(),
@@ -150,12 +165,20 @@ impl UsageTracker {
 
     /// Totals for one provider id.
     pub fn totals_for_provider(&self, provider: &str) -> Totals {
-        Self::totals_for_iter(self.records.iter().filter(|record| record.provider == provider))
+        Self::totals_for_iter(
+            self.records
+                .iter()
+                .filter(|record| record.provider == provider),
+        )
     }
 
     /// Totals for one provider+model pair.
     pub fn totals_for_model(&self, provider: &str, model: &str) -> Totals {
-        Self::totals_for_iter(self.records.iter().filter(|record| record.provider == provider && record.model == model))
+        Self::totals_for_iter(
+            self.records
+                .iter()
+                .filter(|record| record.provider == provider && record.model == model),
+        )
     }
 
     /// Every distinct provider, sorted by spend descending (ties: name).
@@ -166,8 +189,10 @@ impl UsageTracker {
                 names.push(record.provider.clone());
             }
         }
-        let mut with_spend: Vec<(String, f64)> =
-            names.iter().map(|name| (name.clone(), self.totals_for_provider(name).cost_usd)).collect();
+        let mut with_spend: Vec<(String, f64)> = names
+            .iter()
+            .map(|name| (name.clone(), self.totals_for_provider(name).cost_usd))
+            .collect();
         with_spend.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         with_spend.into_iter().map(|(name, _)| name).collect()
     }
@@ -217,17 +242,37 @@ impl UsageTracker {
 pub fn budget_status_for_spend(spend: f64, budget: f64) -> BudgetStatus {
     if budget <= 0.0 {
         if spend > 0.0 {
-            return BudgetStatus::Over { spend, over_by: spend, ratio: f64::INFINITY };
+            return BudgetStatus::Over {
+                spend,
+                over_by: spend,
+                ratio: f64::INFINITY,
+            };
         }
-        return BudgetStatus::Ok { spend, remaining: 0.0, ratio: 0.0 };
+        return BudgetStatus::Ok {
+            spend,
+            remaining: 0.0,
+            ratio: 0.0,
+        };
     }
     let ratio = spend / budget;
     if ratio >= OVER_AT {
-        BudgetStatus::Over { spend, over_by: spend - budget, ratio }
+        BudgetStatus::Over {
+            spend,
+            over_by: spend - budget,
+            ratio,
+        }
     } else if ratio >= WARN_AT {
-        BudgetStatus::Warn { spend, remaining: budget - spend, ratio }
+        BudgetStatus::Warn {
+            spend,
+            remaining: budget - spend,
+            ratio,
+        }
     } else {
-        BudgetStatus::Ok { spend, remaining: budget - spend, ratio }
+        BudgetStatus::Ok {
+            spend,
+            remaining: budget - spend,
+            ratio,
+        }
     }
 }
 
@@ -252,16 +297,28 @@ pub fn month_of(at_ms: i64) -> (u32, u8) {
 /// `[start_ms, end_ms)` bounds (UTC) for the UTC month `year`-`month`.
 pub fn month_bounds_ms(year: u32, month: u8) -> (i64, i64) {
     let start = days_from_civil(year, month, 1) * 86_400_000;
-    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
     let end = days_from_civil(next_year, next_month, 1) * 86_400_000;
     (start, end)
 }
 
 fn days_from_civil(year: u32, month: u8, day: u32) -> i64 {
-    let y = if month <= 2 { year as i64 - 1 } else { year as i64 };
+    let y = if month <= 2 {
+        year as i64 - 1
+    } else {
+        year as i64
+    };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
-    let mp = if month > 2 { month as i64 - 3 } else { month as i64 + 9 };
+    let mp = if month > 2 {
+        month as i64 - 3
+    } else {
+        month as i64 + 9
+    };
     let doy = (153 * mp + 2) / 5 + day as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
@@ -287,7 +344,11 @@ mod tests {
                 ModelEntry {
                     id: "mini".to_owned(),
                     capabilities: Default::default(),
-                    pricing: ModelPricing { input_per_mtok: Some(1.0), output_per_mtok: Some(2.0), currency: "USD".to_owned() },
+                    pricing: ModelPricing {
+                        input_per_mtok: Some(1.0),
+                        output_per_mtok: Some(2.0),
+                        currency: "USD".to_owned(),
+                    },
                 },
                 ModelEntry::bare("unpriced"),
             ],
@@ -303,9 +364,29 @@ mod tests {
         let registry = priced_registry();
         let mut tracker = UsageTracker::new();
         // 1M input + 0.5M output: 1.0*1 + 2.0*0.5 = 2.0 USD.
-        let cost = tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 1_000_000, completion_tokens: 500_000 }, TEST_STAMP_MARCH).unwrap();
+        let cost = tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 500_000,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
         assert!(approx(cost, 2.0));
-        let missing = tracker.record(&registry, "openai", "unpriced", Usage { prompt_tokens: 10, completion_tokens: 10 }, TEST_STAMP_MARCH);
+        let missing = tracker.record(
+            &registry,
+            "openai",
+            "unpriced",
+            Usage {
+                prompt_tokens: 10,
+                completion_tokens: 10,
+            },
+            TEST_STAMP_MARCH,
+        );
         assert_eq!(missing, None, "unpriced model has no estimate");
         let totals = tracker.totals();
         assert_eq!(totals.prompt_tokens, 1_000_010);
@@ -319,14 +400,51 @@ mod tests {
     fn per_provider_and_per_model_totals() {
         let registry = priced_registry();
         let mut tracker = UsageTracker::new();
-        tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 100, completion_tokens: 50 }, TEST_STAMP_MARCH).unwrap();
-        tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 200, completion_tokens: 100 }, TEST_STAMP_MARCH).unwrap();
-        tracker.record(&registry, "other", "m", Usage { prompt_tokens: 5, completion_tokens: 5 }, TEST_STAMP_MARCH);
+        tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 50,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
+        tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 200,
+                    completion_tokens: 100,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
+        tracker.record(
+            &registry,
+            "other",
+            "m",
+            Usage {
+                prompt_tokens: 5,
+                completion_tokens: 5,
+            },
+            TEST_STAMP_MARCH,
+        );
         assert_eq!(tracker.totals_for_provider("openai").prompt_tokens, 300);
-        assert_eq!(tracker.totals_for_model("openai", "mini").completion_tokens, 150);
+        assert_eq!(
+            tracker.totals_for_model("openai", "mini").completion_tokens,
+            150
+        );
         assert_eq!(tracker.totals_for_provider("other").prompt_tokens, 5);
         assert_eq!(tracker.totals_for_provider("missing").total_tokens, 0);
-        assert_eq!(tracker.providers().first().map(String::as_str), Some("openai"));
+        assert_eq!(
+            tracker.providers().first().map(String::as_str),
+            Some("openai")
+        );
     }
 
     #[test]
@@ -334,8 +452,30 @@ mod tests {
         let registry = priced_registry();
         let mut tracker = UsageTracker::with_budget(10.0);
         // 500k input tokens at $1/MTok = $0.50 per record.
-        tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 500_000, completion_tokens: 0 }, TEST_STAMP_MARCH).unwrap();
-        tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 500_000, completion_tokens: 0 }, TEST_STAMP_APRIL).unwrap();
+        tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 500_000,
+                    completion_tokens: 0,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
+        tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 500_000,
+                    completion_tokens: 0,
+                },
+                TEST_STAMP_APRIL,
+            )
+            .unwrap();
         assert!(approx(tracker.spend_in_month(2026, 3), 0.5));
         assert!(approx(tracker.spend_in_month(2026, 4), 0.5));
         assert_eq!(month_of(TEST_STAMP_MARCH), (2026, 3));
@@ -347,7 +487,14 @@ mod tests {
 
     #[test]
     fn budget_thresholds_warn_at_80_and_over_at_100() {
-        assert_eq!(budget_status_for_spend(0.0, 10.0), BudgetStatus::Ok { spend: 0.0, remaining: 10.0, ratio: 0.0 });
+        assert_eq!(
+            budget_status_for_spend(0.0, 10.0),
+            BudgetStatus::Ok {
+                spend: 0.0,
+                remaining: 10.0,
+                ratio: 0.0
+            }
+        );
         match budget_status_for_spend(7.99, 10.0) {
             BudgetStatus::Ok { .. } => {}
             other => panic!("expected Ok, got {other:?}"),
@@ -363,7 +510,18 @@ mod tests {
         // Status through the tracker uses the month bucket.
         let registry = priced_registry();
         let mut tracker = UsageTracker::with_budget(1.0);
-        tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 1_000_000, completion_tokens: 0 }, TEST_STAMP_MARCH).unwrap();
+        tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 0,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
         match tracker.budget_status(TEST_STAMP_MARCH) {
             BudgetStatus::Over { .. } => {}
             other => panic!("expected Over through tracker, got {other:?}"),
@@ -374,7 +532,18 @@ mod tests {
         }
         // 75% spend stays Ok through the tracker.
         let mut ok_tracker = UsageTracker::with_budget(1.0);
-        ok_tracker.record(&registry, "openai", "mini", Usage { prompt_tokens: 750_000, completion_tokens: 0 }, TEST_STAMP_MARCH).unwrap();
+        ok_tracker
+            .record(
+                &registry,
+                "openai",
+                "mini",
+                Usage {
+                    prompt_tokens: 750_000,
+                    completion_tokens: 0,
+                },
+                TEST_STAMP_MARCH,
+            )
+            .unwrap();
         match ok_tracker.budget_status(TEST_STAMP_MARCH) {
             BudgetStatus::Ok { .. } => {}
             other => panic!("expected Ok at 75%, got {other:?}"),

@@ -62,7 +62,11 @@ impl QuickAiSession {
     }
 
     /// A fresh session sharing `clock` with the lab instance.
-    pub fn with_clock(model: ModelRef, clock: zug_lab::FakeClock, inactivity_timeout: Duration) -> Self {
+    pub fn with_clock(
+        model: ModelRef,
+        clock: zug_lab::FakeClock,
+        inactivity_timeout: Duration,
+    ) -> Self {
         let mut session = Self {
             session_id: "quick-ai-1".to_owned(),
             model,
@@ -202,7 +206,10 @@ impl QuickAiSession {
             out.push_str(&turn.user);
             out.push_str("\n\n## Assistant");
             if turn.model.is_set() {
-                out.push_str(&format!(" ({} / {})", turn.model.provider, turn.model.model));
+                out.push_str(&format!(
+                    " ({} / {})",
+                    turn.model.provider, turn.model.model
+                ));
             }
             out.push_str("\n\n");
             out.push_str(&turn.assistant);
@@ -217,7 +224,10 @@ impl QuickAiSession {
         let mut messages = Vec::with_capacity(self.turns.len() * 2);
         for turn in &self.turns {
             messages.push(Message::user(turn.user.clone()));
-            messages.push(Message::new(crate::adapter::Role::Assistant, turn.assistant.clone()));
+            messages.push(Message::new(
+                crate::adapter::Role::Assistant,
+                turn.assistant.clone(),
+            ));
         }
         messages
     }
@@ -254,12 +264,19 @@ mod tests {
     #[test]
     fn regenerate_same_model_returns_last_and_other_model_switches_chip() {
         let mut session = QuickAiSession::new(test_model());
-        assert_eq!(session.regenerate(None), None, "empty session regenerates nothing");
+        assert_eq!(
+            session.regenerate(None),
+            None,
+            "empty session regenerates nothing"
+        );
         session.append_exchange("q", "a");
         assert_eq!(session.regenerate(None), Some("a".to_owned()));
         assert_eq!(session.model(), &test_model());
         let other = ModelRef::new("anthropic", "claude-sonnet-4");
-        assert_eq!(session.regenerate(Some(other.clone())), Some("a".to_owned()));
+        assert_eq!(
+            session.regenerate(Some(other.clone())),
+            Some("a".to_owned())
+        );
         assert_eq!(session.model(), &other, "chip switched mid-chat");
         // History keeps the original answering model on the turn itself.
         assert_eq!(session.turns()[0].model, test_model());
@@ -279,7 +296,8 @@ mod tests {
     #[test]
     fn inactivity_reset_via_fake_clock() {
         let clock = zug_lab::FakeClock::new();
-        let mut session = QuickAiSession::with_clock(test_model(), clock.clone(), Duration::from_secs(60));
+        let mut session =
+            QuickAiSession::with_clock(test_model(), clock.clone(), Duration::from_secs(60));
         session.append_exchange("q", "a");
         clock.advance(Duration::from_secs(30));
         assert!(!session.check_inactivity(), "30s idle is inside 60s budget");
@@ -295,7 +313,8 @@ mod tests {
     #[test]
     fn touch_postpones_inactivity() {
         let clock = zug_lab::FakeClock::new();
-        let mut session = QuickAiSession::with_clock(test_model(), clock.clone(), Duration::from_secs(60));
+        let mut session =
+            QuickAiSession::with_clock(test_model(), clock.clone(), Duration::from_secs(60));
         session.append_exchange("q", "a");
         clock.advance(Duration::from_secs(50));
         session.touch();

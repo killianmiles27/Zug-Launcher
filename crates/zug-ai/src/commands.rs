@@ -264,7 +264,9 @@ pub fn builtin_commands() -> Vec<AiCommand> {
 
 /// Looks up one built-in by slug.
 pub fn builtin_by_id(id: &str) -> Option<AiCommand> {
-    builtin_commands().into_iter().find(|command| command.id == id)
+    builtin_commands()
+        .into_iter()
+        .find(|command| command.id == id)
 }
 
 /// Resolves the model for `command`: the command's own override wins,
@@ -292,7 +294,11 @@ pub struct RenderedCommand {
 }
 
 /// Renders `command` with `ctx` and resolves its model via `defaults`.
-pub fn render_command(command: &AiCommand, ctx: &TemplateContext, defaults: &AiDefaults) -> RenderedCommand {
+pub fn render_command(
+    command: &AiCommand,
+    ctx: &TemplateContext,
+    defaults: &AiDefaults,
+) -> RenderedCommand {
     RenderedCommand {
         command: command.clone(),
         prompt: render_template(&command.prompt_template, ctx),
@@ -331,14 +337,20 @@ mod tests {
     #[test]
     fn unknown_placeholders_pass_through_verbatim() {
         let ctx = context();
-        assert_eq!(render_template("keep {user} and {draft}", &ctx), "keep {user} and {draft}");
+        assert_eq!(
+            render_template("keep {user} and {draft}", &ctx),
+            "keep {user} and {draft}"
+        );
         assert_eq!(render_template("", &ctx), "");
     }
 
     #[test]
     fn placeholders_in_reports_present_in_order() {
         assert_eq!(placeholders_in("{selection}"), vec!["{selection}"]);
-        assert_eq!(placeholders_in("{browser-tab} {selection}"), vec!["{selection}", "{browser-tab}"]);
+        assert_eq!(
+            placeholders_in("{browser-tab} {selection}"),
+            vec!["{selection}", "{browser-tab}"]
+        );
         assert!(placeholders_in("no placeholders").is_empty());
     }
 
@@ -350,17 +362,35 @@ mod tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), 20, "ids are unique");
-        for required in ["fix-grammar", "improve-writing", "summarize", "explain-code", "make-shorter", "make-longer", "change-tone", "translate"] {
-            assert!(commands.iter().any(|command| command.id == required), "missing {required}");
+        for required in [
+            "fix-grammar",
+            "improve-writing",
+            "summarize",
+            "explain-code",
+            "make-shorter",
+            "make-longer",
+            "change-tone",
+            "translate",
+        ] {
+            assert!(
+                commands.iter().any(|command| command.id == required),
+                "missing {required}"
+            );
         }
         for command in &commands {
             assert!(!command.title.is_empty());
             assert!(!command.prompt_template.is_empty());
         }
         // Every output mode is exercised somewhere.
-        assert!(commands.iter().any(|command| command.output_mode == OutputMode::ReplaceSelection));
-        assert!(commands.iter().any(|command| command.output_mode == OutputMode::QuickAi));
-        assert!(commands.iter().any(|command| command.output_mode == OutputMode::Copy));
+        assert!(commands
+            .iter()
+            .any(|command| command.output_mode == OutputMode::ReplaceSelection));
+        assert!(commands
+            .iter()
+            .any(|command| command.output_mode == OutputMode::QuickAi));
+        assert!(commands
+            .iter()
+            .any(|command| command.output_mode == OutputMode::Copy));
     }
 
     #[test]
@@ -377,7 +407,10 @@ mod tests {
     fn render_command_wires_prompt_mode_and_model() {
         let summarize = builtin_by_id("summarize").unwrap();
         let mut defaults = AiDefaults::default();
-        defaults.commands.insert("summarize".to_owned(), ModelRef::new("openai", "gpt-4o-mini"));
+        defaults.commands.insert(
+            "summarize".to_owned(),
+            ModelRef::new("openai", "gpt-4o-mini"),
+        );
         let rendered = render_command(&summarize, &context(), &defaults);
         assert!(rendered.prompt.contains("hello  world"));
         assert!(rendered.prompt.contains('3'));
@@ -390,10 +423,18 @@ mod tests {
         let mut command = builtin_by_id("fix-grammar").unwrap();
         command.model = Some(ModelRef::new("anthropic", "claude-haiku"));
         let mut defaults = AiDefaults::default();
-        defaults.commands.insert("fix-grammar".to_owned(), ModelRef::new("openai", "gpt-4o"));
-        assert_eq!(resolve_model(&command, &defaults), Some(ModelRef::new("anthropic", "claude-haiku")));
+        defaults
+            .commands
+            .insert("fix-grammar".to_owned(), ModelRef::new("openai", "gpt-4o"));
+        assert_eq!(
+            resolve_model(&command, &defaults),
+            Some(ModelRef::new("anthropic", "claude-haiku"))
+        );
         let bare = builtin_by_id("fix-grammar").unwrap();
-        assert_eq!(resolve_model(&bare, &defaults), Some(ModelRef::new("openai", "gpt-4o")));
+        assert_eq!(
+            resolve_model(&bare, &defaults),
+            Some(ModelRef::new("openai", "gpt-4o"))
+        );
         assert_eq!(resolve_model(&bare, &AiDefaults::default()), None);
     }
 }

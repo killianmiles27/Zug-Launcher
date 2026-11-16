@@ -72,7 +72,9 @@ pub fn cheapest_model(registry: &ProviderRegistry, defaults: &AiDefaults) -> Opt
         let Some(model) = registry.find_model(&provider_id, &model_id) else {
             continue;
         };
-        let (Some(input), Some(output)) = (model.pricing.input_per_mtok, model.pricing.output_per_mtok) else {
+        let (Some(input), Some(output)) =
+            (model.pricing.input_per_mtok, model.pricing.output_per_mtok)
+        else {
             continue;
         };
         let total = input + output;
@@ -90,12 +92,20 @@ pub fn cheapest_model(registry: &ProviderRegistry, defaults: &AiDefaults) -> Opt
     if let Some((provider_id, model_id)) = registry.all_models().first() {
         return Some(ModelRef::new(provider_id.clone(), model_id.clone()));
     }
-    defaults.favorites.first().cloned().or_else(|| defaults.resolve(&crate::picker::Surface::QuickAi))
+    defaults
+        .favorites
+        .first()
+        .cloned()
+        .or_else(|| defaults.resolve(&crate::picker::Surface::QuickAi))
 }
 
 /// Plans a fix for `selection`: `None` for blank selections (nothing to
 /// fix), else the cheapest model + built prompt.
-pub fn plan_quick_fix(selection: &str, registry: &ProviderRegistry, defaults: &AiDefaults) -> Option<QuickFixPlan> {
+pub fn plan_quick_fix(
+    selection: &str,
+    registry: &ProviderRegistry,
+    defaults: &AiDefaults,
+) -> Option<QuickFixPlan> {
     if selection.trim().is_empty() {
         return None;
     }
@@ -110,14 +120,27 @@ pub fn plan_quick_fix(selection: &str, registry: &ProviderRegistry, defaults: &A
 /// Applies `fixed` over `original` through `replacer`, dry-run gated:
 /// under lab / `ZUG_DRY_RUN=1` the intent is recorded (lengths only) and
 /// the hook is never called.
-pub fn apply_fix(original: &str, fixed: &str, replacer: &dyn SelectionReplacer) -> Result<QuickFixOutcome, AiError> {
+pub fn apply_fix(
+    original: &str,
+    fixed: &str,
+    replacer: &dyn SelectionReplacer,
+) -> Result<QuickFixOutcome, AiError> {
     let detail = format!("orig_len={} fixed_len={}", original.len(), fixed.len());
     if zug_platform::skip_if_dry_run("QuickFixReplace", detail) {
-        return Ok(QuickFixOutcome { applied: false, dry_run: true });
+        return Ok(QuickFixOutcome {
+            applied: false,
+            dry_run: true,
+        });
     }
     replacer.replace(original, fixed)?;
-    zug_platform::applied().record("QuickFixReplace", format!("orig_len={} fixed_len={} ok", original.len(), fixed.len()));
-    Ok(QuickFixOutcome { applied: true, dry_run: false })
+    zug_platform::applied().record(
+        "QuickFixReplace",
+        format!("orig_len={} fixed_len={} ok", original.len(), fixed.len()),
+    );
+    Ok(QuickFixOutcome {
+        applied: true,
+        dry_run: false,
+    })
 }
 
 #[cfg(test)]
@@ -137,7 +160,11 @@ mod tests {
                 models: vec![ModelEntry {
                     id: model,
                     capabilities: Default::default(),
-                    pricing: ModelPricing { input_per_mtok: input, output_per_mtok: output, currency: "USD".to_owned() },
+                    pricing: ModelPricing {
+                        input_per_mtok: input,
+                        output_per_mtok: output,
+                        currency: "USD".to_owned(),
+                    },
                 }],
             })
             .collect();
@@ -151,14 +178,22 @@ mod tests {
 
     impl SelectionReplacer for RecordingReplacer {
         fn replace(&self, original: &str, fixed: &str) -> Result<(), AiError> {
-            self.calls.lock().unwrap().push((original.to_owned(), fixed.to_owned()));
+            self.calls
+                .lock()
+                .unwrap()
+                .push((original.to_owned(), fixed.to_owned()));
             Ok(())
         }
     }
 
     #[test]
     fn cheapest_prefers_auto_lightweight_when_set() {
-        let registry = registry_with(vec![("openai".to_owned(), "gpt-4o".to_owned(), Some(5.0), Some(15.0))]);
+        let registry = registry_with(vec![(
+            "openai".to_owned(),
+            "gpt-4o".to_owned(),
+            Some(5.0),
+            Some(15.0),
+        )]);
         let mut defaults = AiDefaults::default();
         defaults.auto.lightweight = Some(ModelRef::new("openai", "gpt-4o-mini"));
         let chosen = cheapest_model(&registry, &defaults).unwrap();
@@ -168,8 +203,18 @@ mod tests {
     #[test]
     fn cheapest_picks_lowest_price_sum_without_lightweight() {
         let registry = registry_with(vec![
-            ("openai".to_owned(), "gpt-4o".to_owned(), Some(5.0), Some(15.0)),
-            ("openai".to_owned(), "gpt-4o-mini".to_owned(), Some(0.15), Some(0.6)),
+            (
+                "openai".to_owned(),
+                "gpt-4o".to_owned(),
+                Some(5.0),
+                Some(15.0),
+            ),
+            (
+                "openai".to_owned(),
+                "gpt-4o-mini".to_owned(),
+                Some(0.15),
+                Some(0.6),
+            ),
             ("unpriced".to_owned(), "m".to_owned(), None, None),
         ]);
         let chosen = cheapest_model(&registry, &AiDefaults::default()).unwrap();
@@ -179,16 +224,30 @@ mod tests {
     #[test]
     fn cheapest_falls_back_to_first_model_then_defaults_then_none() {
         let registry = registry_with(vec![("a".to_owned(), "m1".to_owned(), None, None)]);
-        assert_eq!(cheapest_model(&registry, &AiDefaults::default()), Some(ModelRef::new("a", "m1")));
+        assert_eq!(
+            cheapest_model(&registry, &AiDefaults::default()),
+            Some(ModelRef::new("a", "m1"))
+        );
         let mut defaults = AiDefaults::default();
         defaults.favorites.push(ModelRef::new("openai", "fav"));
-        assert_eq!(cheapest_model(&ProviderRegistry::empty(), &defaults), Some(ModelRef::new("openai", "fav")));
-        assert_eq!(cheapest_model(&ProviderRegistry::empty(), &AiDefaults::default()), None);
+        assert_eq!(
+            cheapest_model(&ProviderRegistry::empty(), &defaults),
+            Some(ModelRef::new("openai", "fav"))
+        );
+        assert_eq!(
+            cheapest_model(&ProviderRegistry::empty(), &AiDefaults::default()),
+            None
+        );
     }
 
     #[test]
     fn plan_is_none_for_blank_and_carries_prompt_otherwise() {
-        let registry = registry_with(vec![("openai".to_owned(), "gpt-4o-mini".to_owned(), Some(0.15), Some(0.6))]);
+        let registry = registry_with(vec![(
+            "openai".to_owned(),
+            "gpt-4o-mini".to_owned(),
+            Some(0.15),
+            Some(0.6),
+        )]);
         assert!(plan_quick_fix("   ", &registry, &AiDefaults::default()).is_none());
         let plan = plan_quick_fix("he go home", &registry, &AiDefaults::default()).unwrap();
         assert_eq!(plan.original, "he go home");
@@ -206,8 +265,17 @@ mod tests {
         std::env::set_var("ZUG_LAB", "ai-09-dry");
         let replacer = RecordingReplacer::default();
         let outcome = apply_fix("he go home", "He goes home.", &replacer).unwrap();
-        assert_eq!(outcome, QuickFixOutcome { applied: false, dry_run: true });
-        assert!(replacer.calls.lock().unwrap().is_empty(), "hook must not run under dry-run");
+        assert_eq!(
+            outcome,
+            QuickFixOutcome {
+                applied: false,
+                dry_run: true
+            }
+        );
+        assert!(
+            replacer.calls.lock().unwrap().is_empty(),
+            "hook must not run under dry-run"
+        );
         let log = zug_platform::log().take();
         match prior {
             Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
@@ -217,8 +285,14 @@ mod tests {
             Some(value) => std::env::set_var("ZUG_LAB", value),
             None => std::env::remove_var("ZUG_LAB"),
         }
-        assert!(log.iter().any(|entry| entry.api == "QuickFixReplace"), "dry-run must record");
-        assert!(!log.iter().any(|entry| entry.detail.contains("he go")), "detail carries lengths only");
+        assert!(
+            log.iter().any(|entry| entry.api == "QuickFixReplace"),
+            "dry-run must record"
+        );
+        assert!(
+            !log.iter().any(|entry| entry.detail.contains("he go")),
+            "detail carries lengths only"
+        );
     }
 
     #[test]
@@ -230,7 +304,13 @@ mod tests {
         std::env::set_var("ZUG_LAB", "");
         let replacer = RecordingReplacer::default();
         let outcome = apply_fix("he go home", "He goes home.", &replacer).unwrap();
-        assert_eq!(outcome, QuickFixOutcome { applied: true, dry_run: false });
+        assert_eq!(
+            outcome,
+            QuickFixOutcome {
+                applied: true,
+                dry_run: false
+            }
+        );
         let calls = replacer.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "he go home");

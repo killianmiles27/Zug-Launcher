@@ -44,35 +44,38 @@ pub use adapter::{
     BuiltRequest, ChatRequest, ChatResponse, CompatAdapter, FakeAdapter, GeminiAdapter, LlmAdapter,
     Message, OllamaAdapter, OpenAiAdapter, OpenAiResponsesAdapter, Role, StreamDelta, Usage,
 };
+pub use chat_store::{now_ms, ChatStore, Conversation, MessageRec, Project, SearchHit};
+pub use commands::{
+    builtin_by_id, builtin_commands, placeholders_in, render_command, render_template,
+    resolve_model, AiCommand, OutputMode, RenderedCommand, TemplateContext, PLACEHOLDERS,
+};
 pub use config::{
     load_registry, parse_providers_toml, parse_providers_yaml, ModelCapabilities, ModelEntry,
     ModelPricing, ProviderEntry, ProviderRegistry, ReasoningAbility, RegistryEvent,
     TemperatureAbility, PROVIDERS_TOML, PROVIDERS_YAML, WATCH_DEBOUNCE,
 };
 pub use error::AiError;
+pub use markdown::{
+    escape_xml, is_wide_table, parse_markdown, render_mermaid_svg, Block, MarkdownDoc,
+    WIDE_TABLE_THRESHOLD,
+};
 pub use picker::{
     clamp_temperature, fetch_models, parse_models_body, AiDefaults, AutoDefaults, AutoTier,
     EffortChip, ModelInfo, ModelListKind, ModelListTransport, ModelRef, Surface, TEMPERATURE_CHIPS,
 };
 pub use presets::{is_known_preset, preset, preset_ids, AuthStyle, ProviderPreset, PRESETS};
-pub use chat_store::{now_ms, ChatStore, Conversation, MessageRec, Project, SearchHit};
-pub use commands::{
-    builtin_by_id, builtin_commands, placeholders_in, render_command, render_template, resolve_model,
-    AiCommand, OutputMode, RenderedCommand, TemplateContext, PLACEHOLDERS,
-};
-pub use markdown::{
-    escape_xml, is_wide_table, parse_markdown, render_mermaid_svg, Block, MarkdownDoc,
-    WIDE_TABLE_THRESHOLD,
-};
 pub use quick_ai::{QuickAiSession, Turn, DEFAULT_INACTIVITY_TIMEOUT};
-pub use quick_fix::{apply_fix, build_prompt, cheapest_model, plan_quick_fix, QuickFixOutcome, QuickFixPlan, SelectionReplacer};
+pub use quick_fix::{
+    apply_fix, build_prompt, cheapest_model, plan_quick_fix, QuickFixOutcome, QuickFixPlan,
+    SelectionReplacer,
+};
 pub use secret::{
     credential_target, zeroize_bytes, CredentialManagerStore, MemorySecretStore, SecretBuf,
     SecretStore, CREDENTIAL_TARGET_PREFIX,
 };
 pub use usage::{
-    budget_status_for_spend, month_bounds_ms, month_of, BudgetStatus, Totals, UsageRecord, UsageTracker,
-    OVER_AT, WARN_AT,
+    budget_status_for_spend, month_bounds_ms, month_of, BudgetStatus, Totals, UsageRecord,
+    UsageTracker, OVER_AT, WARN_AT,
 };
 
 /// Test-only lock serializing environment-variable mutations (`ZUG_DRY_RUN`).
