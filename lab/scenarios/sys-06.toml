@@ -1,0 +1,47 @@
+# SYS-06 — Show Screen Saver (SC_SCREENSAVE on the desktop window)
+#
+# Executed end to end by `cargo xtask lab --filter sys-06`. Same
+# `srch-sys-06` lab-name note as sys-01. Execution
+# (`show_screen_saver` → `SendMessageW GetDesktopWindow() WM_SYSCOMMAND
+# SC_SCREENSAVE 0`) and `screensaver`/`screen saver` finding are proven
+# by the `zug-sys` unit tests listed in sys-01. The fixture catalog
+# carries no screensaver row (`Show Screen Saver` exists only in the
+# `zug-sys` catalogue), so this scenario proves the shell side on a
+# live instance — the same pattern as SRCH-08/13/14: an `hdr` query
+# still ranks `Toggle HDR` first, lint-clean in budget — while the
+# command itself is proven findable and dry-run-logged in unit tests.
+# Coordinator follow-up: merge `zug-sys::search_items()` into the root
+# catalog (see SYS-06 Notes) so a live `screensaver` query finds the row.
+
+id = "srch-sys-06"
+title = "Show Screen Saver: shell stays clean; screensaver row proven in unit tests"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

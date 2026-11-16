@@ -68,33 +68,9 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         71,
     ),
-    (
-        "paris",
-        "Paris",
-        48.8566,
-        2.3522,
-        21.0,
-        "clear sky",
-        58,
-    ),
-    (
-        "lyon",
-        "Lyon",
-        45.7640,
-        4.8357,
-        22.0,
-        "clear sky",
-        55,
-    ),
-    (
-        "berlin",
-        "Berlin",
-        52.52,
-        13.405,
-        20.0,
-        "partly cloudy",
-        62,
-    ),
+    ("paris", "Paris", 48.8566, 2.3522, 21.0, "clear sky", 58),
+    ("lyon", "Lyon", 45.7640, 4.8357, 22.0, "clear sky", 55),
+    ("berlin", "Berlin", 52.52, 13.405, 20.0, "partly cloudy", 62),
     (
         "munich",
         "Munich",
@@ -104,24 +80,8 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         65,
     ),
-    (
-        "madrid",
-        "Madrid",
-        40.4168,
-        -3.7038,
-        24.0,
-        "clear sky",
-        42,
-    ),
-    (
-        "rome",
-        "Rome",
-        41.9028,
-        12.4964,
-        26.0,
-        "clear sky",
-        48,
-    ),
+    ("madrid", "Madrid", 40.4168, -3.7038, 24.0, "clear sky", 42),
+    ("rome", "Rome", 41.9028, 12.4964, 26.0, "clear sky", 48),
     (
         "amsterdam",
         "Amsterdam",
@@ -176,15 +136,7 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         68,
     ),
-    (
-        "oslo",
-        "Oslo",
-        59.9139,
-        10.7522,
-        16.0,
-        "light rain",
-        74,
-    ),
+    ("oslo", "Oslo", 59.9139, 10.7522, 16.0, "light rain", 74),
     (
         "copenhagen",
         "Copenhagen",
@@ -203,33 +155,9 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         72,
     ),
-    (
-        "dublin",
-        "Dublin",
-        53.3498,
-        -6.2603,
-        17.0,
-        "light rain",
-        78,
-    ),
-    (
-        "lisbon",
-        "Lisbon",
-        38.7223,
-        -9.1393,
-        25.0,
-        "clear sky",
-        57,
-    ),
-    (
-        "athens",
-        "Athens",
-        37.9838,
-        23.7275,
-        28.0,
-        "clear sky",
-        40,
-    ),
+    ("dublin", "Dublin", 53.3498, -6.2603, 17.0, "light rain", 78),
+    ("lisbon", "Lisbon", 38.7223, -9.1393, 25.0, "clear sky", 57),
+    ("athens", "Athens", 37.9838, 23.7275, 28.0, "clear sky", 40),
     (
         "istanbul",
         "Istanbul",
@@ -311,15 +239,7 @@ const CITIES: &[CityRow] = &[
         "clear sky",
         38,
     ),
-    (
-        "miami",
-        "Miami",
-        25.7617,
-        -80.1918,
-        30.0,
-        "clear sky",
-        66,
-    ),
+    ("miami", "Miami", 25.7617, -80.1918, 30.0, "clear sky", 66),
     (
         "toronto",
         "Toronto",
@@ -383,15 +303,7 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         71,
     ),
-    (
-        "seoul",
-        "Seoul",
-        37.5665,
-        126.978,
-        26.0,
-        "clear sky",
-        55,
-    ),
+    ("seoul", "Seoul", 37.5665, 126.978, 26.0, "clear sky", 55),
     (
         "beijing",
         "Beijing",
@@ -437,33 +349,9 @@ const CITIES: &[CityRow] = &[
         "thunderstorm",
         79,
     ),
-    (
-        "mumbai",
-        "Mumbai",
-        19.076,
-        72.8777,
-        31.0,
-        "clear sky",
-        62,
-    ),
-    (
-        "delhi",
-        "Delhi",
-        28.7041,
-        77.1025,
-        33.0,
-        "clear sky",
-        30,
-    ),
-    (
-        "dubai",
-        "Dubai",
-        25.2048,
-        55.2708,
-        36.0,
-        "clear sky",
-        28,
-    ),
+    ("mumbai", "Mumbai", 19.076, 72.8777, 31.0, "clear sky", 62),
+    ("delhi", "Delhi", 28.7041, 77.1025, 33.0, "clear sky", 30),
+    ("dubai", "Dubai", 25.2048, 55.2708, 36.0, "clear sky", 28),
     (
         "sydney",
         "Sydney",
@@ -482,15 +370,7 @@ const CITIES: &[CityRow] = &[
         "light rain",
         68,
     ),
-    (
-        "perth",
-        "Perth",
-        -31.9505,
-        115.8605,
-        24.0,
-        "clear sky",
-        48,
-    ),
+    ("perth", "Perth", -31.9505, 115.8605, 24.0, "clear sky", 48),
     (
         "auckland",
         "Auckland",
@@ -500,15 +380,7 @@ const CITIES: &[CityRow] = &[
         "partly cloudy",
         70,
     ),
-    (
-        "cairo",
-        "Cairo",
-        30.0444,
-        31.2357,
-        33.0,
-        "clear sky",
-        25,
-    ),
+    ("cairo", "Cairo", 30.0444, 31.2357, 33.0, "clear sky", 25),
     (
         "johannesburg",
         "Johannesburg",
@@ -527,15 +399,7 @@ const CITIES: &[CityRow] = &[
         "clear sky",
         55,
     ),
-    (
-        "lagos",
-        "Lagos",
-        6.5244,
-        3.3792,
-        29.0,
-        "light rain",
-        81,
-    ),
+    ("lagos", "Lagos", 6.5244, 3.3792, 29.0, "light rain", 81),
 ];
 
 /// Resolves a city phrase (case-insensitive, multi-word aware) to its bundled
@@ -644,7 +508,10 @@ pub fn bundled_weather(city: &CityInfo) -> WeatherReport {
 
 /// Formats a report for the result card: `London: 18°C, partly cloudy`.
 pub fn format_weather(report: &WeatherReport) -> String {
-    format!("{}: {:.0}°C, {}", report.city, report.temp_c, report.condition)
+    format!(
+        "{}: {:.0}°C, {}",
+        report.city, report.temp_c, report.condition
+    )
 }
 
 /// Maps an Open-Meteo `weather_code` (WMO) to a UI label.
@@ -679,7 +546,9 @@ pub fn parse_open_meteo_json(
     let temp_c = current
         .get("temperature_2m")
         .and_then(|f| f.as_f64())
-        .ok_or_else(|| WeatherError::Parse("forecast has no `current.temperature_2m`".to_owned()))?;
+        .ok_or_else(|| {
+            WeatherError::Parse("forecast has no `current.temperature_2m`".to_owned())
+        })?;
     let code = current
         .get("weather_code")
         .and_then(|f| f.as_i64())
@@ -857,7 +726,10 @@ impl WeatherCache {
             .and_then(|f| f.as_str())
             .unwrap_or("cache")
             .to_owned();
-        let humidity_pct = value.get("humidity_pct").and_then(|f| f.as_u64()).map(|h| h as u32);
+        let humidity_pct = value
+            .get("humidity_pct")
+            .and_then(|f| f.as_u64())
+            .map(|h| h as u32);
         let report = WeatherReport {
             city,
             temp_c,
@@ -898,8 +770,7 @@ impl WeatherCache {
         std::fs::create_dir_all(&self.dir).map_err(|e| WeatherError::Cache(e.to_string()))?;
         let body = serde_json::to_string_pretty(&serde_json::Value::Object(view))
             .unwrap_or_else(|_| "{}".to_owned());
-        std::fs::write(self.file_for(city), body)
-            .map_err(|e| WeatherError::Cache(e.to_string()))
+        std::fs::write(self.file_for(city), body).map_err(|e| WeatherError::Cache(e.to_string()))
     }
 }
 
@@ -988,7 +859,10 @@ pub struct FlightCode {
 /// Parses a flight-code token: 2–3 letters followed by 1–4 digits
 /// (case-insensitive). Anything else is `None` (not a flight query).
 pub fn parse_flight_code(token: &str) -> Option<FlightCode> {
-    let upper = token.trim().trim_end_matches(['.', ',', ';', ':']).to_ascii_uppercase();
+    let upper = token
+        .trim()
+        .trim_end_matches(['.', ',', ';', ':'])
+        .to_ascii_uppercase();
     let split = upper.find(|c: char| c.is_ascii_digit())?;
     let (airline, number) = upper.split_at(split);
     if !(2..=3).contains(&airline.len())
@@ -1100,7 +974,8 @@ pub fn convert_weather_with_fetcher(
 ) -> Option<DirectResult> {
     let city_phrase = parse_weather_city(query)?;
     let city = resolve_city(&city_phrase)?;
-    let report = refresh_weather(cache, &city, || fetcher.fetch_weather(&city), skip_network).ok()?;
+    let report =
+        refresh_weather(cache, &city, || fetcher.fetch_weather(&city), skip_network).ok()?;
     Some(direct(format_weather(&report)))
 }
 
@@ -1133,9 +1008,21 @@ mod tests {
         assert!(result.display.contains("plane"), "got {}", result.display);
         let estimate = estimate_travel(&city("Paris"), &city("Lyon"));
         assert!((estimate.km - 391.0).abs() < 6.0, "got {}", estimate.km);
-        assert!((estimate.drive_h - 4.9).abs() < 0.3, "got {}", estimate.drive_h);
-        assert!((estimate.rail_h - 2.3).abs() < 0.2, "got {}", estimate.rail_h);
-        assert!((estimate.flight_h - 2.5).abs() < 0.3, "got {}", estimate.flight_h);
+        assert!(
+            (estimate.drive_h - 4.9).abs() < 0.3,
+            "got {}",
+            estimate.drive_h
+        );
+        assert!(
+            (estimate.rail_h - 2.3).abs() < 0.2,
+            "got {}",
+            estimate.rail_h
+        );
+        assert!(
+            (estimate.flight_h - 2.5).abs() < 0.3,
+            "got {}",
+            estimate.flight_h
+        );
         assert!(is_travel_query("time from Paris to Lyon"));
         assert!(is_travel_query("time from New York to San Francisco"));
     }
@@ -1198,7 +1085,8 @@ mod tests {
 
     #[test]
     fn open_meteo_json_parses_without_network() {
-        let body = r#"{"current":{"temperature_2m":18.2,"relative_humidity_2m":71,"weather_code":2}}"#;
+        let body =
+            r#"{"current":{"temperature_2m":18.2,"relative_humidity_2m":71,"weather_code":2}}"#;
         let report = parse_open_meteo_json("London", body).unwrap();
         assert_eq!(report.city, "London");
         assert!((report.temp_c - 18.2).abs() < 1e-9);
@@ -1221,7 +1109,8 @@ mod tests {
 
     #[test]
     fn stub_fetcher_is_network_free() {
-        let body = r#"{"current":{"temperature_2m":21.0,"relative_humidity_2m":58,"weather_code":0}}"#;
+        let body =
+            r#"{"current":{"temperature_2m":21.0,"relative_humidity_2m":58,"weather_code":0}}"#;
         let stub = StubWeatherFetcher::from_json("Paris", body).unwrap();
         let report = stub.fetch_weather(&city("Paris")).unwrap();
         assert_eq!(report.condition, "clear sky");
@@ -1245,7 +1134,11 @@ mod tests {
             calc.evaluate("weather in London").unwrap().display,
             "London: 18°C, partly cloudy"
         );
-        assert!(calc.evaluate("flight BA1444").unwrap().display.contains("BA1444"));
+        assert!(calc
+            .evaluate("flight BA1444")
+            .unwrap()
+            .display
+            .contains("BA1444"));
         let paris_lyon = calc.evaluate("time from Paris to Lyon").unwrap().display;
         assert!(paris_lyon.contains("km"));
         // Non-travel queries still route to fend/currency/datetime.
@@ -1283,12 +1176,18 @@ mod tests {
     fn weather_with_fetcher_uses_stub_offline() {
         let dir = std::env::temp_dir().join("zug-calc-weather-stub-test");
         let cache = WeatherCache::new(&dir);
-        let body = r#"{"current":{"temperature_2m":21.0,"relative_humidity_2m":58,"weather_code":0}}"#;
+        let body =
+            r#"{"current":{"temperature_2m":21.0,"relative_humidity_2m":58,"weather_code":0}}"#;
         let stub = StubWeatherFetcher::from_json("Paris", body).unwrap();
-        let result =
-            convert_weather_with_fetcher("weather in Paris", &stub, &cache, true).unwrap();
+        let result = convert_weather_with_fetcher("weather in Paris", &stub, &cache, true).unwrap();
         // Offline-first: cache-or-fixture wins, stub value is not fetched.
-        assert_eq!(result.display, format_weather(&bundled_weather(&city("Paris"))));
-        assert_eq!(convert_weather_with_fetcher("2+2", &stub, &cache, true), None);
+        assert_eq!(
+            result.display,
+            format_weather(&bundled_weather(&city("Paris")))
+        );
+        assert_eq!(
+            convert_weather_with_fetcher("2+2", &stub, &cache, true),
+            None
+        );
     }
 }
