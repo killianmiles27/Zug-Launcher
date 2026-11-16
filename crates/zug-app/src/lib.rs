@@ -8,6 +8,7 @@
 //! launcher (AGENTS.md §2.2).
 
 pub mod capture;
+pub mod deeplink;
 pub mod hotkey;
 pub mod lab;
 

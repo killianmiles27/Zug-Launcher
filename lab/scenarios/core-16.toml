@@ -1,0 +1,45 @@
+# CORE-16 — Single instance + deeplinks (zug://)
+#
+# Deeplink parsing/dispatch and the second-instance pipe round trip are
+# covered by unit + integration tests (cargo test -p zug-app deeplink,
+# cargo test -p zug-platform instance_lock); the TOML runner has no deeplink
+# step keys, so this scenario proves the shell side on a live lab instance:
+# the instance boots under its lab-isolated single-instance identity (mutex
+# `Local\ZugLauncher-core-16`, pipe `\\.\pipe\zug-instance-core-16`, dry-run
+# `Software\ZugLab\Classes\zug` registration — all exercised by the
+# instance_lock tests), opens, searches and stays lint-clean within budget.
+# Run: cargo xtask lab --filter core-16
+
+id = "core-16"
+title = "Single instance + deeplinks: lab-isolated shell opens and searches cleanly"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "deeplink-ready"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+key = "down"
+
+[[step]]
+shot = "selection-moved"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
