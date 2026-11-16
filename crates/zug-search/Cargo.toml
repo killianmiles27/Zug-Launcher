@@ -17,6 +17,9 @@ frizbee = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # SRCH-13: URL detection and scheme inference.
 url = "2"
+# SRCH-14: Color parsing and color space conversion (hex/rgb/hsl/oklch).
+palette = "0.7"
+csscolorparser = "0.7"
 # SRCH-07 / SRCH-13: dry-run safe Win32 hotkey and shell execution hooks.
 zug-platform = { workspace = true }
 
