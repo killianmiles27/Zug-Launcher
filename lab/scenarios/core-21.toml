@@ -1,0 +1,63 @@
+# CORE-21 — Toasts & floating HUD
+#
+# In-window toast flow on a live lab instance: open, filter to the single
+# Toggle HDR row, invoke it (the `action` step is the lab proxy for
+# "Launched: …", which appends the toast the footer renders — see the
+# unit tests in `crates/zug-app/src/hud.rs`, which cover the
+# `ToastManager` deadlines, progress and dismiss rules deterministically
+# through `FakeClock`), then close. The two shots pair the open-window
+# footer toast with the closed-window bare glass: the floating HUD pill
+# itself is a separate Win32 window (`crates/zug-platform/src/hud.rs`,
+# `WS_EX_NOACTIVATE|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_LAYERED`,
+# bottom-center on the work area, dry-run logged via `skip_if_dry_run`),
+# so it does not appear in the main-window shot — its geometry, style
+# bits and dry-run show/hide/destroy evidence are unit-tested there.
+# This scenario proves the shell side on a live lab instance: lint-clean
+# within budget, event log carries the action, hide is clean.
+# Run: cargo xtask lab --filter core-21
+
+id = "core-21"
+title = "Toasts & HUD: footer toast on launch, then hides cleanly, lint stays clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+action = "toggle-hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toast-footer"
+
+[[step]]
+key = "down"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+close = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hud-closed"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+query = "hdr"
+visible = false
+event = { kind = "action", detail = "toggle-hdr" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
