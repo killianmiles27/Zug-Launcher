@@ -28,7 +28,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
-use gpui::{div, px, App, Context, FontWeight, IntoElement, ParentElement, Render, Styled, Window};
+use gpui::{
+    div, px, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Window,
+};
 use zug_config::{
     entries_for_page, entry_by_id, ConfigStore, SettingValue, SettingsModel, SettingsPage,
     SETTING_ENTRIES,
@@ -43,12 +46,13 @@ use crate::gpui_color;
 ///
 /// Interactive controls call [`Self::apply`]; tests drive the same method,
 /// so headless coverage exercises the exact persistence path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SettingsState {
     store: Arc<ConfigStore>,
     model: Arc<RwLock<SettingsModel>>,
-    saved: Mutex<bool>,
-    error: Mutex<Option<String>>,
+    saved: Arc<Mutex<bool>>,
+    error: Arc<Mutex<Option<String>>>,
+    autostart_mode: Arc<Mutex<crate::autostart::AutostartMode>>,
 }
 
 impl SettingsState {
@@ -57,11 +61,19 @@ impl SettingsState {
     pub fn new(store: Arc<ConfigStore>) -> Self {
         let model = Arc::new(RwLock::new(SettingsModel::new(store.snapshot().app)));
         SettingsModel::attach_to_store(&store, Arc::clone(&model));
+        let mode = if zug_platform::autostart::highest_task_enabled().unwrap_or(false) {
+            crate::autostart::AutostartMode::HighestPrivilegesTask
+        } else if zug_platform::autostart::run_entry_enabled().unwrap_or(false) {
+            crate::autostart::AutostartMode::CurrentUserRun
+        } else {
+            crate::autostart::AutostartMode::Disabled
+        };
         Self {
             store,
             model,
-            saved: Mutex::new(false),
-            error: Mutex::new(None),
+            saved: Arc::new(Mutex::new(false)),
+            error: Arc::new(Mutex::new(None)),
+            autostart_mode: Arc::new(Mutex::new(mode)),
         }
     }
 
@@ -107,6 +119,36 @@ impl SettingsState {
     /// The last persistence error, if the last apply failed.
     pub fn last_error(&self) -> Option<String> {
         self.error.lock().expect("settings error lock").clone()
+    }
+
+    /// Current open-at-login selection for this settings session.
+    pub fn autostart_mode(&self) -> crate::autostart::AutostartMode {
+        *self.autostart_mode.lock().expect("autostart mode lock")
+    }
+
+    /// Apply the selected Windows registration; failed changes remain visible in the footer.
+    pub fn set_autostart_mode(&self, mode: crate::autostart::AutostartMode) -> Result<(), String> {
+        let result = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|path| {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| "Executable path is not Unicode".to_string())?;
+                crate::autostart::AutostartController::new(path)
+                    .set_mode(mode)
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(()) => {
+                *self.autostart_mode.lock().expect("autostart mode lock") = mode;
+                *self.error.lock().expect("settings error lock") = None;
+                Ok(())
+            }
+            Err(message) => {
+                *self.error.lock().expect("settings error lock") = Some(message.clone());
+                Err(message)
+            }
+        }
     }
 
     /// Applies `value` to the entry `entry_id` and persists it.
@@ -450,6 +492,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             ),
         );
     }
+    if !searching && model.page == SettingsPage::General {
+        pane = pane.child(autostart_row(state));
+    }
     let mut current_page: Option<SettingsPage> = None;
     for entry in &visible {
         if searching && current_page != Some(entry.page) {
@@ -467,6 +512,42 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         pane = pane.child(setting_row(entry, &model));
     }
     pane
+}
+
+/// Cycles through the three supported login registration modes.
+fn autostart_row(state: &SettingsState) -> impl IntoElement {
+    use crate::autostart::AutostartMode;
+    let tokens = Tokens::get();
+    let mode = state.autostart_mode();
+    let (label, next) = match mode {
+        AutostartMode::Disabled => ("Disabled", AutostartMode::CurrentUserRun),
+        AutostartMode::CurrentUserRun => ("Current user", AutostartMode::HighestPrivilegesTask),
+        AutostartMode::HighestPrivilegesTask => ("Highest privileges", AutostartMode::Disabled),
+    };
+    let state = state.clone();
+    div()
+        .id("autostart-mode")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(tokens.layout.row_height + tokens.layout.spacing[2]))
+        .text_size(px(tokens.type_.row_title.size))
+        .text_color(gpui_color(tokens.color.text_primary))
+        .child("Open at Login")
+        .child(
+            div()
+                .px(px(tokens.layout.spacing[2]))
+                .py(px(tokens.layout.spacing[0]))
+                .rounded(px(tokens.layout.row_radius))
+                .bg(gpui_color(tokens.color.kbd_bg))
+                .text_color(gpui_color(tokens.color.tag_text))
+                .child(label),
+        )
+        .on_click(move |_, window, _| {
+            let _ = state.set_autostart_mode(next);
+            window.refresh();
+        })
 }
 
 /// One-line help for pages without control bindings.
