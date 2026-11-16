@@ -5,7 +5,16 @@
 //! row per kept format blob. Inserts run in a transaction; a hash that
 //! is already present returns [`InsertOutcome::Duplicate`] and writes
 //! nothing.
+//!
+//! Encrypted storage (CLIP-03) is per-store: [`ClipboardStore::set_encryption`]
+//! toggles DPAPI (dry-run test transform in tests/lab) on every blob
+//! written after the call. The `data` column then holds ciphertext; old
+//! rows stay readable because decryption is attempted only when the
+//! current mode expects ciphertext — mixed stores are out of scope.
+//! Foreign keys are ON so [`ClipboardStore::prune_older_than`] cascades
+//! into `clipboard_formats`.
 
+use crate::crypto::{protect_bytes, unprotect_bytes};
 use crate::error::ClipError;
 use crate::item::{ClipboardItem, FormatBlob};
 use crate::kind::ItemKind;
@@ -42,6 +51,7 @@ pub enum InsertOutcome {
 /// SQLite-backed clipboard history. `Send` so capture threads can own it.
 pub struct ClipboardStore {
     conn: Connection,
+    encrypt_blobs: bool,
 }
 
 impl ClipboardStore {
@@ -49,26 +59,54 @@ impl ClipboardStore {
     pub fn open(path: &std::path::Path) -> Result<Self, ClipError> {
         let conn = Connection::open(path)?;
         Self::init(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            encrypt_blobs: false,
+        })
     }
 
     /// Ephemeral store for tests and dry-run flows.
     pub fn in_memory() -> Result<Self, ClipError> {
         let conn = Connection::open_in_memory()?;
         Self::init(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            encrypt_blobs: false,
+        })
     }
 
     fn init(conn: &Connection) -> Result<(), ClipError> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
         Ok(())
+    }
+
+    /// Whether blobs written from now on are encrypted (CLIP-03).
+    pub fn encryption_enabled(&self) -> bool {
+        self.encrypt_blobs
+    }
+
+    /// Toggle DPAPI encryption for subsequent inserts/reads.
+    pub fn set_encryption(&mut self, enabled: bool) {
+        self.encrypt_blobs = enabled;
     }
 
     /// Store `item`, deduping on its content hash. A duplicate inserts
     /// nothing and keeps the original row (original timestamp wins).
     pub fn insert(&mut self, item: &ClipboardItem) -> Result<InsertOutcome, ClipError> {
+        // Encrypt outside the transaction so a DPAPI failure never
+        // leaves a half-written item.
+        let mut stored: Vec<(&str, Vec<u8>)> = Vec::with_capacity(item.formats.len());
+        for blob in &item.formats {
+            let data = if self.encrypt_blobs {
+                protect_bytes(&blob.data)?
+            } else {
+                blob.data.clone()
+            };
+            stored.push((blob.format.as_str(), data));
+        }
         let tx = self.conn.transaction()?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO clipboard_items (id, hash, kind, source_app, captured_at_ms)
@@ -85,10 +123,10 @@ impl ClipboardStore {
             tx.commit()?;
             return Ok(InsertOutcome::Duplicate);
         }
-        for blob in &item.formats {
+        for (format, data) in &stored {
             tx.execute(
                 "INSERT INTO clipboard_formats (item_id, format, data) VALUES (?1, ?2, ?3)",
-                params![item.id, blob.format, blob.data],
+                params![item.id, format, data],
             )?;
         }
         tx.commit()?;
@@ -163,6 +201,17 @@ impl ClipboardStore {
         Ok(count as usize)
     }
 
+    /// Delete every item captured strictly before `cutoff_ms`; format
+    /// blobs cascade. Returns how many items were deleted (retention,
+    /// CLIP-03).
+    pub fn prune_older_than(&mut self, cutoff_ms: i64) -> Result<usize, ClipError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM clipboard_items WHERE captured_at_ms < ?1",
+            [cutoff_ms],
+        )?;
+        Ok(deleted)
+    }
+
     fn formats_for(&self, id: &str) -> Result<Vec<FormatBlob>, ClipError> {
         let mut stmt = self.conn.prepare(
             "SELECT format, data FROM clipboard_formats WHERE item_id = ?1 ORDER BY format ASC",
@@ -173,7 +222,17 @@ impl ClipboardStore {
                 row.get::<_, Vec<u8>>(1)?,
             ))
         })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut formats = Vec::new();
+        for row in rows {
+            let blob = row?;
+            let data = if self.encrypt_blobs {
+                unprotect_bytes(&blob.data)?
+            } else {
+                blob.data.clone()
+            };
+            formats.push(FormatBlob::new(blob.format, data));
+        }
+        Ok(formats)
     }
 }
 
@@ -241,5 +300,72 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("db-wal"));
         let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn encrypted_store_roundtrips_without_plaintext_at_rest() {
+        let _env_guard = crate::test_env_lock();
+        let prior_env = std::env::var_os("ZUG_DRY_RUN").is_some();
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let mut store = ClipboardStore::in_memory().expect("store");
+        store.set_encryption(true);
+        assert!(store.encryption_enabled());
+        let plain = "todo: hdr calibration screenshots";
+        let item = build_item(vec![text_blob(plain)], "Notepad++", 1000).expect("item");
+        assert_eq!(store.insert(&item), Ok(InsertOutcome::Inserted));
+
+        // The API still returns the original plaintext (CLIP-03).
+        let loaded = store.get(&item.id).expect("get").expect("present");
+        assert_eq!(loaded.preview(), plain);
+        assert_eq!(loaded.formats, item.formats);
+
+        // ...but the bytes on disk are ciphertext, never the plaintext.
+        let raw: Vec<u8> = store
+            .conn
+            .query_row(
+                "SELECT data FROM clipboard_formats WHERE item_id = ?1",
+                [&item.id],
+                |row| row.get(0),
+            )
+            .expect("raw blob");
+        let plain_bytes = text_blob(plain).data;
+        assert_ne!(raw, plain_bytes, "stored blob must be encrypted");
+        assert!(
+            !raw.windows(plain_bytes.len())
+                .any(|window| window == plain_bytes),
+            "plaintext must not appear inside the encrypted blob"
+        );
+        let raw_formats = store.formats_for(&item.id).expect("formats");
+        assert_eq!(raw_formats[0].data, plain_bytes);
+
+        // Toggling encryption off does not decrypt what was written.
+        store.set_encryption(false);
+        assert!(!store.encryption_enabled());
+
+        if !prior_env {
+            std::env::remove_var("ZUG_DRY_RUN");
+        }
+    }
+
+    #[test]
+    fn prune_older_than_deletes_and_cascades() {
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let old = build_item(vec![text_blob("old")], "A", 100).expect("old");
+        let recent = build_item(vec![text_blob("recent")], "A", 500).expect("recent");
+        store.insert(&old).expect("insert old");
+        store.insert(&recent).expect("insert recent");
+        assert_eq!(store.prune_older_than(300), Ok(1));
+        assert_eq!(store.count(), Ok(1));
+        assert!(store.get(&old.id).expect("get old").is_none());
+        let left = store.list_recent(1).expect("list");
+        assert_eq!(left[0].id, recent.id);
+        // The pruned item's blobs are gone with it (FK cascade).
+        let orphans: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM clipboard_formats", [], |row| {
+                row.get(0)
+            })
+            .expect("format count");
+        assert_eq!(orphans, 1);
     }
 }

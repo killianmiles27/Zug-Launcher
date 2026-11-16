@@ -1,4 +1,4 @@
-//! Clipboard history crate (`zug-clip`, CLIP-01).
+//! Clipboard history crate (`zug-clip`, CLIP-01…06).
 //!
 //! Captures every format on the Windows clipboard (`CF_UNICODETEXT`,
 //! `HTML Format`, `Rich Text Format`, `CF_DIBV5`/`PNG`, `CF_HDROP`),
@@ -6,16 +6,29 @@
 //! groups a multi-format copy into a single item, dedupes by content
 //! hash, and records the source app + timestamp in SQLite (WAL).
 //!
-//! The real Win32 path ([`capture::ClipboardListener`] and
-//! [`capture::read_clipboard_formats`]) is strictly gated behind
-//! `zug_platform::skip_if_dry_run`: in tests and in lab mode (`ZUG_LAB` /
-//! `ZUG_DRY_RUN=1`) it records the intended call and never touches the
-//! host clipboard (AGENTS.md §2.2/§2.4).
+//! On top of capture (CLIP-01):
+//! - [`privacy`] (CLIP-02) filters password-manager copies and secret
+//!   text out of history before they are stored;
+//! - [`crypto`] + [`retention`] (CLIP-03) encrypt blobs at rest (DPAPI
+//!   user key) and prune by age (`1d`…`unlimited`);
+//! - [`paste`] (CLIP-05/06) restores focus, writes the clipboard and
+//!   injects the paste chord, full-format or plain-text only.
+//!
+//! The real Win32 paths ([`capture::ClipboardListener`],
+//! [`capture::read_clipboard_formats`], [`paste`], [`crypto`]) are
+//! strictly gated behind `zug_platform::skip_if_dry_run`: in tests and
+//! in lab mode (`ZUG_LAB` / `ZUG_DRY_RUN=1`) they record the intended
+//! call and never touch the host clipboard or synthesize real
+//! keystrokes (AGENTS.md §2.2/§2.4).
 
 pub mod capture;
+pub mod crypto;
 pub mod error;
 pub mod item;
 pub mod kind;
+pub mod paste;
+pub mod privacy;
+pub mod retention;
 pub mod store;
 
 pub use error::ClipError;
@@ -23,4 +36,25 @@ pub use item::{
     build_item, content_hash, decode_unicode_text, parse_hdrop_files, ClipboardItem, FormatBlob,
 };
 pub use kind::{classify, ItemKind};
+pub use paste::{paste_as_plain_text, paste_item, paste_to_active, plain_paste_hotkey};
 pub use store::{ClipboardStore, InsertOutcome};
+
+// ── Test harness ──────────────────────────────────────────────
+//
+// `zug_platform::lab_mode()` and the `ZUG_DRY_RUN` env var are
+// process-wide, so every zug-clip test that toggles either takes this
+// one lock. Keep it that way: parallel `{capture,privacy,crypto,paste}`
+// tests mutating the same env must never interleave.
+
+#[cfg(test)]
+static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_MUTEX.lock().expect("zug-clip env lock poisoned")
+}
+
+#[cfg(test)]
+pub(crate) fn restore_lab_mode(prior_flag: bool) {
+    zug_platform::set_lab_mode(prior_flag);
+}

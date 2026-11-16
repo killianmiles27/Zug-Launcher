@@ -1,0 +1,37 @@
+# CLIP-05 — Paste to active app.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but it has no steps that can switch the OS
+# foreground HWND (only open/close/type/key/select/wait/shot are
+# runnable; see crates/zug-lab/src/scenario.rs), so this file proves the
+# shell side end to end on a live lab instance: the launcher opens and
+# stays lint-clean inside the keyboard budget. The paste sequencing
+# itself — restore focus → SetClipboardData → SendInput chord →
+# optional 500 ms clipboard restore, all through the ordered dry-run
+# log — is covered by unit tests:
+#   crates/zug-clip/src/paste.rs
+#     (terminal chord table + override, exact chord inputs,
+#      dry-run gate + focus → clipboard → chord order,
+#      none means no restore step)
+#
+# Run: cargo xtask lab --filter clip-05
+
+id = "clip-05"
+title = "Paste smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "paste-to-active"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

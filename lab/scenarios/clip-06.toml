@@ -1,0 +1,36 @@
+# CLIP-06 — Paste as plain text.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but it has no steps that can switch the OS
+# foreground HWND (only open/close/type/key/select/wait/shot are
+# runnable; see crates/zug-lab/src/scenario.rs), so this file proves the
+# shell side end to end on a live lab instance: the launcher opens and
+# stays lint-clean inside the keyboard budget. The plain-text behaviour
+# itself — clipboard write carries CF_UNICODETEXT only, formatting
+# stripped by construction — is covered by unit tests:
+#   crates/zug-clip/src/paste.rs
+#     (plain-text strips every format but text,
+#      paste_as_plain_text writes only CF_UNICODETEXT,
+#      PLAIN_PASTE_HOTKEY = Ctrl+Shift+Alt+V)
+#
+# Run: cargo xtask lab --filter clip-06
+
+id = "clip-06"
+title = "Plain-text paste smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "paste-plain-text"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

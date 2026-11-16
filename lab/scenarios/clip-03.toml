@@ -1,0 +1,43 @@
+# CLIP-03 — Encrypted local storage.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is zug-app's owned surface, outside this
+# task's owned paths). This scenario is therefore runnable as a shell
+# smoke shot — open asserts the lab instance starts clean with no
+# hotkey/hook and `lint = "clean"` on the shot — while every storage
+# behaviour it stands for is asserted deterministically in
+# crates/zug-clip unit tests (no host keystore is ever touched: DPAPI
+# is dry-run gated with a reversible test transform, see crypto.rs):
+#
+#   * DPAPI protect/unprotect round-trip, plaintext never at rest
+#     — crypto::tests::dry_run_roundtrip_hides_the_plaintext
+#   * encrypted SQLite blob column round-trips through the store API
+#     — store::tests::encrypted_store_roundtrips_without_plaintext_at_rest
+#   * retention parse/age (1d … 365d / unlimited) + FakeClock pruning
+#     — retention::tests::policy_parse_and_age
+#     — retention::tests::fake_clock_pruning_removes_only_expired_items
+#   * pruning cascades into clipboard_formats (FK ON)
+#     — store::tests::prune_older_than_deletes_and_cascades
+#
+# Run: cargo xtask lab --filter clip-03
+
+id = "clip-03"
+title = "Encrypted-storage smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "encrypted-storage"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
