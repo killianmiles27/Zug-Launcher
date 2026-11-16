@@ -4,7 +4,7 @@ title: Fixture providers
 area: "Lab & testing"
 priority: P0
 phase: 1
-status: in-progress
+status: done
 depends_on: [LAB-01]
 crate: "zug-lab, xtask"
 lane: muse
@@ -33,8 +33,8 @@ Self-test (xtask lab --selftest)
 
 ## Done when
 - [x] Works from a fresh worktree with one command
-- [ ] documented in AGENTS.md
-- [ ] used by at least one other scenario
+- [x] documented in AGENTS.md
+- [x] used by at least one other scenario
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
