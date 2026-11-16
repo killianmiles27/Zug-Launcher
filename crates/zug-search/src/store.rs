@@ -16,6 +16,18 @@
 //! launch immediately makes the item win its prefix; extra picks do not
 //! add beyond the cap.
 //!
+//! Two further tables live here:
+//!
+//! * `search_history` — SRCH-11: the last [`MAX_HISTORY_ENTRIES`] root
+//!   queries (trimmed original text plus a normalized dedup key), newest
+//!   first. Navigation through it is [`crate::history::SearchHistory`].
+//! * `command_states` — SRCH-16: per-command enable/disable overrides.
+//!   A command with no row is enabled (default); the ranker skips
+//!   disabled ids on every keystroke (see [`crate::rank::rank_with`]).
+//!   Learned-signal resets ([`Store::reset_item`] / [`Store::reset_all`])
+//!   deliberately do not touch this table: ranking reset and command
+//!   enablement are independent user intents.
+//!
 //! The store is relative-clock-free: every call takes `now_epoch_secs`
 //! (`FakeClock` in lab, never wall time in tests). Open on disk with
 //! [`Store::open_on_disk`] (`%LOCALAPPDATA%\ZugLab\<name>` in lab mode -
@@ -42,6 +54,10 @@ pub const QUERY_LEARNING_HALF_LIFE_DAYS: f64 = 30.0;
 pub const FRECENCY_CAP: f64 = 0.35;
 /// Maximum query-learning contribution.
 pub const QUERY_LEARNING_CAP: f64 = 0.50;
+/// Search-history ring size (SRCH-11): at most this many root queries
+/// are kept, newest first. The [`SearchHistory`](crate::history::SearchHistory)
+/// navigator applies the same cap, so store and navigator cannot drift.
+pub const MAX_HISTORY_ENTRIES: usize = 50;
 /// Seconds per day for decay math.
 const SECS_PER_DAY: f64 = 86_400.0;
 
@@ -120,7 +136,20 @@ fn query_prefixes(query: &str) -> Vec<String> {
 impl Store {
     fn init(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS frecency_uses (\n                 item_id TEXT NOT NULL,\n                 used_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_frecency_uses_item\n                 ON frecency_uses(item_id);\n             CREATE TABLE IF NOT EXISTS query_picks (\n                 item_id TEXT NOT NULL,\n                 query_prefix TEXT NOT NULL,\n                 picked_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_query_picks_prefix_item\n                 ON query_picks(query_prefix, item_id);",
+            "CREATE TABLE IF NOT EXISTS frecency_uses (\n                 item_id TEXT NOT NULL,\n                 used_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_frecency_uses_item\n                 ON frecency_uses(item_id);\n             CREATE TABLE IF NOT EXISTS query_picks (\n                 item_id TEXT NOT NULL,\n                 query_prefix TEXT NOT NULL,\n                 picked_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_query_picks_prefix_item\n                 ON query_picks(query_prefix, item_id);
+             CREATE TABLE IF NOT EXISTS search_history (
+                 query TEXT NOT NULL,
+                 query_norm TEXT NOT NULL,
+                 searched_at INTEGER NOT NULL
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_search_history_norm
+                 ON search_history(query_norm);
+             CREATE TABLE IF NOT EXISTS command_states (
+                 command_id TEXT PRIMARY KEY,
+                 enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE INDEX IF NOT EXISTS idx_command_states_enabled
+                 ON command_states(enabled);", 
         )?;
         Ok(())
     }
@@ -284,6 +313,123 @@ impl Store {
             .into_iter()
             .map(|(id, sum)| (id, (sum * cap).min(cap)))
             .collect())
+    }
+
+    /// Records a root query in the search-history ring (SRCH-11) at
+    /// `now_epoch_secs`. Returns `false` (no-op) for blank queries.
+    ///
+    /// The trimmed original text is stored (so `Up` restores what the
+    /// user typed); dedup is on the normalized form, so re-running
+    /// `HDR` moves it back to the front with the newest text instead
+    /// of leaving a stale duplicate behind. The ring never holds more
+    /// than [`MAX_HISTORY_ENTRIES`] rows: the insert prunes the oldest.
+    pub fn record_query(&self, query: &str, now_epoch_secs: i64) -> Result<bool, StoreError> {
+        let text = query.trim().to_owned();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        let norm = normalized_query(&text);
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM search_history WHERE query_norm = ?1",
+            rusqlite::params![norm],
+        )?;
+        conn.execute(
+            "INSERT INTO search_history (query, query_norm, searched_at)
+             VALUES (?1, ?2, ?3)",
+            rusqlite::params![text, norm, now_epoch_secs],
+        )?;
+        conn.execute(
+            "DELETE FROM search_history
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM search_history
+                 ORDER BY searched_at DESC, rowid DESC LIMIT ?1
+             )",
+            rusqlite::params![MAX_HISTORY_ENTRIES as i64],
+        )?;
+        Ok(true)
+    }
+
+    /// The history ring, most-recent first, capped at `limit`
+    /// (clamped to [`MAX_HISTORY_ENTRIES`]; `0` yields empty).
+    pub fn recent_queries(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        let cap = limit.min(MAX_HISTORY_ENTRIES) as i64;
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT query FROM search_history
+             ORDER BY searched_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([cap], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for query in rows {
+            out.push(query?);
+        }
+        Ok(out)
+    }
+
+    /// Number of rows in the history ring (`0..=MAX_HISTORY_ENTRIES`).
+    pub fn history_count(&self) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM search_history", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    /// Drops the whole history ring (explicit user reset).
+    pub fn clear_history(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM search_history", [])?;
+        Ok(())
+    }
+
+    /// Enables (`true`) or disables (`false`) a command (SRCH-16).
+    ///
+    /// Blank ids are rejected. Until a row exists the command counts
+    /// as enabled, so [`Store::command_enabled`] is the single source
+    /// of truth for 'is it on' and the ranker can skip disabled ids.
+    pub fn set_command_enabled(&self, command_id: &str, enabled: bool) -> Result<(), StoreError> {
+        let command_id = command_id.trim();
+        if command_id.is_empty() {
+            return Err(StoreError::InvalidInput(
+                "command_id must not be empty".to_owned(),
+            ));
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO command_states (command_id, enabled)
+             VALUES (?1, ?2)
+             ON CONFLICT(command_id) DO UPDATE SET enabled = excluded.enabled",
+            rusqlite::params![command_id, enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `command_id` is enabled. Unknown ids default to `true`.
+    pub fn command_enabled(&self, command_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT enabled FROM command_states WHERE command_id = ?1",
+                [command_id.trim()],
+                |row| row.get(0),
+            )
+            .ok();
+        Ok(found.is_none_or(|enabled| enabled != 0))
+    }
+
+    /// Ids of commands the user disabled, sorted for stable dumps.
+    pub fn disabled_command_ids(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT command_id FROM command_states
+             WHERE enabled = 0 ORDER BY command_id",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for id in rows {
+            out.push(id?);
+        }
+        Ok(out)
     }
 
     /// `'Reset Ranking'` for one item: drops its frecency and query picks.
@@ -476,6 +622,60 @@ mod tests {
                 .unwrap(),
             QUERY_LEARNING_CAP
         ));
+    }
+
+    #[test]
+    fn history_ring_keeps_last_fifty_deduped_newest_first() {
+        let store = Store::open_in_memory().unwrap();
+        for n in 0..(MAX_HISTORY_ENTRIES + 10) {
+            assert!(store.record_query(&format!("q{n}"), n as i64).unwrap());
+        }
+        assert_eq!(store.history_count().unwrap(), MAX_HISTORY_ENTRIES);
+        let recent = store.recent_queries(usize::MAX).unwrap();
+        assert_eq!(recent.len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(recent[0], "q59", "newest first");
+        assert_eq!(recent[MAX_HISTORY_ENTRIES - 1], "q10");
+        // Limit clamps to the ring size; 0 yields empty.
+        assert_eq!(store.recent_queries(2).unwrap(), ["q59", "q58"]);
+        assert!(store.recent_queries(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_dedups_on_normalized_form_then_clear_drops_all() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(!store.record_query("   ", 0).unwrap());
+        assert!(store.record_query("  hdr ", 0).unwrap());
+        assert!(store.record_query("HDR", 1).unwrap());
+        assert!(store.record_query("code", 2).unwrap());
+        assert_eq!(store.history_count().unwrap(), 2);
+        // Newest text wins; ring order is newest-first.
+        assert_eq!(store.recent_queries(10).unwrap(), ["code", "HDR"]);
+        store.clear_history().unwrap();
+        assert_eq!(store.history_count().unwrap(), 0);
+        assert!(store.recent_queries(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn command_states_default_enabled_and_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.command_enabled("toggle-hdr").unwrap());
+        store.set_command_enabled("toggle-hdr", false).unwrap();
+        assert!(!store.command_enabled("toggle-hdr").unwrap());
+        store.set_command_enabled("toggle-hdr", true).unwrap();
+        assert!(store.command_enabled("toggle-hdr").unwrap());
+        assert!(store.set_command_enabled("   ", false).is_err());
+    }
+
+    #[test]
+    fn disabled_command_ids_lists_only_disabled_sorted() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_command_enabled("b-cmd", false).unwrap();
+        store.set_command_enabled("a-cmd", false).unwrap();
+        store.set_command_enabled("c-cmd", true).unwrap();
+        assert_eq!(
+            store.disabled_command_ids().unwrap(),
+            vec!["a-cmd".to_owned(), "b-cmd".to_owned()]
+        );
     }
 
     #[test]

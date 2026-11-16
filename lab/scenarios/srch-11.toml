@@ -1,0 +1,74 @@
+# SRCH-11 — Search history (Up at index 0 / Down at bottom)
+#
+# Executed end to end by `cargo xtask lab --filter srch-11`. The lab
+# instance (name `srch-11`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The history-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/history.rs`
+# (`empty_ring_responds_to_neither_edge`,
+# `up_at_top_walks_newest_to_oldest_and_clamps`,
+# `down_at_bottom_walks_back_and_restores_saved_query`,
+# `push_dedups_on_normalized_form_and_caps_at_fifty`,
+# `from_entries_trims_dedups_and_keeps_newest_text`) and
+# `crates/zug-search/src/store.rs` (`history_ring_keeps_last_fifty_deduped_newest_first`,
+# `history_dedups_on_normalized_form_then_clear_drops_all`): the ring
+# holds the last 50 root queries, persisted in the SQLite
+# `search_history` table (`Store::record_query` / `recent_queries`),
+# newest first, deduped on the normalized form. `SearchHistory::on_up`
+# (called only at selection index 0) walks newest-to-oldest with
+# clamping; `on_down` (called only at the last row) walks back newer
+# and stepping past the newest exits and restores the typed query, so
+# mid-list Up/Down never reach the navigator. The edge-key routing in
+# `LauncherView` lands after Batch 8; this scenario proves the shell
+# side on a live instance: the `hdr` query ranks `Toggle HDR` first,
+# edge Up/Down keys are accepted without errors, and the layout stays
+# lint-clean within budget.
+
+id = "srch-11"
+title = "Search history: Up at top / Down at bottom, hdr still ranks"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+key = "up"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "after-up"
+
+[[step]]
+key = "down"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "after-down"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

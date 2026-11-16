@@ -1,0 +1,55 @@
+# SRCH-05 — Suggestions section (empty query: max 5 + Quick AI row)
+#
+# Executed end to end by `cargo xtask lab --filter srch-05`. The lab
+# instance (name `srch-05`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The suggestion-model half is proven by
+# the `zug-search` unit tests in `crates/zug-search/src/suggestions.rs`
+# (`caps_at_five_and_orders_by_frecency`,
+# `running_app_boost_breaks_frecency_ties`,
+# `hour_habit_boost_applies_only_for_same_hour_and_weekday`,
+# `non_blank_query_yields_no_suggestions_and_files_are_excluded`,
+# `quick_ai_row_mirrors_catalog_builtin_and_tails_section`): top 5 by
+# frecency + type/popularity priors, the +0.03 running-app and +0.05
+# same-hour/weekday habit boosts from `docs/spec/fuzzy-search.md`, no
+# suggestions under a typed query, files never suggesting, disabled
+# ids excluded, and the `quick-ai` shortcut row (id/title/keywords
+# mirroring the `zug-app::search` built-in) tailed last in the
+# `Suggestions` section. This scenario proves the shell side on a live
+# instance: the empty-recents state renders lint-clean and a normal
+# `hdr` query still ranks `Toggle HDR` first. The GPUI Suggestions
+# section rendering (and the coordinator's `LauncherView` wiring) lands
+# after Batch 8 (eat from `suggest_for_query` / `suggestions_section`
+# on blank queries).
+
+id = "srch-05"
+title = "Suggestions on empty query: recents render, hdr still ranks"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

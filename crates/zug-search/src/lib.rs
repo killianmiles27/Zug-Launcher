@@ -41,6 +41,10 @@
 //! in `tests/ranking.rs` and runs every `tests/ranking.toml` case over the
 //! `zug-lab` fixture catalog. Beyond ranking, SRCH-07/08/09/13 add the
 //! per-command hotkey registry + hold/double-tap machines ([`hotkeys`]),
+//! The crate is storage- and UI-free for ranking; SRCH-05/11/12/16 add
+//! the empty-query [`suggestions`], the Up/Down [`history`] ring, digit
+//! [`quickselect`] jumps and command enable/disable + deeplink
+//! [`management`], persisted by [`store`].
 //! inline command args ([`args`]), fallback commands ([`fallbacks`]) and
 //! URL detection ([`urls`]).
 //!
@@ -56,9 +60,13 @@ pub mod aliases;
 pub mod args;
 pub mod fallbacks;
 pub mod favorites;
+pub mod history;
 pub mod hotkeys;
 pub mod item;
+pub mod management;
+pub mod quickselect;
 pub mod sections;
+pub mod suggestions;
 pub mod urls;
 
 pub use actions::{
@@ -79,6 +87,17 @@ pub use favorites::{
     favorites_sections, split_favorites, FavoriteManager, FavoriteSlot, FAVORITES_SECTION_ID,
     FAVORITES_SECTION_TITLE, MAX_FAVORITES,
 };
+pub use history::SearchHistory;
+pub use management::{deeplink_for_item, filter_to_enabled, CommandManager};
+pub use quickselect::{
+    badge_for_index, badges_for_visible, digit_for_index, index_for_digit, resolve_quick_select,
+    shortcut_label, QuickSelectBadge, MAX_QUICK_SELECT,
+};
+pub use suggestions::{
+    quick_ai_row, suggest_for_query, suggest_items, suggestions_section, SuggestionContext,
+    HOUR_HABIT_BOOST, MAX_SUGGESTED_ITEMS, QUICK_AI_ITEM_ID, QUICK_AI_SUBTITLE, QUICK_AI_TITLE,
+    RUNNING_APP_BOOST, SUGGESTIONS_SECTION_ID, SUGGESTIONS_SECTION_TITLE,
+};
 
 pub use hotkeys::{
     CommandHotkey, DoubleTapModifierStateMachine, DoubleTapOutcome, HoldOutcome,
@@ -90,8 +109,8 @@ pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
 pub use score::{FieldKind, ScoreBreakdown, Sensitivity};
 pub use sections::{flatten_sections, group_into_sections, SearchSection, MAX_DISPLAY_ROWS};
 pub use store::{
-    Store, StoreError, FRECENCY_CAP, FRECENCY_HALF_LIFE_DAYS, QUERY_LEARNING_CAP,
-    QUERY_LEARNING_HALF_LIFE_DAYS,
+    Store, StoreError, FRECENCY_CAP, FRECENCY_HALF_LIFE_DAYS, MAX_HISTORY_ENTRIES,
+    QUERY_LEARNING_CAP, QUERY_LEARNING_HALF_LIFE_DAYS,
 };
 pub use urls::{
     detect_url, is_url_query, open_url, open_url_in_profile, prepend_url_actions, url_actions,
