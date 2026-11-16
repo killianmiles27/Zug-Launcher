@@ -78,6 +78,7 @@ impl LabRuntime {
         // shared (Arc) so the GPUI view and the pipe read the same model.
         let app_state = Arc::new(LabAppState::new());
         let instance = Arc::new(instance);
+        crate::capture::install_hook(&instance);
         let _pipe_thread = spawn_pipe_server(instance.clone(), app_state.clone());
         instance
             .log()
@@ -211,6 +212,10 @@ pub fn attach_lab_window(
             .first()
             .map(|hwnd| (*hwnd, zug_platform::apply_no_activate(*hwnd)))
     });
+
+    if let Some((hwnd, _)) = main {
+        crate::capture::set_window_handle(hwnd);
+    }
 
     if let (Some((hwnd, _)), Some((x, y, width, height))) = (main, requested) {
         let (left, top) = ((x * scale).round() as i32, (y * scale).round() as i32);

@@ -109,3 +109,5 @@ Self-test (xtask lab --selftest)
   dry-run/applied log drain race between parallel test threads);
   passes single-threaded and when run alone. Observed 1/3 parallel runs.
 
+
+- **2026-11-16 implementation attempt:** Added the app capture hook, WinRT/D3D11 staging readback and window wiring. `cargo xtask check` passes fmt, clippy, tests and spec but the LAB-03 selftest fails: `IGraphicsCaptureItemInterop::CreateForWindow` returns `0x80070424` (specified service does not exist). A direct isolated lab shot reproduced the error. No service configuration was changed. Completion, deterministic output, and the remaining checklist require a working Windows Graphics Capture environment and successful selftest. The previously recorded parallel platform evidence test flaked once; the final check's test phase passed.

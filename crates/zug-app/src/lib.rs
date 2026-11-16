@@ -6,6 +6,7 @@
 //! keyboard hook, so running `zug` during development cannot fight the user's
 //! real launcher (AGENTS.md §2.2).
 
+pub mod capture;
 pub mod lab;
 
 use gpui::{
