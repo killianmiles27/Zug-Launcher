@@ -1,0 +1,445 @@
+//! HTTP transport seam (AI-02): the only code that touches the network.
+//!
+//! * [`HttpTransport`] is the injectable interface: tests and offline
+//!   callers use [`MockTransport`] (canned bodies, exact request recording),
+//!   lab uses [`crate::adapter::FakeAdapter`] (no HTTP at all), and
+//!   production would use [`ReqwestTransport`].
+//! * [`ReqwestTransport`] refuses to send while dry-run/lab is on: it
+//!   records the attempt via [`zug_platform::skip_if_dry_run`] and returns
+//!   [`AiError::Offline`]. That is the hard guarantee behind "zero live
+//!   network calls in tests/lab" — even a test that accidentally builds a
+//!   real transport cannot reach the internet while `ZUG_DRY_RUN=1` /
+//!   `--lab`.
+//! * Recorded / logged details name only the request label (host + path via
+//!   [`crate::adapter::request_label`]); auth headers and bodies are never
+//!   logged.
+//!
+//! High-level helpers ([`send_chat`], [`crate::picker::fetch_models`]) sit
+//! on top of the seam and are themselves fully testable offline.
+
+use std::sync::Mutex;
+
+use crate::{
+    adapter::{request_label, BuiltRequest, ChatResponse, LlmAdapter},
+    AiError,
+};
+
+/// Transport interface: one `POST`, one `GET`, bodies as strings.
+///
+/// `headers` carry the auth material (send-only; never log them).
+pub trait HttpTransport: Send + Sync {
+    /// Sends a JSON request and returns the raw response body.
+    fn post_json(&self, request: &BuiltRequest) -> Result<String, AiError>;
+
+    /// Sends a `GET` and returns the raw response body.
+    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<String, AiError>;
+}
+
+/// One request the mock received. `Debug` redacts auth headers.
+#[derive(Clone)]
+pub struct RecordedRequest {
+    /// HTTP method.
+    pub method: String,
+    /// Full URL as sent.
+    pub url: String,
+    /// Headers as sent (auth included for assertions only).
+    pub headers: Vec<(String, String)>,
+    /// JSON body as sent (`Null` for GET).
+    pub body: serde_json::Value,
+}
+
+impl std::fmt::Debug for RecordedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                if crate::adapter::is_auth_header(name) {
+                    (name.clone(), "•••".to_owned())
+                } else {
+                    (name.clone(), value.clone())
+                }
+            })
+            .collect();
+        f.debug_struct("RecordedRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+/// Custom-answer handler for [`MockTransport::with_handler`].
+pub type MockHandler =
+    std::sync::Arc<dyn Fn(&RecordedRequest) -> Result<String, AiError> + Send + Sync>;
+
+/// Canned-response transport for tests: records every request and answers
+/// from queued bodies (FIFO). An unexpected request list is empty → error,
+/// so a test that triggers more calls than canned bodies fails loudly.
+#[derive(Default)]
+pub struct MockTransport {
+    requests: Mutex<Vec<RecordedRequest>>,
+    bodies: Mutex<Vec<String>>,
+    /// Optional handler instead of the FIFO queue (for request-inspecting
+    /// tests). `None` means FIFO mode.
+    handler: Mutex<Option<MockHandler>>,
+}
+
+impl std::fmt::Debug for MockTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockTransport")
+            .field(
+                "requests",
+                &self.requests.lock().expect("mock transport").len(),
+            )
+            .field("queued", &self.bodies.lock().expect("mock transport").len())
+            .finish()
+    }
+}
+
+impl MockTransport {
+    /// Empty mock (any call errors — proves a test made no call).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mock answering with `bodies` in order.
+    pub fn queued(bodies: Vec<String>) -> Self {
+        Self {
+            bodies: Mutex::new(bodies),
+            ..Self::default()
+        }
+    }
+
+    /// Mock with a custom handler.
+    pub fn with_handler<F>(handler: F) -> Self
+    where
+        F: Fn(&RecordedRequest) -> Result<String, AiError> + Send + Sync + 'static,
+    {
+        Self {
+            handler: Mutex::new(Some(std::sync::Arc::new(handler))),
+            ..Self::default()
+        }
+    }
+
+    /// Every request received so far, in order.
+    pub fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("mock transport").clone()
+    }
+
+    /// Number of requests received.
+    pub fn request_count(&self) -> usize {
+        self.requests.lock().expect("mock transport").len()
+    }
+
+    /// Queues an additional canned body.
+    pub fn queue(&self, body: impl Into<String>) {
+        self.bodies
+            .lock()
+            .expect("mock transport")
+            .push(body.into());
+    }
+
+    fn answer(&self, request: RecordedRequest) -> Result<String, AiError> {
+        let handler = {
+            let slot = self.handler.lock().expect("mock transport");
+            slot.clone()
+        };
+        if let Some(handler) = handler {
+            return handler(&request);
+        }
+        let mut bodies = self.bodies.lock().expect("mock transport");
+        if bodies.is_empty() {
+            // Recorded before the error so the test can see what URL failed.
+            self.requests.lock().expect("mock transport").push(request);
+            return Err(AiError::network("mock transport: no canned body queued"));
+        }
+        Ok(bodies.remove(0))
+    }
+}
+
+impl HttpTransport for MockTransport {
+    fn post_json(&self, request: &BuiltRequest) -> Result<String, AiError> {
+        let recorded = RecordedRequest {
+            method: request.method.to_owned(),
+            url: request.url.clone(),
+            headers: request.headers.clone(),
+            body: request.body.clone(),
+        };
+        self.requests
+            .lock()
+            .expect("mock transport")
+            .push(recorded.clone());
+        // `answer` for handler mode does not re-push; FIFO mode pops.
+        if self.handler.lock().expect("mock transport").is_some() {
+            return self.answer(recorded);
+        }
+        let mut bodies = self.bodies.lock().expect("mock transport");
+        if bodies.is_empty() {
+            return Err(AiError::network("mock transport: no canned body queued"));
+        }
+        Ok(bodies.remove(0))
+    }
+
+    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<String, AiError> {
+        let recorded = RecordedRequest {
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            headers: headers.to_vec(),
+            body: serde_json::Value::Null,
+        };
+        self.requests
+            .lock()
+            .expect("mock transport")
+            .push(recorded.clone());
+        if self.handler.lock().expect("mock transport").is_some() {
+            return self.answer(recorded);
+        }
+        let mut bodies = self.bodies.lock().expect("mock transport");
+        if bodies.is_empty() {
+            return Err(AiError::network("mock transport: no canned body queued"));
+        }
+        Ok(bodies.remove(0))
+    }
+}
+
+/// Production transport (reqwest, blocking). Dry-run/lab always trips the
+/// [`zug_platform::skip_if_dry_run`] guard first, so this transport can
+/// never fire from a test or lab process.
+#[derive(Debug, Default)]
+pub struct ReqwestTransport;
+
+impl ReqwestTransport {
+    /// The production transport (stateless).
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn client(&self) -> Result<reqwest::blocking::Client, AiError> {
+        reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|err| AiError::network(format!("client build failed: {err}")))
+    }
+
+    /// Dry-run guard shared by POST/GET. Returns `true` when the caller
+    /// must stop (and has already recorded the attempt).
+    fn blocked(&self, api: &str, url: &str) -> bool {
+        zug_platform::skip_if_dry_run(api, format!("url={}", request_label(url)))
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn post_json(&self, request: &BuiltRequest) -> Result<String, AiError> {
+        if self.blocked("HttpPost", &request.url) {
+            return Err(AiError::offline(format!(
+                "live POST blocked in dry-run/lab for {}",
+                request_label(&request.url)
+            )));
+        }
+        let client = self.client()?;
+        let mut builder = client.post(&request.url).json(&request.body);
+        for (name, value) in &request.headers {
+            builder = builder.header(name, value);
+        }
+        let response = builder.send().map_err(|err| {
+            AiError::network(format!(
+                "POST {} failed: {err}",
+                request_label(&request.url)
+            ))
+        })?;
+        let status = response.status();
+        let text = response
+            .text()
+            .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
+        if !status.is_success() {
+            // The status + label only; never the body (it may echo input).
+            return Err(AiError::network(format!(
+                "POST {} returned {}",
+                request_label(&request.url),
+                status.as_u16()
+            )));
+        }
+        Ok(text)
+    }
+
+    fn get(&self, url: &str, headers: &[(String, String)]) -> Result<String, AiError> {
+        if self.blocked("HttpGet", url) {
+            return Err(AiError::offline(format!(
+                "live GET blocked in dry-run/lab for {}",
+                request_label(url)
+            )));
+        }
+        let client = self.client()?;
+        let mut builder = client.get(url);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let response = builder
+            .send()
+            .map_err(|err| AiError::network(format!("GET {} failed: {err}", request_label(url))))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
+        if !status.is_success() {
+            return Err(AiError::network(format!(
+                "GET {} returned {}",
+                request_label(url),
+                status.as_u16()
+            )));
+        }
+        Ok(text)
+    }
+}
+
+/// Sends one chat request through `transport` and parses the JSON response
+/// via `adapter`. Used by the UI layer; tests call it with [`MockTransport`]
+/// so the whole send→parse path is covered offline.
+pub fn send_chat(
+    adapter: &dyn LlmAdapter,
+    transport: &dyn HttpTransport,
+    base_url: &str,
+    request: &crate::adapter::ChatRequest,
+    api_key: Option<&crate::secret::SecretBuf>,
+) -> Result<ChatResponse, AiError> {
+    let built = adapter.build_chat(base_url, request, api_key);
+    let raw = transport.post_json(&built)?;
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    let mut parsed = adapter.parse_chat(&value)?;
+    if parsed.model.trim().is_empty() {
+        parsed.model = request.model.clone();
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{ChatRequest, OllamaAdapter, OpenAiAdapter};
+
+    #[test]
+    fn mock_transport_records_and_answers_fifo() {
+        let transport = MockTransport::queued(vec![
+            r#"{"choices":[{"message":{"content":"one"}}]}"#.to_owned(),
+            r#"{"choices":[{"message":{"content":"two"}}]}"#.to_owned(),
+        ]);
+        let request = ChatRequest::single("gpt-4o-mini", "hello");
+        let first = send_chat(
+            &OpenAiAdapter,
+            &transport,
+            "https://api.openai.com/v1",
+            &request,
+            Some(&crate::secret::SecretBuf::from_text("sk-test")),
+        )
+        .unwrap();
+        assert_eq!(first.text, "one");
+        assert_eq!(transport.request_count(), 1);
+        let recorded = transport.requests();
+        assert_eq!(
+            recorded[0].url,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(recorded[0].body["model"], "gpt-4o-mini");
+        // Auth header reached the transport (send-only surface).
+        assert!(
+            recorded[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case("authorization")
+                    && value == "Bearer sk-test"),
+            "transport must see the auth header"
+        );
+        // …but Debug redacts it.
+        assert!(!format!("{:?}", recorded[0]).contains("sk-test"));
+        let second = send_chat(
+            &OpenAiAdapter,
+            &transport,
+            "https://api.openai.com/v1",
+            &request,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.text, "two");
+        assert_eq!(transport.request_count(), 2);
+    }
+
+    #[test]
+    fn mock_transport_errors_loudly_when_bodies_run_out() {
+        let transport = MockTransport::new();
+        let request = ChatRequest::single("m", "hi");
+        let err = send_chat(
+            &OllamaAdapter,
+            &transport,
+            "http://localhost:11434",
+            &request,
+            None,
+        )
+        .expect_err("empty mock must error");
+        let message = err.to_string();
+        assert!(message.contains("mock transport"));
+        // The failed request is still recorded for debugging.
+        assert_eq!(transport.request_count(), 1);
+    }
+
+    #[test]
+    fn mock_handler_mode_routes_by_url() {
+        let transport = MockTransport::with_handler(|request| {
+            if request.url.contains("models") {
+                Ok(r#"{"data":[{"id":"gpt-4o"}]}"#.to_owned())
+            } else {
+                Ok(r#"{"message":{"content":"hi"}}"#.to_owned())
+            }
+        });
+        let body = transport
+            .get("https://api.openai.com/v1/models", &[])
+            .unwrap();
+        assert!(body.contains("gpt-4o"));
+        let req = ChatRequest::single("llama3.1", "hi");
+        let parsed = send_chat(
+            &OllamaAdapter,
+            &transport,
+            "http://localhost:11434",
+            &req,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.text, "hi");
+        assert_eq!(transport.request_count(), 2);
+    }
+
+    #[test]
+    fn reqwest_transport_refuses_live_calls_under_dry_run() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        let _ = zug_platform::log().take();
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let transport = ReqwestTransport::new();
+        let request = ChatRequest::single("gpt-4o-mini", "hello");
+        let err = send_chat(
+            &OpenAiAdapter,
+            &transport,
+            "https://api.openai.com/v1",
+            &request,
+            Some(&crate::secret::SecretBuf::from_text(
+                "sk must not leave the process",
+            )),
+        )
+        .expect_err("dry-run must block live HTTP");
+        assert!(matches!(err, AiError::Offline(_)), "got: {err}");
+        let log = zug_platform::log().take();
+        match prior {
+            Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
+        assert!(
+            log.iter().any(|entry| entry.api == "HttpPost"),
+            "dry-run must record the blocked POST"
+        );
+        assert!(
+            !log.iter().any(|entry| entry.detail.contains("sk must not")),
+            "dry-run details must never contain the key"
+        );
+    }
+}

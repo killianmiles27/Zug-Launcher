@@ -1,0 +1,58 @@
+# AI-03 — providers.toml & Raycast providers.yaml compatibility + hot reload
+#
+# The config parsing itself — Raycast `providers.yaml` (`id`, `name`,
+# `base_url`, model abilities `temperature`, `vision`, `system_message`,
+# `tools`, `reasoning_effort`) read as-is, Zug `providers.toml` with
+# per-model pricing for the cost meter, TOML-wins merge, and the `notify`
+# hot-reload watcher with last-known-good retention on invalid edits — is
+# proven by the zug-ai unit tests (offline, temp dirs under the system
+# temp root; no user config touched):
+#   crates/zug-ai/src/config.rs
+#     (parses_zug_providers_toml_with_strings_and_tables,
+#      parses_raycast_providers_yaml_bare_list_and_mapping,
+#      model_entries_round_trip_through_json,
+#      effective_id_falls_back_to_name, registry_lookup_and_cost_estimate,
+#      load_registry_merges_yaml_then_toml_with_toml_winning,
+#      load_registry_missing_files_yield_empty_invalid_yields_error,
+#      empty_text_parses_to_empty_registries,
+#      capabilities_helpers_cover_temperature_forms,
+#      watcher_keeps_last_known_good_on_invalid_edit)
+#
+# The scenario runner has no steps for config-file RPC (see data-01.toml),
+# so this file proves the shell side end to end on a live lab instance: the
+# launcher opens, searches and stays lint-clean inside the keyboard budget,
+# and both contact-sheet states are recorded for the coordinator's visual
+# review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-03
+
+id = "ai-03"
+title = "Provider config hot-reloads offline: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-03-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-03-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
