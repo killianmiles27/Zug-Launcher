@@ -220,6 +220,9 @@ pub enum UsnParseError {
     UnsupportedVersion { major: u16, minor: u16 },
     /// `FileNameLength` is odd (UTF-16 units are 2 bytes).
     OddNameLength(u16),
+    /// V3 `FILE_ID_128` upper 64 bits are non-zero (this index keys on
+    /// the 64-bit low half, so high bits must not truncate silently).
+    NonZeroFileIdHigh { high: u64 },
 }
 
 impl std::fmt::Display for UsnParseError {
@@ -249,6 +252,9 @@ impl std::fmt::Display for UsnParseError {
                 )
             }
             Self::OddNameOffset(offset) => write!(f, "odd USN file name offset {offset}"),
+            Self::NonZeroFileIdHigh { high } => {
+                write!(f, "USN FILE_ID_128 high 64 bits are {high:#x}, not zero")
+            }
             Self::InvalidNameEncoding => write!(f, "USN file name is not valid UTF-16"),
             Self::UnsupportedVersion { major, minor } => {
                 write!(f, "unsupported USN major {major}.{minor}")
@@ -361,6 +367,14 @@ fn parse_v2_record(rest: &[u8], record_length: u32) -> Result<(UsnRecord, usize)
 fn parse_v3_record(rest: &[u8], record_length: u32) -> Result<(UsnRecord, usize), UsnParseError> {
     check_record_length(record_length, rest.len(), V3_HEADER_SIZE)?;
     let record = &rest[..record_length as usize];
+    let frn_high = u64_at(record, 16).unwrap_or(0);
+    let parent_high = u64_at(record, 32).unwrap_or(0);
+    if frn_high != 0 {
+        return Err(UsnParseError::NonZeroFileIdHigh { high: frn_high });
+    }
+    if parent_high != 0 {
+        return Err(UsnParseError::NonZeroFileIdHigh { high: parent_high });
+    }
     let frn = normalize_frn(u64_128_low_at(record, 8).unwrap_or(0));
     let parent_frn = normalize_frn(u64_128_low_at(record, 24).unwrap_or(0));
     let usn = i64_at(record, 40).unwrap_or(0);
@@ -858,6 +872,24 @@ mod tests {
             resolve_path(sequenced_child, &map).as_deref(),
             Some("\\child.txt")
         );
+    }
+
+    #[test]
+    fn v3_upper_file_id_bits_are_rejected_not_truncated() {
+        let mut buf = build_v3_record(700, ROOT_FRN, 1, USN_REASON_FILE_CREATE, "x.txt", false);
+        // Upper 64 of the FRN at bytes 16..24.
+        buf[16..24].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            parse_usn_record(&buf, 0),
+            Err(UsnParseError::NonZeroFileIdHigh { .. })
+        ));
+        let mut buf = build_v3_record(700, ROOT_FRN, 1, USN_REASON_FILE_CREATE, "x.txt", false);
+        // Upper 64 of the parent at bytes 32..40.
+        buf[32..40].copy_from_slice(&2u64.to_le_bytes());
+        assert!(matches!(
+            parse_usn_record(&buf, 0),
+            Err(UsnParseError::NonZeroFileIdHigh { .. })
+        ));
     }
 
     #[test]

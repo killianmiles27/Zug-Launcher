@@ -37,11 +37,11 @@ pub mod walker;
 
 pub use actions::{
     actions_for, compress_plan, copy_path_forward, copy_path_quoted, copy_path_wsl, crc32,
-    execute_plan, plan_action, rename_entry, run_action, stored_zip_member, zip_archive_name,
-    FileAction, FileActionPlan, ACTION_COMPRESS, ACTION_COPY_FILE, ACTION_COPY_PATH,
-    ACTION_COPY_PATH_FORWARD, ACTION_COPY_PATH_WSL, ACTION_OPEN, ACTION_OPEN_WITH,
-    ACTION_PROPERTIES, ACTION_QUICKLINK, ACTION_RECYCLE, ACTION_RENAME, ACTION_REVEAL,
-    ACTION_SEND_AI, ACTION_TERMINAL, ACTION_VSCODE,
+    execute_plan, plan_action, recycle_error, rename_entry, run_action, stored_zip_member,
+    utf16_bytes, zip_archive_name, FileAction, FileActionPlan, ACTION_COMPRESS, ACTION_COPY_FILE,
+    ACTION_COPY_PATH, ACTION_COPY_PATH_FORWARD, ACTION_COPY_PATH_WSL, ACTION_OPEN,
+    ACTION_OPEN_WITH, ACTION_PROPERTIES, ACTION_QUICKLINK, ACTION_RECYCLE, ACTION_RENAME,
+    ACTION_REVEAL, ACTION_SEND_AI, ACTION_TERMINAL, ACTION_VSCODE,
 };
 pub use drag::{begin_drag, decode_cf_hdrop, drag_effects, serialize_cf_hdrop, DragPayload};
 pub use entry::{extension_of, is_vendor_path, parent_dir_of, EntryKind, FileEntry, IndexSnapshot};

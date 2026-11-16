@@ -249,7 +249,7 @@ pub fn plan_action(action_id: &str, entry: &FileEntry) -> Option<FileActionPlan>
         )],
         ACTION_RENAME => vec![zug_platform::SideEffect::new(
             "MoveFileExW",
-            format!("from={path:?} to=<new-name> flags=MOVEFILE_REPLACE_EXISTING"),
+            format!("from={path:?} to=<new-name> flags=0"),
         )],
         ACTION_RECYCLE => vec![zug_platform::SideEffect::new(
             "SHFileOperationW",
@@ -271,12 +271,17 @@ pub fn plan_action(action_id: &str, entry: &FileEntry) -> Option<FileActionPlan>
 }
 
 /// Builds a rename plan with a concrete destination and executes it
-/// (real `MoveFileExW`, dry-run gated). Generic [`plan_action`] cannot
-/// name the destination, so renames must go through here.
+/// (real `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, dry-run
+/// gated). Renames never clobber: an existing destination is an
+/// `AlreadyExists` error. Generic [`plan_action`] cannot name the
+/// destination, so renames must go through here.
 pub fn rename_entry(entry: &FileEntry, new_name: &str) -> Result<FileActionPlan, String> {
     let new_name = new_name.trim();
     if new_name.is_empty() {
         return Err("rename requires a new name".to_owned());
+    }
+    if new_name.contains('\\') || new_name.contains('/') {
+        return Err("rename new name must be a bare file name".to_owned());
     }
     let parent = entry.parent_dir();
     let dest = if parent.is_empty() || parent == entry.path_string() {
@@ -284,13 +289,16 @@ pub fn rename_entry(entry: &FileEntry, new_name: &str) -> Result<FileActionPlan,
     } else {
         format!("{parent}\\{new_name}")
     };
+    if std::path::Path::new(&dest).exists() {
+        return Err(format!("rename destination already exists: {dest:?}"));
+    }
     let mut plan =
         plan_action(ACTION_RENAME, entry).ok_or_else(|| "rename is not applicable".to_owned())?;
     plan.target = Some(dest);
     plan.effects = vec![zug_platform::SideEffect::new(
         "MoveFileExW",
         format!(
-            "from={:?} to={:?} flags=MOVEFILE_REPLACE_EXISTING",
+            "from={:?} to={:?} flags=0",
             plan.path,
             plan.target.as_deref().unwrap_or("")
         ),
@@ -360,9 +368,24 @@ fn perform_native(plan: &FileActionPlan) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+struct PidGuard(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
+
+#[cfg(windows)]
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: PIDLs here are always ILCreateFromPathW allocations.
+            unsafe {
+                windows::Win32::UI::Shell::ILFree(Some(self.0));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn reveal_native(path: &str) -> Result<(), String> {
     use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFindLastID, SHOpenFolderAndSelectItems};
     let parent = crate::entry::parent_dir_of(path);
     let target = if parent.is_empty() {
         path.to_owned()
@@ -375,21 +398,21 @@ fn reveal_native(path: &str) -> Result<(), String> {
         if folder_pidl.is_null() {
             return Err("ILCreateFromPathW failed for reveal folder".to_owned());
         }
+        let _folder_guard = PidGuard(folder_pidl);
         let file_h = HSTRING::from(path);
         let file_pidl = ILCreateFromPathW(&file_h);
-        let result = if file_pidl.is_null() {
-            // Folder itself (or path already the folder): just open it.
-            SHOpenFolderAndSelectItems(folder_pidl, None, 0)
-        } else {
-            SHOpenFolderAndSelectItems(folder_pidl, Some(&[file_pidl]), 0)
-        };
-        ILFree(Some(folder_pidl));
-        if !file_pidl.is_null() {
-            ILFree(Some(file_pidl));
+        if file_pidl.is_null() {
+            // Folder itself: just open it (no child selection).
+            return SHOpenFolderAndSelectItems(folder_pidl, None, 0)
+                .map_err(|err| format!("SHOpenFolderAndSelectItems failed: {err}"));
         }
-        result.map_err(|err| format!("SHOpenFolderAndSelectItems failed: {err}"))?;
+        let _file_guard = PidGuard(file_pidl);
+        // The child array needs the PIDL *relative* to the folder:
+        // its last ID names the item inside the open folder.
+        let child_pidl = ILFindLastID(file_pidl) as *const _;
+        SHOpenFolderAndSelectItems(folder_pidl, Some(&[child_pidl]), 0)
+            .map_err(|err| format!("SHOpenFolderAndSelectItems failed: {err}"))
     }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -435,11 +458,85 @@ fn copy_file_native(plan: &FileActionPlan) -> Result<(), String> {
     set_clipboard_bytes(15, &bytes)
 }
 
+/// Recycle failure text from a `SHFileOperationW` result: `None` on
+/// success, `Some` message when the code is non-zero or the operation
+/// was aborted (`fAnyOperationsAborted`).
+pub fn recycle_error(code: i32, aborted: bool) -> Option<String> {
+    if code != 0 {
+        Some(format!("SHFileOperationW failed with {code}"))
+    } else if aborted {
+        Some("SHFileOperationW aborted (fAnyOperationsAborted)".to_owned())
+    } else {
+        None
+    }
+}
+
+/// UTF-16LE bytes with NUL terminator for `CF_UNICODETEXT` (13).
+pub fn utf16_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 #[cfg(windows)]
 fn clipboard_text_native(text: &str) -> Result<(), String> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.push(0);
-    set_clipboard_bytes(1, &bytes)
+    let bytes = utf16_bytes(text);
+    set_clipboard_bytes(13, &bytes)
+}
+
+#[cfg(windows)]
+struct OwnedHwnd(windows::Win32::Foundation::HWND);
+
+#[cfg(windows)]
+impl Drop for OwnedHwnd {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: this window was created by clipboard_owner() below.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clipboard_owner() -> Result<(windows::Win32::Foundation::HWND, Option<OwnedHwnd>), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, GetForegroundWindow, HWND_MESSAGE,
+    };
+    // SAFETY: GetForegroundWindow returns a window or an invalid handle.
+    let foreground = unsafe { GetForegroundWindow() };
+    if !foreground.is_invalid() {
+        return Ok((foreground, None));
+    }
+    // No foreground window: create a transient message-only owner
+    // (destroyed after the clipboard is closed).
+    // SAFETY: "STATIC" is a pre-registered class; parent HWND_MESSAGE
+    // makes the window message-only; strings are NUL-terminated.
+    let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::PCWSTR(class.as_ptr()),
+            windows::core::PCWSTR::null(),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            None,
+            None,
+        )
+    };
+    match hwnd {
+        Ok(hwnd) if !hwnd.is_invalid() => Ok((hwnd, Some(OwnedHwnd(hwnd)))),
+        _ => Err("CreateWindowExW failed for clipboard owner".to_owned()),
+    }
 }
 
 #[cfg(windows)]
@@ -458,10 +555,11 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
             }
         }
     }
+    let (owner, _owned) = clipboard_owner()?;
     let mut opened = false;
     for _ in 0..5 {
-        // SAFETY: NULL owner inserts this thread into the clipboard chain.
-        opened = unsafe { OpenClipboard(None).is_ok() };
+        // SAFETY: `owner` is a live HWND (foreground or message-only).
+        opened = unsafe { OpenClipboard(Some(owner)).is_ok() };
         if opened {
             break;
         }
@@ -530,20 +628,22 @@ fn recycle_native(path: &str) -> Result<(), String> {
     };
     // SAFETY: `from_wide` outlives the call; `op` borrows it only for the call.
     let code = unsafe { SHFileOperationW(&mut op) };
-    if code != 0 {
-        return Err(format!("SHFileOperationW failed with {code}"));
+    let aborted = op.fAnyOperationsAborted.as_bool();
+    if let Some(err) = recycle_error(code, aborted) {
+        return Err(err);
     }
     Ok(())
 }
 
 #[cfg(windows)]
 fn rename_native(from: &str, to: &str) -> Result<(), String> {
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
     let from_h = windows::core::HSTRING::from(from);
     let to_h = windows::core::HSTRING::from(to);
+    // Flags 0: fail (never clobber) when the destination exists.
     // SAFETY: both HSTRINGs outlive the call.
     unsafe {
-        MoveFileExW(&from_h, &to_h, MOVEFILE_REPLACE_EXISTING)
+        MoveFileExW(&from_h, &to_h, MOVE_FILE_FLAGS(0))
             .map_err(|err| format!("MoveFileExW failed: {err}"))
     }
 }
@@ -856,6 +956,67 @@ mod tests {
             .entries()
             .iter()
             .any(|e| e.api == "MoveFileExW"));
+        zug_platform::log().clear();
+        match prior {
+            Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },
+            None => unsafe { std::env::remove_var("ZUG_DRY_RUN") },
+        }
+    }
+
+    #[test]
+    fn utf16_bytes_are_utf16_nul_terminated() {
+        assert_eq!(utf16_bytes("A"), vec![65, 0, 0, 0]);
+        assert_eq!(utf16_bytes(""), vec![0, 0]);
+        let bytes = utf16_bytes("C:\\x");
+        assert!(bytes.len().is_multiple_of(2));
+        assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn recycle_error_covers_abort_and_code() {
+        assert_eq!(recycle_error(0, false), None);
+        assert_eq!(
+            recycle_error(0, true).as_deref(),
+            Some("SHFileOperationW aborted (fAnyOperationsAborted)")
+        );
+        assert!(recycle_error(5, false).is_some());
+        assert!(recycle_error(5, true).is_some());
+    }
+
+    #[test]
+    fn rename_refuses_existing_destination() {
+        use std::io::Write as _;
+        let root = std::env::temp_dir().join(format!(
+            "zug-index-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let source = root.join("old.txt");
+        let dest = root.join("new.txt");
+        std::fs::File::create(&source)
+            .expect("create source")
+            .write_all(b"old")
+            .expect("write");
+        std::fs::File::create(&dest)
+            .expect("create dest")
+            .write_all(b"new")
+            .expect("write");
+        let entry = FileEntry::new(&source, crate::entry::EntryKind::File, 3);
+        let err = rename_entry(&entry, "new.txt").expect_err("must refuse clobber");
+        assert!(err.contains("already exists"));
+        assert!(rename_entry(&entry, "subdir\\x.txt").is_err());
+        // A missing destination still plans.
+        let _guard = crate::DRY_RUN_TEST_LOCK.lock().expect("lock");
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        unsafe { std::env::set_var("ZUG_DRY_RUN", "1") };
+        zug_platform::log().clear();
+        let plan = rename_entry(&entry, "fresh-name.txt").expect("dry-run rename");
+        assert_eq!(plan.effects[0].api, "MoveFileExW");
+        assert!(!plan.effects[0].detail.contains("REPLACE"));
         zug_platform::log().clear();
         match prior {
             Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },

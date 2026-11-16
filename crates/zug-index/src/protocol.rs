@@ -21,6 +21,14 @@ pub const MAX_QUERY_BYTES: usize = 64 * 1024;
 pub const MAX_LIMIT: usize = 500;
 /// Maximum volume filter length (e.g. `C:`).
 pub const MAX_VOLUME_LEN: usize = 32;
+/// `ERROR_PIPE_CONNECTED` (client already connected on overlapped I/O).
+pub const ERROR_PIPE_CONNECTED: u32 = 535;
+
+/// Whether a `ConnectNamedPipe` failure code actually means a client is
+/// already connected (`ERROR_PIPE_CONNECTED` on overlapped pipes).
+pub fn is_connected_error(code: u32) -> bool {
+    code == ERROR_PIPE_CONNECTED
+}
 
 /// Query from the UI to the indexer service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,8 +384,10 @@ fn serve_one_client_windows(
     let client = unsafe { ConnectNamedPipe(server, None) };
     if client.is_err() {
         let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
-        let _ = unsafe { CloseHandle(server) };
-        return Err(ProtocolError::Io(format!("ConnectNamedPipe: win32 {code}")));
+        if !is_connected_error(code) {
+            let _ = unsafe { CloseHandle(server) };
+            return Err(ProtocolError::Io(format!("ConnectNamedPipe: win32 {code}")));
+        }
     }
     // SAFETY: `server` is a live, connected pipe handle; File owns it
     // (closes via CloseHandle in Drop). A cloned handle handles writes.
@@ -386,6 +396,8 @@ fn serve_one_client_windows(
         .try_clone()
         .map_err(|err| ProtocolError::Io(format!("pipe dup: {err}")))?;
     let result = handle_stream(&mut file, &mut writer, store);
+    // Flush before disconnect so the response is not truncated.
+    let _ = unsafe { windows::Win32::Storage::FileSystem::FlushFileBuffers(server) };
     let _ = unsafe { DisconnectNamedPipe(server) };
     result
 }
@@ -560,6 +572,14 @@ mod tests {
 
         let empty = answer_request(&store, &IndexRequest::new("", 10)).expect("answer");
         assert_eq!(empty.hits.len(), 2);
+    }
+
+    #[test]
+    fn pipe_connected_error_is_detected() {
+        assert_eq!(ERROR_PIPE_CONNECTED, 535);
+        assert!(is_connected_error(535));
+        assert!(!is_connected_error(5));
+        assert!(!is_connected_error(38));
     }
 
     #[test]

@@ -112,24 +112,70 @@ pub fn begin_drag(payload: &DragPayload) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+/// RAII PIDL guard: frees with `ILFree` on drop, including error paths.
+struct PidGuard {
+    pidls: Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST>,
+}
+
+#[cfg(windows)]
+impl PidGuard {
+    fn new() -> Self {
+        Self { pidls: Vec::new() }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        for pidl in self.pidls.drain(..) {
+            if !pidl.is_null() {
+                // SAFETY: every entry is an ILCreateFromPathW allocation.
+                unsafe {
+                    windows::Win32::UI::Shell::ILFree(Some(pidl));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+/// RAII OLE guard: calls `OleUninitialize` on drop, but only when
+/// constructed after a successful `OleInitialize` (`S_OK`/`S_FALSE`).
+struct OleGuard;
+
+#[cfg(windows)]
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful OleInitialize in begin_drag_windows.
+        unsafe {
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+    }
+}
+
+/// Whether an `OleInitialize` result means success (`S_OK`/`S_FALSE`).
+#[cfg(windows)]
+fn ole_initialized(hr: &windows::core::Result<()>) -> bool {
+    hr.is_ok()
+}
+
+#[cfg(windows)]
 fn begin_drag_windows(payload: &DragPayload) -> io::Result<()> {
-    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    use windows::Win32::System::Ole::OleInitialize;
     if payload.files.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "drag payload is empty",
         ));
     }
-    // SAFETY: OleInitialize balances OleUninitialize below; PIDLs are
-    // freed with ILFree exactly once (child PIDLs alias parents and
-    // are never freed separately).
-    unsafe {
-        // S_FALSE (already initialized) counts as success.
-        let _ = OleInitialize(None);
-        let result = begin_drag_inner(payload);
-        OleUninitialize();
-        result
+    // SAFETY: on failure we return before constructing the guard, so
+    // OleUninitialize is never called for a failed initialization.
+    let hr = unsafe { OleInitialize(None) };
+    if !ole_initialized(&hr) {
+        return Err(io::Error::other(format!("OleInitialize failed: {hr:?}")));
     }
+    let _ole = OleGuard;
+    begin_drag_inner(payload)
 }
 
 #[cfg(windows)]
@@ -137,29 +183,21 @@ fn begin_drag_inner(payload: &DragPayload) -> io::Result<()> {
     use windows::core::HSTRING;
     use windows::Win32::System::Ole::DROPEFFECT_COPY;
     use windows::Win32::UI::Shell::{
-        CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFindLastID, ILFree, SHDoDragDrop,
+        CIDLData_CreateFromIDArray, ILCreateFromPathW, ILFindLastID, SHDoDragDrop,
     };
-    // Create an absolute PIDL per file.
-    let mut absolute: Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST> = Vec::new();
-    let cleanup = |list: &mut Vec<*mut windows::Win32::UI::Shell::Common::ITEMIDLIST>| {
-        for pidl in list.drain(..) {
-            if !pidl.is_null() {
-                // SAFETY: `pidl` was allocated by ILCreateFromPathW above.
-                unsafe { ILFree(Some(pidl)) };
-            }
-        }
-    };
+    // Create an absolute PIDL per file (freed by the guard on every path,
+    // including CIDLData errors via `?`).
+    let mut guard = PidGuard::new();
     for file in &payload.files {
         // SAFETY: `file_h` outlives the call.
         let file_h = HSTRING::from(file.as_str());
         let file_pidl = unsafe { ILCreateFromPathW(&file_h) };
         if file_pidl.is_null() {
-            cleanup(&mut absolute);
             return Err(io::Error::other(format!(
                 "ILCreateFromPathW failed for {file:?}"
             )));
         }
-        absolute.push(file_pidl);
+        guard.pidls.push(file_pidl);
     }
     // Single shared parent -> folder + relative children; mixed parents
     // -> null parent + absolute PIDLs (documented CIDLData alternative).
@@ -174,16 +212,19 @@ fn begin_drag_inner(payload: &DragPayload) -> io::Result<()> {
         let folder_h = HSTRING::from(parents[0].as_str());
         let folder_pidl = unsafe { ILCreateFromPathW(&folder_h) };
         if folder_pidl.is_null() {
-            cleanup(&mut absolute);
             return Err(io::Error::other("ILCreateFromPathW failed for drag folder"));
         }
         // SAFETY: child pointers alias the absolute PIDLs; do not free.
+        // (Folder PIDL joins the guard only after children are derived
+        // from the per-file PIDLs, so the borrow order is safe.)
         let children: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> = unsafe {
-            absolute
+            guard
+                .pidls
                 .iter()
                 .map(|&pidl| ILFindLastID(pidl) as *const _)
                 .collect()
         };
+        guard.pidls.push(folder_pidl);
         // SAFETY: reserved.
         let result = unsafe {
             let data = CIDLData_CreateFromIDArray(folder_pidl, Some(&children))
@@ -198,14 +239,11 @@ fn begin_drag_inner(payload: &DragPayload) -> io::Result<()> {
             .map(|_effect| ())
             .map_err(|err| io::Error::other(format!("SHDoDragDrop failed: {err}")))
         };
-        // SAFETY: `folder_pidl` was allocated by ILCreateFromPathW.
-        unsafe { ILFree(Some(folder_pidl)) };
-        cleanup(&mut absolute);
         result
     } else {
         // SAFETY: null parent + absolute PIDLs (multi-folder drag).
         let absolute_refs: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> =
-            absolute.iter().map(|&pidl| pidl as *const _).collect();
+            guard.pidls.iter().map(|&pidl| pidl as *const _).collect();
         let result = unsafe {
             let data = CIDLData_CreateFromIDArray(std::ptr::null(), Some(&absolute_refs))
                 .map_err(|err| io::Error::other(format!("CIDLData failed: {err}")))?;
@@ -218,7 +256,6 @@ fn begin_drag_inner(payload: &DragPayload) -> io::Result<()> {
             .map(|_effect| ())
             .map_err(|err| io::Error::other(format!("SHDoDragDrop failed: {err}")))
         };
-        cleanup(&mut absolute);
         result
     }
 }

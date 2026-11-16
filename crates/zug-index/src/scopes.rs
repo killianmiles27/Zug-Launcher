@@ -247,7 +247,10 @@ pub fn parse_device_change_hdr(w_param: u32, l_param: &[u8]) -> DeviceChange {
     }
     let dbch_size = u32::from_le_bytes([l_param[0], l_param[1], l_param[2], l_param[3]]) as usize;
     // The header must claim the full volume struct and fit the buffer.
-    if dbch_size < DEV_BROADCAST_VOLUME_SIZE || l_param.len() < DEV_BROADCAST_VOLUME_SIZE {
+    if dbch_size < DEV_BROADCAST_VOLUME_SIZE
+        || l_param.len() < DEV_BROADCAST_VOLUME_SIZE
+        || dbch_size > l_param.len()
+    {
         return DeviceChange::Other;
     }
     let unitmask = u32::from_le_bytes([l_param[12], l_param[13], l_param[14], l_param[15]]);
@@ -527,10 +530,17 @@ mod tests {
             parse_device_change_hdr(DBT_DEVICEARRIVAL, &hdr[..8]),
             DeviceChange::Other
         );
-        let mut wrong_type = hdr;
+        let mut wrong_type = hdr.clone();
         wrong_type[4..8].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
             parse_device_change_hdr(DBT_DEVICEARRIVAL, &wrong_type),
+            DeviceChange::Other
+        );
+        // Claimed size larger than the buffer is rejected.
+        let mut oversized = hdr.clone();
+        oversized[0..4].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(
+            parse_device_change_hdr(DBT_DEVICEARRIVAL, &oversized),
             DeviceChange::Other
         );
     }

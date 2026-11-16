@@ -26,8 +26,8 @@ pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 /// `FSCTL_QUERY_USN_JOURNAL` (590068).
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
-/// `ERROR_HANDLE_EOF` (end of the USN stream).
-pub const ERROR_HANDLE_EOF: u32 = 701;
+/// `ERROR_HANDLE_EOF` (38, end of the USN stream).
+pub const ERROR_HANDLE_EOF: u32 = 38;
 /// Safety cap on pagination loops (1 MiB pages is plenty).
 pub const MAX_PAGES: u32 = 10_000;
 
@@ -130,7 +130,8 @@ pub fn read_usn_journal(volume: &str, start_usn: i64) -> Result<Vec<UsnRecord>, 
     }
     #[cfg(windows)]
     {
-        read_usn_journal_windows(&volume_path, start_usn, u32::MAX, 0)
+        let journal_id = resolve_journal_id(volume)?;
+        read_usn_journal_windows(&volume_path, start_usn, u32::MAX, journal_id)
     }
     #[cfg(not(windows))]
     {
@@ -158,6 +159,26 @@ pub fn query_usn_journal(volume: &str) -> Result<JournalInfo, VolumeError> {
     }
     #[cfg(not(windows))]
     {
+        Err(VolumeError::Unsupported)
+    }
+}
+
+/// Resolves the live journal instance id for `volume`. Dry-run/lab
+/// returns 0 (tests never touch a volume handle); real runs query
+/// `FSCTL_QUERY_USN_JOURNAL` and return its `UsnJournalID`.
+pub fn resolve_journal_id(volume: &str) -> Result<u64, VolumeError> {
+    if zug_platform::dry_run_enabled() {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    {
+        let volume_path = format!(r"\\.\{}", normalize_volume(volume));
+        query_usn_journal_windows(&volume_path).map(|info| info.journal_id)
+    }
+    #[cfg(not(windows))]
+    {
+        #[allow(unused_variables)]
+        let _ = volume;
         Err(VolumeError::Unsupported)
     }
 }
@@ -549,6 +570,31 @@ mod tests {
         assert_eq!(FSCTL_ENUM_USN_DATA, 590003);
         assert_eq!(FSCTL_READ_USN_JOURNAL, 590011);
         assert_eq!(FSCTL_QUERY_USN_JOURNAL, 590068);
-        assert_eq!(ERROR_HANDLE_EOF, 701);
+        assert_eq!(ERROR_HANDLE_EOF, 38);
+    }
+
+    #[test]
+    fn read_input_uses_queried_journal_id() {
+        // A journal queried (56B V0) carries the instance id that the
+        // live read must pass back in READ_USN_JOURNAL_DATA_V0.
+        let mut v0 = vec![0u8; 56];
+        v0[0..8].copy_from_slice(&42u64.to_le_bytes());
+        let queried = parse_journal_data_v0(&v0).expect("v0");
+        let input = build_read_input(1000, u32::MAX, queried.journal_id);
+        assert_eq!(&input[32..40], &42u64.to_le_bytes());
+    }
+
+    #[test]
+    fn resolve_journal_id_in_lab_is_zero() {
+        let _guard = crate::DRY_RUN_TEST_LOCK.lock().expect("lock");
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        unsafe { std::env::set_var("ZUG_DRY_RUN", "1") };
+        zug_platform::log().clear();
+        assert_eq!(resolve_journal_id("C:"), Ok(0));
+        zug_platform::log().clear();
+        match prior {
+            Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },
+            None => unsafe { std::env::remove_var("ZUG_DRY_RUN") },
+        }
     }
 }
