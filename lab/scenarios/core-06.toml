@@ -1,0 +1,43 @@
+# CORE-06 — Restore focus to previous app on close
+#
+# The focus sequencing itself — `GetForegroundWindow` capture,
+# `SetForegroundWindow` restore with the `AttachThreadInput` fallback, and
+# the `SendInput` Ctrl+V chord, all through the ordered dry-run log — is
+# covered by unit tests:
+#   crates/zug-platform/src/restore_focus.rs
+#     (record / restore / paste chord + null guard + AttachThreadInput decision)
+#   crates/zug-app/src/restore_focus.rs
+#     (capture-before-show, hide -> restore -> paste order, no-blind-paste)
+# The scenario runner has no steps that can switch the OS foreground HWND
+# (see crates/zug-lab/src/scenario.rs: only open/close/type/key/select/
+# action/wait/shot are runnable), so this file proves the shell side end to
+# end on a live lab instance: the launcher opens, searches and stays
+# lint-clean inside the keyboard budget, and both contact-sheet states are
+# recorded for the coordinator's visual review.
+# Run: cargo xtask lab --filter core-06
+
+id = "core-06"
+title = "Launcher opens, searches and stays lint-clean inside budget (restore sequencing proven by unit tests)"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "launcher-open"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
