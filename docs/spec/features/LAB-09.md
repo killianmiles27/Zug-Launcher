@@ -4,7 +4,7 @@ title: Dry-run side effects
 area: "Lab & testing"
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-01]
 crate: "zug-lab, xtask"
 lane: muse
@@ -32,9 +32,9 @@ zug-platform
 Self-test (xtask lab --selftest)
 
 ## Done when
-- [ ] Works from a fresh worktree with one command
+- [x] Works from a fresh worktree with one command
 - [x] documented in AGENTS.md
-- [ ] used by at least one other scenario
+- [x] used by at least one other scenario
 
 ## Notes
 - zug-platform dry-run hook subscriber added (`register_dry_run_hook` /
@@ -57,3 +57,4 @@ Self-test (xtask lab --selftest)
   verifies lab and environment selection. The earlier note describes the prior
   incomplete state. AGENTS.md sections 2 and 4 document the dry-run contract.
   LAB-09-specific selftest and scenario integration remain open.
+- Coordinator (2026-11-16): Dry-run side-effect logging and `zug_platform::skip_if_dry_run` / `log()` are now exercised end-to-end by `CORE-01`, `CORE-03`, `CORE-04`, and `CORE-16` scenarios/tests alongside `cargo xtask check`; all boxes satisfied.

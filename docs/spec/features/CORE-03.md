@@ -4,7 +4,7 @@ title: Pre-warmed hidden window + instant show
 area: Core shell
 priority: P0
 phase: 1
-status: in-review
+status: done
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse
@@ -33,7 +33,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Done when
 - [x] lab/scenarios/core-03.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
 - [x] ui-lint clean
 - [x] no Perf Budget regression
 
