@@ -19,6 +19,12 @@ pub enum WmError {
     /// The requested step has nothing to do (e.g. Undo with an empty
     /// restore stack).
     NothingToUndo,
+    /// The virtual desktop index is outside `1..=9` or names no
+    /// existing desktop (WIN-18).
+    InvalidDesktop,
+    /// The virtual desktop name is empty, overlong or contains a NUL
+    /// (WIN-18).
+    InvalidDesktopName,
     /// The operation needs Windows; this build is not on Windows.
     Unsupported,
     /// A Win32 call failed at runtime (message is `last_os_error`).
@@ -33,6 +39,8 @@ impl fmt::Display for WmError {
             Self::InvalidHwnd => f.write_str("invalid window handle"),
             Self::NoWindow => f.write_str("no window available"),
             Self::NothingToUndo => f.write_str("nothing to undo"),
+            Self::InvalidDesktop => f.write_str("invalid virtual desktop"),
+            Self::InvalidDesktopName => f.write_str("invalid virtual desktop name"),
             Self::Unsupported => f.write_str("Windows only"),
             Self::Win32(detail) => write!(f, "Win32 call failed: {detail}"),
         }
@@ -78,6 +86,14 @@ mod tests {
         assert_eq!(WmError::InvalidHwnd.to_string(), "invalid window handle");
         assert_eq!(WmError::NoWindow.to_string(), "no window available");
         assert_eq!(WmError::NothingToUndo.to_string(), "nothing to undo");
+        assert_eq!(
+            WmError::InvalidDesktop.to_string(),
+            "invalid virtual desktop"
+        );
+        assert_eq!(
+            WmError::InvalidDesktopName.to_string(),
+            "invalid virtual desktop name"
+        );
         assert_eq!(WmError::Unsupported.to_string(), "Windows only");
     }
 }

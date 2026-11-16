@@ -1,5 +1,5 @@
 //! Window commands: catalogue + search + dry-run-aware executor
-//! (WIN-01…07, WIN-08…16, WIN-17, WIN-19).
+//! (WIN-01…07, WIN-08…16, WIN-17, WIN-18, WIN-19).
 //!
 //! [`all_wm_commands`] is the single source of truth for every command
 //! the task names. Each entry pairs a stable id and a Verb+Object
@@ -19,6 +19,7 @@ use zug_search::{rank, ItemKind, ScoredItem, SearchItem};
 
 use crate::config::WmConfig;
 use crate::custom::CustomSpec;
+use crate::desktops;
 use crate::errors::{check_uipi, WmError};
 use crate::planner::{self, Fourth, HalfSide, HalfStep, MoveDirection, Quarter, Sixth, ThirdKind};
 use crate::restore::{FullscreenTracker, RestoreStack};
@@ -123,6 +124,38 @@ pub enum WmAction {
     IncreaseOpacity,
     /// One opacity step toward transparent (WIN-19).
     DecreaseOpacity,
+    /// Open virtual desktop `1..=9`: ensure it exists and switch
+    /// to it (WIN-18; no layout target).
+    OpenDesktop(u8),
+    /// Close virtual desktop `1..=9` (WIN-18; no layout target).
+    CloseDesktop(u8),
+    /// Close the active virtual desktop (WIN-18; no layout target).
+    CloseActiveDesktop,
+    /// Rename virtual desktop `1..=9` (WIN-18; catalogue carries a
+    /// preset name for the dry-run log).
+    RenameDesktop {
+        /// Desktop number (`1..=9`).
+        index: u8,
+        /// Preset name for the dry-run log.
+        name: &'static str,
+    },
+    /// Rename the active virtual desktop (WIN-18; preset name).
+    RenameActiveDesktop(&'static str),
+    /// Switch to virtual desktop `1..=9` (WIN-18; no layout target).
+    SwitchDesktop(u8),
+    /// Switch to the next virtual desktop, wrapping (WIN-18).
+    SwitchNextDesktop,
+    /// Switch to the previous virtual desktop, wrapping (WIN-18).
+    SwitchPrevDesktop,
+    /// Move the target window to virtual desktop `1..=9` (WIN-18).
+    MoveWindowToDesktop(u8),
+    /// Pin the target window to all desktops (WIN-18).
+    PinWindowToAllDesktops,
+    /// Unpin the target window from all desktops (WIN-18).
+    UnpinWindowFromAllDesktops,
+    /// Auto Close Empty Desktops (WIN-18; closes every empty
+    /// non-active desktop).
+    AutoCloseEmptyDesktops,
 }
 
 /// One command in the catalogue.
@@ -144,7 +177,7 @@ pub struct WmCommand {
     pub feature: &'static str,
 }
 
-/// Every window command (WIN-01…07, WIN-08…16, WIN-17, WIN-19).
+/// Every window command (WIN-01…07, WIN-08…16, WIN-17, WIN-18, WIN-19).
 ///
 /// Ids are stable slugs used by settings and shortcuts.
 pub fn all_wm_commands() -> Vec<WmCommand> {
@@ -769,6 +802,607 @@ pub fn all_wm_commands() -> Vec<WmCommand> {
             action: WmAction::DecreaseOpacity,
             feature: "WIN-19",
         },
+        // WIN-18 — Virtual desktops: open (`1..=9`).
+        WmCommand {
+            id: "open-desktop-1",
+            title: "Open Virtual Desktop 1",
+            subtitle: "Ensure desktop 1 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 1"],
+            aliases: &["open desktop 1", "new desktop 1"],
+            action: WmAction::OpenDesktop(1),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-2",
+            title: "Open Virtual Desktop 2",
+            subtitle: "Ensure desktop 2 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 2"],
+            aliases: &["open desktop 2", "new desktop 2"],
+            action: WmAction::OpenDesktop(2),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-3",
+            title: "Open Virtual Desktop 3",
+            subtitle: "Ensure desktop 3 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 3"],
+            aliases: &["open desktop 3", "new desktop 3"],
+            action: WmAction::OpenDesktop(3),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-4",
+            title: "Open Virtual Desktop 4",
+            subtitle: "Ensure desktop 4 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 4"],
+            aliases: &["open desktop 4", "new desktop 4"],
+            action: WmAction::OpenDesktop(4),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-5",
+            title: "Open Virtual Desktop 5",
+            subtitle: "Ensure desktop 5 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 5"],
+            aliases: &["open desktop 5", "new desktop 5"],
+            action: WmAction::OpenDesktop(5),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-6",
+            title: "Open Virtual Desktop 6",
+            subtitle: "Ensure desktop 6 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 6"],
+            aliases: &["open desktop 6", "new desktop 6"],
+            action: WmAction::OpenDesktop(6),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-7",
+            title: "Open Virtual Desktop 7",
+            subtitle: "Ensure desktop 7 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 7"],
+            aliases: &["open desktop 7", "new desktop 7"],
+            action: WmAction::OpenDesktop(7),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-8",
+            title: "Open Virtual Desktop 8",
+            subtitle: "Ensure desktop 8 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 8"],
+            aliases: &["open desktop 8", "new desktop 8"],
+            action: WmAction::OpenDesktop(8),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "open-desktop-9",
+            title: "Open Virtual Desktop 9",
+            subtitle: "Ensure desktop 9 exists and switch to it",
+            keywords: &["virtual desktop", "workspace", "open", "desktop 9"],
+            aliases: &["open desktop 9", "new desktop 9"],
+            action: WmAction::OpenDesktop(9),
+            feature: "WIN-18",
+        },
+        // WIN-18 — Virtual desktops: close (`1..=9` + active).
+        WmCommand {
+            id: "close-desktop-1",
+            title: "Close Virtual Desktop 1",
+            subtitle: "Close desktop 1; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 1"],
+            aliases: &["close desktop 1"],
+            action: WmAction::CloseDesktop(1),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-2",
+            title: "Close Virtual Desktop 2",
+            subtitle: "Close desktop 2; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 2"],
+            aliases: &["close desktop 2"],
+            action: WmAction::CloseDesktop(2),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-3",
+            title: "Close Virtual Desktop 3",
+            subtitle: "Close desktop 3; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 3"],
+            aliases: &["close desktop 3"],
+            action: WmAction::CloseDesktop(3),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-4",
+            title: "Close Virtual Desktop 4",
+            subtitle: "Close desktop 4; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 4"],
+            aliases: &["close desktop 4"],
+            action: WmAction::CloseDesktop(4),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-5",
+            title: "Close Virtual Desktop 5",
+            subtitle: "Close desktop 5; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 5"],
+            aliases: &["close desktop 5"],
+            action: WmAction::CloseDesktop(5),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-6",
+            title: "Close Virtual Desktop 6",
+            subtitle: "Close desktop 6; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 6"],
+            aliases: &["close desktop 6"],
+            action: WmAction::CloseDesktop(6),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-7",
+            title: "Close Virtual Desktop 7",
+            subtitle: "Close desktop 7; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 7"],
+            aliases: &["close desktop 7"],
+            action: WmAction::CloseDesktop(7),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-8",
+            title: "Close Virtual Desktop 8",
+            subtitle: "Close desktop 8; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 8"],
+            aliases: &["close desktop 8"],
+            action: WmAction::CloseDesktop(8),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-desktop-9",
+            title: "Close Virtual Desktop 9",
+            subtitle: "Close desktop 9; its windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "desktop 9"],
+            aliases: &["close desktop 9"],
+            action: WmAction::CloseDesktop(9),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "close-active-desktop",
+            title: "Close Active Virtual Desktop",
+            subtitle: "Close the desktop you are on; windows move to the survivor",
+            keywords: &["virtual desktop", "workspace", "close", "active", "current"],
+            aliases: &["close active desktop", "close current desktop"],
+            action: WmAction::CloseActiveDesktop,
+            feature: "WIN-18",
+        },
+        // WIN-18 — Virtual desktops: rename (`1..=9` + active).
+        WmCommand {
+            id: "rename-desktop-1",
+            title: "Rename Virtual Desktop 1",
+            subtitle: "Rename desktop 1 to Work",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 1"],
+            aliases: &["rename desktop 1"],
+            action: WmAction::RenameDesktop {
+                index: 1,
+                name: "Work",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-2",
+            title: "Rename Virtual Desktop 2",
+            subtitle: "Rename desktop 2 to Play",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 2"],
+            aliases: &["rename desktop 2"],
+            action: WmAction::RenameDesktop {
+                index: 2,
+                name: "Play",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-3",
+            title: "Rename Virtual Desktop 3",
+            subtitle: "Rename desktop 3 to Web",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 3"],
+            aliases: &["rename desktop 3"],
+            action: WmAction::RenameDesktop {
+                index: 3,
+                name: "Web",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-4",
+            title: "Rename Virtual Desktop 4",
+            subtitle: "Rename desktop 4 to Code",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 4"],
+            aliases: &["rename desktop 4"],
+            action: WmAction::RenameDesktop {
+                index: 4,
+                name: "Code",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-5",
+            title: "Rename Virtual Desktop 5",
+            subtitle: "Rename desktop 5 to Notes",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 5"],
+            aliases: &["rename desktop 5"],
+            action: WmAction::RenameDesktop {
+                index: 5,
+                name: "Notes",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-6",
+            title: "Rename Virtual Desktop 6",
+            subtitle: "Rename desktop 6 to Music",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 6"],
+            aliases: &["rename desktop 6"],
+            action: WmAction::RenameDesktop {
+                index: 6,
+                name: "Music",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-7",
+            title: "Rename Virtual Desktop 7",
+            subtitle: "Rename desktop 7 to Mail",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 7"],
+            aliases: &["rename desktop 7"],
+            action: WmAction::RenameDesktop {
+                index: 7,
+                name: "Mail",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-8",
+            title: "Rename Virtual Desktop 8",
+            subtitle: "Rename desktop 8 to Design",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 8"],
+            aliases: &["rename desktop 8"],
+            action: WmAction::RenameDesktop {
+                index: 8,
+                name: "Design",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-desktop-9",
+            title: "Rename Virtual Desktop 9",
+            subtitle: "Rename desktop 9 to Games",
+            keywords: &["virtual desktop", "workspace", "rename", "desktop 9"],
+            aliases: &["rename desktop 9"],
+            action: WmAction::RenameDesktop {
+                index: 9,
+                name: "Games",
+            },
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "rename-active-desktop",
+            title: "Rename Active Virtual Desktop",
+            subtitle: "Rename the desktop you are on",
+            keywords: &[
+                "virtual desktop",
+                "workspace",
+                "rename",
+                "active",
+                "current",
+            ],
+            aliases: &["rename active desktop", "rename current desktop"],
+            action: WmAction::RenameActiveDesktop("Renamed"),
+            feature: "WIN-18",
+        },
+        // WIN-18 — Virtual desktops: switch (`1..=9` + next/prev).
+        // Titles spell the number ("One"…"Nine"): a title with both
+        // "to" and a digit (e.g. "Switch to Virtual Desktop 1") is
+        // hijacked by zug-search's calculator detector
+        // (`"to"` + digit = currency conversion) and can never be
+        // found; digit forms stay in keywords/aliases.
+        WmCommand {
+            id: "switch-desktop-1",
+            title: "Switch to Virtual Desktop One",
+            subtitle: "Switch to desktop 1 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 1"],
+            aliases: &["switch desktop 1", "goto desktop 1"],
+            action: WmAction::SwitchDesktop(1),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-2",
+            title: "Switch to Virtual Desktop Two",
+            subtitle: "Switch to desktop 2 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 2"],
+            aliases: &["switch desktop 2", "goto desktop 2"],
+            action: WmAction::SwitchDesktop(2),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-3",
+            title: "Switch to Virtual Desktop Three",
+            subtitle: "Switch to desktop 3 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 3"],
+            aliases: &["switch desktop 3", "goto desktop 3"],
+            action: WmAction::SwitchDesktop(3),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-4",
+            title: "Switch to Virtual Desktop Four",
+            subtitle: "Switch to desktop 4 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 4"],
+            aliases: &["switch desktop 4", "goto desktop 4"],
+            action: WmAction::SwitchDesktop(4),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-5",
+            title: "Switch to Virtual Desktop Five",
+            subtitle: "Switch to desktop 5 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 5"],
+            aliases: &["switch desktop 5", "goto desktop 5"],
+            action: WmAction::SwitchDesktop(5),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-6",
+            title: "Switch to Virtual Desktop Six",
+            subtitle: "Switch to desktop 6 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 6"],
+            aliases: &["switch desktop 6", "goto desktop 6"],
+            action: WmAction::SwitchDesktop(6),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-7",
+            title: "Switch to Virtual Desktop Seven",
+            subtitle: "Switch to desktop 7 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 7"],
+            aliases: &["switch desktop 7", "goto desktop 7"],
+            action: WmAction::SwitchDesktop(7),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-8",
+            title: "Switch to Virtual Desktop Eight",
+            subtitle: "Switch to desktop 8 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 8"],
+            aliases: &["switch desktop 8", "goto desktop 8"],
+            action: WmAction::SwitchDesktop(8),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-desktop-9",
+            title: "Switch to Virtual Desktop Nine",
+            subtitle: "Switch to desktop 9 without creating it",
+            keywords: &["virtual desktop", "workspace", "switch", "desktop 9"],
+            aliases: &["switch desktop 9", "goto desktop 9"],
+            action: WmAction::SwitchDesktop(9),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-next-desktop",
+            title: "Switch to Next Virtual Desktop",
+            subtitle: "Next desktop, wrapping past the end",
+            keywords: &["virtual desktop", "workspace", "switch", "next"],
+            aliases: &["next desktop", "switch next desktop"],
+            action: WmAction::SwitchNextDesktop,
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "switch-previous-desktop",
+            title: "Switch to Previous Virtual Desktop",
+            subtitle: "Previous desktop, wrapping before the start",
+            keywords: &["virtual desktop", "workspace", "switch", "previous", "prev"],
+            aliases: &[
+                "previous desktop",
+                "prev desktop",
+                "switch previous desktop",
+            ],
+            action: WmAction::SwitchPrevDesktop,
+            feature: "WIN-18",
+        },
+        // WIN-18 — Virtual desktops: move window (`1..=9`).
+        // (Number words in titles for the same calculator reason.)
+        WmCommand {
+            id: "move-window-to-desktop-1",
+            title: "Move Window to Virtual Desktop One",
+            subtitle: "Move this window to desktop 1",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 1",
+            ],
+            aliases: &["move to desktop 1"],
+            action: WmAction::MoveWindowToDesktop(1),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-2",
+            title: "Move Window to Virtual Desktop Two",
+            subtitle: "Move this window to desktop 2",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 2",
+            ],
+            aliases: &["move to desktop 2"],
+            action: WmAction::MoveWindowToDesktop(2),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-3",
+            title: "Move Window to Virtual Desktop Three",
+            subtitle: "Move this window to desktop 3",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 3",
+            ],
+            aliases: &["move to desktop 3"],
+            action: WmAction::MoveWindowToDesktop(3),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-4",
+            title: "Move Window to Virtual Desktop Four",
+            subtitle: "Move this window to desktop 4",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 4",
+            ],
+            aliases: &["move to desktop 4"],
+            action: WmAction::MoveWindowToDesktop(4),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-5",
+            title: "Move Window to Virtual Desktop Five",
+            subtitle: "Move this window to desktop 5",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 5",
+            ],
+            aliases: &["move to desktop 5"],
+            action: WmAction::MoveWindowToDesktop(5),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-6",
+            title: "Move Window to Virtual Desktop Six",
+            subtitle: "Move this window to desktop 6",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 6",
+            ],
+            aliases: &["move to desktop 6"],
+            action: WmAction::MoveWindowToDesktop(6),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-7",
+            title: "Move Window to Virtual Desktop Seven",
+            subtitle: "Move this window to desktop 7",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 7",
+            ],
+            aliases: &["move to desktop 7"],
+            action: WmAction::MoveWindowToDesktop(7),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-8",
+            title: "Move Window to Virtual Desktop Eight",
+            subtitle: "Move this window to desktop 8",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 8",
+            ],
+            aliases: &["move to desktop 8"],
+            action: WmAction::MoveWindowToDesktop(8),
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "move-window-to-desktop-9",
+            title: "Move Window to Virtual Desktop Nine",
+            subtitle: "Move this window to desktop 9",
+            keywords: &[
+                "window",
+                "virtual desktop",
+                "workspace",
+                "move",
+                "desktop 9",
+            ],
+            aliases: &["move to desktop 9"],
+            action: WmAction::MoveWindowToDesktop(9),
+            feature: "WIN-18",
+        },
+        // WIN-18 — Virtual desktops: pin to all + auto close.
+        WmCommand {
+            id: "pin-window-to-all-desktops",
+            title: "Pin Window to All Virtual Desktops",
+            subtitle: "Show this window on every desktop (pin)",
+            keywords: &[
+                "pin",
+                "window",
+                "virtual desktop",
+                "workspace",
+                "all",
+                "keep",
+            ],
+            aliases: &["pin window", "pin to all desktops", "show on all desktops"],
+            action: WmAction::PinWindowToAllDesktops,
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "unpin-window-from-all-desktops",
+            title: "Unpin Window from All Virtual Desktops",
+            subtitle: "Stop showing this window on every desktop (unpin)",
+            keywords: &[
+                "unpin",
+                "pin",
+                "window",
+                "virtual desktop",
+                "workspace",
+                "all",
+                "remove",
+            ],
+            aliases: &[
+                "unpin window",
+                "unpin from all desktops",
+                "stop showing on all",
+            ],
+            action: WmAction::UnpinWindowFromAllDesktops,
+            feature: "WIN-18",
+        },
+        WmCommand {
+            id: "auto-close-empty-desktops",
+            title: "Auto Close Empty Desktops",
+            subtitle: "Close every empty desktop except the active one",
+            keywords: &[
+                "virtual desktop",
+                "workspace",
+                "auto",
+                "close",
+                "empty",
+                "cleanup",
+            ],
+            aliases: &[
+                "auto close empty",
+                "clean up desktops",
+                "close empty desktops",
+            ],
+            action: WmAction::AutoCloseEmptyDesktops,
+            feature: "WIN-18",
+        },
     ]
 }
 
@@ -881,6 +1515,23 @@ pub struct ExecContext {
     /// Every window known to the session (WIN-15/16; may be empty
     /// for single-window commands).
     pub windows: Vec<DesktopWindow>,
+    /// Active virtual desktop number `1..=9` (WIN-18; `1` default).
+    /// Used by close-active/rename-active and next/previous switch.
+    pub active_desktop: u8,
+    /// Number of existing virtual desktops `1..=9` (WIN-18; `1`
+    /// default). Next/previous switching wraps over this count.
+    pub desktop_count: u8,
+    /// Whether the target window is pinned to all desktops (WIN-18).
+    pub pinned_to_all: bool,
+    /// Window counts per desktop for Auto Close Empty Desktops
+    /// (WIN-18; `desktop_window_counts[i]` is Desktop `i + 1`'s
+    /// count). Empty means "nothing known" (nothing to close).
+    pub desktop_window_counts: Vec<u32>,
+    /// Production virtual-desktop snapshot (WIN-18; `None` until a
+    /// session attaches one). When present, it is authoritative for
+    /// active/next/prev/auto-close (see `effective_*`); the scalar
+    /// mirrors above are kept coherent from it.
+    pub desktop_model: Option<desktops::DesktopModel>,
 }
 
 impl ExecContext {
@@ -907,7 +1558,77 @@ impl ExecContext {
             is_topmost: false,
             opacity: overlays::OpacityState::OPAQUE,
             windows: Vec::new(),
+            active_desktop: 1,
+            desktop_count: 1,
+            pinned_to_all: false,
+            desktop_window_counts: vec![1],
+            desktop_model: None,
         }
+    }
+
+    /// Builder: attach a production [`desktops::DesktopModel`]
+    /// snapshot. The scalar mirrors are synced from the model so
+    /// both views start coherent.
+    pub fn with_desktop_model(mut self, model: desktops::DesktopModel) -> Self {
+        self.desktop_model = Some(model);
+        self.sync_desktop_fields_from_model();
+        self
+    }
+
+    /// Re-syncs the scalar mirrors from the stored model. Call
+    /// after mutating the model outside [`execute`] (execute
+    /// itself never mutates the context).
+    pub fn sync_desktop_fields_from_model(&mut self) {
+        if let Some(model) = &self.desktop_model {
+            self.active_desktop = model.active;
+            self.desktop_count = model.len() as u8;
+            self.desktop_window_counts = model
+                .desktops
+                .iter()
+                .map(|desktop| desktop.windows.len() as u32)
+                .collect();
+            self.pinned_to_all = model.is_pinned(self.hwnd);
+        }
+    }
+
+    /// Effective active desktop: the model when present, else the
+    /// scalar mirror (fixture path).
+    pub fn effective_active_desktop(&self) -> u8 {
+        self.desktop_model
+            .as_ref()
+            .map(|model| model.active)
+            .unwrap_or(self.active_desktop)
+    }
+
+    /// Effective desktop count: the model when present, else the
+    /// scalar mirror (fixture path).
+    pub fn effective_desktop_count(&self) -> u8 {
+        self.desktop_model
+            .as_ref()
+            .map(|model| model.len() as u8)
+            .unwrap_or(self.desktop_count)
+    }
+
+    /// Effective per-desktop window counts: the model when
+    /// present, else the scalar mirror (fixture path).
+    pub fn effective_desktop_window_counts(&self) -> Vec<u32> {
+        match &self.desktop_model {
+            Some(model) => model
+                .desktops
+                .iter()
+                .map(|desktop| desktop.windows.len() as u32)
+                .collect(),
+            None => self.desktop_window_counts.clone(),
+        }
+    }
+
+    /// Effective pinned flag for the target window: the model
+    /// when present, else the scalar mirror (fixture path).
+    pub fn effective_pinned_to_all(&self) -> bool {
+        self.desktop_model
+            .as_ref()
+            .map(|model| model.is_pinned(self.hwnd))
+            .unwrap_or(self.pinned_to_all)
     }
 }
 
@@ -1088,7 +1809,8 @@ pub fn plan_command(
         }),
         // These have no single-window planner target; `execute`
         // handles them (Undo / OpenSwitcher / grid / gaps / layouts
-        // / display minimize / focus / topmost / opacity).
+        // / display minimize / focus / topmost / opacity / virtual
+        // desktops).
         WmAction::Undo
         | WmAction::OpenSwitcher
         | WmAction::ToggleGridOverlay
@@ -1100,7 +1822,19 @@ pub fn plan_command(
         | WmAction::FocusPrevApp
         | WmAction::ToggleTopmost
         | WmAction::IncreaseOpacity
-        | WmAction::DecreaseOpacity => Err(WmError::Unsupported),
+        | WmAction::DecreaseOpacity
+        | WmAction::OpenDesktop(_)
+        | WmAction::CloseDesktop(_)
+        | WmAction::CloseActiveDesktop
+        | WmAction::RenameDesktop { .. }
+        | WmAction::RenameActiveDesktop(_)
+        | WmAction::SwitchDesktop(_)
+        | WmAction::SwitchNextDesktop
+        | WmAction::SwitchPrevDesktop
+        | WmAction::MoveWindowToDesktop(_)
+        | WmAction::PinWindowToAllDesktops
+        | WmAction::UnpinWindowFromAllDesktops
+        | WmAction::AutoCloseEmptyDesktops => Err(WmError::Unsupported),
     }
 }
 
@@ -1133,7 +1867,7 @@ pub fn apply_layout(
 /// through the tracker; OpenSwitcher returns a dry-run record and
 /// moves nothing. WIN-11/12/14 (save side) also return dry-run
 /// records (overlay/settings state lives in their own modules);
-/// WIN-15/16/19 perform their gated Win32 writes directly.
+/// WIN-15/16/18/19 perform their gated Win32 writes directly.
 pub fn execute(
     command: &WmCommand,
     ctx: &ExecContext,
@@ -1252,6 +1986,84 @@ pub fn execute(
             state.step(up);
             state.apply(ctx.hwnd)
         }
+        WmAction::OpenDesktop(index) => win32::open_desktop_gated(index),
+        WmAction::CloseDesktop(index) => win32::close_desktop_gated(index),
+        WmAction::CloseActiveDesktop => {
+            let active = ctx.effective_active_desktop();
+            desktops::validate_desktop_number(active)?;
+            win32::close_desktop_gated(active)
+        }
+        WmAction::RenameDesktop { index, name } => win32::rename_desktop_gated(index, name),
+        WmAction::RenameActiveDesktop(name) => {
+            let active = ctx.effective_active_desktop();
+            desktops::validate_desktop_number(active)?;
+            win32::rename_desktop_gated(active, name)
+        }
+        WmAction::SwitchDesktop(index) => win32::switch_desktop_gated(index),
+        WmAction::SwitchNextDesktop => {
+            let target = desktops::next_desktop(
+                ctx.effective_active_desktop(),
+                ctx.effective_desktop_count(),
+            )?;
+            win32::switch_desktop_gated(target)
+        }
+        WmAction::SwitchPrevDesktop => {
+            let target = desktops::prev_desktop(
+                ctx.effective_active_desktop(),
+                ctx.effective_desktop_count(),
+            )?;
+            win32::switch_desktop_gated(target)
+        }
+        WmAction::MoveWindowToDesktop(index) => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            // With an authoritative model, the target must exist
+            // (the scalar-only fixture path still allows any 1..=9,
+            // matching the gated dry-run log contract).
+            if ctx.desktop_model.is_some() {
+                desktops::validate_desktop_number(index)?;
+                if (index as usize) > (ctx.effective_desktop_count() as usize) {
+                    return Err(WmError::InvalidDesktop);
+                }
+            }
+            win32::move_window_to_desktop_gated(ctx.hwnd, index)
+        }
+        WmAction::PinWindowToAllDesktops => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            win32::pin_window_to_all_desktops_gated(ctx.hwnd)
+        }
+        WmAction::UnpinWindowFromAllDesktops => {
+            if ctx.hwnd == 0 {
+                return Err(WmError::InvalidHwnd);
+            }
+            check_uipi(ctx.window_elevated, ctx.self_elevated)?;
+            win32::unpin_window_from_all_desktops_gated(ctx.hwnd)
+        }
+        WmAction::AutoCloseEmptyDesktops => {
+            let counts = ctx.effective_desktop_window_counts();
+            let active = ctx.effective_active_desktop();
+            let plan = desktops::auto_close_plan(&counts, active);
+            if plan.is_empty() {
+                Ok(ApplyOutcome::dry_run("AutoCloseEmptyDesktops", "closed=0"))
+            } else {
+                let mut last = None;
+                for index in plan.iter().rev() {
+                    last = Some(win32::close_desktop_gated(*index)?);
+                }
+                let last = last.expect("plan is non-empty");
+                Ok(ApplyOutcome {
+                    api: last.api.clone(),
+                    detail: format!("closed={} {}", plan.len(), last.detail),
+                    dry_run: last.dry_run,
+                    target: None,
+                })
+            }
+        }
         action => {
             let outcome = plan_command(action, ctx, half_cycle)?;
             apply_layout(&outcome, ctx, stack)
@@ -1286,8 +2098,8 @@ mod tests {
     #[test]
     fn catalogue_covers_every_command_and_ids_are_unique() {
         let commands = all_wm_commands();
-        // WIN-01…07 (44) + WIN-08…16,19 (17 new).
-        assert_eq!(commands.len(), 61);
+        // WIN-01…07 (44) + WIN-08…16,19 (17 new) + WIN-18 (52 new).
+        assert_eq!(commands.len(), 113);
         let mut ids: Vec<_> = commands.iter().map(|command| command.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1296,7 +2108,7 @@ mod tests {
         for feature in [
             "WIN-01", "WIN-02", "WIN-03", "WIN-04", "WIN-05", "WIN-06", "WIN-07", "WIN-08",
             "WIN-10", "WIN-11", "WIN-12", "WIN-13", "WIN-14", "WIN-15", "WIN-16", "WIN-17",
-            "WIN-19",
+            "WIN-18", "WIN-19",
         ] {
             assert!(
                 commands.iter().any(|command| command.feature == feature),
@@ -1353,6 +2165,31 @@ mod tests {
             ("toggle always on top", "toggle-always-on-top"),
             ("increase window opacity", "increase-window-opacity"),
             ("decrease window opacity", "decrease-window-opacity"),
+            ("open virtual desktop 1", "open-desktop-1"),
+            ("close virtual desktop 2", "close-desktop-2"),
+            ("close active virtual desktop", "close-active-desktop"),
+            ("rename virtual desktop 3", "rename-desktop-3"),
+            ("rename active virtual desktop", "rename-active-desktop"),
+            ("switch to virtual desktop four", "switch-desktop-4"),
+            ("switch to next virtual desktop", "switch-next-desktop"),
+            (
+                "switch to previous virtual desktop",
+                "switch-previous-desktop",
+            ),
+            (
+                "move window to virtual desktop five",
+                "move-window-to-desktop-5",
+            ),
+            (
+                "pin window to all virtual desktops",
+                "pin-window-to-all-desktops",
+            ),
+            (
+                "unpin window from all virtual desktops",
+                "unpin-window-from-all-desktops",
+            ),
+            ("auto close empty desktops", "auto-close-empty-desktops"),
+            ("pin to all desktops", "pin-window-to-all-desktops"),
         ] {
             let hits = find_commands(query);
             assert_eq!(
@@ -1367,6 +2204,29 @@ mod tests {
         assert_eq!(
             top_two,
             vec!["window-last-two-thirds", "window-first-two-thirds"]
+        );
+        // WIN-18: "virtual desktop" / "workspace" / "pin" all surface
+        // the virtual-desktop commands (52 of them).
+        for query in ["virtual desktop", "workspace"] {
+            let hits = find_commands(query);
+            let win18: Vec<_> = hits
+                .iter()
+                .filter(|hit| hit.command.feature == "WIN-18")
+                .collect();
+            assert_eq!(
+                win18.len(),
+                52,
+                "query {query:?} must find every WIN-18 command"
+            );
+        }
+        let pin_hits = find_commands("pin");
+        let pin_ids: Vec<_> = pin_hits.iter().take(3).map(|hit| hit.command.id).collect();
+        // Toggle Always on Top carries an exact "pin window" alias
+        // (WIN-19) and ranks between the two WIN-18 pin commands.
+        assert_eq!(pin_ids.first(), Some(&"pin-window-to-all-desktops"));
+        assert!(
+            pin_ids.contains(&"unpin-window-from-all-desktops"),
+            "query \"pin\" must surface unpin in the top 3: {pin_hits:?}"
         );
     }
 
@@ -1776,6 +2636,318 @@ mod tests {
             "{:?}",
             entries[3].detail
         );
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
+    }
+
+    #[test]
+    fn virtual_desktop_commands_log_the_expected_com_calls() {
+        let _guard = env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let mut ctx = fixture_ctx();
+        ctx.active_desktop = 2;
+        ctx.desktop_count = 3;
+        ctx.desktop_window_counts = vec![2, 1, 0];
+        let mut stack = RestoreStack::new();
+        let mut tracker = FullscreenTracker::new();
+        // Open / switch / close / rename log one COM call each.
+        let cases: [(&str, &str, &str); 7] = [
+            (
+                "open-desktop-2",
+                "IVirtualDesktopManagerInternal::CreateDesktop",
+                "desktop=2",
+            ),
+            (
+                "switch-desktop-3",
+                "IVirtualDesktopManagerInternal::SwitchDesktop",
+                "desktop=3",
+            ),
+            (
+                "close-desktop-3",
+                "IVirtualDesktopManagerInternal::RemoveDesktop",
+                "desktop=3",
+            ),
+            (
+                "rename-desktop-1",
+                "IVirtualDesktopManagerInternal::SetName",
+                "desktop=1",
+            ),
+            (
+                "rename-active-desktop",
+                "IVirtualDesktopManagerInternal::SetName",
+                "desktop=2",
+            ),
+            (
+                "close-active-desktop",
+                "IVirtualDesktopManagerInternal::RemoveDesktop",
+                "desktop=2",
+            ),
+            (
+                "close-desktop-1",
+                "IVirtualDesktopManagerInternal::RemoveDesktop",
+                "desktop=1",
+            ),
+        ];
+        for (id, api, detail_part) in cases {
+            zug_platform::log().clear();
+            let cmd = command_by_id(id).unwrap();
+            let outcome = execute(&cmd, &ctx, &mut stack, &mut tracker, None).unwrap();
+            assert!(outcome.dry_run, "{id}");
+            assert_eq!(outcome.api, api, "{id}");
+            let entries = zug_platform::log().entries();
+            assert_eq!(entries.len(), 1, "{id}: {entries:?}");
+            assert_eq!(entries[0].api, api, "{id}");
+            assert!(
+                entries[0].detail.contains(detail_part),
+                "{id}: {:?}",
+                entries[0].detail
+            );
+        }
+        // Next/previous wrap over desktop_count (active 2 of 3).
+        zug_platform::log().clear();
+        let next = command_by_id("switch-next-desktop").unwrap();
+        execute(&next, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].api,
+            "IVirtualDesktopManagerInternal::SwitchDesktop"
+        );
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        zug_platform::log().clear();
+        let prev = command_by_id("switch-previous-desktop").unwrap();
+        execute(&prev, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].detail.contains("desktop=1"),
+            "{:?}",
+            entries[0].detail
+        );
+        // Wrap: active 3 -> next is 1; active 1 -> prev is 3.
+        ctx.active_desktop = 3;
+        zug_platform::log().clear();
+        execute(&next, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert!(
+            entries[0].detail.contains("desktop=1"),
+            "{:?}",
+            entries[0].detail
+        );
+        ctx.active_desktop = 1;
+        zug_platform::log().clear();
+        execute(&prev, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        ctx.active_desktop = 2;
+        // Move / pin / unpin log the public/pinned COM calls.
+        zug_platform::log().clear();
+        let move_cmd = command_by_id("move-window-to-desktop-3").unwrap();
+        let outcome = execute(&move_cmd, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert!(outcome.dry_run);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].api,
+            "IVirtualDesktopManager::MoveWindowToDesktop"
+        );
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        assert!(
+            entries[0]
+                .detail
+                .contains(&format!("hwnd=0x{:X}", ctx.hwnd)),
+            "{:?}",
+            entries[0].detail
+        );
+        zug_platform::log().clear();
+        let pin = command_by_id("pin-window-to-all-desktops").unwrap();
+        execute(&pin, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let unpin = command_by_id("unpin-window-from-all-desktops").unwrap();
+        execute(&unpin, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].api, "IVirtualDesktopPinnedApps::PinView");
+        assert_eq!(entries[1].api, "IVirtualDesktopPinnedApps::UnpinView");
+        // Auto Close Empty Desktops closest every empty non-active
+        // (counts [2,1,0] with active 2 closes only desktop 3).
+        zug_platform::log().clear();
+        let auto = command_by_id("auto-close-empty-desktops").unwrap();
+        let outcome = execute(&auto, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert!(outcome.dry_run);
+        assert!(outcome.detail.contains("closed=1"), "{}", outcome.detail);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].api,
+            "IVirtualDesktopManagerInternal::RemoveDesktop"
+        );
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        // Nothing empty -> a dry-run record with no COM call.
+        ctx.desktop_window_counts = vec![1, 1, 1];
+        zug_platform::log().clear();
+        let outcome = execute(&auto, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert_eq!(outcome.api, "AutoCloseEmptyDesktops");
+        assert_eq!(outcome.detail, "closed=0");
+        assert!(
+            zug_platform::log().is_empty(),
+            "no COM call when nothing to close"
+        );
+        ctx.desktop_window_counts = vec![2, 1, 0];
+        // Planner refuses desktop actions (they have no rect).
+        assert_eq!(
+            plan_command(WmAction::MoveWindowToDesktop(2), &ctx, None),
+            Err(WmError::Unsupported)
+        );
+        assert_eq!(
+            plan_command(WmAction::PinWindowToAllDesktops, &ctx, None),
+            Err(WmError::Unsupported)
+        );
+        // Invalid desktop numbers / handles refuse before any call.
+        zug_platform::log().clear();
+        let bad = command_by_id("open-desktop-1").unwrap();
+        let bad_action = WmAction::OpenDesktop(0);
+        let mut bad_cmd = bad;
+        bad_cmd.action = bad_action;
+        assert_eq!(
+            execute(&bad_cmd, &ctx, &mut stack, &mut tracker, None),
+            Err(WmError::InvalidDesktop)
+        );
+        let mut no_hwnd = fixture_ctx();
+        no_hwnd.hwnd = 0;
+        assert_eq!(
+            execute(&move_cmd, &no_hwnd, &mut stack, &mut tracker, None),
+            Err(WmError::InvalidHwnd)
+        );
+        assert_eq!(
+            execute(&pin, &no_hwnd, &mut stack, &mut tracker, None),
+            Err(WmError::InvalidHwnd)
+        );
+        // UIPI blocks moving/pinning an elevated window.
+        let mut elevated = fixture_ctx();
+        elevated.window_elevated = true;
+        assert_eq!(
+            execute(&move_cmd, &elevated, &mut stack, &mut tracker, None),
+            Err(WmError::UipiBlocked)
+        );
+        assert_eq!(
+            execute(&pin, &elevated, &mut stack, &mut tracker, None),
+            Err(WmError::UipiBlocked)
+        );
+        // Invalid active/count for next/previous refuses honestly.
+        let mut bad_ctx = fixture_ctx();
+        bad_ctx.active_desktop = 9;
+        bad_ctx.desktop_count = 3;
+        assert_eq!(
+            execute(&next, &bad_ctx, &mut stack, &mut tracker, None),
+            Err(WmError::InvalidDesktop)
+        );
+        assert!(
+            zug_platform::log().is_empty(),
+            "no COM call after these refusals: {:?}",
+            zug_platform::log().entries()
+        );
+        // Desktop ops never touch the restore stack.
+        assert_eq!(stack.depth(ctx.hwnd), 0);
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
+    }
+
+    #[test]
+    fn desktop_model_snapshot_drives_next_prev_and_auto_close() {
+        let _guard = env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        // Production snapshot: three desktops, active 2, windows
+        // [2 on 1, 1 on 2, 0 on 3]. The scalar mirrors are synced
+        // from the model at construction.
+        let mut model = desktops::DesktopModel::with_desktops(3);
+        model.move_window(0x1001_A001, 1).unwrap();
+        model.move_window(0x1001_A002, 1).unwrap();
+        model.move_window(0x1001_A003, 2).unwrap();
+        model.switch_desktop(2).unwrap();
+        let ctx = fixture_ctx().with_desktop_model(model);
+        assert_eq!(ctx.active_desktop, 2);
+        assert_eq!(ctx.desktop_count, 3);
+        assert_eq!(ctx.desktop_window_counts, vec![2, 1, 0]);
+        assert!(!ctx.desktop_model.as_ref().unwrap().is_pinned(ctx.hwnd));
+        let mut stack = RestoreStack::new();
+        let mut tracker = FullscreenTracker::new();
+        // Next/prev wrap over the model's count (active 2 of 3).
+        let next = command_by_id("switch-next-desktop").unwrap();
+        zug_platform::log().clear();
+        execute(&next, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        // Close-active / rename-active resolve through the model.
+        let close_active = command_by_id("close-active-desktop").unwrap();
+        zug_platform::log().clear();
+        execute(&close_active, &ctx, &mut stack, &mut tracker, None).unwrap();
+        let entries = zug_platform::log().entries();
+        assert!(
+            entries[0].detail.contains("desktop=2"),
+            "{:?}",
+            entries[0].detail
+        );
+        // Auto-close uses the model's counts (only desktop 3 empty).
+        let auto = command_by_id("auto-close-empty-desktops").unwrap();
+        zug_platform::log().clear();
+        let outcome = execute(&auto, &ctx, &mut stack, &mut tracker, None).unwrap();
+        assert!(outcome.dry_run);
+        assert!(outcome.detail.contains("closed=1"), "{}", outcome.detail);
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(
+            entries[0].detail.contains("desktop=3"),
+            "{:?}",
+            entries[0].detail
+        );
+        // With a model, moving beyond its count refuses honestly.
+        let far = command_by_id("move-window-to-desktop-9").unwrap();
+        assert_eq!(
+            execute(&far, &ctx, &mut stack, &mut tracker, None),
+            Err(WmError::InvalidDesktop)
+        );
+        // The scalar-only fixture path still allows any 1..=9.
+        let mut stale = fixture_ctx();
+        stale.active_desktop = 2;
+        stale.desktop_count = 3;
+        stale.desktop_window_counts = vec![2, 1, 0];
+        let near = command_by_id("move-window-to-desktop-3").unwrap();
+        assert!(execute(&near, &stale, &mut stack, &mut tracker, None).is_ok());
+        // Mutating the model and re-syncing updates the mirrors.
+        let mut live = fixture_ctx().with_desktop_model(desktops::DesktopModel::with_desktops(2));
+        live.desktop_model
+            .as_mut()
+            .unwrap()
+            .move_window(7, 1)
+            .unwrap();
+        live.sync_desktop_fields_from_model();
+        assert_eq!(live.desktop_window_counts, vec![1, 0]);
+        assert_eq!(live.effective_desktop_window_counts(), vec![1, 0]);
         zug_platform::log().clear();
         zug_platform::set_lab_mode(prior);
     }

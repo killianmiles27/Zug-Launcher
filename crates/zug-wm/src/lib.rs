@@ -1,4 +1,4 @@
-//! Window management crate (`zug-wm`, WIN-01…07 + WIN-17).
+//! Window management crate (`zug-wm`, WIN-01…07 + WIN-17 + WIN-18).
 //!
 //! Pure layout planner plus dry-run-aware executors:
 //!
@@ -34,11 +34,14 @@
 //!   per-setup fingerprinting, others leave/minimize/close).
 //! * [`display`] — WIN-15 minimize-on-display + WIN-16 focus
 //!   next/previous app window.
+//! * [`desktops`] — WIN-18 virtual desktops: pure ordered model
+//!   (open/close/rename/switch/move/pin + Auto Close Empty).
 //! * [`overlays`] — WIN-19 always-on-top + opacity state.
 
 pub mod commands;
 pub mod config;
 pub mod custom;
+pub mod desktops;
 pub mod display;
 pub mod errors;
 pub mod grid;
@@ -56,6 +59,10 @@ pub use commands::{
 };
 pub use config::WmConfig;
 pub use custom::{parse_pair, CustomSpec, Dimension, WmDeeplink};
+pub use desktops::{
+    auto_close_plan, default_desktop_name, next_desktop, prev_desktop, validate_desktop_name,
+    validate_desktop_number, DesktopModel, VirtualDesktop, MAX_DESKTOPS, MAX_DESKTOP_NAME_CHARS,
+};
 pub use display::{apply_focus_cycle, minimize_on_display, next_focus_window, windows_on_display};
 pub use errors::{check_uipi, WmError};
 pub use grid::{
@@ -86,9 +93,12 @@ pub use types::{
     SW_SHOWMAXIMIZED, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 pub use win32::{
-    check_uipi_elevation, destroy_window_gated, enumerate_windows, fixture_monitors,
-    fixture_windows, frame_inset_for, move_window_gated, restore_window_gated,
+    check_uipi_elevation, close_desktop_gated, destroy_window_gated, enumerate_windows,
+    fixture_monitors, fixture_windows, frame_inset_for, is_window_on_current_desktop_gated,
+    move_window_gated, move_window_to_desktop_gated, open_desktop_gated,
+    pin_window_to_all_desktops_gated, rename_desktop_gated, restore_window_gated,
     set_foreground_gated, set_opacity_gated, set_topmost_gated, show_window_gated,
+    switch_desktop_gated, unpin_window_from_all_desktops_gated, window_desktop_id_gated,
 };
 
 // `zug_platform::lab_mode()` and `ZUG_DRY_RUN` are process-wide, so every
