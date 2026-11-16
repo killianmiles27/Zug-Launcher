@@ -424,8 +424,11 @@ mod tests {
 
     #[test]
     fn dry_run_capture_whisper_cli_paste_and_note_are_safe() {
-        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Shares the crate-wide lock with the other tests that clear the
+        // dry-run log / flip process-wide lab mode (crate::run::RUN_SWITCH).
+        let _guard = crate::run::RUN_SWITCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = zug_platform::lab_mode();
         zug_platform::set_lab_mode(true);
         zug_platform::log().clear();

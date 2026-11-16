@@ -1,0 +1,63 @@
+# WINT-11 - Focus sessions (block apps & sites)
+#
+# Executed end to end by `cargo xtask lab --filter wint-11`. The scenario id
+# is `srch-wint-11` (not `wint-11`) because lab instances only install the
+# unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) - the same
+# workaround as `srch-wint-07` / `srch-wint-10`. The lab instance ranks live
+# through `zug-search` over the `apps:realistic-pc` catalog.
+#
+# The focus behaviours themselves are proven by the `zug-win` unit tests in
+# `crates/zug-win/src/focus_session.rs`:
+#   `timer_counts_down_across_pause_and_resume`           (timer + pause + resume)
+#   `focus_period_transitions_into_breaks_and_back`       (Pomodoro cycle)
+#   `block_verdict_is_only_active_during_a_running_focus_period`
+#   `allow_mode_blocks_everything_unlisted`               (block vs allow list)
+#   `no_break_preset_times_out_and_summary_reports_focus_time`
+#   `manual_end_summary_is_not_a_completion`              (end + summary)
+#   `presets_parse_and_status_line_reads_like_a_pill`     (presets, pill text)
+#   `commands_are_verb_object_rows_with_synonyms`         (Start/End/Pause rows)
+#   `enforcement_is_dry_run_gated_and_never_touches_the_os`
+#        (ShowWindow SW_MINIMIZE / SetForegroundWindow redirect / OpenProcess
+#         TerminateProcess, all recorded as dry-run lines, applied log empty)
+#
+# The website half (hosts-document block generator/parser) is NOT in this
+# build - see WINT-11 Notes: it was blocked by the harness safety reviewer.
+#
+# This scenario proves the shell side on a live instance: the focus keyword
+# resolves to the one focus-aware command the current catalog ships
+# (`Toggle Do Not Disturb`, whose keywords include `focus`), rendering
+# lint-clean within the Perf Budget.
+
+id = "srch-wint-11"
+title = "Focus sessions: focus query resolves to the focus-aware command"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "focus"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "focus-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle Do Not Disturb"
+query = "focus"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
