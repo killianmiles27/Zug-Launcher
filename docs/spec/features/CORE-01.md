@@ -4,7 +4,7 @@ title: Global launcher hotkey (Alt+Space)
 area: Core shell
 priority: P0
 phase: 1
-status: not-started
+status: in-review
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review
@@ -32,9 +32,11 @@ windows (Win32_UI_Input_KeyboardAndMouse, Win32_UI_WindowsAndMessaging)
 Unit tests on the hook/hotkey state machine (fed synthetic key events) + real run on Windows
 
 ## Done when
-- [ ] State machine tests cover taps, chords, repeats, injected events and AltGr
+- [x] State machine tests cover taps, chords, repeats, injected events and AltGr
 - [ ] one real run on Windows works with Raycast closed
-- [ ] lab never installs the hook
+- [x] lab never installs the hook
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker (muse/muse-ember-1.0:max) implemented `zug_platform::hotkey`: pure `HotkeyStateMachine` (taps, exact-modifier chords, `MOD_NOREPEAT` key-repeat filtering, `LLKHF_INJECTED` ignore-without-arm, AltGr as extended `VK_RMENU`+Ctrl vs `Ctrl+Alt` chord mismatch) plus safe Win32 wrapper (message-only window `RegisterHotKey(MOD_ALT|MOD_NOREPEAT, VK_SPACE)` with `WH_KEYBOARD_LL` fallback, conflict text naming PowerToys Run/Flow/Raycast). Lab guard returns `HotkeyError::SuppressedInLab` and records the suppressed `RegisterHotKey` before any OS call. `zug_app::hotkey` exposes `AppHotkey::try_install`/`install_launcher_hotkey` (lab short-circuits to `SuppressedInLab`); `main.rs` untouched per brief.
+- Evidence: `zug_platform::hotkey::tests` — `tap_triggers_once_on_space_keydown`, `second_press_toggles_while_alt_held`, `space_without_alt_is_ignored`, `chord_mismatch_with_extra_ctrl`/`chord_mismatch_with_extra_shift`, `held_space_repeat_is_filtered_by_norepeat`, `modifier_repeat_does_not_break_trigger`, `injected_events_never_fire_and_do_not_arm`, `altgr_ctrl_plus_extended_rmenu_is_suppressed`/`altgr_reverse_order_is_suppressed`, `rmenu_without_ctrl_is_plain_alt`, `ctrl_plus_left_alt_is_chord_mismatch_not_altgr`, `win32_modifiers_include_norepeat_and_display` (`0x4001`), `conflict_helpers_name_the_combo_and_owners`, `lab_never_installs_hotkey_or_hook`; `zug_app::hotkey::tests::lab_try_install_is_suppressed`. Full gate: `cargo xtask check` green (see report). No new dependency (windows 0.61 features already present).
+- Real-Windows run with Raycast closed left unticked for coordinator/user per §4.5/§9.3. Elevated-app coverage: hotkey thread runs at caller integrity (no UAC); optional elevated helper remains future work as noted in module docs. Awaiting Sol review per lane muse+sol-review.
