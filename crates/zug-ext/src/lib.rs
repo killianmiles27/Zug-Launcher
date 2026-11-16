@@ -31,6 +31,12 @@
 //!   Windows Credential Manager (`CredWriteW`/`CredReadW` behind
 //!   `skip_if_dry_run`; secrets never logged).
 //!
+//! * **EXT-02** — Raycast `@raycast/api` compat ([`raycast_compat`]):
+//!   NDJSON JSON-RPC stdio bridge + JS shim source, React-like UI
+//!   nodes mapped onto [`ui`] views, and `Clipboard`/`LocalStorage`/
+//!   `Cache`/`Toast`/`showHUD`/`Environment`/`getPreferenceValues`/
+//!   `LaunchCommand`/`getFrontmostApplication`/`OAuth` host services.
+//!
 //! Git access uses the `RepoTransport` trait seam rather than a `gix`
 //! dependency: a production transport can shell out to `git` or embed
 //! `gix` behind the trait without the crate touching the network in
@@ -39,6 +45,7 @@
 pub mod events;
 pub mod manifest;
 pub mod oauth;
+pub mod raycast_compat;
 pub mod runtime;
 pub mod search_provider;
 pub mod store;
@@ -57,6 +64,15 @@ pub use oauth::{
     DeterministicRandom, LoopbackReceiver, MemoryTokenStore, OAuthClient, OAuthConfig,
     OAuthDeepLink, PendingAuthorization, RandomBytes, SecretString, SystemRandom, TokenBundle,
     TokenError, TokenStore, PKCE_BYTES,
+};
+pub use raycast_compat::{
+    extension_view_from_raycast_json, memory_pipe_pair, pipe_host,
+    raycast_json_from_extension_view, CompatClipboard, CompatEnvironment, CompatError, CompatHost,
+    CompatHud, CompatLauncher, CompatPreferences, CompatResult, CompatSession, CompatStore,
+    CompatToastManager, FakeNode, FrontmostApp, HandshakeState, LaunchOutcome, NodeSpawnConfig,
+    PipeClient, PipeHost, RpcNotification, RpcRequest, RpcResponse, StoreKind, Toast, ToastStyle,
+    TransportMessage, DEFAULT_TIMEOUT_MS, IDLE_KILL_AFTER_SECS, JSONRPC_VERSION, PROTOCOL_VERSION,
+    RAYCAST_SHIM_JS, SHIM_CAPABILITIES, SHIM_NAME, SPAWN_OPT_IN_ENV,
 };
 pub use runtime::{
     ExtensionInstance, ExtensionRuntime, HostCall, HostState, RuntimeError, RuntimeLimits,
