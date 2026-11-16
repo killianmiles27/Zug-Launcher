@@ -212,8 +212,13 @@ mod tests {
 
     #[test]
     fn snapshot_copy_mv3_manifest_and_lab_registry_are_safe() {
-        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The crate-wide lock (`crate::run::RUN_SWITCH`) serializes every
+        // test that clears the dry-run log or flips process-wide lab mode;
+        // without it this test races the auto-quit/focus-session clears and
+        // loses the `NativeMessagingHosts` entry it asserts on.
+        let _guard = crate::run::RUN_SWITCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = zug_platform::lab_mode();
         zug_platform::set_lab_mode(true);
         zug_platform::log().clear();

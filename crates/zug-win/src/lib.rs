@@ -17,6 +17,9 @@
 //!   `IShellWindows` walk), every COM block dry-run gated.
 //! * [`auto_quit`] — WINT-07 Auto Quit idle apps: deterministic
 //!   foreground-inactivity tracker + dry-run-gated graceful/hard quit.
+//! * [`focus_session`] — WINT-11 Focus sessions: pure Pomodoro state
+//!   machine + block/allow list with dry-run-gated minimise, focus
+//!   redirect and `TerminateProcess`.
 //! * [`screenshots`] — WINT-08 Screenshots search: folder index
 //!   plus injectable `Windows.Media.Ocr` OCR trait.
 //! * [`translator`] — WINT-10 Translator: `whatlang` detection,
@@ -37,6 +40,7 @@
 pub mod auto_quit;
 pub mod calendar;
 pub mod emoji;
+pub mod focus_session;
 pub mod games;
 pub mod hyper;
 pub mod notes;
