@@ -1,4 +1,4 @@
-//! Command catalog for SYS-01..15.
+//! Command catalog for SYS-01..28.
 //!
 //! [`SystemCommand`] is the Verb + Object catalogue Zug's root shell
 //! offers. [`catalog`] returns every command in stable display order;
@@ -24,7 +24,7 @@
 use zug_platform::SideEffect;
 use zug_search::{ItemKind, SearchItem};
 
-/// One built-in Windows system command (SYS-01..15).
+/// One built-in Windows system command (SYS-01..28).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SystemCommand {
     /// SYS-01: `LockWorkStation`.
@@ -144,6 +144,40 @@ pub enum SystemCommand {
     /// SYS-22: `EnumWindows` + `PostMessageW(WM_CLOSE)` except the
     /// frontmost window. Destructive (Enter-to-confirm).
     QuitAllApps,
+    /// SYS-23: Wi-Fi radio toggle via `Radio::SetStateAsync` (WiFi).
+    ToggleWifi,
+    /// SYS-23: enumerate available networks via `WlanGetAvailableNetworkList`
+    /// after `WlanScan` on the first interface.
+    ListWifiNetworks,
+    /// SYS-23: `WlanConnect` to the strongest profileable network.
+    ConnectWifiNetwork,
+    /// SYS-23: `WlanDisconnect` on the first interface.
+    DisconnectWifi,
+    /// SYS-24: Bluetooth radio toggle via `Radio::SetStateAsync`.
+    ToggleBluetooth,
+    /// SYS-24: open Bluetooth settings to connect a paired device
+    /// (enumeration pairing not enabled; see the SYS-24 notes).
+    ConnectBluetoothDevice,
+    /// SYS-24: open Bluetooth settings to pair a new device.
+    PairBluetoothDevice,
+    /// SYS-25: airplane mode via `Radio::SetStateAsync` on all radios.
+    ToggleAirplaneMode,
+    /// SYS-26: dismiss notifications via the Notification Center
+    /// settings surface (no public clear API; see the SYS-26 notes).
+    DismissNotifications,
+    /// SYS-26: toggle Do Not Disturb via the notifications settings
+    /// surface (no public DND setter; see the SYS-26 notes).
+    ToggleDoNotDisturb,
+    /// SYS-27: `EmptyClipboard`. Destructive (Enter-to-confirm).
+    EmptyClipboard,
+    /// SYS-27: delete `%TEMP%` entries safely. Destructive
+    /// (Enter-to-confirm).
+    ClearTempFiles,
+    /// SYS-28: `ShellExecuteW(taskmgr.exe)`.
+    OpenTaskManager,
+    /// SYS-28: kill `explorer.exe` and relaunch it via `ShellExecuteW`.
+    /// Destructive (Enter-to-confirm).
+    RestartExplorer,
 }
 
 impl SystemCommand {
@@ -200,6 +234,20 @@ impl SystemCommand {
             Self::ToggleFileExtensions => "toggle-file-extensions",
             Self::HideAllApps => "hide-all-apps",
             Self::QuitAllApps => "quit-all-apps",
+            Self::ToggleWifi => "toggle-wifi",
+            Self::ListWifiNetworks => "list-wi-fi-networks",
+            Self::ConnectWifiNetwork => "connect-wi-fi-network",
+            Self::DisconnectWifi => "disconnect-wi-fi",
+            Self::ToggleBluetooth => "toggle-bluetooth",
+            Self::ConnectBluetoothDevice => "connect-bluetooth-device",
+            Self::PairBluetoothDevice => "pair-bluetooth-device",
+            Self::ToggleAirplaneMode => "toggle-airplane-mode",
+            Self::DismissNotifications => "dismiss-notifications",
+            Self::ToggleDoNotDisturb => "toggle-do-not-disturb",
+            Self::EmptyClipboard => "empty-clipboard",
+            Self::ClearTempFiles => "clear-temp-files",
+            Self::OpenTaskManager => "open-task-manager",
+            Self::RestartExplorer => "restart-explorer",
         }
     }
 
@@ -256,6 +304,20 @@ impl SystemCommand {
             Self::ToggleFileExtensions => "Toggle File Extensions",
             Self::HideAllApps => "Hide All Apps",
             Self::QuitAllApps => "Quit All Apps",
+            Self::ToggleWifi => "Toggle Wi-Fi",
+            Self::ListWifiNetworks => "List Wi-Fi Networks",
+            Self::ConnectWifiNetwork => "Connect to Wi-Fi Network",
+            Self::DisconnectWifi => "Disconnect from Wi-Fi",
+            Self::ToggleBluetooth => "Toggle Bluetooth",
+            Self::ConnectBluetoothDevice => "Connect Bluetooth Device",
+            Self::PairBluetoothDevice => "Pair Bluetooth Device",
+            Self::ToggleAirplaneMode => "Toggle Airplane Mode",
+            Self::DismissNotifications => "Dismiss Notifications",
+            Self::ToggleDoNotDisturb => "Toggle Do Not Disturb",
+            Self::EmptyClipboard => "Empty Clipboard",
+            Self::ClearTempFiles => "Clear Temp Files",
+            Self::OpenTaskManager => "Open Task Manager",
+            Self::RestartExplorer => "Restart Explorer",
         }
     }
 
@@ -305,6 +367,19 @@ impl SystemCommand {
             Self::EjectAllDisks => "Storage",
             Self::ToggleHiddenFiles | Self::ToggleFileExtensions => "Files",
             Self::HideAllApps | Self::QuitAllApps => "Windows",
+            Self::ToggleWifi
+            | Self::ListWifiNetworks
+            | Self::ConnectWifiNetwork
+            | Self::DisconnectWifi => "Network",
+            Self::ToggleBluetooth | Self::ConnectBluetoothDevice | Self::PairBluetoothDevice => {
+                "Devices"
+            }
+            Self::ToggleAirplaneMode => "Network",
+            Self::DismissNotifications | Self::ToggleDoNotDisturb => "Notifications",
+            Self::EmptyClipboard => "Clipboard",
+            Self::ClearTempFiles => "Storage",
+            Self::OpenTaskManager => "Performance",
+            Self::RestartExplorer => "System",
         }
     }
 
@@ -354,6 +429,17 @@ impl SystemCommand {
             Self::EjectAllDisks => "SYS-20",
             Self::ToggleHiddenFiles | Self::ToggleFileExtensions => "SYS-21",
             Self::HideAllApps | Self::QuitAllApps => "SYS-22",
+            Self::ToggleWifi
+            | Self::ListWifiNetworks
+            | Self::ConnectWifiNetwork
+            | Self::DisconnectWifi => "SYS-23",
+            Self::ToggleBluetooth | Self::ConnectBluetoothDevice | Self::PairBluetoothDevice => {
+                "SYS-24"
+            }
+            Self::ToggleAirplaneMode => "SYS-25",
+            Self::DismissNotifications | Self::ToggleDoNotDisturb => "SYS-26",
+            Self::EmptyClipboard | Self::ClearTempFiles => "SYS-27",
+            Self::OpenTaskManager | Self::RestartExplorer => "SYS-28",
         }
     }
 
@@ -733,6 +819,133 @@ impl SystemCommand {
                 "close all windows",
                 "kill all apps",
             ],
+            Self::ToggleWifi => &[
+                "toggle wifi",
+                "toggle wi-fi",
+                "wifi",
+                "wi-fi",
+                "wireless",
+                "network",
+                "internet",
+                "wifi radio",
+            ],
+            Self::ListWifiNetworks => &[
+                "list wifi networks",
+                "list wi-fi networks",
+                "show wifi networks",
+                "wifi networks",
+                "available networks",
+                "scan wifi",
+                "wifi list",
+                "network",
+                "wifi",
+            ],
+            Self::ConnectWifiNetwork => &[
+                "connect wifi",
+                "connect to wifi",
+                "connect wi-fi",
+                "connect to wi-fi network",
+                "wifi connect",
+                "join wifi",
+                "wifi network",
+                "network",
+                "wifi",
+            ],
+            Self::DisconnectWifi => &[
+                "disconnect wifi",
+                "disconnect wi-fi",
+                "disconnect from wifi",
+                "disconnect from wi-fi",
+                "wifi disconnect",
+                "wifi off",
+                "network",
+                "wifi",
+            ],
+            Self::ToggleBluetooth => &[
+                "toggle bluetooth",
+                "bluetooth",
+                "bluetooth radio",
+                "bluetooth toggle",
+                "wireless bluetooth",
+            ],
+            Self::ConnectBluetoothDevice => &[
+                "connect bluetooth",
+                "connect bluetooth device",
+                "bluetooth connect",
+                "bluetooth device",
+                "headphones",
+                "bluetooth",
+            ],
+            Self::PairBluetoothDevice => &[
+                "pair bluetooth",
+                "pair bluetooth device",
+                "bluetooth pair",
+                "add bluetooth device",
+                "bluetooth device",
+                "headphones",
+                "bluetooth",
+                "pair",
+            ],
+            Self::ToggleAirplaneMode => &[
+                "toggle airplane mode",
+                "airplane mode",
+                "flight mode",
+                "airplane",
+                "flight",
+                "offline",
+                "toggle flight mode",
+            ],
+            Self::DismissNotifications => &[
+                "dismiss notifications",
+                "clear notifications",
+                "dismiss alerts",
+                "clear alerts",
+                "notifications",
+                "alerts",
+                "notification center",
+            ],
+            Self::ToggleDoNotDisturb => &[
+                "toggle do not disturb",
+                "do not disturb",
+                "dnd",
+                "focus assist",
+                "focus",
+                "notifications",
+                "do not disturb mode",
+            ],
+            Self::EmptyClipboard => &[
+                "empty clipboard",
+                "clear clipboard",
+                "clipboard",
+                "clear clipboard history",
+                "empty clipboard history",
+                "clean clipboard",
+            ],
+            Self::ClearTempFiles => &[
+                "clear temp files",
+                "empty temp files",
+                "temp files",
+                "clean temp",
+                "clean temp files",
+                "temporary files",
+                "clean",
+                "temp",
+            ],
+            Self::OpenTaskManager => &[
+                "open task manager",
+                "task manager",
+                "taskmgr",
+                "performance",
+                "processes",
+            ],
+            Self::RestartExplorer => &[
+                "restart explorer",
+                "restart windows explorer",
+                "explorer restart",
+                "restart taskbar",
+                "explorer",
+                "taskbar",
+            ],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
@@ -790,12 +1003,27 @@ impl SystemCommand {
             Self::ToggleFileExtensions => &["extensions"],
             Self::HideAllApps => &["minimize all"],
             Self::QuitAllApps => &["close all"],
+            Self::ToggleWifi => &["wifi", "wireless"],
+            Self::ListWifiNetworks => &["wifi networks", "available networks"],
+            Self::ConnectWifiNetwork => &["connect wifi"],
+            Self::DisconnectWifi => &["disconnect wifi"],
+            Self::ToggleBluetooth => &["bluetooth"],
+            Self::ConnectBluetoothDevice => &["bluetooth device", "headphones"],
+            Self::PairBluetoothDevice => &["pair bluetooth", "add bluetooth device"],
+            Self::ToggleAirplaneMode => &["airplane mode", "flight mode"],
+            Self::DismissNotifications => &["clear notifications", "notifications"],
+            Self::ToggleDoNotDisturb => &["do not disturb", "dnd", "focus assist"],
+            Self::EmptyClipboard => &["empty clipboard", "clear clipboard"],
+            Self::ClearTempFiles => &["temp files", "clean temp"],
+            Self::OpenTaskManager => &["task manager"],
+            Self::RestartExplorer => &["explorer restart", "restart explorer"],
         };
         words.iter().map(|w| (*w).to_owned()).collect()
     }
 
     /// Whether the command needs Enter-to-confirm (SYS-04 trio,
-    /// SYS-19 Empty Recycle Bin, SYS-22 Quit All Apps).
+    /// SYS-19 Empty Recycle Bin, SYS-22 Quit All Apps, SYS-27
+    /// Empty Clipboard + Clear Temp Files, SYS-28 Restart Explorer).
     pub fn is_destructive(self) -> bool {
         matches!(
             self,
@@ -804,6 +1032,9 @@ impl SystemCommand {
                 | Self::LogOut
                 | Self::EmptyRecycleBin
                 | Self::QuitAllApps
+                | Self::EmptyClipboard
+                | Self::ClearTempFiles
+                | Self::RestartExplorer
         )
     }
 
@@ -950,6 +1181,20 @@ pub fn catalog() -> Vec<SystemCommand> {
         SystemCommand::ToggleFileExtensions,
         SystemCommand::HideAllApps,
         SystemCommand::QuitAllApps,
+        SystemCommand::ToggleWifi,
+        SystemCommand::ListWifiNetworks,
+        SystemCommand::ConnectWifiNetwork,
+        SystemCommand::DisconnectWifi,
+        SystemCommand::ToggleBluetooth,
+        SystemCommand::ConnectBluetoothDevice,
+        SystemCommand::PairBluetoothDevice,
+        SystemCommand::ToggleAirplaneMode,
+        SystemCommand::DismissNotifications,
+        SystemCommand::ToggleDoNotDisturb,
+        SystemCommand::EmptyClipboard,
+        SystemCommand::ClearTempFiles,
+        SystemCommand::OpenTaskManager,
+        SystemCommand::RestartExplorer,
     ]
 }
 
@@ -1011,6 +1256,20 @@ pub fn search_item(command: SystemCommand) -> SearchItem {
         SystemCommand::ToggleFileExtensions => (0.20, 0.03),
         SystemCommand::HideAllApps => (0.20, 0.03),
         SystemCommand::QuitAllApps => (0.15, 0.02),
+        SystemCommand::ToggleWifi => (0.50, 0.05),
+        SystemCommand::ListWifiNetworks => (0.20, 0.02),
+        SystemCommand::ConnectWifiNetwork => (0.25, 0.03),
+        SystemCommand::DisconnectWifi => (0.15, 0.02),
+        SystemCommand::ToggleBluetooth => (0.45, 0.05),
+        SystemCommand::ConnectBluetoothDevice => (0.20, 0.02),
+        SystemCommand::PairBluetoothDevice => (0.20, 0.02),
+        SystemCommand::ToggleAirplaneMode => (0.30, 0.03),
+        SystemCommand::DismissNotifications => (0.30, 0.03),
+        SystemCommand::ToggleDoNotDisturb => (0.35, 0.04),
+        SystemCommand::EmptyClipboard => (0.20, 0.03),
+        SystemCommand::ClearTempFiles => (0.20, 0.03),
+        SystemCommand::OpenTaskManager => (0.40, 0.04),
+        SystemCommand::RestartExplorer => (0.20, 0.02),
     };
     SearchItem::new(command.id(), command.title(), ItemKind::Command)
         .subtitle(command.subtitle())
@@ -1310,6 +1569,90 @@ pub fn plan_effects(command: SystemCommand) -> Vec<SideEffect> {
             "PostMessageW",
             "msg=WM_CLOSE windows=EnumWindows visible-except-frontmost-not-self-not-shell",
         )],
+        SystemCommand::ToggleWifi => vec![SideEffect::new(
+            "Radio::SetStateAsync",
+            "kind=WiFi action=toggle state=toggle(GetState)",
+        )],
+        SystemCommand::ListWifiNetworks => vec![
+            SideEffect::new(
+                "WlanOpenHandle",
+                "clientVersion=2 desiredAccess=WLAN_ENUMERATE|WLAN_EXECUTE|WLAN_UPDATE_DATA_SCAN",
+            ),
+            SideEffect::new(
+                "WlanScan",
+                "interface=enumerate(WlanEnumInterfaces) ssid=NULL bssid=NULL",
+            ),
+            SideEffect::new(
+                "WlanGetAvailableNetworkList",
+                "interface=enumerate(WlanEnumInterfaces) flags=0 profile=enumerate(available)",
+            ),
+        ],
+        SystemCommand::ConnectWifiNetwork => vec![
+            SideEffect::new(
+                "WlanOpenHandle",
+                "clientVersion=2 desiredAccess=WLAN_ENUMERATE|WLAN_EXECUTE|WLAN_UPDATE_DATA_SCAN",
+            ),
+            SideEffect::new(
+                "WlanConnect",
+                "interface=enumerate(WlanEnumInterfaces) profile=strongest(WlanGetAvailableNetworkList) mode=profile dot11BssType=infrastructure",
+            ),
+        ],
+        SystemCommand::DisconnectWifi => vec![
+            SideEffect::new(
+                "WlanOpenHandle",
+                "clientVersion=2 desiredAccess=WLAN_ENUMERATE|WLAN_EXECUTE|WLAN_UPDATE_DATA_SCAN",
+            ),
+            SideEffect::new(
+                "WlanDisconnect",
+                "interface=enumerate(WlanEnumInterfaces)",
+            ),
+        ],
+        SystemCommand::ToggleBluetooth => vec![SideEffect::new(
+            "Radio::SetStateAsync",
+            "kind=Bluetooth action=toggle state=toggle(GetState)",
+        )],
+        SystemCommand::ConnectBluetoothDevice => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=ms-settings:bluetooth parameters empty directory=NULL show=SW_SHOWNORMAL action=connect",
+        )],
+        SystemCommand::PairBluetoothDevice => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=ms-settings:bluetooth parameters empty directory=NULL show=SW_SHOWNORMAL action=pair",
+        )],
+        SystemCommand::ToggleAirplaneMode => vec![SideEffect::new(
+            "Radio::SetStateAsync",
+            "kind=allRadios action=toggle_airplane airplaneMode=toggle(all radios Off/On)",
+        )],
+        SystemCommand::DismissNotifications => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=ms-settings:notifications parameters empty directory=NULL show=SW_SHOWNORMAL action=dismiss",
+        )],
+        SystemCommand::ToggleDoNotDisturb => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=ms-settings:notifications parameters empty directory=NULL show=SW_SHOWNORMAL action=toggle_dnd",
+        )],
+        SystemCommand::EmptyClipboard => vec![SideEffect::new(
+            "EmptyClipboard",
+            "owner=current process(GetCurrentProcess) source=system clipboard",
+        )],
+        SystemCommand::ClearTempFiles => vec![SideEffect::new(
+            "DeleteFileW/RemoveDirectoryW",
+            "directory=GetTempPathW(%TEMP%) canonicalize=GetFullPathNameW validate=abs+non-root+non-system+non-profile scope=entries-only recursive=false skip-reparse=true skip-on-error=true",
+        )],
+        SystemCommand::OpenTaskManager => vec![SideEffect::new(
+            "ShellExecuteW",
+            "hwnd=NULL operation=open file=taskmgr.exe parameters empty directory=NULL show=SW_SHOWNORMAL",
+        )],
+        SystemCommand::RestartExplorer => vec![
+            SideEffect::new(
+                "TerminateProcess",
+                "process=explorer.exe signal=TerminateProcess pid=enumerate(CreateToolhelp32Snapshot, Process32First/Next) validate=image(%SystemRoot%\\explorer.exe)+session wait=WaitForSingleObject",
+            ),
+            SideEffect::new(
+                "ShellExecuteW",
+                "hwnd=NULL operation=open file=%SystemRoot%\\explorer.exe parameters empty directory=NULL show=SW_SHOWNORMAL",
+            ),
+        ],
     }
     // Placeholder anchor replaced below
 }
@@ -1322,18 +1665,19 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_unique() {
         let all = catalog();
-        assert_eq!(all.len(), 50);
-        assert_eq!(catalog_len(), 50);
+        assert_eq!(all.len(), 64);
+        assert_eq!(catalog_len(), 64);
         let ids: HashSet<&str> = all.iter().map(|c| c.id()).collect();
-        assert_eq!(ids.len(), 50, "ids must be unique");
+        assert_eq!(ids.len(), 64, "ids must be unique");
         let titles: HashSet<&str> = all.iter().map(|c| c.title()).collect();
-        assert_eq!(titles.len(), 50, "titles must be unique");
+        assert_eq!(titles.len(), 64, "titles must be unique");
         // Every SYS id is covered.
         let sys: HashSet<&str> = all.iter().map(|c| c.sys_id()).collect();
         for id in [
             "SYS-01", "SYS-02", "SYS-03", "SYS-04", "SYS-05", "SYS-06", "SYS-07", "SYS-08",
             "SYS-09", "SYS-10", "SYS-11", "SYS-12", "SYS-13", "SYS-14", "SYS-15", "SYS-16",
-            "SYS-17", "SYS-18", "SYS-19", "SYS-20", "SYS-21", "SYS-22",
+            "SYS-17", "SYS-18", "SYS-19", "SYS-20", "SYS-21", "SYS-22", "SYS-23", "SYS-24",
+            "SYS-25", "SYS-26", "SYS-27", "SYS-28",
         ] {
             assert!(sys.contains(id), "missing {id}");
         }
@@ -1349,6 +1693,12 @@ mod tests {
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-19").count(), 2);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-21").count(), 2);
         assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-22").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-23").count(), 4);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-24").count(), 3);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-25").count(), 1);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-26").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-27").count(), 2);
+        assert_eq!(all.iter().filter(|c| c.sys_id() == "SYS-28").count(), 2);
         for command in all {
             assert!(!command.title().is_empty(), "{command:?}");
             assert!(!command.id().is_empty(), "{command:?}");
@@ -1374,6 +1724,9 @@ mod tests {
                 SystemCommand::LogOut,
                 SystemCommand::EmptyRecycleBin,
                 SystemCommand::QuitAllApps,
+                SystemCommand::EmptyClipboard,
+                SystemCommand::ClearTempFiles,
+                SystemCommand::RestartExplorer,
             ]
         );
         for command in catalog().into_iter().filter(|c| !c.is_destructive()) {
@@ -1433,6 +1786,23 @@ mod tests {
             ("extensions", SystemCommand::ToggleFileExtensions),
             ("minimize all", SystemCommand::HideAllApps),
             ("close all", SystemCommand::QuitAllApps),
+            ("wifi", SystemCommand::ToggleWifi),
+            ("wi-fi", SystemCommand::ToggleWifi),
+            ("wireless", SystemCommand::ToggleWifi),
+            ("bluetooth", SystemCommand::ToggleBluetooth),
+            ("headphones", SystemCommand::ConnectBluetoothDevice),
+            ("pair bluetooth", SystemCommand::PairBluetoothDevice),
+            ("flight mode", SystemCommand::ToggleAirplaneMode),
+            ("airplane", SystemCommand::ToggleAirplaneMode),
+            ("focus assist", SystemCommand::ToggleDoNotDisturb),
+            ("dnd", SystemCommand::ToggleDoNotDisturb),
+            ("clipboard", SystemCommand::EmptyClipboard),
+            ("empty clipboard", SystemCommand::EmptyClipboard),
+            ("clean", SystemCommand::ClearTempFiles),
+            ("temp files", SystemCommand::ClearTempFiles),
+            ("task manager", SystemCommand::OpenTaskManager),
+            ("explorer restart", SystemCommand::RestartExplorer),
+            ("restart explorer", SystemCommand::RestartExplorer),
         ];
         for (query, want) in cases {
             assert!(
@@ -1466,7 +1836,7 @@ mod tests {
     #[test]
     fn search_items_rank_by_keyword_with_zug_search() {
         let items = search_items();
-        assert_eq!(items.len(), 50);
+        assert_eq!(items.len(), 64);
         // Rank each SYS keyword over the merged catalogue: the owning
         // command must be in the ranked set (fuzzy tier-2 gate admits it).
         let cases: &[(&str, &str)] = &[
@@ -1505,6 +1875,22 @@ mod tests {
             ("extensions", "toggle-file-extensions"),
             ("hide all apps", "hide-all-apps"),
             ("quit all apps", "quit-all-apps"),
+            ("toggle wifi", "toggle-wifi"),
+            ("wifi", "toggle-wifi"),
+            ("wi-fi", "toggle-wifi"),
+            ("toggle bluetooth", "toggle-bluetooth"),
+            ("bluetooth", "toggle-bluetooth"),
+            ("pair bluetooth", "pair-bluetooth-device"),
+            ("flight mode", "toggle-airplane-mode"),
+            ("airplane mode", "toggle-airplane-mode"),
+            ("do not disturb", "toggle-do-not-disturb"),
+            ("focus assist", "toggle-do-not-disturb"),
+            ("empty clipboard", "empty-clipboard"),
+            ("clear clipboard", "empty-clipboard"),
+            ("temp files", "clear-temp-files"),
+            ("clean temp files", "clear-temp-files"),
+            ("task manager", "open-task-manager"),
+            ("restart explorer", "restart-explorer"),
         ];
         for (query, want_id) in cases {
             let ranked = zug_search::rank(query, &items);
@@ -1708,6 +2094,81 @@ mod tests {
         assert!(plan_effects(SystemCommand::QuitAllApps)[0]
             .detail
             .contains("WM_CLOSE"));
+        // SYS-23..28 plans name the exact Win32 seam.
+        assert_eq!(
+            plan_effects(SystemCommand::ToggleWifi)[0].api,
+            "Radio::SetStateAsync"
+        );
+        assert!(plan_effects(SystemCommand::ToggleWifi)[0]
+            .detail
+            .contains("kind=WiFi"));
+        assert_eq!(plan_effects(SystemCommand::ListWifiNetworks).len(), 3);
+        assert_eq!(
+            plan_effects(SystemCommand::ListWifiNetworks)[0].api,
+            "WlanOpenHandle"
+        );
+        assert!(plan_effects(SystemCommand::ListWifiNetworks)
+            .iter()
+            .any(|e| e.api == "WlanGetAvailableNetworkList"));
+        assert_eq!(plan_effects(SystemCommand::ConnectWifiNetwork).len(), 2);
+        assert!(plan_effects(SystemCommand::ConnectWifiNetwork)
+            .iter()
+            .any(|e| e.api == "WlanConnect"));
+        assert!(plan_effects(SystemCommand::DisconnectWifi)
+            .iter()
+            .any(|e| e.api == "WlanDisconnect"));
+        assert!(plan_effects(SystemCommand::ToggleBluetooth)[0]
+            .detail
+            .contains("kind=Bluetooth"));
+        assert_eq!(
+            plan_effects(SystemCommand::ConnectBluetoothDevice)[0].api,
+            "ShellExecuteW"
+        );
+        assert!(plan_effects(SystemCommand::ConnectBluetoothDevice)[0]
+            .detail
+            .contains("ms-settings:bluetooth"));
+        assert!(plan_effects(SystemCommand::PairBluetoothDevice)[0]
+            .detail
+            .contains("action=pair"));
+        assert_eq!(
+            plan_effects(SystemCommand::ToggleAirplaneMode)[0].api,
+            "Radio::SetStateAsync"
+        );
+        assert!(plan_effects(SystemCommand::ToggleAirplaneMode)[0]
+            .detail
+            .contains("toggle_airplane"));
+        assert_eq!(
+            plan_effects(SystemCommand::DismissNotifications)[0].api,
+            "ShellExecuteW"
+        );
+        assert!(plan_effects(SystemCommand::DismissNotifications)[0]
+            .detail
+            .contains("ms-settings:notifications"));
+        assert!(plan_effects(SystemCommand::ToggleDoNotDisturb)[0]
+            .detail
+            .contains("action=toggle_dnd"));
+        assert_eq!(
+            plan_effects(SystemCommand::EmptyClipboard)[0].api,
+            "EmptyClipboard"
+        );
+        assert!(plan_effects(SystemCommand::ClearTempFiles)[0]
+            .detail
+            .contains("GetTempPathW"));
+        assert_eq!(
+            plan_effects(SystemCommand::OpenTaskManager)[0].api,
+            "ShellExecuteW"
+        );
+        assert!(plan_effects(SystemCommand::OpenTaskManager)[0]
+            .detail
+            .contains("taskmgr.exe"));
+        assert_eq!(plan_effects(SystemCommand::RestartExplorer).len(), 2);
+        assert_eq!(
+            plan_effects(SystemCommand::RestartExplorer)[0].api,
+            "TerminateProcess"
+        );
+        assert!(plan_effects(SystemCommand::RestartExplorer)[1]
+            .detail
+            .contains("explorer.exe"));
     }
 
     #[test]

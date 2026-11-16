@@ -474,12 +474,90 @@ pub fn quit_all_apps(state: &mut ConfirmationState) -> Outcome {
     execute(SystemCommand::QuitAllApps, state)
 }
 
+/// SYS-23: toggle the Wi-Fi radio.
+pub fn toggle_wifi() -> Outcome {
+    run_immediate(SystemCommand::ToggleWifi)
+}
+
+/// SYS-23: list available Wi-Fi networks.
+pub fn list_wifi_networks() -> Outcome {
+    run_immediate(SystemCommand::ListWifiNetworks)
+}
+
+/// SYS-23: connect to the strongest profileable Wi-Fi network.
+pub fn connect_wifi_network() -> Outcome {
+    run_immediate(SystemCommand::ConnectWifiNetwork)
+}
+
+/// SYS-23: disconnect from the current Wi-Fi network.
+pub fn disconnect_wifi() -> Outcome {
+    run_immediate(SystemCommand::DisconnectWifi)
+}
+
+/// SYS-24: toggle the Bluetooth radio.
+pub fn toggle_bluetooth() -> Outcome {
+    run_immediate(SystemCommand::ToggleBluetooth)
+}
+
+/// SYS-24: connect a paired Bluetooth device (opens Bluetooth settings).
+pub fn connect_bluetooth_device() -> Outcome {
+    run_immediate(SystemCommand::ConnectBluetoothDevice)
+}
+
+/// SYS-24: pair a new Bluetooth device (opens Bluetooth settings).
+pub fn pair_bluetooth_device() -> Outcome {
+    run_immediate(SystemCommand::PairBluetoothDevice)
+}
+
+/// SYS-25: toggle airplane mode (all radios off/on).
+pub fn toggle_airplane_mode() -> Outcome {
+    run_immediate(SystemCommand::ToggleAirplaneMode)
+}
+
+/// SYS-26: dismiss notifications (opens the notifications surface).
+pub fn dismiss_notifications() -> Outcome {
+    run_immediate(SystemCommand::DismissNotifications)
+}
+
+/// SYS-26: toggle Do Not Disturb (opens the notifications surface).
+pub fn toggle_do_not_disturb() -> Outcome {
+    run_immediate(SystemCommand::ToggleDoNotDisturb)
+}
+
+/// SYS-27: empty the clipboard (armed: two Enters via `state`).
+pub fn empty_clipboard(state: &mut ConfirmationState) -> Outcome {
+    execute(SystemCommand::EmptyClipboard, state)
+}
+
+/// SYS-27: clear `%TEMP%` entries (armed: two Enters via `state`).
+pub fn clear_temp_files(state: &mut ConfirmationState) -> Outcome {
+    execute(SystemCommand::ClearTempFiles, state)
+}
+
+/// SYS-28: open Task Manager.
+pub fn open_task_manager() -> Outcome {
+    run_immediate(SystemCommand::OpenTaskManager)
+}
+
+/// SYS-28: restart the Explorer shell (armed: two Enters via `state`).
+pub fn restart_explorer(state: &mut ConfirmationState) -> Outcome {
+    execute(SystemCommand::RestartExplorer, state)
+}
+
 /// SYS-15 low-level: apply `dark` per the solar clock at (`lat`, `lon`).
 ///
 /// `utc_offset_minutes` is the local offset east of UTC. Returns the
 /// applied `dark` flag. Dry-run records the intents, never writes.
+///
+/// The native clock is read only after the dry-run check: in dry-run
+/// the decision uses a fixed midday date so `GetLocalTime` (a native
+/// read) never runs when the guard would have recorded-and-returned.
 pub fn apply_auto_dark_mode(lat: f64, lon: f64, utc_offset_minutes: i32) -> std::io::Result<bool> {
-    let (year, month, day, local_minute) = local_date_and_minute();
+    let (year, month, day, local_minute) = if zug_platform::dry_run_enabled() {
+        (2024, 3, 20, 720.0)
+    } else {
+        local_date_and_minute()
+    };
     let dark = crate::sun::desired_dark_at_local(
         year,
         month,
@@ -792,6 +870,24 @@ fn perform_native(command: SystemCommand) -> std::io::Result<()> {
         }
         SystemCommand::HideAllApps => crate::windowmgmt::hide_all_apps_native().map(|_| ()),
         SystemCommand::QuitAllApps => crate::windowmgmt::quit_all_apps_native().map(|_| ()),
+        SystemCommand::ToggleWifi => crate::wifi::toggle_wifi_native().map(|_| ()),
+        SystemCommand::ListWifiNetworks => crate::wifi::list_wifi_networks_native().map(|_| ()),
+        SystemCommand::ConnectWifiNetwork => crate::wifi::connect_wifi_network_native().map(|_| ()),
+        SystemCommand::DisconnectWifi => crate::wifi::disconnect_wifi_native(),
+        SystemCommand::ToggleBluetooth => crate::bluetooth::toggle_bluetooth_native().map(|_| ()),
+        SystemCommand::ConnectBluetoothDevice => {
+            crate::bluetooth::connect_bluetooth_device_native()
+        }
+        SystemCommand::PairBluetoothDevice => crate::bluetooth::pair_bluetooth_device_native(),
+        SystemCommand::ToggleAirplaneMode => {
+            crate::airplane::toggle_airplane_mode_native().map(|_| ())
+        }
+        SystemCommand::DismissNotifications => crate::notifications::dismiss_notifications_native(),
+        SystemCommand::ToggleDoNotDisturb => crate::notifications::toggle_do_not_disturb_native(),
+        SystemCommand::EmptyClipboard => crate::maintenance::empty_clipboard_native(),
+        SystemCommand::ClearTempFiles => crate::maintenance::clear_temp_files_native().map(|_| ()),
+        SystemCommand::OpenTaskManager => crate::sysmgr::open_task_manager_native(),
+        SystemCommand::RestartExplorer => crate::sysmgr::restart_explorer_native().map(|_| ()),
     }
 }
 
@@ -1578,6 +1674,20 @@ mod tests {
             SystemCommand::ToggleFileExtensions,
         );
         check(hide_all_apps(), SystemCommand::HideAllApps);
+        check(toggle_wifi(), SystemCommand::ToggleWifi);
+        check(list_wifi_networks(), SystemCommand::ListWifiNetworks);
+        check(connect_wifi_network(), SystemCommand::ConnectWifiNetwork);
+        check(disconnect_wifi(), SystemCommand::DisconnectWifi);
+        check(toggle_bluetooth(), SystemCommand::ToggleBluetooth);
+        check(
+            connect_bluetooth_device(),
+            SystemCommand::ConnectBluetoothDevice,
+        );
+        check(pair_bluetooth_device(), SystemCommand::PairBluetoothDevice);
+        check(toggle_airplane_mode(), SystemCommand::ToggleAirplaneMode);
+        check(dismiss_notifications(), SystemCommand::DismissNotifications);
+        check(toggle_do_not_disturb(), SystemCommand::ToggleDoNotDisturb);
+        check(open_task_manager(), SystemCommand::OpenTaskManager);
         // Non-preset volume: failed outcome, no dispatch.
         let bad = set_volume(30);
         assert!(!bad.executed, "non-preset must not execute");
@@ -1616,6 +1726,18 @@ mod tests {
         assert!(!quit_all_apps(&mut state).executed);
         zug_platform::log().clear();
         check(quit_all_apps(&mut state), SystemCommand::QuitAllApps);
+        let mut state = ConfirmationState::new();
+        assert!(!empty_clipboard(&mut state).executed);
+        zug_platform::log().clear();
+        check(empty_clipboard(&mut state), SystemCommand::EmptyClipboard);
+        let mut state = ConfirmationState::new();
+        assert!(!clear_temp_files(&mut state).executed);
+        zug_platform::log().clear();
+        check(clear_temp_files(&mut state), SystemCommand::ClearTempFiles);
+        let mut state = ConfirmationState::new();
+        assert!(!restart_explorer(&mut state).executed);
+        zug_platform::log().clear();
+        check(restart_explorer(&mut state), SystemCommand::RestartExplorer);
         restore_env(prior);
         zug_platform::log().clear();
     }

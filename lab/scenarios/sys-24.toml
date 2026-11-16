@@ -1,0 +1,55 @@
+# SYS-24 — Bluetooth: toggle / connect / pair
+#
+# Executed end to end by `cargo xtask lab --filter sys-24`. Lab name
+# `srch-sys-24` for the same reason as `sys-01.toml`.
+#
+# The execution half lives in `crates/zug-sys/src/bluetooth.rs`
+# (`Radio::SetStateAsync` for the toggle; connect/pair open
+# `ms-settings:bluetooth` because the
+# `Windows.Devices.Enumeration` pairing API is not part of this
+# crate's enabled `windows` features — see the SYS-24 Notes) with
+# `toggle_bluetooth` / `connect_bluetooth_device` /
+# `pair_bluetooth_device` wrappers in `crates/zug-sys/src/exec.rs`,
+# proven by the `zug-sys` unit tests
+# (`dry_run_dispatch_covers_every_sys_command`: dry-run records the
+# `Radio::SetStateAsync` / `ShellExecuteW ms-settings:bluetooth`
+# intents, no radio or shell change in lab). Catalog/keyword finding
+# (`bluetooth`, `headphones`, `pair bluetooth`) is proven by
+# `catalog::tests` (connect/pair are proven there; this scenario
+# covers the toggle surface).
+#
+# This scenario proves the lab-visible half: the `toggle bluetooth`
+# query ranks the fixture `Toggle Bluetooth` row first.
+
+id = "srch-sys-24"
+title = "Bluetooth: toggle bluetooth query ranks Toggle Bluetooth first, Radio/Shell proven dry-run"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "toggle bluetooth"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "toggle-bluetooth-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle Bluetooth"
+query = "toggle bluetooth"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
