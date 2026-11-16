@@ -16,6 +16,7 @@ members = [
     "crates/zug-win",
     "crates/zug-wm",
     "crates/zug-ai",
+    "crates/zug-ext",
     "crates/zugctl",
 ]
 
@@ -59,3 +60,4 @@ zug-sys = { path = "crates/zug-sys" }
 zug-win = { path = "crates/zug-win" }
 zug-wm = { path = "crates/zug-wm" }
 zug-ai = { path = "crates/zug-ai" }
+zug-ext = { path = "crates/zug-ext" }

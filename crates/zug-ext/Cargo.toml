@@ -1,0 +1,16 @@
+[package]
+name = "zug-ext"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Native WASM component extension runtime, declarative UI, providers, hooks, store (EXT-*)"
+
+[dependencies]
+cron = "0.13"
+serde = { workspace = true }
+serde_json = "1"
+toml = { workspace = true }
+wasmtime = { version = "29", default-features = false, features = ["component-model", "cranelift", "runtime", "std", "wat"] }
+zug-lab = { workspace = true }
+zug-platform = { workspace = true }
+zug-search = { workspace = true }
