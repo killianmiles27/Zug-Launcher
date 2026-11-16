@@ -7,10 +7,10 @@
 //! 2. `cargo clippy --workspace --all-targets -- -D warnings`
 //! 3. `cargo test --workspace`
 //! 4. `cargo xtask spec check`
-//! 5. `cargo xtask lab --selftest`
+//! 5. `cargo xtask perf --smoke`
+//! 6. `cargo xtask lab --selftest`
 //!
-//! Ranking, ui-lint, scenario and perf steps join this list with LAB-04/LAB-05/
-//! LAB-07/LAB-08.
+//! Ranking, ui-lint and scenario steps join this list with LAB-04/LAB-05/LAB-07.
 
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
@@ -49,6 +49,11 @@ const STEPS: &[Step] = &[
         name: "spec",
         command: "<xtask>",
         args: &["spec", "check"],
+    },
+    Step {
+        name: "perf",
+        command: "<xtask>",
+        args: &["perf", "--smoke"],
     },
     Step {
         name: "lab-selftest",

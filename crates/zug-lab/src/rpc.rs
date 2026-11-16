@@ -2,7 +2,7 @@
 //!
 //! One JSON object per request over the lab instance pipe. Commands:
 //! `open`, `close`, `type`, `key`, `select`, `action`, `state`, `wait`,
-//! `logs` and `ping` (liveness).
+//! `logs`, `ping` (liveness) and `perf` (LAB-08 latency/memory snapshot).
 
 use std::path::Path;
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::instance::LabInstance;
 use crate::log::epoch_millis;
+use crate::perf::{self, PerfSnapshot};
 use crate::state::{LabAppState, StateSnapshot};
 
 /// One automation request.
@@ -42,6 +43,8 @@ pub struct RpcResponse {
     pub logs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub perf: Option<PerfSnapshot>,
 }
 
 impl RpcResponse {
@@ -52,6 +55,18 @@ impl RpcResponse {
             state: Some(state),
             logs: None,
             idle: None,
+            perf: None,
+        }
+    }
+
+    pub fn ok_with_perf(perf: PerfSnapshot) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            state: None,
+            logs: None,
+            idle: None,
+            perf: Some(perf),
         }
     }
 
@@ -62,6 +77,7 @@ impl RpcResponse {
             state: None,
             logs: None,
             idle: None,
+            perf: None,
         }
     }
 }
@@ -117,8 +133,25 @@ fn line_timestamp(line: &str) -> Option<u128> {
     inner.trim().parse().ok()
 }
 
-/// Handles one request against `state`.
+/// Handles one request against `state`, recording perf samples (LAB-08).
+///
+/// `open` handling is the lab proxy for hotkey → visible/present and
+/// `type`/`key` handling is keystroke → results; both are timed with
+/// `QueryPerformanceCounter` and stored in [`perf::global`]. `perf` itself
+/// is not recorded, so a snapshot never contains its own query time.
 pub fn handle_request(request: &RpcRequest, state: &LabAppState, log_path: &Path) -> RpcResponse {
+    let started = perf::qpc_now();
+    let response = handle_request_inner(request, state, log_path);
+    let elapsed = perf::elapsed_ms(started, perf::qpc_now(), perf::qpc_frequency());
+    match request.cmd.as_str() {
+        "open" => perf::global().record_open(elapsed),
+        "type" | "key" => perf::global().record_type(elapsed),
+        _ => {}
+    }
+    response
+}
+
+fn handle_request_inner(request: &RpcRequest, state: &LabAppState, log_path: &Path) -> RpcResponse {
     match request.cmd.as_str() {
         "open" => RpcResponse::ok_with_state(state.open()),
         "close" => RpcResponse::ok_with_state(state.close()),
@@ -159,6 +192,7 @@ pub fn handle_request(request: &RpcRequest, state: &LabAppState, log_path: &Path
                 state: Some(snapshot),
                 logs: None,
                 idle: Some(true),
+                perf: None,
             }
         }
         "logs" => RpcResponse {
@@ -167,7 +201,9 @@ pub fn handle_request(request: &RpcRequest, state: &LabAppState, log_path: &Path
             state: None,
             logs: Some(read_logs_since(log_path, request.since_ms)),
             idle: None,
+            perf: None,
         },
+        "perf" => RpcResponse::ok_with_perf(perf::global().snapshot()),
         other => RpcResponse::error(format!("unknown command {other:?}")),
     }
 }
@@ -358,6 +394,42 @@ mod tests {
         let response = handle_request(&request("unknown"), &state, Path::new("missing"));
         assert!(!response.ok);
         assert_eq!(state.snapshot(), before);
+    }
+
+    #[test]
+    fn perf_reports_a_snapshot_with_sample_counts() {
+        let state = LabAppState::new();
+        let log_path = std::env::temp_dir().join("zug-lab-rpc-perf.log");
+        // Drive one open+type through the recorder first, so the snapshot
+        // carries the counts a live scenario asserts on.
+        let _ = handle_request(&request("open"), &state, &log_path);
+        let _ = handle_request(
+            &RpcRequest {
+                cmd: "type".to_owned(),
+                text: Some("h".to_owned()),
+                ..request("type")
+            },
+            &state,
+            &log_path,
+        );
+        let response = handle_request(&request("perf"), &state, &log_path);
+        assert!(response.ok, "{response:?}");
+        let perf = response
+            .perf
+            .as_ref()
+            .expect("perf reply carries a snapshot");
+        assert!(perf.open_count >= 1, "open sample recorded");
+        assert!(perf.type_count >= 1, "type sample recorded");
+        assert!(perf.qpc_frequency > 0);
+        assert!(perf.hotkey_to_present_ms >= 0.0 && perf.hotkey_to_present_ms.is_finite());
+        assert_eq!(
+            perf.hotkey_to_present_ms, perf.hotkey_to_visible_ms_p95,
+            "present and visible share the lab p95"
+        );
+        assert_eq!(
+            perf.keystroke_to_results_ms,
+            perf.keystroke_to_results_ms_p95
+        );
     }
 
     #[test]

@@ -18,6 +18,9 @@
 
 use std::sync::Arc;
 
+#[path = "perf.rs"]
+pub mod perf;
+
 use gpui::{div, App, AppContext, Bounds, IntoElement, Pixels, Styled, Window, WindowOptions};
 use zug_lab::{
     spawn_pipe_server, LabAppState, LabConfig, LabError, LabFontPolicy, LabInstance, WindowReport,
@@ -52,6 +55,9 @@ impl LabRuntime {
 
     /// Starts an instance for `config`.
     pub fn start(config: LabConfig) -> Result<Self, LabError> {
+        // LAB-08: latch the process-start instant before any window work so
+        // cold start (process start -> ready) is measurable at `ready`.
+        perf::start_probe();
         let instance = LabInstance::start(config)?;
         let tokens = Tokens::get();
         instance.set_font(LabFontPolicy::pinned(
@@ -332,6 +338,18 @@ pub fn attach_lab_window(
             .error("status", &[("error", err.message().to_owned())]);
     }
 
+    // LAB-08: cold start ends here — the window is up, so process start ->
+    // now is the `cold_start_ms` the perf snapshot grades.
+    perf::record_cold_start();
+    instance.log().info(
+        "perf",
+        &[("cold_start_ms", perf::cold_start_ms().to_string())],
+    );
+
+    // LAB-08: the frame clock starts with the window, so the first
+    // interval measures first-present latency rather than process start.
+    perf::prime_frame_clock();
+
     // One deterministic clock step: lab animations never read wall time.
     instance.clock().advance_frame();
     if let Err(err) = instance.touch() {
@@ -344,6 +362,7 @@ pub fn attach_lab_window(
     // this line before it trusts the window (LAB-03 replaces it with a capture).
     let frame_instance = instance.clone();
     window.on_next_frame(move |_window, _cx| {
+        perf::record_frame_present();
         frame_instance.log().info(
             "first_frame",
             &[("note", "GPUI presented the lab window".to_owned())],
@@ -354,7 +373,21 @@ pub fn attach_lab_window(
                 .error("status", &[("error", err.message().to_owned())]);
         }
     });
+    // LAB-08: keep recording inter-frame intervals after the first frame.
+    // Unlike the `first_frame` callback above this never logs or touches
+    // `status.json`, so a 60 Hz vsync cannot spam the transcript.
+    arm_frame_probe(window);
     window.refresh();
+}
+
+/// Re-arms an `on_next_frame` probe that records each interval and re-queues
+/// itself for the next frame, without logging or status writes.
+fn arm_frame_probe(window: &mut Window) {
+    window.on_next_frame(move |window, _cx| {
+        perf::record_frame_present();
+        window.refresh();
+        arm_frame_probe(window);
+    });
 }
 
 /// The shell's root fill, used while the search UI is being built (SRCH-*).

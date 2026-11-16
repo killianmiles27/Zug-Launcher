@@ -22,6 +22,7 @@
 pub mod clock;
 pub mod instance;
 pub mod log;
+pub mod perf;
 pub mod pipe;
 pub mod rpc;
 pub mod state;
@@ -32,6 +33,11 @@ use std::path::{Path, PathBuf};
 pub use clock::{FakeClock, MotionClock, FRAME_STEP};
 pub use instance::{ClockStatus, LabFontPolicy, LabInstance, LabState, LabStatus, WindowReport};
 pub use log::LabLog;
+pub use perf::{
+    global as perf_global, percentile, percentile_95, qpc_frequency, qpc_now, ticks_to_ms,
+    BudgetViolation, PerfBudgets, PerfRecorder, PerfSnapshot, ProcessRss, MAX_FRAME_SAMPLES,
+    MAX_LATENCY_SAMPLES,
+};
 pub use rpc::{
     call_pipe, handle_request, parse_duration_ms, read_logs_since, spawn_pipe_server, RpcRequest,
     RpcResponse,
