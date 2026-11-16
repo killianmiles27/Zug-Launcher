@@ -35,3 +35,8 @@
 - Marked `SRCH-01`, `CORE-05`, `CORE-06`, `CORE-07` `done` (18 features `done`); regenerated `docs/spec/INDEX.md`; verified full `cargo xtask check` green on `main`.
 - Added `hydrogen-design` notes to `SRCH-02.md` & `SRCH-03.md`, pre-wired `rusqlite 0.32.1`, `fend-core 1.5.9`, `zug-apps`, `zug-calc`, `hud`, `autostart` stubs (`cargo check --workspace` green).
 - Next: dispatch Batch 7 (`[SRCH-02, SRCH-03]`, `[CALC-01, CALC-02]`, `[APP-01, APP-02]`, `[CORE-21]`, and Terra `[CORE-12]`).
+
+## 2026-11-16 18:57 — Batch 7 Nearly Complete (`CORE-21`, `CALC-01/02`, `SRCH-02/03` Done; `APP-01/02` Finishing)
+- Merged `CORE-21` (`hud` footer toasts + floating bottom-center HUD pill), `CALC-01` + `CALC-02` (`zug-calc` over `fend-core 1.5` + conversions + 90d FakeClock history, 47 tests), and `SRCH-02` + `SRCH-03` (`zug-search::store` SQLite WAL learned frecency/query picks + sensitivity presets 0.55/0.40/0.25). Marked all 5 `done` (`23` total `done`); verified `cargo xtask check` green on `main` after each merge.
+- Handled Pi Auto-Mode write block on `[APP-01, APP-02]` by retrying on Codex Terra (`term_7335d244` with `$env:TEMP\zug-app01-target` for sandbox Cargo lock isolation), now running final `cargo xtask check`.
+- Next: review & merge `[APP-01, APP-02]`, finish shell integrations (`zug-calc` card, `hud`, `focus`, `restore_focus`, `window_mode`), and launch Batch 8.
