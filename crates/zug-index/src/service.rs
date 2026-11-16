@@ -150,7 +150,7 @@ pub fn service_uninstall_effects(plan: &ServiceInstallPlan) -> Vec<zug_platform:
 /// otherwise performs the real `OpenProcessToken` +
 /// `GetTokenInformation(TokenElevation)` check.
 pub fn is_elevated() -> bool {
-    if zug_platform::dry_run_enabled() {
+    if zug_platform::skip_if_dry_run("GetTokenInformation", "class=TokenElevation") {
         return false;
     }
     #[cfg(windows)]
@@ -320,7 +320,13 @@ mod tests {
         let entries = zug_platform::log().entries();
         assert_eq!(entries.len(), 4);
         assert!(entries.iter().any(|e| e.api == "CreateServiceW"));
+        zug_platform::log().clear();
         assert!(!is_elevated(), "lab never reports elevated");
+        assert!(zug_platform::log()
+            .entries()
+            .iter()
+            .any(|e| e.api == "GetTokenInformation"));
+        zug_platform::log().clear();
         zug_platform::log().clear();
         uninstall_service(&plan).expect("dry-run uninstall");
         let entries = zug_platform::log().entries();

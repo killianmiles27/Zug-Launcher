@@ -260,7 +260,7 @@ pub fn parse_device_change_hdr(w_param: u32, l_param: &[u8]) -> DeviceChange {
 /// Drive kind for one letter via `GetDriveTypeW` on `X:` (real call
 /// outside dry-run; lab returns `Fixed`).
 pub fn drive_kind_for(letter: char) -> DriveKind {
-    if zug_platform::dry_run_enabled() {
+    if zug_platform::skip_if_dry_run("GetDriveTypeW", format!("lpFileName={letter}:\\")) {
         return DriveKind::Fixed;
     }
     #[cfg(windows)]

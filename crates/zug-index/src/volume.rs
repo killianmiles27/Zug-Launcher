@@ -167,7 +167,10 @@ pub fn query_usn_journal(volume: &str) -> Result<JournalInfo, VolumeError> {
 /// returns 0 (tests never touch a volume handle); real runs query
 /// `FSCTL_QUERY_USN_JOURNAL` and return its `UsnJournalID`.
 pub fn resolve_journal_id(volume: &str) -> Result<u64, VolumeError> {
-    if zug_platform::dry_run_enabled() {
+    if zug_platform::skip_if_dry_run(
+        "DeviceIoControl(FSCTL_QUERY_USN_JOURNAL)",
+        format!("volume={volume:?}"),
+    ) {
         return Ok(0);
     }
     #[cfg(windows)]
@@ -591,6 +594,10 @@ mod tests {
         unsafe { std::env::set_var("ZUG_DRY_RUN", "1") };
         zug_platform::log().clear();
         assert_eq!(resolve_journal_id("C:"), Ok(0));
+        assert!(zug_platform::log()
+            .entries()
+            .iter()
+            .any(|e| e.api == "DeviceIoControl(FSCTL_QUERY_USN_JOURNAL)"));
         zug_platform::log().clear();
         match prior {
             Some(v) => unsafe { std::env::set_var("ZUG_DRY_RUN", v) },

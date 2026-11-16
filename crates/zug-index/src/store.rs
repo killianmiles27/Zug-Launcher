@@ -135,16 +135,56 @@ impl IndexStore {
     /// upsert, deletes remove. Paths are resolved through the FRN
     /// parent chain within the batch first, then via the existing
     /// SQLite FRN index for parents from earlier batches (so
-    /// incremental nested updates resolve). Rows are keyed by FRN:
-    /// a rename deletes the stale old-path row for the same FRN
-    /// before upserting the new path (no ghost entries).
+    /// incremental nested updates resolve, order-independently).
+    /// Rows are keyed by FRN (volume-scoped): a rename deletes the
+    /// stale old-path row for the same FRN on the same volume before
+    /// upserting, and a directory rename cascades to descendants in
+    /// the same transaction. Returns `Err` when any record cannot be
+    /// resolved (see [`apply_usn_records_detailed`] for the count).
     pub fn apply_usn_records(
         &mut self,
         records: &[UsnRecord],
         volume: &str,
     ) -> Result<usize, SqliteError> {
+        let (changed, unresolved) = self.apply_usn_records_detailed(records, volume)?;
+        if unresolved > 0 {
+            return Err(SqliteError::InvalidParameterName(format!(
+                "unresolved USN records: {unresolved}"
+            )));
+        }
+        Ok(changed)
+    }
+
+    /// Detailed apply: returns `(changed, unresolved)` where
+    /// `unresolved` counts records whose parent chain could not be
+    /// resolved from batch + DB. Resolved records are committed;
+    /// unresolved are never silently dropped (caller sees the count).
+    pub fn apply_usn_records_detailed(
+        &mut self,
+        records: &[UsnRecord],
+        volume: &str,
+    ) -> Result<(usize, usize), SqliteError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let inner = self.apply_in_transaction(records, volume);
+        match inner {
+            Ok(outcome) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Transaction body for [`apply_usn_records_detailed`].
+    fn apply_in_transaction(
+        &mut self,
+        records: &[UsnRecord],
+        volume: &str,
+    ) -> Result<(usize, usize), SqliteError> {
         use std::collections::HashMap;
-        let by_frn: HashMap<u64, UsnRecord> = crate::usn::index_by_frn(records);
         let volume_prefix = volume.trim_end_matches(':');
         // Existing FRN -> full path for this volume (parent resolution
         // for incremental chains; refreshed as new rows are written).
@@ -161,39 +201,73 @@ impl IndexStore {
                 db_path.insert(crate::usn::normalize_frn(frn as u64), path);
             }
         }
+        // Fixed-point resolution: chains spanning batch + DB resolve
+        // regardless of parent/child order in the batch.
+        let resolved = Self::resolve_fixed_point(records, &db_path, volume_prefix);
+        let creates: Vec<&UsnRecord> = records
+            .iter()
+            .filter(|r| !r.is_delete() && crate::usn::normalize_frn(r.frn) != crate::usn::ROOT_FRN)
+            .collect();
+        let unresolved = creates.len() - resolved.len();
         let mut changed = 0usize;
-        for record in records {
+        // Deletes first (FRN + volume scoped, then path fallback).
+        for record in records.iter().filter(|r| r.is_delete()) {
             let key = crate::usn::normalize_frn(record.frn);
-            if record.is_delete() {
-                let mut deleted = 0usize;
-                if key != 0 {
-                    deleted += self.conn.execute(
-                        "DELETE FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE",
-                        rusqlite::params![key as i64, volume],
-                    )?;
-                }
-                let full = self.resolve_full_path(record, &by_frn, &db_path, volume_prefix);
-                if let Some(full) = full {
-                    deleted += self.conn.execute(
-                        "DELETE FROM files WHERE path = ?1 COLLATE NOCASE",
-                        rusqlite::params![full],
-                    )?;
-                }
-                changed += deleted;
+            let mut deleted = 0usize;
+            if key != 0 {
+                deleted += self.conn.execute(
+                    "DELETE FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE",
+                    rusqlite::params![key as i64, volume],
+                )?;
                 db_path.remove(&key);
-                continue;
             }
-            let Some(full) = self.resolve_full_path(record, &by_frn, &db_path, volume_prefix)
-            else {
+            let full = resolved
+                .get(&key)
+                .cloned()
+                .or_else(|| db_path.get(&key).cloned());
+            if let Some(full) = full {
+                deleted += self.conn.execute(
+                    "DELETE FROM files WHERE path = ?1 COLLATE NOCASE",
+                    rusqlite::params![full],
+                )?;
+            }
+            changed += deleted;
+        }
+        // Upserts in original batch order (resolved only).
+        for record in records.iter().filter(|r| !r.is_delete()) {
+            let key = crate::usn::normalize_frn(record.frn);
+            let Some(full) = resolved.get(&key).cloned() else {
                 continue;
             };
-            // Keyed by FRN: drop any stale row for this FRN whose path
-            // is no longer current (rename ghost).
+            // Prior path for this FRN on this volume (rename detection).
+            let old_path: Option<String> = if key != 0 {
+                self.conn
+                    .query_row(
+                        "SELECT path FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE LIMIT 1",
+                        rusqlite::params![key as i64, volume],
+                        |row| row.get(0),
+                    )
+                    .ok()
+            } else {
+                None
+            };
+            // Keyed by FRN (volume-scoped): drop stale rows for this FRN
+            // whose path is no longer current (rename ghost).
             if key != 0 {
                 self.conn.execute(
-                    "DELETE FROM files WHERE frn = ?1 AND path != ?2 COLLATE NOCASE",
-                    rusqlite::params![key as i64, full],
+                    "DELETE FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE AND path != ?3 COLLATE NOCASE",
+                    rusqlite::params![key as i64, volume, full],
                 )?;
+            }
+            // Directory rename: cascade-update descendants in the same
+            // transaction before upserting the directory itself.
+            if record.is_dir() {
+                if let Some(old) = old_path.as_deref() {
+                    if !old.eq_ignore_ascii_case(&full) {
+                        Self::cascade_rename(&self.conn, volume, old, &full)?;
+                        Self::rewrite_db_prefix(&mut db_path, old, &full);
+                    }
+                }
             }
             let entry = FileEntry::with_times(
                 std::path::Path::new(&full),
@@ -213,28 +287,100 @@ impl IndexStore {
             db_path.insert(key, full);
             changed += 1;
         }
-        Ok(changed)
+        Ok((changed, unresolved))
     }
 
-    /// Full path for `record`: batch chain first, then the SQLite FRN
-    /// index (`db_path`). Returns `None` when unresolvable.
-    fn resolve_full_path(
-        &self,
-        record: &UsnRecord,
-        by_frn: &std::collections::HashMap<u64, UsnRecord>,
+    /// Fixed-point parent resolution over batch records + DB. Returns
+    /// `frn -> full path` for every non-delete record that resolves.
+    /// Order-independent: parents may appear after children in the batch.
+    fn resolve_fixed_point(
+        records: &[UsnRecord],
         db_path: &std::collections::HashMap<u64, String>,
         volume_prefix: &str,
-    ) -> Option<String> {
-        if let Some(relative) = crate::usn::resolve_path(record.frn, by_frn) {
-            return Some(format!("{volume_prefix}:{relative}"));
+    ) -> std::collections::HashMap<u64, String> {
+        let mut resolved: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        let creates: Vec<&UsnRecord> = records
+            .iter()
+            .filter(|r| !r.is_delete() && crate::usn::normalize_frn(r.frn) != crate::usn::ROOT_FRN)
+            .collect();
+        loop {
+            let mut progress = false;
+            for record in &creates {
+                let key = crate::usn::normalize_frn(record.frn);
+                if resolved.contains_key(&key) {
+                    continue;
+                }
+                let parent_key = crate::usn::normalize_frn(record.parent_frn);
+                let parent_full = if parent_key == crate::usn::ROOT_FRN {
+                    Some(format!("{volume_prefix}:\\"))
+                } else if let Some(parent) = resolved.get(&parent_key) {
+                    Some(parent.clone())
+                } else {
+                    db_path.get(&parent_key).cloned()
+                };
+                let Some(parent_full) = parent_full else {
+                    continue;
+                };
+                let full = if parent_full.ends_with('\\') {
+                    format!("{parent_full}{}", record.file_name)
+                } else {
+                    format!("{parent_full}\\{}", record.file_name)
+                };
+                resolved.insert(key, full);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
         }
-        let parent_key = crate::usn::normalize_frn(record.parent_frn);
-        if parent_key == crate::usn::ROOT_FRN {
-            return Some(format!("{volume_prefix}:\\{}", record.file_name));
+        resolved
+    }
+
+    /// Prefix-rewrites descendant rows of a renamed directory
+    /// (`old` -> `new`, both full paths) inside the current transaction.
+    fn cascade_rename(
+        conn: &rusqlite::Connection,
+        volume: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<usize, SqliteError> {
+        let old_prefix = format!("{old}\\");
+        let new_prefix = format!("{new}\\");
+        let old_len = old_prefix.len() as i64;
+        // path column: rows strictly under the old dir.
+        let mut updated = conn.execute(
+            "UPDATE files SET path = ?1 || substr(path, ?2 + 1)
+             WHERE volume = ?3 COLLATE NOCASE AND substr(path, 1, ?2) = ?4 COLLATE NOCASE",
+            rusqlite::params![new_prefix, old_len, volume, old_prefix],
+        )?;
+        // parent_path column: the old dir itself and its descendants.
+        updated += conn.execute(
+            "UPDATE files SET parent_path = ?1
+             WHERE volume = ?2 COLLATE NOCASE
+               AND (parent_path = ?3 COLLATE NOCASE
+                    OR substr(parent_path, 1, ?4) = ?5 COLLATE NOCASE)",
+            rusqlite::params![new, volume, old, old_len, old_prefix],
+        )?;
+        Ok(updated)
+    }
+
+    /// Rewrites `db_path` entries under `old` to `new` after a cascade.
+    fn rewrite_db_prefix(
+        db_path: &mut std::collections::HashMap<u64, String>,
+        old: &str,
+        new: &str,
+    ) {
+        let old_prefix = format!("{old}\\");
+        let new_prefix = format!("{new}\\");
+        for path in db_path.values_mut() {
+            if path.len() >= old_prefix.len()
+                && path[..old_prefix.len()].eq_ignore_ascii_case(&old_prefix)
+            {
+                // Preserve original case for the suffix.
+                let suffix = path[old_prefix.len()..].to_owned();
+                *path = format!("{new_prefix}{suffix}");
+            }
         }
-        db_path
-            .get(&parent_key)
-            .map(|parent| format!("{parent}\\{}", record.file_name))
     }
 
     /// Entry at an exact path, if indexed.
@@ -556,6 +702,146 @@ mod tests {
         )];
         store.apply_usn_records(&delete, "C:").expect("delete");
         assert_eq!(store.count().expect("count"), 0);
+    }
+
+    #[test]
+    fn rename_is_volume_scoped_same_frn_on_two_volumes() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        // Same FRN, different volumes (mirrors two NTFS volumes whose
+        // low-48 record numbers collide).
+        store
+            .apply_usn_records(
+                &[usn_record(
+                    300,
+                    crate::usn::ROOT_FRN,
+                    crate::usn::USN_REASON_FILE_CREATE,
+                    "old.txt",
+                    false,
+                )],
+                "C:",
+            )
+            .expect("c seed");
+        store
+            .apply_usn_records(
+                &[usn_record(
+                    300,
+                    crate::usn::ROOT_FRN,
+                    crate::usn::USN_REASON_FILE_CREATE,
+                    "keep.txt",
+                    false,
+                )],
+                "D:",
+            )
+            .expect("d seed");
+        assert_eq!(store.count().expect("count"), 2);
+        // Rename the C: copy; the D: copy must survive.
+        store
+            .apply_usn_records(
+                &[usn_record(
+                    300,
+                    crate::usn::ROOT_FRN,
+                    crate::usn::USN_REASON_RENAME_NEW_NAME,
+                    "new.txt",
+                    false,
+                )],
+                "C:",
+            )
+            .expect("rename");
+        assert_eq!(store.count().expect("count"), 2);
+        assert!(store.get_by_path(r"C:\old.txt").expect("lookup").is_none());
+        assert!(store.get_by_path(r"C:\new.txt").expect("lookup").is_some());
+        assert!(store.get_by_path(r"D:\keep.txt").expect("lookup").is_some());
+    }
+
+    #[test]
+    fn directory_rename_cascades_to_descendants() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        // Seed a directory + child + grandchild via batch chain.
+        let seed = vec![
+            usn_record(
+                200,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_FILE_CREATE,
+                "Docs",
+                true,
+            ),
+            usn_record(201, 200, crate::usn::USN_REASON_FILE_CREATE, "Sub", true),
+            usn_record(202, 201, crate::usn::USN_REASON_FILE_CREATE, "n.txt", false),
+        ];
+        store.apply_usn_records(&seed, "C:").expect("seed");
+        assert_eq!(store.count().expect("count"), 3);
+        // Rename the top directory (incremental batch).
+        let rename = vec![usn_record(
+            200,
+            crate::usn::ROOT_FRN,
+            crate::usn::USN_REASON_RENAME_NEW_NAME,
+            "Renamed",
+            true,
+        )];
+        store.apply_usn_records(&rename, "C:").expect("rename");
+        assert_eq!(store.count().expect("count"), 3);
+        assert!(store.get_by_path(r"C:\Docs").expect("lookup").is_none());
+        assert!(store.get_by_path(r"C:\Renamed").expect("lookup").is_some());
+        let child = store
+            .get_by_path(r"C:\Renamed\Sub")
+            .expect("lookup")
+            .expect("child cascaded");
+        assert_eq!(child.parent_dir(), r"C:\Renamed");
+        let grandchild = store
+            .get_by_path(r"C:\Renamed\Sub\n.txt")
+            .expect("lookup")
+            .expect("grandchild cascaded");
+        assert_eq!(grandchild.parent_dir(), r"C:\Renamed\Sub");
+    }
+
+    #[test]
+    fn resolution_is_order_independent_across_batch_and_db() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        // Existing DB directory.
+        let seed = vec![usn_record(
+            100,
+            crate::usn::ROOT_FRN,
+            crate::usn::USN_REASON_FILE_CREATE,
+            "Base",
+            true,
+        )];
+        store.apply_usn_records(&seed, "C:").expect("seed");
+        // Child appears BEFORE its parent in the batch; the parent's
+        // own parent is the existing DB directory. Both must resolve.
+        let batch = vec![
+            usn_record(
+                102,
+                101,
+                crate::usn::USN_REASON_FILE_CREATE,
+                "leaf.txt",
+                false,
+            ),
+            usn_record(101, 100, crate::usn::USN_REASON_FILE_CREATE, "Mid", true),
+        ];
+        let (changed, unresolved) = store
+            .apply_usn_records_detailed(&batch, "C:")
+            .expect("apply");
+        assert_eq!((changed, unresolved), (2, 0));
+        assert!(store
+            .get_by_path(r"C:\Base\Mid\leaf.txt")
+            .expect("lookup")
+            .is_some());
+        // An orphan under no known parent is counted, not dropped.
+        let orphan = vec![usn_record(
+            900,
+            9999,
+            crate::usn::USN_REASON_FILE_CREATE,
+            "orphan.txt",
+            false,
+        )];
+        let (changed, unresolved) = store
+            .apply_usn_records_detailed(&orphan, "C:")
+            .expect("orphan apply");
+        assert_eq!((changed, unresolved), (0, 1));
+        assert!(
+            store.apply_usn_records(&orphan, "C:").is_err(),
+            "wrapper surfaces unresolved as Err"
+        );
     }
 
     #[test]
