@@ -1583,11 +1583,16 @@ fn lab_05_runner(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, 
     let data = parsed.iter().find(|entry| entry.display_id() == "data-01");
     checks.expect("data-01.toml exists", data.is_some());
     if let Some(data) = data {
-        checks.expect(
-            "data-01 is pending (config-RPC unimplemented)",
-            data.is_pending(),
-        );
+        checks.expect("data-01 is runnable (DATA-01)", data.is_runnable());
     }
+    // Nullary-RPC scenario keys are pending; that logic lives in
+    // zug-lab/src/scenario.rs (DATA-01 was the old example; now inline).
+    let pending = zug_lab::scenario::parse_scenario(
+        "id = \"probe\"\n[[step]]\nedit_config = true\n",
+        "probe",
+        None,
+    );
+    checks.expect("config-RPC keys are pending", pending.is_pending());
     // Contact sheet from synthetic tiles.
     let synthetic = run_dir.join("synthetic");
     std::fs::create_dir_all(&synthetic).map_err(|err| format!("{err}"))?;

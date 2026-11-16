@@ -293,3 +293,130 @@ fn watcher_error_then_recovery() {
     }
     assert_eq!(store.snapshot().app.hotkey, "Alt+Shift+Space");
 }
+
+// --- DATA-02: folder sync (conflict + backup preservation) ---
+
+use zug_config::sync::{sync_dirs, FileSyncOutcome};
+
+/// Writes `contents` to `path` and stamps it with an explicit mtime.
+fn write_with_mtime(path: &Path, contents: &str, secs: u64) {
+    write_file(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        contents,
+    );
+    let when = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+#[test]
+fn folder_sync_pushes_new_file_to_synced_folder() {
+    let local = temp_dir("sync-push-local");
+    let remote = temp_dir("sync-push-remote");
+    write_with_mtime(&local.join("config.toml"), "hotkey = \"Alt+Space\"\n", 100);
+    let report = sync_dirs(&local, &remote).unwrap();
+    assert!(report.outcomes.iter().any(|o| matches!(
+        o,
+        FileSyncOutcome::Pushed {
+            file: zug_config::ConfigFile::Config,
+            ..
+        }
+    )));
+    assert_eq!(
+        read_file(&remote, "config.toml"),
+        "hotkey = \"Alt+Space\"\n"
+    );
+    assert!(!report.has_conflicts());
+}
+
+#[test]
+fn folder_sync_pulls_new_remote_file_and_noops_when_identical() {
+    let local = temp_dir("sync-pull-local");
+    let remote = temp_dir("sync-pull-remote");
+    write_with_mtime(
+        &remote.join("snippets.toml"),
+        "[[snippets]]\nkeyword = \"hi\"\n",
+        100,
+    );
+    let report = sync_dirs(&local, &remote).unwrap();
+    assert!(report.outcomes.iter().any(|o| matches!(
+        o,
+        FileSyncOutcome::Pulled {
+            file: zug_config::ConfigFile::Snippets,
+            ..
+        }
+    )));
+    assert_eq!(
+        read_file(&local, "snippets.toml"),
+        "[[snippets]]\nkeyword = \"hi\"\n"
+    );
+    // Second pass with identical bytes on both sides is a no-op.
+    let report = sync_dirs(&local, &remote).unwrap();
+    assert_eq!(report.copies(), 0);
+    assert!(!report.has_conflicts());
+}
+
+#[test]
+fn folder_sync_last_write_wins_and_backs_up_the_loser() {
+    let local = temp_dir("sync-lww-local");
+    let remote = temp_dir("sync-lww-remote");
+    // Local is newer, so local wins and the remote loser is backed up.
+    write_with_mtime(&local.join("config.toml"), "hotkey = \"Ctrl+Space\"\n", 200);
+    write_with_mtime(&remote.join("config.toml"), "hotkey = \"Alt+Space\"\n", 100);
+    let report = sync_dirs(&local, &remote).unwrap();
+    assert!(report.has_conflicts());
+    match &report.outcomes[0] {
+        FileSyncOutcome::ConflictResolved {
+            file,
+            winner,
+            backup,
+        } => {
+            assert_eq!(*file, zug_config::ConfigFile::Config);
+            assert_eq!(*winner, zug_config::sync::SyncSide::Local);
+            // The loser's bytes survive in the conflict backup.
+            assert_eq!(fs::read(backup).unwrap(), b"hotkey = \"Alt+Space\"\n");
+            let name = backup.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.contains(".conflict.") && name.ends_with(".bak"),
+                "{name}"
+            );
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    // Both sides now hold the winner's bytes.
+    assert_eq!(
+        read_file(&local, "config.toml"),
+        "hotkey = \"Ctrl+Space\"\n"
+    );
+    assert_eq!(
+        read_file(&remote, "config.toml"),
+        "hotkey = \"Ctrl+Space\"\n"
+    );
+}
+
+#[test]
+fn folder_sync_remote_newer_wins_and_keeps_revision_stamp() {
+    let local = temp_dir("sync-remote-local");
+    let remote = temp_dir("sync-remote-remote");
+    write_with_mtime(&local.join("quicklinks.toml"), "old = true\n", 100);
+    write_with_mtime(&remote.join("quicklinks.toml"), "new = true\n", 300);
+    let report = sync_dirs(&local, &remote).unwrap();
+    assert!(report.has_conflicts());
+    assert_eq!(read_file(&local, "quicklinks.toml"), "new = true\n");
+    // The loser is preserved next to the local file.
+    let backups: Vec<_> = fs::read_dir(&local)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".conflict.") && n.ends_with(".bak"))
+        .collect();
+    assert_eq!(backups.len(), 1, "one conflict backup: {backups:?}");
+    // The revision manifest records the sync for the next resolution round.
+    assert!(fs::read_to_string(remote.join("zug-sync.toml"))
+        .unwrap()
+        .contains("quicklinks.toml"));
+}

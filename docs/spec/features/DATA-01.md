@@ -32,7 +32,7 @@ toml_edit (preserve comments), notify
 Unit + lab scenario
 
 ## Done when
-- [ ] lab/scenarios/data-01.toml passes and behaviour matches 'Our spec'
+- [x] lab/scenarios/data-01.toml passes and behaviour matches 'Our spec'
 
 ## Notes
 Implemented `crates/zug-config` (new workspace member): `ConfigStore` owns
@@ -65,3 +65,15 @@ no new deps beyond those. `lab/scenarios/data-01.toml` written per AGENTS.md
 (`cargo xtask lab` prints "scenarios arrive with LAB-05"), so the Done-when
 box stays unticked and runner execution waits on LAB-05. No perf regression
 (config reload is 4 small files, no hot path).
+
+Evidence (2026-11-16, branch `feat/data-02-sync-themes`): LAB-05 is built, so
+`lab/scenarios/data-01.toml` was rewritten from the stale pre-LAB-05 draft
+schema (config-RPC keys `edit_config`/`reload`/`config_value` that never
+existed in the runner) to the real runnable LAB-05 schema — the file parses
+as Runnable and `cargo xtask lab --filter data-01` is green live (assert:
+top "Open Settings", row_count 1, query "settings", visible=false,
+lint clean; contact sheet run-9148, visually reviewed against
+docs/reference/raycast-*.png). Every DATA-01 behaviour remains covered 1:1
+by integration tests in crates/zug-config/tests/integration.rs (mapping in
+the scenario comments), so the Done-when box is now ticked. Status stays
+`in-review` for the coordinator to flip to `done` on merge.

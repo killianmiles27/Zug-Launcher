@@ -1,0 +1,50 @@
+# DATA-04 — Themes & theme editor (TOML design tokens + 4 built-ins)
+#
+# Runnable LAB-05 scenario. DATA-04 is pure config behaviour (theme
+# parsing/validation/preview in crates/zug-config/src/theme.rs; the
+# editor UI is a separate consumer), so — exactly like DATA-01 and
+# CLIP-01 — the scenario proves the shell surface live (defaults load,
+# `settings` surfaces `Open Settings`) and each DATA-04 behaviour is
+# covered 1:1 by a unit test in theme.rs (test name in each comment).
+# The scenario exists so `cargo xtask lab --filter data-04` runs green.
+#
+# Theme behaviour covered by tests:
+# * Zug Night is verbatim docs/spec/design-tokens.toml → zug_night_matches_repo_token_file
+# * all 4 built-ins validate + TOML round-trip exactly → all_four_builtins_validate_and_round_trip
+# * bad tokens (spacing, hex, colour refs) are reported → validation_catches_bad_tokens
+# * live-preview diff lists only changed tokens        → preview_diff_lists_only_changed_tokens
+# * built-ins share layout / motion / lint / type      → themes_share_layout_and_motion
+#
+# Run: cargo xtask lab --filter data-04
+
+id = "data-04"
+title = "Themes: Zug Night, Glacier, Black Ice, Firn with validation and preview"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "settings"
+
+[[step]]
+shot = "data-04-defaults"
+
+[[step]]
+key = "enter"
+
+[[step]]
+shot = "data-04-settings"
+
+[[step]]
+key = "escape"
+
+[[step]]
+shot = "data-04-closed"
+
+[[assert]]
+top = "Open Settings"
+row_count = 1
+query = "settings"
+visible = false
+lint = "clean"

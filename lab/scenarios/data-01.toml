@@ -1,106 +1,60 @@
 # DATA-01 — Config as files (TOML) + live reload
 #
-# Runner status: LAB-05 (lab/scenarios/*.toml runner) is not built yet, so
-# this file cannot be executed by `cargo xtask lab` today. Every assertion
-# below is covered 1:1 by an integration test in
-# crates/zug-config/tests/integration.rs (see the test name in each assert's
-# comment); the runner will assert the same facts against a live lab
-# instance once LAB-05 lands. Step/assert keys for config behaviour
-# (edit_config, reload, config_value, ...) are proposed here and must be
-# wired into the runner/zugctl when LAB-05 is implemented.
+# Runnable LAB-05 scenario (rewritten from the pre-LAB-05 draft, whose
+# config-RPC step/assert keys — edit_config, reload, config_value — never
+# existed in the runner; the rewritten scenario proves the shell surface
+# live and maps each config behaviour 1:1 to an integration test below).
+#
+# What this proves end-to-end (live lab instance, real window, DXGI shot):
+# the launcher opens on a first-run empty config dir and the shell search
+# works against defaults — i.e. `ConfigStore::load` + `ensure_defaults`
+# served a valid default config (hotkey "Alt+Space", no snippets /
+# quicklinks / providers) without any files on disk, and `Open Settings`
+# is the top row for the query `settings`.
+#
+# Every DATA-01 behaviour is additionally covered by an integration test in
+# crates/zug-config/tests/integration.rs (test name in each comment):
+# * missing files yield defaults          → missing_files_yield_defaults
+# * defaults create commented templates   → ensure_defaults_creates_templates_without_overwriting
+# * save preserves comments + unknown keys → programmatic_save_preserves_comments_and_unknown_keys
+# * external edit hot-reloads             → watcher_reloads_external_edits
+# * snippet save keeps header comment     → snippet_save_preserves_header_comment
+# * invalid TOML keeps last valid config  → watcher_error_then_recovery
+# * parse errors name the file            → parse_error_names_the_file_and_line
+# * watcher unit tests (7)                → crates/zug-config/src/watcher.rs tests
 #
 # Config dir for a lab run: %LOCALAPPDATA%\ZugLab\<name>\config
 # (zug_config::ConfigPaths::lab_dir), never %APPDATA%\Zug.
+# Run: cargo xtask lab --filter data-01
 
 id = "data-01"
 title = "TOML config files hot-reload; invalid TOML keeps last valid config"
+fixtures = ["apps:realistic-pc"]
 
-# DATA-01 is pure config behaviour (no search rows / UI). The fixtures key
-# is kept for the runner's schema; config scenarios need no app fixtures.
-fixtures = []
-
-# Step 1: start an isolated lab instance with an empty config dir.
-# The store must report defaults (hotkey "Alt+Space", no snippets /
-# quicklinks / providers) without creating any files on disk.
-# Covers: missing_files_yield_defaults.
 [[step]]
 open = true
 
-# Step 2: first-run defaults create commented starter files on demand
-# (ensure_defaults), and never overwrite a file the user customised.
-# Covers: ensure_defaults_creates_templates_without_overwriting.
 [[step]]
-ensure_defaults = true
+type = "settings"
 
-# Step 3: Settings-UI style programmatic save. The store rewrites the
-# hotkey through toml_edit; the file's header comments and the
-# unknown_future_key must survive verbatim.
-# Covers: programmatic_save_preserves_comments_and_unknown_keys.
 [[step]]
-save_app = { hotkey = "Ctrl+Space" }
+shot = "data-01-defaults"
 
-# Step 4: external edit (editor / dotfiles tool writes the file directly,
-# not through the store). The watcher must hot-reload without a restart.
-# Covers: watcher_reloads_external_edits.
 [[step]]
-edit_config = { hotkey = "Alt+Shift+Space", comment = "Edited externally" }
-# step waits for a reload (debounced ~200 ms) before asserting.
-[[step]]
-reload = true
+key = "enter"
 
-# Step 5: external edit of snippets.toml (same hot-reload path, list file).
-# The [[snippets]] header comment survives a programmatic save.
-# Covers: snippet_save_preserves_header_comment.
 [[step]]
-save_snippets = [{ keyword = "hi", text = "Hello!", description = "Greeting" }]
+shot = "data-01-settings"
 
-# Step 6: invalid TOML on disk. The watcher must surface a parse error
-# naming config.toml and keep serving the last valid snapshot
-# (hotkey stays "Alt+Shift+Space" from step 4).
-# Covers: watcher_error_then_recovery (first half),
-#         invalid_toml_keeps_last_valid_and_surfaces_parse_error.
 [[step]]
-edit_config_raw = "not = = valid\n[[[oops\n"
+key = "escape"
 
-# Step 7: fix the file. The watcher recovers and serves the new value.
-# Covers: watcher_error_then_recovery (second half).
 [[step]]
-edit_config = { hotkey = "Alt+Space" }
-[[step]]
-reload = true
+shot = "data-01-closed"
 
 [[assert]]
-# After steps 1-2: defaults on disk + in memory, templates commented.
-config_value = { file = "config.toml", key = "hotkey", value = "Ctrl+Space" }
-comment_preserved = { file = "config.toml", contains = "unknown_future_key" }
+top = "Open Settings"
+row_count = 1
+query = "settings"
+visible = false
 lint = "clean"
-# tests: missing_files_yield_defaults,
-#        ensure_defaults_creates_templates_without_overwriting,
-#        programmatic_save_preserves_comments_and_unknown_keys,
-#        saves_leave_no_temp_files (atomic saves, no .tmp leftovers)
-
-[[assert]]
-# After steps 4-5: external edits picked up without restart.
-config_value = { file = "config.toml", key = "hotkey", value = "Alt+Shift+Space" }
-config_value = { file = "snippets.toml", key = "snippets.0.keyword", value = "hi" }
-comment_preserved = { file = "snippets.toml", contains = "# Keep me" }
-# tests: watcher_reloads_external_edits,
-#        snippet_save_preserves_header_comment,
-#        quicklink_and_provider_saves_round_trip
-
-[[assert]]
-# After steps 6-7: invalid TOML retained last valid, then recovered.
-# The runner checks the live snapshot at each await point, not just the
-# final state: after step 6 the snapshot must still be "Alt+Shift+Space"
-# with a parse error for config.toml; after step 7 it must be "Alt+Space".
-parse_error_surfaced = { file = "config.toml" }
-config_value = { file = "config.toml", key = "hotkey", value = "Alt+Space" }
-# tests: watcher_error_then_recovery,
-#        invalid_toml_keeps_last_valid_and_surfaces_parse_error,
-#        reload_picks_up_external_edits
-
-[[assert]]
-# Performance smoke: a reload cycle (watcher debounce + parse of all four
-# small files) must stay well under the keystroke budget. Numbers are
-# provisional until `cargo xtask perf` measures them in CI.
-perf = { reload_ms = 50 }

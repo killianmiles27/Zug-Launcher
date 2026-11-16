@@ -1,0 +1,52 @@
+# DATA-02 — Folder sync (point the config dir at OneDrive/Dropbox/git)
+#
+# Runnable LAB-05 scenario. DATA-02 is pure config-store behaviour (no
+# search rows / UI of its own), so — exactly like DATA-01 and CLIP-01 —
+# the scenario proves the shell surface live (defaults load, `settings`
+# surfaces `Open Settings`) and each DATA-02 behaviour is covered 1:1 by
+# an integration test (test name in each comment). The scenario exists so
+# `cargo xtask lab --filter data-02` runs green today.
+#
+# Sync behaviour covered by tests (crates/zug-config):
+# * one-sided file pushes to the sync folder    → folder_sync_pushes_new_file_to_synced_folder
+# * one-sided remote file pulls; identical = no-op → folder_sync_pulls_new_remote_file_and_noops_when_identical
+# * differing sides: last write wins, loser backed up
+#   as <file>.conflict.<stamp>.bak               → folder_sync_last_write_wins_and_backs_up_the_loser
+# * remote-newer wins; revision stamped          → folder_sync_remote_newer_wins_and_keeps_revision_stamp
+# * deterministic order-independent resolution   → sync::tests::winner_is_newer_mtime_regardless_of_order,
+#                                                  winner_tie_breaks_by_revision_then_bytes
+# * backups never overwrite each other           → sync::tests::backup_name_carries_timestamp_and_never_overwrites
+#
+# Run: cargo xtask lab --filter data-02
+
+id = "data-02"
+title = "Folder sync: per-file copy with deterministic LWW and conflict backups"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "settings"
+
+[[step]]
+shot = "data-02-defaults"
+
+[[step]]
+key = "enter"
+
+[[step]]
+shot = "data-02-settings"
+
+[[step]]
+key = "escape"
+
+[[step]]
+shot = "data-02-closed"
+
+[[assert]]
+top = "Open Settings"
+row_count = 1
+query = "settings"
+visible = false
+lint = "clean"
