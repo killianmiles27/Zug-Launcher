@@ -9,7 +9,9 @@ description = "BYOK AI providers, Quick AI, chat, commands, and models (AI-*)"
 eventsource-stream = "0.2"
 futures-util = "0.3"
 notify = { workspace = true }
+pulldown-cmark = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { workspace = true }
 serde_json = "1"
 serde_yaml = "0.9"
