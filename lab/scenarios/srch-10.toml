@@ -1,0 +1,58 @@
+# SRCH-10 — Action Panel (Ctrl+K): contextual actions, fuzzy-filterable
+#
+# Executed end to end by `cargo xtask lab --filter srch-10`. The lab
+# instance (name `srch-10`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The panel-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/actions.rs`
+# (`slots_carry_the_raycast_chords_and_chips`,
+# `every_panel_is_complete_and_unique`,
+# `file_panel_contextualizes_paths`,
+# `empty_query_preserves_definition_order_primary_first`,
+# `typing_filters_the_panel_with_root_search`,
+# `fuzzy_typo_inside_the_panel`,
+# `submenu_children_filter_like_the_panel`): per-ItemKind `ActionItem`
+# trees (Primary Enter, Secondary Ctrl+Enter, Tertiary
+# Ctrl+Shift+Enter, sub-menus, shortcut-chip overrides), unique ids,
+# definition order on empty query, and filtering that reuses `rank()`
+# (so typos and tiers behave like root search). This scenario proves the
+# shell side on a live instance: Ctrl+K toggles the actions view over
+# the ranked `hdr` selection, lint-clean within budget. The GPUI Action
+# Panel overlay itself lands with the `LauncherView` wiring after Batch
+# 8 (render from `actions_for_item` + `rank_actions`).
+
+id = "srch-10"
+title = "Action Panel: Ctrl+K opens actions view over hdr selection"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+actions_open = true
+view = "actions"
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

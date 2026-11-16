@@ -1,0 +1,61 @@
+# SRCH-04 — Favorites section (ordered pins, Ctrl+F toggle, Ctrl+1..9)
+#
+# Executed end to end by `cargo xtask lab --filter srch-04`. The lab
+# instance (name `srch-04`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The favorite-model half is proven by the
+# `zug-search` unit tests in `crates/zug-search/src/favorites.rs`
+# (`toggle_adds_and_removes`, `full_list_refuses_new_pins_and_clear_frees_slots`,
+# `move_up_and_down_clamp_at_both_ends`, `ctrl_digits_resolve_and_round_trip`,
+# `compact_strip_carries_digits_in_order`,
+# `split_favorites_puts_pins_first_in_manager_order`,
+# `favorites_sections_prepend_one_favorites_header`): the ordered manager
+# (deduped, capped at 9 for Ctrl+1..9 like `window_mode`), Ctrl+Shift+↑/↓
+# reordering with clamping, the Favorites-first split, and the compact
+# strip export. The coordinator wires the Favorites section + Ctrl+F
+# toggle + compact strip into `LauncherView` after Batch 8; this
+# scenario proves the shell side on a live instance: the launcher opens,
+# the Ctrl+F chord routes (event log), ranking still answers `hdr`, and
+# the layout stays lint-clean within budget.
+
+id = "srch-04"
+title = "Favorites: Ctrl+F routes, hdr still ranks Toggle HDR"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+key = "ctrl+f"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "after-ctrl-f"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+event = { kind = "key", detail = "ctrl+f" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
