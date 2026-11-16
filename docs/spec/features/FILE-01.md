@@ -4,7 +4,7 @@ title: Instant filename index (NTFS MFT + USN journal)
 area: File search
 priority: P0
 phase: 2
-status: in-review
+status: blocked
 depends_on: [SRCH-01]
 crate: zug-index (+ zug-indexer svc)
 lane: muse+sol-review
