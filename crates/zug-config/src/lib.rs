@@ -20,13 +20,29 @@
 
 pub mod error;
 pub mod paths;
+// CORE-22: Settings IA, searchable entries, live view-model.
+pub mod settings;
 pub mod store;
 pub mod types;
 pub mod watcher;
 
 pub use error::ConfigError;
 pub use paths::{atomic_write, ConfigFile, ConfigPaths, APP_NAME, CONFIG_DIR_ENV, LAB_ENV};
-pub use store::ConfigStore;
+pub use store::{ConfigStore, ReloadListener};
+// CORE-22: see `settings` module docs.
+pub use settings::{
+    ConfigKey,
+    SettingEntry,
+    SettingKind,
+    SettingValue,
+    SettingsModel,
+    SettingsPage,
+    entries_for_page,
+    entry_by_id,
+    pages_with_matches,
+    search_entries,
+    SETTING_ENTRIES,
+};
 pub use types::{
     AppConfig, ConfigSnapshot, Provider, ProvidersFile, Quicklink, QuicklinksFile, Snippet,
     SnippetsFile,

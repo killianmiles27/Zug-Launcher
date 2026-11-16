@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use toml_edit::{DocumentMut, Item as EditItem, Value as EditValue};
 
@@ -10,16 +10,33 @@ use crate::paths::{atomic_write, templates, ConfigFile, ConfigPaths};
 use crate::types::{AppConfig, ConfigSnapshot, Provider, Quicklink, Snippet};
 use crate::ConfigError;
 
+/// A live-reload callback: invoked with the fresh snapshot on every
+/// successful [`ConfigStore::reload`] (watcher or programmatic save).
+///
+/// Listeners must not call back into the store while the store lock is
+/// held — reload invokes them after the snapshot swap, so reading the
+/// store (`snapshot()`) from a listener is safe.
+pub type ReloadListener = Arc<dyn Fn(&ConfigSnapshot) + Send + Sync>;
+
 /// Owns one config directory and a shared snapshot of its contents.
 ///
 /// Reads are cheap clones of the snapshot; writes go through
 /// `toml_edit` so existing user comments and formatting survive a
 /// programmatic save (e.g. from the Settings UI). All saves are atomic
 /// (temp file + rename) and trigger a reload of the shared snapshot.
-#[derive(Debug)]
 pub struct ConfigStore {
     paths: ConfigPaths,
     snapshot: RwLock<ConfigSnapshot>,
+    listeners: RwLock<Vec<ReloadListener>>,
+}
+
+impl std::fmt::Debug for ConfigStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigStore")
+            .field("paths", &self.paths)
+            .field("listeners", &self.listeners.read().map(|l| l.len()).unwrap_or(usize::MAX))
+            .finish()
+    }
 }
 
 impl ConfigStore {
@@ -34,6 +51,7 @@ impl ConfigStore {
         Self {
             paths,
             snapshot: RwLock::new(snapshot),
+            listeners: RwLock::new(Vec::new()),
         }
     }
 
@@ -44,6 +62,7 @@ impl ConfigStore {
         Self {
             paths,
             snapshot: RwLock::new(snapshot),
+            listeners: RwLock::new(Vec::new()),
         }
     }
 
@@ -67,6 +86,17 @@ impl ConfigStore {
         self.snapshot.read().expect("config snapshot lock").clone()
     }
 
+    /// Registers a callback invoked with every freshly reloaded snapshot.
+    ///
+    /// The Settings model uses this for live reload: an external edit
+    /// (watcher) or a programmatic save updates the UI without polling.
+    pub fn add_reload_listener(&self, listener: ReloadListener) {
+        self.listeners
+            .write()
+            .expect("config listeners lock")
+            .push(listener);
+    }
+
     /// Loads all four files from disk; absent files decode as defaults.
     ///
     /// On success the shared snapshot is replaced; on failure (parse error
@@ -74,6 +104,11 @@ impl ConfigStore {
     pub fn reload(&self) -> Result<ConfigSnapshot, ConfigError> {
         let snap = Self::load_snapshot(&self.paths)?;
         *self.snapshot.write().expect("config snapshot lock") = snap.clone();
+        // Invoke after the swap (no store lock held): listeners may read
+        // the store without deadlocking.
+        for listener in self.listeners.read().expect("config listeners lock").iter() {
+            listener(&snap);
+        }
         Ok(snap)
     }
 
@@ -152,6 +187,16 @@ impl ConfigStore {
             doc["reduce_motion"] = EditValue::from(cfg.reduce_motion).into();
             doc["show_quick_ai_hint"] = EditValue::from(cfg.show_quick_ai_hint).into();
             doc["launch_at_login"] = EditValue::from(cfg.launch_at_login).into();
+            doc["window_gap_px"] = EditValue::from(i64::from(cfg.window_gap_px)).into();
+            doc["search_sensitivity_pct"] =
+                EditValue::from(i64::from(cfg.search_sensitivity_pct)).into();
+            doc["interface_scale_pct"] = EditValue::from(i64::from(cfg.interface_scale_pct)).into();
+            doc["compact_mode"] = EditValue::from(cfg.compact_mode).into();
+            doc["cloud_sync_enabled"] = EditValue::from(cfg.cloud_sync_enabled).into();
+            doc["sync_folder"] = EditValue::from(cfg.sync_folder.as_str()).into();
+            doc["quick_ai_hotkey"] = EditValue::from(cfg.quick_ai_hotkey.as_str()).into();
+            doc["actions_hotkey"] = EditValue::from(cfg.actions_hotkey.as_str()).into();
+            doc["keyboard_navigation"] = EditValue::from(cfg.keyboard_navigation).into();
         })
     }
 

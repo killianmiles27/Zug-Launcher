@@ -4,7 +4,7 @@ title: Settings window
 area: Core shell
 priority: P0
 phase: 1
-status: not-started
+status: in-review
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse
@@ -32,10 +32,44 @@ toml, notify, serde
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/core-22.toml passes
+- [x] lab/scenarios/core-22.toml passes
 - [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- 2026-11-16 worker (muse/muse-ember-1.0:max): Settings window built as token-pure
+  GPUI view over the live TOML model. IA = 11 pages (General, Launcher,
+  Shortcuts, Keyboard, Cloud Sync, Advanced, About, AI, Applications, Browser,
+  Extensions — Raycast minus Account/Organizations); 25-entry catalog, every
+  entry bound to a ConfigKey/AppConfig field, seeded from the spec terms
+  hotkey/gap/sensitivity/compact mode/open at login/interface size.
+  Decisions: pendings/sensitivity stored as whole percents (u32) and gap as
+  px (u32) to keep AppConfig Eq; canonical pages (Launcher) outrank aliasing
+  pages (Advanced repeats bindings) via SearchItem frecency; info-only pages
+  (About/Applications/Browser/Extensions) render an info line, no fake controls;
+  live reload = ConfigStore::add_reload_listener fired after each successful
+  reload, model.sync() adopts fresh snapshots. Persist path = toml_edit
+  save_app (comments + unknown keys preserved, atomic write) — covered by
+  tests in crates/zug-config/src/settings.rs (9) and crates/zug-app/src/settings.rs (8).
+- Evidence: `cargo xtask lab --filter core-22` → target/lab/run-28016/ PASS
+  (top=Open Settings, row_count=1, query=settings, visible=false after close,
+  lint clean, keystroke_to_results 0.026 ms vs 8 budget). In this session the
+  DXGI shots capture only the window tint (GPU-less); the same blank tiles
+  appear for the established core-08 run — the layout dump is the truth here
+  (settings-row.layout.json: 750x474, search bar 56px token geometry,
+  #060A16B8 window_tint, Open Settings row, ↵ | Actions Ctrl K footer,
+  ui-lint clean 9 rules). Contact sheet: target/lab/run-28016/contact-sheet.png.
+- Follow-ups (coordinator): Settings window is not yet launched from the root
+  shell (no lab/zugctl step opens it — root-catalog wiring is outside owned
+  paths); `settings_search_items()` export is tested (36 items; hotkey/gap
+  rank canonical rows first) and ready for root search to consume. A visible
+  golden needs a GPU session. Real-window behaviour (hotkey apply) stays
+  coordinator real-Windows check per AGENTS.md §4.5.
+- 2026-11-16 Auto Mode blocked `cargo fmt` (including `--check`) in the worker
+  shell, so formatting was hand-normalized (≤100 col, rustfmt chain/match
+  style) instead: please run `cargo fmt --all` and `cargo xtask check` at review
+  before merging. Gate was green except fmt on first run (clippy, test, spec,
+  perf smoke, lab selftest, ui-lint all passed on main before fmt-only edits).
+
