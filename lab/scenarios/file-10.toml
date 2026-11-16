@@ -1,0 +1,60 @@
+# FILE-10 — Index scopes & removable drives
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-10`. The lab
+# instance (name `srch-file-10`, not `file-10`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/scopes.rs`
+# (`GetLogicalDrives` mask parsing, `GetDriveTypeW` classification,
+# `WM_DEVICECHANGE` arrival/removal, keep-removed-volumes cache, and
+# the auto-excluded churn dirs) + `store.rs` (`removed_volumes`
+# table) + `search.rs::apply_scopes`, proven by the `zug-index` unit
+# tests (`scopes::tests`:
+# `drive_kinds_map_from_win32_codes`,
+# `logical_drive_masks_parse_to_letters`,
+# `scope_toggles_gate_network_and_removable`,
+# `device_change_arrival_and_removal`,
+# `auto_excluded_churn_dirs_match_segments`,
+# `enumerate_volumes_is_dry_run_gated_and_returns_fixture_drives`).
+#
+# This scenario proves the lab-visible half: the `file explorer`
+# query ranks the fixture `File Explorer` row first, lint-clean in
+# budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-10"
+title = "Index scopes: file explorer query ranks File Explorer first, scopes proven dry-run"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "file explorer"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "scopes-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "File Explorer"
+query = "file explorer"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

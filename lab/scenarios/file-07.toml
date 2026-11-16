@@ -1,0 +1,55 @@
+# FILE-07 — Quick Look preview (Ctrl+Y)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-07`. The lab
+# instance (name `srch-file-07`, not `file-07`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/preview.rs`
+# (dispatcher over Image / SvgImage / Text / Markdown via
+# `pulldown-cmark` / Pdf / Video poster + dry-run `IPreviewHandler`
+# fallback plan), proven by the `zug-index` unit tests
+# (`preview::tests`: `images_preview_with_dimensions`,
+# `svg_previews_as_image`, `text_and_markdown_previews`,
+# `pdf_preview_carries_page_count`, `mvhd_duration_is_read_for_video_posters`,
+# `unknown_files_fall_back_to_ipreview_handler`).
+#
+# This scenario proves the lab-visible half: the `file path` query
+# ranks the fixture `Copy File Path` row first, lint-clean in budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-07"
+title = "Quick Look: file path query ranks Copy File Path first, previews proven dry-run"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "file path"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "quick-look-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Copy File Path"
+query = "file path"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

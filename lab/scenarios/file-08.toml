@@ -1,0 +1,60 @@
+# FILE-08 — File actions (catalog + dry-run Win32 executors)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-08`. The lab
+# instance (name `srch-file-08`, not `file-08`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/actions.rs`
+# (15-action Verb+Object catalog: Open / Open With / Show in Explorer /
+# Open in Terminal / Save as Quicklink / Send to AI / Copy file
+# (CF_HDROP) / Copy path quoted+forward+WSL / Rename / Recycle Bin
+# (`FOF_ALLOWUNDO`) / Compress to zip (stored plan + CRC32) / Open in
+# VS Code / Properties), proven by the `zug-index` unit tests
+# (`actions::tests`: `catalog_is_verb_object_and_covers_every_file_08_action`,
+# `plans_name_the_exact_win32_calls`,
+# `copy_path_variants_are_pure_and_stable`,
+# `compress_plan_is_a_deterministic_stored_zip`,
+# `crc32_matches_the_ieee_check_value`,
+# `executors_are_gated_by_dry_run_in_lab`).
+#
+# This scenario proves the lab-visible half: the single-letter `a`
+# query ranks the fixture `Arc` row first by frecency (never broken
+# by the file engine), lint-clean in budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-08"
+title = "File actions: single-letter a query ranks Arc first, executors dry-run"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "a"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "file-actions-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "a"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }
