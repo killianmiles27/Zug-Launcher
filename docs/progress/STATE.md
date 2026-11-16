@@ -1,24 +1,12 @@
 # Current Progress State
 
-- **Updated:** 2026-11-16 22:42
-- **Current Phase:** Phases 1–5 Long-Tail Sweep (`SYS-16..28`, `WIN-18`, `CLIP-12`, `FILE-01..10`, `SNIP-01..04`, `EXT-02/07`, `CORE-15/19`, `WINT-06/11/15`)
-- **Done (108 / 180):**
-  - `LAB-01`..`LAB-10` (10)
-  - `CORE-03`..`CORE-14`, `CORE-16`..`CORE-18`, `CORE-20`..`CORE-24` (20)
-  - `SRCH-01`..`SRCH-06`, `SRCH-08`..`SRCH-17` (16)
-  - `CALC-01`..`CALC-05` (5)
-  - `APP-01`..`APP-10` (10)
-  - `CLIP-01`..`CLIP-11` (11)
-  - `QL-01`..`QL-03` (3)
-  - `DATA-01`..`DATA-04` (4)
-  - `WINT-01`..`WINT-03`, `WINT-05`, `WINT-07`..`WINT-10`, `WINT-12`..`WINT-14` (11)
-  - `AI-01`..`AI-12` (12)
-  - `EXT-01`, `EXT-03`..`EXT-06` (5)
-- **Merged & In Review (Real-Windows non-lab check in `NEEDS-USER.md`):** `WIN-01`..`WIN-17`, `WIN-19` (`zug-wm`), `SYS-01`..`SYS-15` (`zug-sys`)
-- **Blocked (Code merged on `main`, awaiting human smoke check with Raycast closed):** `CORE-01`, `CORE-02`, `SRCH-07`, `WINT-04` (`docs/progress/NEEDS-USER.md`)
-- **Pre-scaffolded on `main`:** `crates/zug-index` (`FILE-01..10`), `crates/zug-snip` (`SNIP-01..04`), `crates/zug-sys` (`SYS-16..28`), `crates/zug-win` (`WINT-06/15`), `crates/zug-ext` (`EXT-07`)
-- **In Flight (Muse Ember Max, strictly disjoint paths):**
-  - `clip-winv`: `[CLIP-12]` (`crates/zug-clip/**`)
-  - `win-vd`: `[WIN-18]` (`crates/zug-wm/**`)
-  - `sys-tail`: `[SYS-16..22]` (`crates/zug-sys/**`)
-- **Next Plan:** Verify `cargo xtask check` on `main`, launch `[FILE-01..05,07..10]` (`zug-index`, w/ `zug-oracle` audit on MFT/USN) + `[SNIP-01..04]` (`zug-snip`, w/ `zug-oracle` audit on `WH_KEYBOARD_LL`/`UIA`) + Codex Terra `[WINT-06,15]` (`zug-win`), then sweep `SYS-23..28`, `EXT-02/07`, `CORE-15/19`, `FILE-06`, `WINT-11`.
+- **Updated:** 2026-11-17 00:32
+- **Current Phase:** Implementation Sweep Complete (`Phases 1–5` built & merged on `main`)
+- **Feature Totals (180 / 180):** `done: 112` · `in-review: 59` · `blocked: 9` · `in-progress: 0` · `not-started: 0` · `ready now: 0`
+- **Blocked (9 — code merged on `main`, awaiting human real-Windows w/ Raycast closed or elevated admin run; see `docs/progress/NEEDS-USER.md`):**
+  - `CORE-01`, `CORE-02`, `CORE-15`, `SRCH-07`, `WINT-04`, `CLIP-12`, `SNIP-01` (safe real-Windows hook/hotkey checks with Raycast closed)
+  - `WINT-11` (user elevated `hosts` merge), `FILE-01` (user elevated `zug-indexer` SCM install + live C: MFT/USN timing check)
+- **Merged & In-Review (59 — awaiting real-Windows desktop check or `SNIP-01` / `FILE-01` dependency sign-off; see `docs/progress/NEEDS-USER.md`):**
+  - `WIN-01..19` (19, `zug-wm`), `SYS-01..28` (28, `zug-sys`), `SNIP-02..04` (3, `zug-snip`), `FILE-02..10` (9, `zug-index`)
+- **In Flight:** None (all worker worktrees and terminals closed).
+- **Next Plan:** User executes items in `docs/progress/NEEDS-USER.md` (safe real-Windows checks with Raycast closed + elevated `FILE-01`/`WINT-11` runs) and flips remaining `in-review`/`blocked` features to `done`.

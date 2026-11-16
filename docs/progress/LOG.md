@@ -81,3 +81,9 @@
 - Merged `ext-core` (`EXT-01,03,04,05,06`, 67 unit tests, 5 scenarios, `wasmtime 29` runtime + UI tree + git store); marked `CORE-14,18,24`, `EXT-01,03..06` `done` (**108 / 180 done**) and `CORE-02` `blocked` in `NEEDS-USER.md`.
 - Pre-wired `zug-sys` (`SYS-16..28`), `zug-wm` (`WIN-18`), `zug-win` (`WINT-06,15`), `zug-ext` (`EXT-07`), and scaffolded `crates/zug-index` (`FILE-01..10`) and `crates/zug-snip` (`SNIP-01..04`); dispatched `clip-winv` (`CLIP-12`), `win-vd` (`WIN-18`), and `sys-tail` (`SYS-16..22`).
 - Next: run `cargo xtask check` on `main`, dispatch `file-core` (`zug-index`), `snip-core` (`zug-snip`), and Terra `wint-terra` (`WINT-06,15`).
+
+## 2026-11-17 00:32 — Long-Tail Complete (All 180 / 180 Features Built on `main`)
+- Merged & hardened `SYS-16..22`, `SYS-23..28` (`com.rs` `ComGuard`, temp canonicalization/reparse skip, verified `explorer.exe` restart), `CLIP-12`, `WIN-18` (build-adaptive COM `win32.rs`), `SNIP-01..04` (`LLKHF_INJECTED`, TID/`ToUnicodeEx(0x4)`, off-hook STA UIA, chrono/calc bounds), `CORE-15/19`, `EXT-02/07` (`NodeHost`, `SystemFunction036` link fix), `WINT-11` (`FocusSession` + `hosts_block.rs`), and `FILE-01..10` (USN V2/V3 128-bit, fixed-point FRN/volume/cascade SQLite store, full-text `content.rs`, 9 scenarios).
+- Closed all worker worktrees and terminals; every feature's implementation, unit tests, and lab scenarios now live on `main` (`0` features `not-started`, `0` `in-progress`, `0` `ready now`).
+- Remaining items require human real-Windows (Raycast-closed) or elevated admin execution and are itemized in `docs/progress/NEEDS-USER.md` (`112` `done`, `59` `in-review`, `9` `blocked` across `180` total features).
+- Final `RUST_TEST_THREADS=1 cargo xtask check` and `cargo xtask spec check` verified green on `main`.
