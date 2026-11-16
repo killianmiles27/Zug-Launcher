@@ -35,11 +35,7 @@
 //! Tests use in-memory stdio pipe pairs, manually pumped
 //! ([`CompatHost::pump_once`]) or on one `serve` thread, an injected
 //! [`CompatLauncher`] closure instead of a real launch, and a
-//! synthetic frontmost app. Real subprocess spawning is stubbed at
-//! [`spawn_node_host`] (always [`CompatError::NotAvailable`]); the
-//! actual spawn + reap belongs in the `zug-app` host wiring, which is
-//! outside this task's owned paths — see the Notes in
-//! `docs/spec/features/EXT-02.md`.
+//! synthetic frontmost app. Real subprocess spawning requires explicit opt-in.
 //!
 //! Lab (`lab/scenarios/ext-02.toml`, same `srch-` pattern as EXT-01):
 //! the compat runtime is not in the lab ranking loop, so the scenario
@@ -2606,17 +2602,55 @@ impl Default for NodeSpawnConfig {
     }
 }
 
-/// Gate for spawning the compat Node process — deliberately
-/// spawn-free.
-///
-/// A real spawn belongs in the `zug-app` host wiring (outside this
-/// task's owned paths), where the 60 s idle-kill policy can be
-/// enforced. This stub never spawns, in any environment: dry-run
-/// records the intent and returns [`CompatError::NotAvailable`], the
-/// `ZUG_COMPAT_NODE=1` opt-in is required otherwise, and a missing
-/// shim script also fails closed. Tests assert this contract (no
-/// child process can appear).
-pub fn spawn_node_host(config: &NodeSpawnConfig, _session: CompatSession) -> CompatResult<()> {
+/// Owned Node process and its RPC session. Dropping it terminates and reaps the child.
+pub struct NodeHost {
+    child: std::process::Child,
+    /// RPC session used by the host driving the pipes.
+    pub session: CompatSession,
+    last_activity: std::time::Instant,
+}
+
+impl std::fmt::Debug for NodeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeHost")
+            .field("child", &self.child)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NodeHost {
+    /// Access the child pipes to drive JSON-RPC.
+    pub fn child_mut(&mut self) -> &mut std::process::Child {
+        &mut self.child
+    }
+    /// Record activity after processing a request or response.
+    pub fn touch(&mut self) {
+        self.last_activity = std::time::Instant::now();
+    }
+    /// Kill and reap an idle child; the owner should call this periodically.
+    pub fn reap_if_idle(&mut self) -> std::io::Result<bool> {
+        if self.last_activity.elapsed() < std::time::Duration::from_secs(IDLE_KILL_AFTER_SECS) {
+            return Ok(false);
+        }
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+            self.child.wait()?;
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for NodeHost {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None) | Err(_)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+/// Spawn the opted-in shim with piped stdio; dry-run always fails closed.
+pub fn spawn_node_host(config: &NodeSpawnConfig, session: CompatSession) -> CompatResult<NodeHost> {
     let detail = format!(
         "program={:?} script={:?}",
         config.node_program,
@@ -2627,7 +2661,7 @@ pub fn spawn_node_host(config: &NodeSpawnConfig, _session: CompatSession) -> Com
             message: "node spawn skipped in dry-run".to_owned(),
         });
     }
-    if std::env::var_os(SPAWN_OPT_IN_ENV).is_none() {
+    if std::env::var(SPAWN_OPT_IN_ENV).as_deref() != Ok("1") {
         return Err(CompatError::NotAvailable {
             message: format!("set {SPAWN_OPT_IN_ENV}=1 to spawn a real node compat process"),
         });
@@ -2637,8 +2671,23 @@ pub fn spawn_node_host(config: &NodeSpawnConfig, _session: CompatSession) -> Com
             message: format!("shim script not found: {:?}", config.shim_script),
         });
     }
-    Err(CompatError::NotAvailable {
-        message: "real spawn lives in the zug-app host wiring (follow-up); gate passed".to_owned(),
+    let mut command = std::process::Command::new(&config.node_program);
+    command
+        .arg(&config.shim_script)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let child = command.spawn().map_err(|error| CompatError::NotAvailable {
+        message: format!("node spawn failed: {error}"),
+    })?;
+    Ok(NodeHost {
+        child,
+        session,
+        last_activity: std::time::Instant::now(),
     })
 }
 

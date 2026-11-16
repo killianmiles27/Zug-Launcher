@@ -42,6 +42,7 @@ pub mod calendar;
 pub mod emoji;
 pub mod focus_session;
 pub mod games;
+pub mod hosts_block;
 pub mod hyper;
 pub mod notes;
 pub mod run;

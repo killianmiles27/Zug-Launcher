@@ -110,3 +110,6 @@ clean; `cargo test -p zug-ext` 108/108 (24 new raycast_compat tests);
 budget). Contact sheet: `target/lab/run-17820/contact-sheet.png` (empty +
 "arc" states; placeholder, Quick AI Tab hint, row rhythm and footer match
 the shell from EXT-01/EXT-03).
+
+
+2026-11-17: The Node gate now requires the value 1 and returns an owned piped child, with caller-driven idle reaping and termination on drop. Host integration must call touch and reap_if_idle while servicing RPC.

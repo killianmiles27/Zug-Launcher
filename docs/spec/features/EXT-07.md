@@ -90,3 +90,6 @@ single-threaded. `perf --smoke`: keystroke p95 0.043 ms (budget 8),
 RAM/cold-start debug-build warnings only (initial-index etc. not
 measured by the lab probe). No new dependencies; no `tokio`
 added (blocking reqwest owns its runtime).
+
+
+2026-11-17: SystemRandom now links to SystemFunction036 and its unit test exercises the OS generator.
