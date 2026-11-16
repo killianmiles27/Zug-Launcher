@@ -1,0 +1,61 @@
+# CALC-01 — Inline calculator live result card.
+#
+# The scenario id is `srch-calc-01` (not `calc-01`) because lab
+# instances only install the unified zug-search evaluator when the lab
+# name starts with `srch-` (`should_install_unified_search` in
+# crates/zug-app/src/lab.rs, outside this task's owned paths). Follow-up
+# for the coordinator: generalize that check to include `calc-` names and
+# relax the id back to `calc-01` (the file name already stays calc-01.toml).
+#
+# Executed end to end by `cargo xtask lab --filter calc-01`. No global hotkey
+# or hook is installed (AGENTS.md §2.2); the lab instance asserts the root
+# shell integration point for the calculator: a calculator query ranks the
+# synthetic Calculator row first (`is_calculator_query` in zug-search, the
+# row the coordinator-authorized LauncherView wiring will replace with the
+# full result card from `zug_calc::CalResult::to_card()` after Batch 7
+# merges). The computed value itself (`52% of 900` -> `468`) is proved in
+# the zug-calc unit tables (`raycast_percentages`), the shots here prove
+# the live row renders cleanly, and `ui-lint` is clean on every shot.
+
+id = "srch-calc-01"
+title = "Inline calculator: Raycast percentage query ranks the Calculator row first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "52% of 900"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "percent-query"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "52% of 900"
+query = "52% of 900"
+row_count = 1
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

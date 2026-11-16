@@ -1,0 +1,61 @@
+# CALC-02 — Units & conversions live result card.
+#
+# The scenario id is `srch-calc-02` (not `calc-02`) because lab
+# instances only install the unified zug-search evaluator when the lab
+# name starts with `srch-` (`should_install_unified_search` in
+# crates/zug-app/src/lab.rs, outside this task's owned paths). Follow-up
+# for the coordinator: generalize that check to include `calc-` names and
+# relax the id back to `calc-02` (the file name already stays calc-02.toml).
+#
+# Executed end to end by `cargo xtask lab --filter calc-02`. Same shell
+# contract as calc-01: `5 km to miles` is a calculator query, so the
+# synthetic Calculator row ranks first and `ui-lint` stays clean. The
+# converted value (5 km -> 3.106... miles, plus the custom paths dBm,
+# `rem` <-> `px`, musical notes and transfer time) is proved in the
+# zug-calc unit tables (`lengths_and_data_convert_via_fend`,
+# `dbm_and_music_notes`, `transfer_time_divides_bytes_by_rate`); the
+# full result card follows `CalResult::to_card()` once the coordinator
+# wires it into `LauncherView` after Batch 7 merges.
+
+id = "srch-calc-02"
+title = "Units & conversions: length conversion ranks the Calculator row first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "5 km to miles"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "length-conversion"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "5 km to miles"
+query = "5 km to miles"
+row_count = 1
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
