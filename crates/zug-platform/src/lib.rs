@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub mod hotkey;
+pub mod monitor;
 
 /// Test-only lock serializing updates of process-wide lab mode.
 ///
