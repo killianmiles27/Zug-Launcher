@@ -1,0 +1,44 @@
+# CLIP-01 — Clipboard capture (all formats).
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# clipboard rows yet (that is CLIP-02/03's owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on the
+# shot — while every clipboard behaviour it stands for is asserted
+# deterministically in crates/zug-clip unit tests (no host clipboard is
+# ever touched: listener + reader are dry-run gated, see capture.rs):
+#
+#   * kind classification (text/image/files/link/email/color) — kind::tests
+#   * multi-format copy grouped into one item, all blobs kept — item::tests
+#   * content-hash dedupe + SQLite WAL persistence — store::tests
+#   * dry-run gating of AddClipboardFormatListener / OpenClipboard —
+#     capture::tests::listener_and_reader_are_dry_run_gated
+#   * LAB-10 fake history maps to capture kinds —
+#     capture::tests::lab_fake_history_maps_to_capture_kinds
+#
+# Proposed clipboard steps for the runner once CLIP-02 wires history
+# rows (unsupported keys today, so kept as comments):
+#   [[step]] clipboard_capture = { formats = ["CF_UNICODETEXT", "HTML Format"], source_app = "Notepad++" }
+#   [[step]] clipboard_assert  = { top = "todo: hdr calibration screenshots", kind = "text" }
+
+id = "clip-01"
+title = "Clipboard capture smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "clipboard-capture"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
