@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub mod hotkey;
+pub mod instance_lock;
 pub mod monitor;
 pub mod window_lifecycle;
 
