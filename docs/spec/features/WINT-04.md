@@ -4,7 +4,7 @@ title: Hyper Key (Caps Lock → Ctrl+Alt+Shift+Win)
 area: Windows integration
 priority: P1
 phase: 2
-status: in-review
+status: blocked
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse+sol-review
