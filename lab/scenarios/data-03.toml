@@ -1,0 +1,56 @@
+# DATA-03 — Import from Raycast (snippets + quicklinks + providers.yaml)
+#
+# Runnable LAB-05 scenario. DATA-03 is pure import behaviour (parses
+# Raycast exports into Snippet / Quicklink / Provider values; no search
+# rows / UI of its own), so — exactly like DATA-01 and CLIP-01 — the
+# scenario proves the shell surface live (defaults load, `settings`
+# surfaces `Open Settings`) and each DATA-03 behaviour is covered 1:1 by
+# a unit test in crates/zug-config/src/raycast_import.rs (test name in
+# each comment). The scenario exists so
+# `cargo xtask lab --filter data-03` runs green today.
+#
+# Import behaviour covered by tests:
+# * snippets JSON array (keyword/title, text/content aliases) → imports_snippet_json_array
+# * wrapped { "snippets": [...] } object form                 → imports_wrapped_snippet_object
+# * quicklinks JSON {name, link, iconName, openWith}          → imports_quicklinks_with_icon_and_open_with
+# * providers.yaml list (id, base_url, models)                → imports_providers_yaml_list
+# * .rayconfig detected + graceful error (never partial data) → rayconfig_is_detected_and_reported_gracefully
+# * malformed JSON/YAML errors without panicking              → malformed_imports_error_without_panicking
+#
+# Note (see the feature Notes): `.rayconfig` is an encrypted binary
+# archive and cannot be imported directly; users re-export snippets and
+# quicklinks as JSON in Raycast Settings and import those instead.
+#
+# Run: cargo xtask lab --filter data-03
+
+id = "data-03"
+title = "Raycast import: snippets and quicklinks JSON, providers.yaml, .rayconfig error"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "settings"
+
+[[step]]
+shot = "data-03-defaults"
+
+[[step]]
+key = "enter"
+
+[[step]]
+shot = "data-03-settings"
+
+[[step]]
+key = "escape"
+
+[[step]]
+shot = "data-03-closed"
+
+[[assert]]
+top = "Open Settings"
+row_count = 1
+query = "settings"
+visible = false
+lint = "clean"
