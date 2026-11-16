@@ -4,7 +4,7 @@ title: Snippet keyword expansion (system-wide)
 area: Snippets
 priority: P0
 phase: 2
-status: in-review
+status: blocked
 depends_on: [CORE-01]
 crate: zug-snip
 lane: muse+sol-review
