@@ -17,6 +17,14 @@
 //!    suppression in the dry-run log and returns
 //!    [`HotkeyError::SuppressedInLab`] *before* any OS call.
 //!
+//! **Injected-event filtering** (Win32 limitation): `WM_HOTKEY` carries no
+//! `LLKHF_INJECTED` flag and does not identify its source, so the
+//! `RegisterHotKey` path cannot tell a physical Alt+Space from a synthetic
+//! `SendInput` one. Only the `WH_KEYBOARD_LL` fallback observes
+//! `KBDLLHOOKSTRUCT.flags` and can filter `LLKHF_INJECTED` via this state
+//! machine. The pure machine accepts injected synthetic events; the
+//! `WM_HOTKEY` path never supplies that flag.
+//!
 //! The elevated-app note from the spec is honoured by running the hotkey
 //! thread at the caller's integrity (no elevation, no UAC): the low-level
 //! fallback still sees elevated input only when Zug runs at that integrity,
@@ -367,6 +375,43 @@ impl HotkeyStateMachine {
         self.modifiers = ModifierState::default();
     }
 
+    /// Seeds keys that are already physically held at hook-install time.
+    ///
+    /// Each `(vk, extended)` pair is recorded as pressed and any modifier
+    /// is applied, without firing a trigger. The low-level fallback calls
+    /// this with the current `GetAsyncKeyState` snapshot so that a Ctrl,
+    /// Shift, Win, Alt (including an AltGr pair) or Space held *before*
+    /// install is already visible to the next fed event: pre-held Ctrl
+    /// yields `ChordMismatch`, pre-held extended right Alt + Ctrl yields
+    /// `AltGrSuppressed`, and a pre-held Space yields `RepeatSuppressed` for
+    /// its first repeat instead of a spurious trigger. There is a best-
+    /// effort race between the snapshot and hook installation; later key
+    /// transitions reconcile state.
+    pub fn seed_held_keys(&mut self, held: &[(u32, bool)]) {
+        for &(vk, extended) in held {
+            if !self.pressed.contains(&vk) {
+                self.pressed.insert(vk);
+            }
+            let mut flags = LLKHF_DOWN;
+            if extended {
+                flags |= LLKHF_EXTENDED;
+            }
+            self.apply_modifier_down(KeyEvent {
+                vk,
+                flags,
+                down: true,
+            });
+        }
+    }
+
+    /// Creates a machine pre-seeded with already-held keys (see
+    /// [`Self::seed_held_keys`]).
+    pub fn with_held_keys(def: HotkeyDef, held: &[(u32, bool)]) -> Self {
+        let mut machine = Self::new(def);
+        machine.seed_held_keys(held);
+        machine
+    }
+
     /// Feeds one event and returns the outcome. Toggle semantics: each fresh
     /// (non-repeat, non-injected, non-AltGr, exact-modifier) keydown of the
     /// main key fires, so the second press toggles — tap and chord are both
@@ -669,6 +714,44 @@ fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> 
 
 // ── Windows hotkey thread (RegisterHotKey + WH_KEYBOARD_LL fallback) ──
 
+/// Physical snapshot of held modifiers/main key for seeding the fallback
+/// machine at install. Uses `GetAsyncKeyState` (down = high bit `0x8000`).
+/// Only specific VKs are seeded: the low-level hook also reports specific
+/// VKs, so a seeded generic key would never receive its matching keyup and
+/// would linger as a ghost modifier. A held right Alt is seeded as
+/// extended (the physical key is extended); this is what lets a pre-held
+/// Ctrl + right Alt seed as AltGr.
+#[cfg(windows)]
+fn current_held_keys(def: HotkeyDef) -> Vec<(u32, bool)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    fn is_down(vk: u32) -> bool {
+        // SAFETY: `vk` is a virtual-key code; GetAsyncKeyState is a
+        // non-blocking state query with no ownership requirements.
+        let state = unsafe { GetAsyncKeyState(vk as i32) };
+        state as u16 & 0x8000 != 0
+    }
+    const TRACKED: [u32; 8] = [
+        VK_LMENU,
+        VK_RMENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    let mut held = Vec::new();
+    for &vk in &TRACKED {
+        if is_down(vk) {
+            held.push((vk, vk == VK_RMENU));
+        }
+    }
+    if !TRACKED.contains(&def.vk) && is_down(def.vk) {
+        held.push((def.vk, false));
+    }
+    held
+}
+
 #[cfg(windows)]
 fn hotkey_thread(
     def: HotkeyDef,
@@ -731,9 +814,15 @@ fn hotkey_thread(
             match hook {
                 Ok(hook) => {
                     let _ = ready_tx.send(Ok(RegistrationKind::LowLevelHook));
+                    // Reconcile initially held modifiers/main key so the first
+                    // events after install see the real keyboard state (see
+                    // `seed_held_keys`). Best-effort: keys may move between
+                    // the snapshot and hook installation; later transitions
+                    // reconcile.
+                    let initial = current_held_keys(def);
                     HOOK_CTX.with(|cell| {
                         *cell.borrow_mut() = Some(HookCtx {
-                            machine: HotkeyStateMachine::new(def),
+                            machine: HotkeyStateMachine::with_held_keys(def, &initial),
                             tx: tx.clone(),
                             def,
                         });
@@ -796,12 +885,17 @@ fn run_message_loop(
     // (WH_KEYBOARD_LL requires the installing thread to pump), while WM_HOTKEY
     // arrives via the same queue on the hotkey path. Polling (rather than a
     // blocking GetMessageW) lets Drop shut down by flag + join within ~5 ms
-    // without needing a cross-thread WM_QUIT.
-    loop {
+    // without needing a cross-thread WM_QUIT. Shutdown is checked inside
+    // the drain loop and WM_QUIT breaks the outer loop, so a busy queue can
+    // never stall Drop/close.
+    'outer: loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
         loop {
+            if shutdown.load(Ordering::Relaxed) {
+                break 'outer;
+            }
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
             // SAFETY: `msg` is valid storage for one retrieved message.
             let has = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
@@ -809,7 +903,7 @@ fn run_message_loop(
                 break;
             }
             if msg.message == WM_QUIT {
-                break;
+                break 'outer;
             }
             if msg.message == WM_HOTKEY {
                 let id = msg.wParam.0 as i32;
@@ -1177,6 +1271,59 @@ mod tests {
         m.reset();
         assert!(!m.is_pressed(VK_LMENU));
         assert_eq!(m.feed(KeyEvent::keydown(VK_SPACE)), HotkeyOutcome::Ignored);
+    }
+
+    #[test]
+    fn preheld_ctrl_yields_chord_mismatch() {
+        let def = HotkeyDef::launcher_default();
+        let mut m = HotkeyStateMachine::with_held_keys(def, &[(VK_LCONTROL, false)]);
+        assert!(m.modifiers().any_ctrl());
+        assert_eq!(m.feed(KeyEvent::keydown(VK_LMENU)), HotkeyOutcome::Ignored);
+        assert_eq!(
+            m.feed(KeyEvent::keydown(VK_SPACE)),
+            HotkeyOutcome::ChordMismatch
+        );
+    }
+
+    #[test]
+    fn preheld_shift_yields_chord_mismatch() {
+        let def = HotkeyDef::launcher_default();
+        let mut m = HotkeyStateMachine::with_held_keys(def, &[(VK_LSHIFT, false)]);
+        assert!(m.modifiers().any_shift());
+        assert_eq!(m.feed(KeyEvent::keydown(VK_LMENU)), HotkeyOutcome::Ignored);
+        assert_eq!(
+            m.feed(KeyEvent::keydown(VK_SPACE)),
+            HotkeyOutcome::ChordMismatch
+        );
+    }
+
+    #[test]
+    fn preheld_altgr_yields_altgr_suppressed() {
+        let def = HotkeyDef::launcher_default();
+        let mut m =
+            HotkeyStateMachine::with_held_keys(def, &[(VK_LCONTROL, false), (VK_RMENU, true)]);
+        assert!(m.modifiers().alt_gr_active());
+        assert_eq!(
+            m.feed(KeyEvent::keydown(VK_SPACE)),
+            HotkeyOutcome::AltGrSuppressed
+        );
+    }
+
+    #[test]
+    fn preheld_space_yields_repeat_suppressed() {
+        let def = HotkeyDef::launcher_default();
+        let mut m =
+            HotkeyStateMachine::with_held_keys(def, &[(VK_LMENU, false), (VK_SPACE, false)]);
+        assert!(m.is_pressed(VK_SPACE));
+        assert_eq!(
+            m.feed(KeyEvent::keydown(VK_SPACE)),
+            HotkeyOutcome::RepeatSuppressed
+        );
+        assert_eq!(m.feed(KeyEvent::keyup(VK_SPACE)), HotkeyOutcome::Ignored);
+        assert_eq!(
+            m.feed(KeyEvent::keydown(VK_SPACE)),
+            HotkeyOutcome::Triggered
+        );
     }
 
     #[test]
