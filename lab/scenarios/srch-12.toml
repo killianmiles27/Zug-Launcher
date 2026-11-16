@@ -1,0 +1,63 @@
+# SRCH-12 — Quick-select by number (Ctrl+1..9, numpad)
+#
+# Executed end to end by `cargo xtask lab --filter srch-12`. The lab
+# instance (name `srch-12`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The quick-select model half is proven
+# by the `zug-search` unit tests in
+# `crates/zug-search/src/quickselect.rs`
+# (`digits_map_to_row_indices`,
+# `numpad_and_ctrl_resolve_the_same_row`,
+# `selection_beyond_visible_rows_is_none`,
+# `badges_carry_digit_label_and_ctrl_hint`): digits 1-9 map to visible
+# row indices 0-8 (0 and 10+ are not quick-select digits), Ctrl+
+# digit and numpad resolve identically, jumps beyond the visible rows
+# return `None`, and every row carries its digit badge with the
+# `Ctrl+<digit>` shortcut hint. This scenario proves the shell side
+# on a live instance: the Ctrl+1 chord routes (event log, as in
+# srch-04) and a normal `hdr` query still ranks `Toggle HDR` first,
+# lint-clean within budget. The GPUI digit-badge rendering and jump
+# routing in `LauncherView` land after Batch 8 (eat from
+# `resolve_quick_select` / `badges_for_visible`).
+
+id = "srch-12"
+title = "Quick-select: Ctrl+1 routes, hdr still ranks Toggle HDR"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+key = "ctrl+1"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "after-ctrl-1"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+event = { kind = "key", detail = "ctrl+1" }
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

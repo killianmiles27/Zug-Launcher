@@ -18,7 +18,9 @@ use crate::store::Store;
 /// The optional [`Store`] adds learned signals (SRCH-02): the ranker reads
 /// two bulk maps once per keystroke (`frecency_map` + `query_learning_map`
 /// at [`RankConfig::now_epoch_secs`]) and adds them to the blended score.
-/// Without a store the config is exactly the LAB-07 ranking.
+/// With a store it also reads the SRCH-16 disabled-command set and skips
+/// those ids before scoring (disabled commands never rank). Without a
+/// store the config is exactly the LAB-07 ranking.
 #[derive(Clone)]
 pub struct RankConfig<'a> {
     /// Sensitivity (min score + typo budget).
@@ -135,6 +137,8 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> V
 
     // Learned signals (one scan each, only when a store is configured).
     let (frecency_map, query_map) = learned_maps(query, &parsed, &config);
+    // SRCH-16: disabled commands are excluded before scoring.
+    let disabled = disabled_ids(&config);
 
     // `%ENV%` path mode searches file-tree folders first.
     if let Some(term) = parsed.path_mode.as_deref() {
@@ -143,7 +147,7 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> V
 
     // Empty query: recents, catalog only, by frecency + priors.
     if parsed.tokens.is_empty() && parsed.ext_filter.is_none() {
-        return rank_empty(items, min_score, &frecency_map);
+        return rank_empty(items, min_score, &frecency_map, &disabled);
     }
 
     let short = parsed.is_short();
@@ -155,6 +159,9 @@ pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> V
     for (index, item) in items.iter().enumerate() {
         acron.push(acronym(&item.title));
         if short && item.kind.is_file_tree() {
+            continue;
+        }
+        if disabled.contains(&item.id) {
             continue;
         }
         if let Some(ext) = parsed.ext_filter.as_deref() {
@@ -292,6 +299,19 @@ fn group_fields_by_item(item_count: usize, fields: &[FlatField]) -> Vec<Vec<usiz
         }
     }
     grouped
+}
+
+/// Reads the SRCH-16 disabled-command set, or an empty set without a
+/// store. Errors degrade to empty (search must survive a broken DB).
+fn disabled_ids(config: &RankConfig<'_>) -> HashSet<String> {
+    match config.store {
+        Some(store) => store
+            .disabled_command_ids()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        None => HashSet::new(),
+    }
 }
 
 /// Reads the two bulk learned maps for `parsed.raw`, or empty maps without
@@ -610,10 +630,14 @@ fn rank_empty(
     items: &[SearchItem],
     min_score: f64,
     frecency_map: &HashMap<String, f64>,
+    disabled: &HashSet<String>,
 ) -> Vec<ScoredItem> {
     let mut out: Vec<ScoredItem> = Vec::new();
     for item in items {
         if item.kind.is_file_tree() {
+            continue;
+        }
+        if disabled.contains(&item.id) {
             continue;
         }
         let base = (item.frecency as f64 * 0.35).min(0.35);

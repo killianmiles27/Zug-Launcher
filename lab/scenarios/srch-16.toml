@@ -1,0 +1,56 @@
+# SRCH-16 — Command management (disable, reset ranking, copy deeplink)
+#
+# Executed end to end by `cargo xtask lab --filter srch-16`. The lab
+# instance (name `srch-16`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The management-model half is proven by
+# the `zug-search` unit tests in
+# `crates/zug-search/src/management.rs`
+# (`deeplink_strings_follow_kind_id_convention`,
+# `disable_hides_command_from_rank_and_reenable_restores_it`,
+# `reset_ranking_for_item_clears_only_that_item_and_global_clears_all`,
+# `filter_to_enabled_drops_only_disabled`) and
+# `crates/zug-search/src/store.rs`
+# (`command_states_default_enabled_and_round_trip`,
+# `disabled_command_ids_lists_only_disabled_sorted`): commands
+# disable/enable/persist via the SQLite `command_states` table,
+# disabled ids are skipped before scoring (a disabled Toggle HDR
+# stops ranking for `hdr` until re-enabled), per-item and global
+# ranking resets clear only learned signals, and `deeplink_for_item`
+# copies the `zug://{kind}/{id}` string (settings matching the
+# existing `actions.rs` copy-deep-link convention). The `Ctrl+K`
+# action rows in `LauncherView` land after Batch 8; this scenario
+# proves the shell side on a live instance: a normal `hdr` query
+# still ranks `Toggle HDR` first, lint-clean within budget.
+
+id = "srch-16"
+title = "Command management: ranking live, Toggle HDR still first"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
