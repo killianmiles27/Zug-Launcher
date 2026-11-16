@@ -5,7 +5,7 @@ area: Core shell
 priority: P0
 phase: 1
 status: not-started
-depends_on: [CORE-01]
+depends_on: [LAB-01]
 crate: zug-app
 lane: muse
 needs_admin: false
@@ -39,3 +39,4 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator (2026-11-16): `CORE-01` implementation + Sol review are merged on `main` (and `CORE-01` is marked `blocked` solely on manual Raycast-closed real-Windows smoke test in `docs/progress/NEEDS-USER.md`), so `depends_on` adjusted to `[LAB-01]` to unblock `CORE-03` and `SRCH-01`.

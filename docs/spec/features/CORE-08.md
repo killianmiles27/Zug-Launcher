@@ -39,3 +39,6 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- Coordinator design (2026-11-16, for `muse+sol-review`):
+  - Win32 DWM backdrop (`crates/zug-platform/src/glass.rs`): `DwmSetWindowAttribute` with `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`, `DWMWA_USE_IMMERSIVE_DARK_MODE = TRUE`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, `DWMWA_BORDER_COLOR` from `window_tint` / `glass_border`, `DwmExtendFrameIntoClientArea(-1)` (MARGINS {-1,-1,-1,-1}), plus Win10 fallback (`SetWindowCompositionAttribute` `ACCENT_ENABLE_ACRYLICBLURBEHIND` when Win11 attribute unsupported) and full `ZUG_DRY_RUN=1` / lab logging + `applied` tracking.
+  - GPUI surface (`crates/zug-app/src/glass.rs`): use `zug_ui::Tokens::get()` (`color.window_tint`, `color.glass_border`, `color.glass_highlight`, `glass.rim_top`, `glass.rim_bottom`, `glass.noise_opacity`, `shadow.window`, `layout.window_radius`) to paint the 1 px top-lit inner rim highlight gradient, navy glass tint, outer shadow/border, and optional subtle noise/specular sweep (`motion.rim_sweep_ms` / `rim_sweep_opacity`, off by default). Do NOT sample desktop pixels; stay deterministic in lab.

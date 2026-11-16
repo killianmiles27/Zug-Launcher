@@ -17,3 +17,9 @@
 - Fixed `zug-lab` parallel test race (`PLATFORM_TEST_MUTEX` in `lib.rs`, `log.rs`, `instance.rs`, `fixtures.rs`); verified 88/88 `zug-lab` unit tests and full `cargo xtask check` (152/152 selftest checks across 6 scenarios).
 - Marked `LAB-03`, `LAB-04`, `LAB-08` `done`; unblocked `LAB-07` (`depends_on: [LAB-01]`) and prepped `CORE-09` `hydrogen-design` notes.
 - Next: dispatch Batch 4 (`LAB-05`, `LAB-06`, `LAB-07`, `CORE-01`) in parallel under `run_a035473dd99c`.
+
+## 2026-11-16 17:19 — Batch 4 Complete (`LAB-05`, `LAB-06`, `LAB-07`, `CORE-01`)
+- Merged `LAB-06` (`xtask golden` YIQ perceptual diffs + `--bless`, 36 tests), `LAB-05` (`zug-lab/src/scenario.rs` + `xtask lab` runner + alpha-composited `contact-sheet.png` after visual bounce), `LAB-07` (`zug-search` + `frizbee 0.13` passing all 14 `tests/ranking.toml` cases over `zug_lab::fixtures`), and `CORE-01` (`HotkeyStateMachine` + `RegisterHotKey`/`WH_KEYBOARD_LL` + `zug-oracle` APPROVE after fixes).
+- Marked `LAB-05`, `LAB-06`, `LAB-07`, `LAB-10` `done` (9/10 `LAB-*` done; `LAB-09` awaiting consumer); marked `CORE-01` `blocked` in `NEEDS-USER.md` for manual Raycast-closed smoke check; unblocked `CORE-03` (`depends_on: [LAB-01]`) and prepped `CORE-08` design notes.
+- Verified full `cargo xtask check` green on `main` (fmt, clippy, workspace tests incl. `tests/ranking.toml` + 71 `xtask` tests, 169 selftest checks across 7 scenarios, `ui-lint clean`).
+- Next: dispatch Batch 5 (`CORE-03`, `CORE-04`, `CORE-08`, `CORE-16`) in parallel across 4 Muse workers.

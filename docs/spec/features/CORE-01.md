@@ -4,7 +4,7 @@ title: Global launcher hotkey (Alt+Space)
 area: Core shell
 priority: P0
 phase: 1
-status: in-review
+status: blocked
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review
