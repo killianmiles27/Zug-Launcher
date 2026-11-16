@@ -63,6 +63,10 @@ New deps:
 
 - `image` 0.25 + `toml` 0.8 via `workspace = true` in `crates/zug-lab/Cargo.toml` (both already in `[workspace.dependencies]` + `Cargo.lock`; spec `docs/spec/stack.md` + LAB-05 `Rust crates: zug-lab, image`). No new crates.
 
+### 2026-11-16 — visual-review fix: alpha-composite contact-sheet tiles
+
+Review found the 3 tiles in `contact-sheet.png` as white holes: D3D shot PNGs carry semi-transparent/zero alpha in the window area and `build_contact_sheet` used raw `put_pixel`, so transparent pixels rendered white over the dark canvas. Fixed in `crates/zug-lab/src/scenario.rs`: every tile pixel is now straight-alpha Over composited over the canvas pixel (output alpha 255, so window area keeps the dark navy surface `#0A0F1F`), and the tile border is opaque. Added `blend_over_composites_transparent_pixels` + `contact_sheet_composites_transparent_tiles_over_dark_canvas` unit tests (zero-alpha white-RGB tiles must composite to opaque dark navy). Re-ran `cargo xtask lab --filter lab-05-smoke` (`target/lab/run-6012/contact-sheet.png`, 774x554): tiles now show the dark navy window surface with labeled borders, no white holes. `cargo xtask check` green (incl. `lab-05-runner` 17 checks rebuilt on the fixed sheet).
+
 Spec issues / follow-ups:
 
 - `data-01.toml` repeats `config_value` inside one `[[assert]]` table, which strict TOML rejects as duplicate keys. The runner classifies it `Pending` via its known-unsupported-key hint (listed in the report) instead of an invalid-file failure. Fixing the file to use distinct keys (e.g. `config_values = [...]`) would still be pending until config-RPC ships.

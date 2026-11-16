@@ -520,11 +520,17 @@ pub fn build_contact_sheet(
             2,
         );
         let tile_y = cell_y + options.label_height + PAD;
+        // Screenshots carry semi-transparent / zero alpha in the window area
+        // (D3D captures the acrylic surface, not a flattened frame). Raw
+        // put_pixel would punch transparent holes that render white, so every
+        // tile pixel is alpha-composited (straight-alpha Over, output
+        // alpha=255) over the dark canvas instead.
         for (x, y, pixel) in tile.to_rgba8().enumerate_pixels() {
             let px = tile_x + x;
             let py = tile_y + y;
             if px < sheet_w && py < sheet_h {
-                canvas.put_pixel(px, py, *pixel);
+                let dst = *canvas.get_pixel(px, py);
+                canvas.put_pixel(px, py, blend_over(*pixel, dst));
             }
         }
         draw_rect_border(
@@ -533,7 +539,7 @@ pub fn build_contact_sheet(
             tile_y,
             tile.width(),
             tile.height(),
-            image::Rgba([76, 141, 255, 160]),
+            image::Rgba([76, 141, 255, 255]),
         );
     }
     if let Some(parent) = out.parent() {
@@ -551,6 +557,27 @@ pub fn build_contact_sheet(
         height: sheet_h,
         labels: tiles.iter().map(|(label, _)| label.clone()).collect(),
     })
+}
+
+/// Straight-alpha Over: `src` composited over `dst`, output alpha 255.
+/// With an opaque canvas this is `src*srcA/255 + dst*(255-srcA)/255` per
+/// channel, so fully transparent tile pixels keep the dark navy window
+/// surface instead of rendering as white holes.
+fn blend_over(src: image::Rgba<u8>, dst: image::Rgba<u8>) -> image::Rgba<u8> {
+    let src_a = f32::from(src[3]) / 255.0;
+    let dst_a = f32::from(dst[3]) / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a <= 0.0 {
+        return image::Rgba([0, 0, 0, 255]);
+    }
+    let mut out = [0u8; 4];
+    for channel in 0..3 {
+        let premultiplied =
+            f32::from(src[channel]) * src_a + f32::from(dst[channel]) * dst_a * (1.0 - src_a);
+        out[channel] = ((premultiplied / out_a).round()).clamp(0.0, 255.0) as u8;
+    }
+    out[3] = 255;
+    image::Rgba(out)
 }
 
 fn scale_to_width(image: &image::DynamicImage, width: u32) -> image::DynamicImage {
@@ -734,6 +761,55 @@ mod tests {
         assert_eq!(sheet.labels.len(), 2);
         let decoded = image::open(&out).expect("sheet decodes");
         assert_eq!(decoded.width(), sheet.width);
+    }
+    #[test]
+    fn blend_over_composites_transparent_pixels() {
+        let canvas_bg = image::Rgba([10, 15, 31, 255]);
+        // Fully transparent source keeps the dark canvas exactly.
+        assert_eq!(
+            blend_over(image::Rgba([222, 222, 222, 0]), canvas_bg),
+            canvas_bg,
+        );
+        // Fully opaque source wins.
+        assert_eq!(
+            blend_over(image::Rgba([200, 40, 40, 255]), canvas_bg),
+            image::Rgba([200, 40, 40, 255]),
+        );
+        // Half-transparent white over dark navy is a dim blend, alpha 255.
+        let blended = blend_over(image::Rgba([255, 255, 255, 128]), canvas_bg);
+        assert_eq!(blended[3], 255);
+        assert!(
+            blended[0] > 100 && blended[0] < 160,
+            "half white over navy should be mid-gray, got {blended:?}",
+        );
+    }
+    #[test]
+    fn contact_sheet_composites_transparent_tiles_over_dark_canvas() {
+        let dir = std::env::temp_dir().join(format!("zug-sheet-alpha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // Mimic a D3D shot: white-ish RGB under zero alpha (the white-hole case).
+        let first = dir.join("a.png");
+        let out = dir.join("contact-sheet.png");
+        image::RgbaImage::from_pixel(750, 474, image::Rgba([222, 222, 222, 0]))
+            .save(&first)
+            .expect("write transparent shot");
+        build_contact_sheet(
+            &[("smoke/hdr".to_owned(), first)],
+            &out,
+            &ContactSheetOptions::default(),
+        )
+        .expect("build sheet");
+        let decoded = image::open(&out).expect("sheet decodes").to_rgba8();
+        // A tile-interior pixel (past the 1 px border) must be the opaque
+        // dark navy canvas, not a transparent/white hole.
+        let (w, h) = decoded.dimensions();
+        assert_eq!((w, h), (774, decoded.height()));
+        let interior = decoded.get_pixel(100, 100).0;
+        assert_eq!(interior[3], 255);
+        assert!(
+            interior[0] <= 40 && interior[1] <= 45 && interior[2] <= 65,
+            "transparent tile must composite to dark navy, got {interior:?}",
+        );
     }
     #[test]
     fn draw_text_paints_pixels() {
