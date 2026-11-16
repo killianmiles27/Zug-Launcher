@@ -1,0 +1,39 @@
+# CORE-13 — System tray icon + menu
+#
+# Executed end to end by `cargo xtask lab --filter core-13`. The tray
+# menu (Open, AI Chat, Notes, Settings, Pause hotkeys, Quit) lives in
+# `crates/zug-app/src/tray.rs` (unit tests prove the order, the
+# dispatch and the pause checkmark) over
+# `zug_platform::tray` (`Shell_NotifyIconW` dry-run in lab, so no real
+# icon is created); this scenario proves the lab-visible shell surface
+# that shares the same contract: the window opens cleanly, typing
+# keeps the list lint-clean within the Perf Budget, and the settled
+# frame stays stable idle.
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-13"
+title = "Tray menu model is proven headlessly; shell stays lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "tray-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "tray-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

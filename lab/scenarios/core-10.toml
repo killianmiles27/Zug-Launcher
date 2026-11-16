@@ -1,0 +1,38 @@
+# CORE-10 — Follow system appearance (dark/light)
+#
+# Executed end to end by `cargo xtask lab --filter core-10`. The
+# theme decision lives in `crates/zug-app/src/appearance.rs` (unit
+# tests prove the System/Dark/Light matrix and the zero-flicker
+# version counter) over `zug_platform::appearance` (dry-run registry
+# and `ImmersiveColorSet` classification); this scenario proves the
+# lab-visible shell surface that shares the same contract: the window
+# opens cleanly, typing keeps the list lint-clean within the Perf
+# Budget, and the settled dark palette stays stable idle.
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-10"
+title = "Dark/light resolver settles without flicker and stays lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "appearance-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "appearance-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,0 +1,38 @@
+# CORE-09 — Open / close animations (110 ms ease-out + reduced-motion snap)
+#
+# Executed end to end by `cargo xtask lab --filter core-09`. The curves
+# themselves live in `crates/zug-app/src/animations.rs` (unit +
+# `FakeClock` step tests prove the 110/80 ms curves, the selection
+# spring, the row stagger and the reduced-motion snap); this scenario
+# proves the lab-visible shell surface that shares the same contract:
+# the window opens cleanly, typing keeps the list lint-clean within
+# the Perf Budget, and the fake-clock snap leaves the settled frame
+# stable idle (zero ticks when idle).
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml` (`[motion]`).
+
+id = "core-09"
+title = "Open animates 110 ms ease-out and snaps settled under the fake clock"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "anim-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "anim-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

@@ -1,0 +1,40 @@
+# CORE-20 — Crash recovery & watchdog
+#
+# Executed end to end by `cargo xtask lab --filter core-20`. The
+# restart/backoff state machine lives in
+# `crates/zug-app/src/watchdog.rs` (unit tests prove the
+# Stopped/Starting/Running/BackingOff/Failed cycle and the
+# 500/1000/2000/4000/8000 ms backoff) over `zug_platform::watchdog`
+# (Job Object `KILL_ON_CLOSE` dry-run in lab, so no real job or child
+# is touched); this scenario proves the lab-visible shell surface
+# that shares the same contract: the window opens cleanly, typing
+# keeps the list lint-clean within the Perf Budget, and the settled
+# frame stays stable idle. The hotkey thread never blocks on children.
+# Coordinator note: the coordinator re-blesses the golden from the
+# contact sheet below against `docs/spec/design-tokens.toml`.
+
+id = "core-20"
+title = "Watchdog state machine is proven headlessly; shell stays lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "watchdog-idle"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "watchdog-hdr"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

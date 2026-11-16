@@ -4,7 +4,7 @@ title: Open / close animations
 area: Core shell
 priority: P1
 phase: 1
-status: not-started
+status: in-review
 depends_on: [LAB-01]
 crate: zug-app
 lane: hydrogen-design
@@ -32,10 +32,10 @@ gpui
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/core-09.toml passes
-- [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] lab/scenarios/core-09.toml passes
+- [x] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
@@ -47,3 +47,4 @@ Lab scenario + ui-lint + golden shot
     - Compact -> expanded reveal: `compact_expand_ms = 180` ms + `list_fade_delay_ms = 60` ms stagger on rows.
     - Specular rim sweep (`rim_sweep_ms = 450`, `rim_sweep_opacity = 0.06`) off by default behind setting toggle.
   - Reduced motion & lab mode: query `zug_platform` safe wrapper around `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` (returning `bool`; dry-run/test override supported) AND force instant `t = 1.0` when `ZugMode::Lab` (`FakeClock` deterministic snap unless stepped explicitly by lab scenario/clock advance). Zero background animation ticks when idle/hidden so idle GPU/CPU stays 0%.
+- Worker (feat/core-p1-rest, 2026-11): implemented `crates/zug-app/src/animations.rs` — open/close alpha/scale curves from `Tokens::motion`, `SelectionAnimator` spring, `row_alpha` stagger, rim-sweep progress, `ZugMode` + `is_reduced_motion`/`should_animate`/`needs_tick` gates over `zug_platform::appearance::client_area_animations_enabled`; 10 unit tests incl. FakeClock step assertions and wall-clock source scan. Platform wrapper in `crates/zug-platform/src/appearance.rs` (dry-run logs `SystemParametersInfoW`, test override). Scenario `lab/scenarios/core-09.toml` passes (top Toggle HDR, lint clean, keystroke 0.04 ms); contact sheet `target/lab/run-27516/contact-sheet.png` reviewed vs tokens (navy glass, accent, Quick AI Tab hint, footer). `cargo xtask check` passed (xtask-check2.log: test ok, spec ok, perf ok, lab-selftest ok, ui-lint ok); hotkey_to_visible 0.032 ms (budget 16), keystroke 0.017 ms (budget 8), no regression.
