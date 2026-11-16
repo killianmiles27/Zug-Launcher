@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod hotkey;
 pub mod lab;
+pub mod placement;
 pub mod window_lifecycle;
 
 use gpui::{

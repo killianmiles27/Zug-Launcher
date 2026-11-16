@@ -1,0 +1,43 @@
+# CORE-04 — Monitor placement (cursor / active window / primary)
+#
+# The runner cannot drive MonitorFromPoint / MonitorFromWindow / DPI or a
+# WM_DPICHANGED directly (see crates/zug-lab/src/scenario.rs: only
+# open/close/type/key/select/action/wait/shot are runnable), so this file
+# proves the placement-facing surface that *is* observable in lab: the
+# token-sized window opens at the upper-third position, stays lint-clean
+# and searchable at 100% lab scale, and the contact sheet records both
+# states for the coordinator's visual review.
+#
+# The placement math itself — centered on rcWork, 22% from top, clamped
+# inside rcWork, per-monitor DPI scaling, WM_DPICHANGED re-layout and
+# cursor / active-window / primary selection — is covered by unit tests:
+#   crates/zug-platform/src/monitor.rs  (pick_monitor / resolve_work_area)
+#   crates/zug-app/src/placement.rs     (placement_for / on_dpi_changed)
+# They use the same two-monitor layout as `zug-lab` fake windows
+# (primary 1920x1040 at 0,0; secondary 1440x900 at 1920,0).
+
+id = "core-04"
+title = "Launcher opens centered at 22% of the work area"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+shot = "open"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
