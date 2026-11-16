@@ -25,6 +25,11 @@
 //!   the injectable [`store::RepoTransport`] trait (mocked offline in
 //!   tests, zero network calls), SHA-256 manifest-signature verification
 //!   (pure-Rust SHA-256, no extra crate), and dev-mode change detection.
+//! * **EXT-07** — OAuth helper ([`oauth`]): PKCE (S256) + `state`
+//!   validation, loopback HTTP callback on `127.0.0.1` (random port),
+//!   `zug://oauth` deep-link parsing, and token refresh with tokens in
+//!   Windows Credential Manager (`CredWriteW`/`CredReadW` behind
+//!   `skip_if_dry_run`; secrets never logged).
 //!
 //! Git access uses the `RepoTransport` trait seam rather than a `gix`
 //! dependency: a production transport can shell out to `git` or embed
@@ -33,6 +38,7 @@
 
 pub mod events;
 pub mod manifest;
+pub mod oauth;
 pub mod runtime;
 pub mod search_provider;
 pub mod store;
@@ -43,6 +49,15 @@ pub use events::{
     HotkeyCombo, Subscription, TriggerOutcome,
 };
 pub use manifest::{normalize_host, normalize_path, CapabilityManifest, ManifestError};
+pub use oauth::{
+    base64url_decode, base64url_encode, exchange_code, generate_code_verifier, generate_state,
+    is_valid_verifier, new_http_client, now_secs, oauth_credential_target, parse_callback_query,
+    parse_oauth_deeplink, parse_query, percent_decode, percent_encode, pkce_challenge,
+    refresh_tokens, validate_state, zeroize_bytes, CallbackParams, CredentialManagerTokenStore,
+    DeterministicRandom, LoopbackReceiver, MemoryTokenStore, OAuthClient, OAuthConfig,
+    OAuthDeepLink, PendingAuthorization, RandomBytes, SecretString, SystemRandom, TokenBundle,
+    TokenError, TokenStore, PKCE_BYTES,
+};
 pub use runtime::{
     ExtensionInstance, ExtensionRuntime, HostCall, HostState, RuntimeError, RuntimeLimits,
 };

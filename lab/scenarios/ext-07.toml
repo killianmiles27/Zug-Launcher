@@ -1,0 +1,73 @@
+# EXT-07 — OAuth helper for extensions
+#
+# Executed end to end by `cargo xtask lab --filter ext-07`. The lab
+# instance (name `srch-ext-07`, not `ext-07`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths.
+#
+# The OAuth behaviour itself — PKCE (S256) verifier/challenge against the
+# RFC 7636 Appendix B vector, constant-time `state` validation, loopback
+# HTTP callback on `127.0.0.1` (random port), `zug://oauth` deep-link
+# parsing, token exchange/refresh against a mock HTTP token endpoint,
+# and Credential Manager (`CredWriteW`/`CredReadW` behind
+# `skip_if_dry_run`, secrets never logged) — is proven offline by the
+# `zug-ext` unit tests:
+#   crates/zug-ext/src/oauth.rs
+#     (pkce_s256_matches_rfc7636_vector,
+#      verifiers_and_states_are_43_url_safe_chars_and_unique,
+#      base64url_roundtrips_and_rejects_garbage,
+#      percent_encoding_roundtrips_query_values,
+#      config_validation_rejects_bad_endpoints,
+#      authorization_url_carries_public_pkce_params_only,
+#      state_validation_rejects_mismatch_and_missing,
+#      callback_and_deeplink_parsing,
+#      loopback_receiver_roundtrips_a_callback_over_real_tcp,
+#      token_exchange_posts_code_verifier_and_parses_the_bundle,
+#      refresh_posts_refresh_grant_and_surfaces_http_errors_without_secrets,
+#      full_client_flow_uses_memory_store_and_never_logs_secrets,
+#      deeplink_flow_completes_through_the_client,
+#      memory_store_roundtrips_by_extension_and_rejects_bad_ids,
+#      secret_string_debug_and_drop_never_leak,
+#      bundle_expiry_uses_obtained_plus_lifetime,
+#      credential_manager_dry_run_records_without_touching_vault)
+# No real network or vault access happens in tests (mock HTTP on
+# `127.0.0.1`, in-memory vault, dry-run Credential Manager).
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-07"
+title = "Extension OAuth helper: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-07-empty"
+
+[[step]]
+type = "notepad"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-07-notepad-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Notepad"
+query = "notepad"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
