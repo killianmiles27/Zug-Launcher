@@ -1,0 +1,15 @@
+[package]
+name = "zug-links"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Quicklinks with arguments, favicons, and browser-profile targeting (QL-*)"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { workspace = true }
+url = "2"
+zug-config = { workspace = true }
+zug-lab = { workspace = true }
+zug-platform = { workspace = true }
+zug-search = { workspace = true }

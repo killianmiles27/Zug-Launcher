@@ -1640,6 +1640,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "emojis"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99e1f1df1f181f2539bac8bf027d31ca5ffbf9e559e3f2d09413b9107b5c02f4"
+dependencies = [
+ "phf 0.11.3",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7961,6 +7970,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zug-links"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "url",
+ "zug-config",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
+]
+
+[[package]]
 name = "zug-platform"
 version = "0.1.0"
 dependencies = [
@@ -7983,11 +8005,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "zug-sys"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "windows 0.61.3",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
+]
+
+[[package]]
 name = "zug-ui"
 version = "0.1.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "zug-win"
+version = "0.1.0"
+dependencies = [
+ "emojis",
+ "serde",
+ "serde_json",
+ "windows 0.61.3",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
+]
+
+[[package]]
+name = "zug-wm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "windows 0.61.3",
+ "zug-lab",
+ "zug-platform",
+ "zug-search",
 ]
 
 [[package]]
