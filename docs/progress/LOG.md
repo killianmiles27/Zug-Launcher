@@ -59,3 +59,10 @@
 - Created missing `lab/scenarios/calc-{03,04}.toml`, verified `cargo xtask lab --filter calc-` (4/4 green, visual contact sheet `run-13656` crisp) and `cargo xtask check` on `main`.
 - Marked `APP-04`, `APP-06`, `APP-07`, `APP-08`, `CALC-03`, `CALC-04` `done` (**35 done**); recorded `SRCH-07` real-Windows Raycast-closed verification in `NEEDS-USER.md` (`blocked`); kept `CORE-12/22`, `SRCH-04/06/08/09/10/13` in-review for `LauncherView` wiring.
 - Next: dispatch Batch 10 across 4 Muse Ember Max workers (`[CLIP-01]`, `[SRCH-05,11,12,16]`, `shell-wire`, `[CORE-09,10,11,13,20,23]`) on strictly disjoint paths.
+
+
+## Batch 10/11 Closeout & Batch 12 Dispatch (2026-11-16 20:42)
+- Merged `[CLIP-01]` (coordinator safety audit added `is_hglobal_clipboard_format` guard + `ClipboardGuard` RAII drop), `[CLIP-02,03,05,06]` (hardened `format_id == 0` guard in `paste.rs`), `[SRCH-05,11,12,16]`, `[CORE-09,10,11,13,20,23]`, and `[SRCH-14,15,17]`; verified `cargo xtask check` green on `main` after each merge.
+- Marked 18 more features `done`: `CLIP-01/02/03/05/06`, `CORE-09/10/11/13/20/23`, `SRCH-05/11/12/14/15/16/17` (**53 features done**).
+- Pre-wired `rqrr 0.8` + `Media_Ocr`/`Graphics_Imaging`/`Storage_Streams` (`zug-clip`) and `serde_json` (`zug-apps`) on `main` and verified `cargo check --workspace` green.
+- Next: dispatch Batch 12 (`[CLIP-04,07,08,09,10,11]`, `[APP-10]`, `[CALC-05]`) alongside `shell-wire` finishing `cargo xtask check`.
