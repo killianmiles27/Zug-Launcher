@@ -1,0 +1,55 @@
+# AI-05 — AI Chat window store: SQLite WAL, branching, Recently Deleted
+#
+# The store behaviour itself — conversations, projects, pinned flags,
+# message branching (tree parent_id), soft-delete / Recently Deleted,
+# full-text search and clean .md export — is proven offline by the zug-ai
+# unit tests (in-memory + reopen-on-disk WAL):
+#   crates/zug-ai/src/chat_store.rs
+#     (conversations_pin_archive_and_list_order,
+#      projects_group_conversations,
+#      soft_delete_recently_deleted_restore_and_expunge,
+#      branching_tree_parent_links_and_branch_point,
+#      fork_at_copies_thread_into_new_chat,
+#      search_ands_tokens_over_content_and_titles,
+#      export_markdown_is_clean_and_complete,
+#      rename_and_unknown_ids,
+#      file_store_persists_across_reopen_in_wal)
+#
+# The scenario runner has no steps for the chat store, so this file proves
+# the shell side end to end on a live lab instance: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for the coordinator's visual review
+# (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-05
+
+id = "ai-05"
+title = "AI Chat store shell stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-05-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-05-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

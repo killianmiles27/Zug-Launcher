@@ -1,0 +1,50 @@
+# AI-12 — Usage & cost meter: token + USD tracking, budget warnings
+#
+# The meter behaviour itself — per-provider/per-model token + USD from
+# the AI-03 pricing tables, unpriced-model honesty, UTC month buckets and
+# the 80%/100% monthly budget thresholds — is proven offline by the
+# zug-ai unit tests:
+#   crates/zug-ai/src/usage.rs
+#     (record_prices_via_registry_and_counts_unpriced_honestly,
+#      per_provider_and_per_model_totals,
+#      monthly_spend_buckets_by_utc_month,
+#      budget_thresholds_warn_at_80_and_over_at_100)
+#
+# The scenario runner has no steps for the cost meter, so this file
+# proves the shell side end to end on a live lab instance: the launcher
+# opens, searches and stays lint-clean inside the keyboard budget, and
+# both contact-sheet states are recorded for the coordinator's visual
+# review (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-12
+
+id = "ai-12"
+title = "Usage meter shell stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-12-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-12-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

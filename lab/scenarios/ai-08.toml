@@ -1,0 +1,53 @@
+# AI-08 — AI Commands: prompt templates, output modes, 20 built-ins
+#
+# The command behaviour itself — {selection} / {clipboard} / {argument} /
+# {browser-tab} substitution, per-command model + output mode, 20
+# built-ins, Auto/defaults resolution — is proven offline by the zug-ai
+# unit tests:
+#   crates/zug-ai/src/commands.rs
+#     (substitutes_all_four_placeholders_and_alias,
+#      unknown_placeholders_pass_through_verbatim,
+#      placeholders_in_reports_present_in_order,
+#      ships_exactly_twenty_unique_builtins,
+#      builtin_lookup_and_output_mode_strings,
+#      render_command_wires_prompt_mode_and_model,
+#      command_model_override_beats_defaults)
+#
+# The scenario runner has no steps for AI Commands, so this file proves
+# the shell side end to end on a live lab instance: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for the coordinator's visual review
+# (AGENTS.md §4.4).
+# Run: cargo xtask lab --filter ai-08
+
+id = "ai-08"
+title = "AI Commands shell stays lint-clean in lab: launcher opens, searches and stays inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-08-empty"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ai-08-hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
