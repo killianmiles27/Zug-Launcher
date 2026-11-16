@@ -167,6 +167,8 @@ struct InnerState {
     toasts: Vec<Toast>,
     events: Vec<LabEvent>,
     evaluator: Option<SearchEvaluator>,
+    evaluator_generation: u64,
+    evaluated_cache: Option<(String, u64, SearchResults)>,
     version: u64,
 }
 
@@ -198,6 +200,8 @@ impl LabAppState {
                 toasts: Vec::new(),
                 events: Vec::new(),
                 evaluator: None,
+                evaluator_generation: 0,
+                evaluated_cache: None,
                 version: 0,
             }),
         }
@@ -213,6 +217,8 @@ impl LabAppState {
     pub fn set_search_evaluator(&self, evaluator: SearchEvaluator) {
         let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
         inner.evaluator = Some(evaluator);
+        inner.evaluator_generation += 1;
+        inner.evaluated_cache = None;
         inner.version += 1;
     }
 
@@ -239,8 +245,8 @@ impl LabAppState {
 
     /// Current state as `zugctl state --json` reports it.
     pub fn snapshot(&self) -> StateSnapshot {
-        let inner = self.inner.lock().expect("lab app state mutex poisoned");
-        snapshot_of(&inner)
+        let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
+        snapshot_of(&mut inner)
     }
 
     /// Shows the launcher. Opening from closed starts a fresh search (empty
@@ -250,6 +256,7 @@ impl LabAppState {
         if !inner.visible {
             inner.visible = true;
             inner.query.clear();
+            inner.evaluated_cache = None;
             inner.selection = 0;
             inner.actions_open = false;
             inner.toasts.push(Toast {
@@ -257,7 +264,7 @@ impl LabAppState {
             });
             inner.version += 1;
         }
-        snapshot_of(&inner)
+        snapshot_of(&mut inner)
     }
 
     /// Hides the launcher.
@@ -266,7 +273,7 @@ impl LabAppState {
         inner.visible = false;
         inner.actions_open = false;
         inner.version += 1;
-        snapshot_of(&inner)
+        snapshot_of(&mut inner)
     }
 
     /// Appends `text` to the query (what typing into the search field does).
@@ -281,7 +288,7 @@ impl LabAppState {
         inner.query.push_str(text);
         inner.selection = 0;
         inner.version += 1;
-        Ok(snapshot_of(&inner))
+        Ok(snapshot_of(&mut inner))
     }
 
     /// Handles one key chord (`ctrl+k`, `down`, `enter`, `esc`, …).
@@ -317,7 +324,7 @@ impl LabAppState {
                 inner.actions_open = false;
             }
             "enter" | "return" => {
-                let rows = evaluated_parts(&inner).1;
+                let rows = evaluated_parts(&mut inner).1;
                 if let Some(row) = rows.get(inner.selection) {
                     inner.events.push(LabEvent {
                         kind: "action".to_owned(),
@@ -329,7 +336,7 @@ impl LabAppState {
                 }
             }
             "down" | "j" | "tab" => {
-                let count = evaluated_parts(&inner).1.len();
+                let count = evaluated_parts(&mut inner).1.len();
                 if count > 0 {
                     inner.selection = (inner.selection + 1).min(count - 1);
                 }
@@ -361,7 +368,7 @@ impl LabAppState {
                     }
                 }) {
                     if (1..=9).contains(&digit) {
-                        let count = evaluated_parts(&inner).1.len();
+                        let count = evaluated_parts(&mut inner).1.len();
                         if digit - 1 < count {
                             inner.selection = digit - 1;
                         }
@@ -370,7 +377,7 @@ impl LabAppState {
             }
         }
         inner.version += 1;
-        Ok(snapshot_of(&inner))
+        Ok(snapshot_of(&mut inner))
     }
 
     /// Moves the selection to `index`.
@@ -379,7 +386,7 @@ impl LabAppState {
         if !inner.visible {
             return Err("launcher is not open".to_owned());
         }
-        let count = evaluated_parts(&inner).1.len();
+        let count = evaluated_parts(&mut inner).1.len();
         if index >= count {
             return Err(format!(
                 "selection index {index} is out of range ({count} rows)"
@@ -387,7 +394,7 @@ impl LabAppState {
         }
         inner.selection = index;
         inner.version += 1;
-        Ok(snapshot_of(&inner))
+        Ok(snapshot_of(&mut inner))
     }
 
     /// Invokes an action by id (a row id, or any other id as a generic action).
@@ -404,7 +411,7 @@ impl LabAppState {
             kind: "action".to_owned(),
             detail: id.to_owned(),
         });
-        let title = evaluated_parts(&inner)
+        let title = evaluated_parts(&mut inner)
             .1
             .iter()
             .find(|row| row.id == id)
@@ -416,7 +423,7 @@ impl LabAppState {
             ),
         });
         inner.version += 1;
-        Ok(snapshot_of(&inner))
+        Ok(snapshot_of(&mut inner))
     }
 }
 
@@ -426,7 +433,7 @@ impl Default for LabAppState {
     }
 }
 
-fn snapshot_of(inner: &InnerState) -> StateSnapshot {
+fn snapshot_of(inner: &mut InnerState) -> StateSnapshot {
     let (sections, rows) = evaluated_parts(inner);
     StateSnapshot {
         visible: inner.visible,
@@ -451,19 +458,29 @@ fn snapshot_of(inner: &InnerState) -> StateSnapshot {
 ///
 /// The default branch is byte-identical to the pre-SRCH-01 behaviour:
 /// same section, same rows, same scores, same order.
-fn evaluated_parts(inner: &InnerState) -> (Vec<Section>, Vec<Row>) {
-    if let Some(evaluator) = &inner.evaluator {
-        let evaluated = evaluator(&inner.query);
-        (evaluated.sections, evaluated.rows)
-    } else {
-        (
-            vec![Section {
-                id: "commands".to_owned(),
-                title: "Commands".to_owned(),
-            }],
-            compute_rows(&inner.query),
-        )
+fn evaluated_parts(inner: &mut InnerState) -> (Vec<Section>, Vec<Row>) {
+    let valid = inner
+        .evaluated_cache
+        .as_ref()
+        .is_some_and(|(query, generation, _)| {
+            *query == inner.query && *generation == inner.evaluator_generation
+        });
+    if !valid {
+        let results = if let Some(evaluator) = &inner.evaluator {
+            evaluator(&inner.query)
+        } else {
+            SearchResults {
+                sections: vec![Section {
+                    id: "commands".to_owned(),
+                    title: "Commands".to_owned(),
+                }],
+                rows: compute_rows(&inner.query),
+            }
+        };
+        inner.evaluated_cache = Some((inner.query.clone(), inner.evaluator_generation, results));
     }
+    let results = &inner.evaluated_cache.as_ref().expect("cache populated").2;
+    (results.sections.clone(), results.rows.clone())
 }
 
 /// Ranked rows for `query`: fixtures whose title contains every query
@@ -529,6 +546,42 @@ mod tests {
         let state = LabAppState::new();
         state.open();
         state
+    }
+
+    #[test]
+    fn evaluator_cache_tracks_query_replacement_and_open_reset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let state = LabAppState::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        state.set_search_evaluator(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            SearchResults {
+                sections: Vec::new(),
+                rows: Vec::new(),
+            }
+        }));
+        state.open();
+        state.snapshot();
+        state.press_key("down").unwrap();
+        state.press_key("enter").unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        state.type_text("x").unwrap();
+        state.snapshot();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        state.close();
+        state.open();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let counter = calls.clone();
+        state.set_search_evaluator(Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            SearchResults {
+                sections: Vec::new(),
+                rows: Vec::new(),
+            }
+        }));
+        state.snapshot();
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
