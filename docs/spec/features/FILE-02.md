@@ -4,7 +4,7 @@ title: Search Files command (wide view + details)
 area: File search
 priority: P0
 phase: 2
-status: not-started
+status: in-review
 depends_on: [FILE-01, SRCH-01]
 crate: zug-index (+ zug-indexer svc)
 lane: muse
@@ -32,10 +32,10 @@ image, lopdf (light)
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/file-02.toml passes
+- [x] lab/scenarios/file-02.toml passes
 - [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker: Search Files view-model + metadata extractor in `crates/zug-index/src/metadata.rs` (`FileDetails`: size/dates via `format_bytes`/`format_relative_time`, image dimensions from headers — PNG via `image` + manual IHDR, JPEG/GIF/BMP/WebP/SVG from headers so the `png`-only workspace `image` feature never blocks dimensions; light PDF page count via `/Type /Page` scan; `parse_git_porcelain`/`parse_git_xy` for git status) + `search.rs` (wide rows via `FileRowViewModel::from_details`, recently-used for empty query) + `entry.rs` (`to_search_item` projection). Proven by `metadata::tests` (`png_dimensions_come_from_ihdr`, `jpeg_gif_bmp_headers_are_parsed`, `pdf_page_count_is_light_and_exact`, `git_porcelain_codes_map_to_statuses`, `search_files_details_carry_every_panel_field`, `recently_used_sorts_newest_first_and_caps`) + `search::tests` (`empty_query_returns_recent_files_first`, `invoice_query_ranks_the_invoice_pdf_first`). Lab half: `srch-file-02` (`search files` -> `Search Files`, lint clean, keystroke ~7.5 ms). Contact sheet: `target/lab/run-26640/contact-sheet.png` (coordinator review). Perf: `cargo xtask perf --smoke` keystroke p95 0.017 ms (budget 8) — no regression. Spec drift: `lopdf` was not added (no Cargo edit allowed); the light `/Type /Page` scan covers the details panel; `resvg`/`syntect` ditto for FILE-07.

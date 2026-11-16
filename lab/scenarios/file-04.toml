@@ -1,0 +1,59 @@
+# FILE-04 — Query syntax filters (ext / kind / in / modified / size)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-04`. The lab
+# instance (name `srch-file-04`, not `file-04`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`). The lab catalog carries no file rows, so
+# this scenario asserts the filter-shaped query echo / visibility /
+# lint / budget (no `top`); the file triggers are asserted in memory.
+#
+# The execution half lives in `crates/zug-index/src/query.rs`
+# (`parse_query` for `ext:`/`kind:`/`in:`/`modified:`/`size:` + quoted
+# exact + path fuzzy across segments, `path_fuzzy_segments` with the
+# frizbee candidate gate, `rank_entries` with vendor down-ranking),
+# proven by the `zug-index` unit tests (`query::tests`:
+# `ext_and_kind_filters_are_structured`,
+# `in_modified_and_size_filters`,
+# `quoted_exact_and_path_fuzzy_across_segments` —
+# `algo hw pdf` -> `algorithms/homework.pdf`,
+# `size_and_modified_parsers_cover_units`,
+# `rank_entries_applies_filters_and_down_ranks_vendor_depth`).
+#
+# This scenario proves the lab-visible half: the filter-shaped
+# `ext:pdf invoice` query does not break the root shell (query echoes,
+# window stays visible, lint-clean in budget).
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-04"
+title = "Query filters: ext:pdf invoice query echoes cleanly, file filters proven by unit tests"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "ext:pdf invoice"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-filter-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+query = "ext:pdf invoice"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

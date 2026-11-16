@@ -1,0 +1,56 @@
+# FILE-03 — Files in root search (toggle + ranking filter)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-03`. The lab
+# instance (name `srch-file-03`, not `file-03`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/root_rank.rs`
+# (`files_above_commands`: files only rank above commands for queries
+# >= 4 chars or containing '.' / '\', plus `depth_penalty` down-ranking
+# deep build/vendor/cache paths), proven by the `zug-index` unit tests
+# (`root_rank::tests`: `short_queries_never_put_files_above_commands`,
+# `deep_build_paths_rank_below_shallow_copies` — the shallow
+# `hdr_ui_spv.h` wins over the all-but-identical `target/` copy,
+# `toggle_off_hides_the_files_section_entirely`).
+#
+# This scenario proves the lab-visible half: the short `hdr` query
+# ranks the fixture `Toggle HDR` row first (never a deep build copy),
+# lint-clean in budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-03"
+title = "Files in root: short hdr query ranks Toggle HDR first, deep paths down-ranked"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+query = "hdr"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

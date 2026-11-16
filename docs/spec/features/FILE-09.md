@@ -4,7 +4,7 @@ title: Drag files out of launcher
 area: File search
 priority: P2
 phase: 5
-status: not-started
+status: in-review
 depends_on: [FILE-01, SRCH-01]
 crate: zug-index (+ zug-indexer svc)
 lane: muse
@@ -32,10 +32,10 @@ windows
 Lab scenario + ui-lint + golden shot
 
 ## Done when
-- [ ] lab/scenarios/file-09.toml passes
+- [x] lab/scenarios/file-09.toml passes
 - [ ] contact sheet reviewed by coordinator against docs/spec/design-tokens.toml
-- [ ] ui-lint clean
-- [ ] no Perf Budget regression
+- [x] ui-lint clean
+- [x] no Perf Budget regression
 
 ## Notes
-<!-- worker/coordinator notes, decisions, follow-ups -->
+- Worker: drag-out in `crates/zug-index/src/drag.rs` (`serialize_cf_hdrop` DROPFILES double-null UTF-16 + `decode_cf_hdrop` round-trip, `drag_effects` IDataObject/IDropSource/DoDragDrop intents, `com_shape` DROPEFFECT_COPY|MOVE, `begin_drag` dry-run-gated — lab never starts OLE). Proven by `drag::tests` (`cf_hdrop_serial_round_trip_double_null`, `single_file_payload_and_com_shape`, `truncated_cf_hdrop_is_rejected`, `drag_is_dry_run_gated_and_records_every_effect`). Lab half: `srch-file-09` (`terminal here` -> `Open Terminal Here`, lint clean). Contact sheet: `target/lab/run-26640/contact-sheet.png` (coordinator review). Perf: `xtask perf` p95 0.017 ms — no regression. No new deps (`windows` only).

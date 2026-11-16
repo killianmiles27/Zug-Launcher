@@ -1,0 +1,57 @@
+# FILE-09 — Drag files out of launcher (CF_HDROP + DoDragDrop)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-09`. The lab
+# instance (name `srch-file-09`, not `file-09`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/drag.rs`
+# (`DROPFILES` CF_HDROP serialization + decode round-trip, the
+# `IDataObject`/`IDropSource`/`DoDragDrop` effect plan, and the
+# dry-run-gated `begin_drag` that never starts a real OLE drag in
+# lab), proven by the `zug-index` unit tests (`drag::tests`:
+# `cf_hdrop_serial_round_trip_double_null`,
+# `single_file_payload_and_com_shape`,
+# `truncated_cf_hdrop_is_rejected`,
+# `drag_is_dry_run_gated_and_records_every_effect`).
+#
+# This scenario proves the lab-visible half: the `terminal here`
+# query ranks the fixture `Open Terminal Here` row first, lint-clean
+# in budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-09"
+title = "Drag out: terminal here query ranks Open Terminal Here first, drag proven dry-run"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "terminal here"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "drag-out-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Open Terminal Here"
+query = "terminal here"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

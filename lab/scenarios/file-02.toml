@@ -1,0 +1,59 @@
+# FILE-02 — Search Files command (wide view + details)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-02`. The lab
+# instance (name `srch-file-02`, not `file-02`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`).
+#
+# The execution half lives in `crates/zug-index/src/metadata.rs` (image
+# dimensions from headers, light PDF `/Type /Page` counting, git
+# porcelain parsing, byte/time formatting) + `search.rs` (wide-view
+# rows, recently-used for the empty query), proven by the `zug-index`
+# unit tests (`metadata::tests`: `png_dimensions_come_from_ihdr`,
+# `pdf_page_count_is_light_and_exact`,
+# `search_files_details_carry_every_panel_field`,
+# `recently_used_sorts_newest_first_and_caps`; `search::tests`:
+# `empty_query_returns_recent_files_first`,
+# `invoice_query_ranks_the_invoice_pdf_first`). The fixture tree
+# (`files:realistic-tree`, 50k deterministic entries) is converted by
+# `walker::fixture_tree_snapshot`; `search_files` ranks it in memory.
+#
+# This scenario proves the lab-visible half: the `search files` query
+# ranks the fixture `Search Files` row first, lint-clean in budget.
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-02"
+title = "Search Files: search files query ranks Search Files first, metadata proven by unit tests"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "search files"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "search-files-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Search Files"
+query = "search files"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }

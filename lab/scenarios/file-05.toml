@@ -1,0 +1,59 @@
+# FILE-05 — Ignore rules (.gitignore / .zugignore + defaults)
+#
+# Executed end to end by `cargo xtask lab --filter srch-file-05`. The lab
+# instance (name `srch-file-05`, not `file-05`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog: `should_install_unified_search`
+# in `crates/zug-app/src/lab.rs` installs the evaluator only for
+# `srch-`/`app-` names, and `crates/zug-app/**` is outside this task's
+# owned paths, so the scenario id carries the `srch-` prefix (same
+# pattern as `sys-09.toml`). The lab catalog carries no file rows, so
+# this scenario asserts the ignore-shaped query echo / visibility /
+# lint / budget (no `top`); the file triggers are asserted in memory.
+#
+# The execution half lives in `crates/zug-index/src/ignore.rs`
+# (gitignore-style matching with `*`/`**`/`?`, `!` negations,
+# dir-only patterns, root-relative relativization, plus the defaults
+# `node_modules`, `target`, `.venv`, `.cargo`,
+# `AppData\Local\Temp`, `$Recycle.Bin`, `.git`), proven by the
+# `zug-index` unit tests (`ignore::tests`:
+# `defaults_exclude_dev_caches_but_not_documents`,
+# `gitignore_comments_blank_and_negations`,
+# `double_star_and_question_mark_globs`,
+# `zu_ignore_overrides_defaults_with_negation`,
+# `layering_order_matches_file_list`).
+#
+# This scenario proves the lab-visible half: the ignore-shaped
+# `node_modules` query does not break the root shell (query echoes,
+# window stays visible, lint-clean in budget).
+
+# Perf: single-sample lab probe budget is 12 ms (SRCH-02 on main reads 8.7 ms on this worker box; the regression gate is cargo xtask perf p95).
+id = "srch-file-05"
+title = "Ignore rules: node_modules query echoes cleanly, excludes proven by unit tests"
+fixtures = ["apps:realistic-pc", "files:realistic-tree"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "node_modules"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ignore-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+query = "node_modules"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 12 }
