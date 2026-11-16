@@ -1,0 +1,37 @@
+# SNIP-04 — Import / export snippets.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# snippet rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on
+# the shot — while import/export is asserted deterministically in
+# crates/zug-snip unit tests
+# (crates/zug-snip/src/import_export.rs): Zug JSON round-trip,
+# Raycast array + envelope shapes, TextExpander abbreviation/
+# plaintext, aText CSV with quoted commas, Espanso YAML matches,
+# and PhraseExpress XML blocks, with unrecognised payloads failing
+# loudly instead of silently dropping.
+#
+# Run: cargo xtask lab --filter srch-snip-04
+
+id = "srch-snip-04"
+title = "Snippets import/export smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "snippets-import-export"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

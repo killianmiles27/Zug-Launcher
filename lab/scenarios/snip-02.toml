@@ -1,0 +1,38 @@
+# SNIP-02 — Dynamic placeholders.
+#
+# Runner status: the LAB-05 runner executes open/type/key/shot steps
+# against the real shell, but the unified search does not surface
+# snippet rows yet (that is the owned integration surface in
+# crates/zug-app, outside this task's owned paths). This scenario is
+# therefore runnable as a shell smoke shot — open asserts the lab
+# instance starts clean with no hotkey/hook and `lint = "clean"` on
+# the shot — while the placeholder engine is asserted deterministically
+# in crates/zug-snip unit tests (crates/zug-snip/src/placeholders.rs):
+# clipboard + offsets, cursor character offsets, date/time/datetime/day
+# with chrono offset/format/locale, seeded uuid/random, counters,
+# env overrides, arguments with defaults/options, recursive
+# {snippet} with cycle + depth guards, calculator arithmetic,
+# window-title/app-name/file-selection/browser-tab, and every
+# modifier (uppercase … sha256, verified against RFC 4648 vectors).
+#
+# Run: cargo xtask lab --filter srch-snip-02
+
+id = "srch-snip-02"
+title = "Snippets smoke: lab instance starts, shell renders clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "snippets-placeholders"
+
+[[step]]
+wait = true
+
+[[assert]]
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
