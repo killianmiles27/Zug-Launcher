@@ -1,0 +1,59 @@
+# WINT-04 — Hyper Key (Caps Lock → Ctrl+Alt+Shift+Win)
+#
+# Executed end to end by `cargo xtask lab --filter wint-04`. The scenario id
+# is `srch-wint-04` (not `wint-04`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) — the
+# same workaround as `srch-calc-05`. Hyper Key
+# has no search rows: it is a keyboard hook, and lab mode must never
+# install one (AGENTS.md §2.2). The hook behaviour (quick-press
+# Nothing/Original/Escape taps, chords pushing Ctrl+Alt+Shift+Win+key,
+# repeat suppression, injected-event passthrough, AltGr passthrough for
+# international layouts, `include_shift`, and the dry-run-gated
+# `ms-officeapp` neutralisation that stops `Hyper+W` launching Word)
+# is proven by the `zug-win` unit tests in
+# `crates/zug-win/src/hyper.rs` (`taps_send_the_configured_quick_key`,
+# `chords_send_ctrl_alt_shift_win_plus_key`,
+# `include_shift_can_drop_shift_from_the_chord`,
+# `modifier_keydowns_while_held_are_swallowed`,
+# `repeats_and_held_keyups_never_retrigger`,
+# `injected_events_always_pass_through`,
+# `altgr_passthrough_preserves_special_characters`,
+# `install_guard_refuses_lab_and_office_neutralisation_is_dry_run_gated`,
+# `diagnostics_count_taps_chords_and_injected`). The `%VERIFY by%` also
+# asks for one real run on Windows with Raycast closed (§4.5), which
+# the coordinator performs on `main` after merge. This scenario proves
+# the lab side on a live instance: a `caps` query keeps the shell
+# visible and lint-clean (the hook is never installed in lab).
+
+id = "srch-wint-04"
+title = "Hyper Key: lab shell stays safe with no hook installed"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "caps"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "caps-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+query = "caps"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

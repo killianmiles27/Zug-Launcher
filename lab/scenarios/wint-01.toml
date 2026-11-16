@@ -1,0 +1,52 @@
+# WINT-01 — Windows Settings search (every setting + Control Panel)
+#
+# Executed end to end by `cargo xtask lab --filter wint-01`. The scenario id
+# is `srch-wint-01` (not `wint-01`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs, outside
+# this task's owned paths) — the same workaround as `srch-calc-05`.
+# The lab instance (name `srch-wint-01`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The full curated catalog (210+
+# `ms-settings:` URIs, Control Panel canonical names and `shell:` folders,
+# `ItemKind::Setting` rows grouped by category, dry-run `ShellExecuteExW`
+# open) is proven by the `zug-win` unit tests in
+# `crates/zug-win/src/settings.rs` (`catalog_meets_the_spec_size_and_shape`,
+# `search_items_are_setting_kind_with_windows_settings_tag`,
+# `search_finds_display_wifi_and_recycle_bin`,
+# `open_entry_records_a_dry_run_shell_execute`): category coverage,
+# stable open files and the dry-run log. This scenario proves the live
+# shell side on a real instance: a `hdr settings` query ranks the
+# `HDR Settings` page first, lint-clean within budget.
+
+id = "srch-wint-01"
+title = "Windows Settings search: hdr settings ranks the settings page"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "hdr settings"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-settings-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "HDR Settings"
+query = "hdr settings"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

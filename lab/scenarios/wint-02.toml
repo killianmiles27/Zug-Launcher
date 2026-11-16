@@ -1,0 +1,53 @@
+# WINT-02 — Run (Win+R replacement)
+#
+# Executed end to end by `cargo xtask lab --filter wint-02`. The scenario id
+# is `srch-wint-02` (not `wint-02`) because lab instances only install
+# the unified zug-search evaluator when the lab name starts with `srch-`
+# (`should_install_unified_search` in crates/zug-app/src/lab.rs) — the
+# same workaround as `srch-calc-05`. The lab instance (name
+# `srch-wint-02`) ranks live through `zug-search` over the
+# `apps:realistic-pc` catalog. The Run behaviours (RunMRU history read
+# of `HKCU\...\Explorer\RunMRU`, `%VAR%` expansion preview,
+# prefix autocomplete, dry-run-gated `ShellExecuteExW` execution with
+# the `runas` verb, history delete/clear, custom Run Commands with an
+# optional shell) are proven by the `zug-win` unit tests in
+# `crates/zug-win/src/run.rs` (`mru_parses_in_display_order`,
+# `env_expansion_preview_matches_windows`,
+# `autocomplete_is_prefix_ranked_and_deduped`,
+# `execute_and_admin_record_dry_run_shell_calls_with_expansion`,
+# `delete_and_clear_record_dry_run_registry_calls`). This scenario
+# proves the shell side on a live instance: a tools-style query ranks
+# the `PowerShell 7` row first, lint-clean within budget.
+
+id = "srch-wint-02"
+title = "Run: powershell query ranks the power shell row"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "empty-recents"
+
+[[step]]
+type = "powershell"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "powershell-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "PowerShell 7"
+query = "powershell"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
