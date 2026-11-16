@@ -71,6 +71,68 @@ impl Sensitivity {
             Self::Low => 0.25,
         }
     }
+
+    /// Max typos for a token of `len` characters (`fuzzy-search.md` Pipeline 3).
+    ///
+    /// `High` is always `0`; `Medium` is the length table (`0` for len <= 3,
+    /// `1` for 4-7, `2` for 8+); `Low` is the table + 1 (`0` / `2` / `3`).
+    /// This is the same table [`crate::matching::max_typos_for_len`] applies.
+    pub fn max_typos_for_len(self, len: usize) -> u16 {
+        match self {
+            Self::High => 0,
+            Self::Medium => {
+                if len <= 3 {
+                    0
+                } else if len <= 7 {
+                    1
+                } else {
+                    2
+                }
+            }
+            Self::Low => {
+                if len <= 3 {
+                    0
+                } else if len <= 7 {
+                    2
+                } else {
+                    3
+                }
+            }
+        }
+    }
+
+    /// Stable label (`"high"` / `"medium"` / `"low"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    /// Case-insensitive parse for settings UIs (`"High"` / `"Medium"` / `"Low"`).
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Sensitivity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Sensitivity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_label(s).ok_or_else(|| format!("unknown sensitivity: {s:?}"))
+    }
 }
 
 /// Full score breakdown for one ranked row (the debug-overlay data).
@@ -98,11 +160,14 @@ pub struct ScoreBreakdown {
     pub gap_penalty: f64,
     /// Length penalty (`-0.002` per extra char), negative or zero.
     pub length_penalty: f64,
-    /// Frecency contribution (raw frecency `* 0.35`, capped at `0.35`).
+    /// Frecency contribution: fixture baseline (`raw frecency * 0.35`, capped
+    /// at `0.35`) plus the learned store contribution (`0..=0.35`,
+    /// [`crate::store::FRECENCY_CAP`]) when a store is configured. In
+    /// production the baseline is `0`, so the total stays capped at `0.35`.
     pub frecency: f64,
-    /// Query-learning contribution. Always `0.0` here: no learning store is
-    /// wired in LAB-07 (hooked up in SRCH-03); the field exists so dumps
-    /// show the full formula.
+    /// Query-learning contribution (`0..=0.50`,
+    /// [`crate::store::QUERY_LEARNING_CAP`]). `0.0` unless a store is
+    /// configured and the item was picked on a prefix of the query.
     pub query_learning: f64,
     /// Type prior (app `0.10`, command `0.08`, setting `0.04`, file `0.0`).
     pub type_prior: f64,
@@ -135,5 +200,74 @@ impl fmt::Display for ScoreBreakdown {
             self.vendor_penalty,
             self.sensitivity_min
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn sensitivity_presets_match_the_spec_table() {
+        assert_eq!(Sensitivity::High.min_score(), 0.55);
+        assert_eq!(Sensitivity::Medium.min_score(), 0.40);
+        assert_eq!(Sensitivity::Low.min_score(), 0.25);
+    }
+
+    #[test]
+    fn sensitivity_max_typos_match_the_spec_table() {
+        for len in [0, 1, 2, 3] {
+            assert_eq!(
+                Sensitivity::High.max_typos_for_len(len),
+                0,
+                "high len {len}"
+            );
+            assert_eq!(
+                Sensitivity::Medium.max_typos_for_len(len),
+                0,
+                "medium len {len}"
+            );
+            assert_eq!(Sensitivity::Low.max_typos_for_len(len), 0, "low len {len}");
+        }
+        for len in [4, 5, 6, 7] {
+            assert_eq!(
+                Sensitivity::High.max_typos_for_len(len),
+                0,
+                "high len {len}"
+            );
+            assert_eq!(
+                Sensitivity::Medium.max_typos_for_len(len),
+                1,
+                "medium len {len}"
+            );
+            assert_eq!(Sensitivity::Low.max_typos_for_len(len), 2, "low len {len}");
+        }
+        for len in [8, 12, 20] {
+            assert_eq!(
+                Sensitivity::High.max_typos_for_len(len),
+                0,
+                "high len {len}"
+            );
+            assert_eq!(
+                Sensitivity::Medium.max_typos_for_len(len),
+                2,
+                "medium len {len}"
+            );
+            assert_eq!(Sensitivity::Low.max_typos_for_len(len), 3, "low len {len}");
+        }
+    }
+
+    #[test]
+    fn sensitivity_labels_round_trip() {
+        assert_eq!(Sensitivity::High.as_str(), "high");
+        assert_eq!(Sensitivity::High.to_string(), "high");
+        assert_eq!(Sensitivity::from_label("High"), Some(Sensitivity::High));
+        assert_eq!(Sensitivity::from_label("MEDIUM"), Some(Sensitivity::Medium));
+        assert_eq!(Sensitivity::from_label("low"), Some(Sensitivity::Low));
+        assert_eq!(Sensitivity::from_label("spicy"), None);
+        assert_eq!(Sensitivity::from_str("Low").unwrap(), Sensitivity::Low);
+        assert!(Sensitivity::from_str("spicy").is_err());
+        assert_eq!(Sensitivity::default(), Sensitivity::Medium);
     }
 }
