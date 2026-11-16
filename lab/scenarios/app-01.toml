@@ -1,0 +1,20 @@
+id = "app-01"
+title = "Application fixture search"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+[[step]]
+type = "arc"
+[[step]]
+sleep_ms = 300
+[[step]]
+shot = "applications"
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "arc"
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

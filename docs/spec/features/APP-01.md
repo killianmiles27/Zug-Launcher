@@ -4,7 +4,7 @@ title: Index installed apps (Win32 + Store/MSIX)
 area: Applications
 priority: P0
 phase: 1
-status: not-started
+status: in-progress
 depends_on: [SRCH-01]
 crate: zug-apps
 lane: muse

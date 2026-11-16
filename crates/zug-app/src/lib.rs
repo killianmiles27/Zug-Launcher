@@ -11,6 +11,7 @@
 //! never installs a hotkey or hook, so running `zug` during
 //! development cannot fight the user's real launcher (AGENTS.md §2.2).
 
+pub mod app_icons;
 pub mod autostart;
 pub mod capture;
 pub mod deeplink;
@@ -28,8 +29,8 @@ pub mod window_mode;
 use std::sync::Arc;
 
 use gpui::{
-    div, px, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render, Styled,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    div, img, px, size, App, Bounds, Context, FontWeight, IntoElement, ParentElement, Render,
+    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
@@ -158,7 +159,7 @@ impl LauncherView {
 }
 
 impl Render for LauncherView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if !self.glass_attempted {
             if glass::try_apply_glass().is_some() {
                 self.glass_applied = true;
@@ -175,6 +176,14 @@ impl Render for LauncherView {
         if !snapshot.visible {
             // Closed launcher: the bare window (the dump does the same).
             return root;
+        }
+        if snapshot
+            .rows
+            .iter()
+            .filter(|row| row.tag == "Application")
+            .any(|row| app_icons::get(&row.id).1)
+        {
+            window.request_animation_frame();
         }
         root.child(root_shell(snapshot))
     }
@@ -348,23 +357,30 @@ fn result_row(row: &Row, selected: bool) -> impl IntoElement {
     if selected {
         row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
     }
-    row_div
-        .child(
+    let mut icon = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(layout.row_icon))
+        .rounded(px(layout.row_radius))
+        .bg(gpui_color(tokens.color.tag_bg));
+    if row.tag == "Application" {
+        if let Some(image) = app_icons::get(&row.id).0 {
+            icon = icon.child(img(image).size(px(layout.row_icon)));
+        } else {
+            icon = icon.child(initial.clone());
+        }
+    } else {
+        icon = icon.child(
             div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(layout.row_icon))
-                .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.tag_bg))
-                .child(
-                    div()
-                        .text_size(px(subtitle_style.size))
-                        .font_weight(FontWeight(subtitle_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.tag_text))
-                        .child(initial),
-                ),
-        )
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.tag_text))
+                .child(initial),
+        );
+    }
+    row_div
+        .child(icon)
         .child(
             div()
                 .flex()
