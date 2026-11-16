@@ -5,12 +5,15 @@
 //! zugctl --lab srch-02 type "hdr"
 //! zugctl --lab srch-02 key ctrl+k
 //! zugctl --lab srch-02 state --json
+//! zugctl --lab srch-02 perf --json
 //! ```
 //!
 //! Everything a person can do with the keyboard, an agent can do here:
 //! open/close the launcher, type a query, send key chords (`ctrl+k`, `down`,
 //! `enter`, `esc`, `tab`, `shift+tab`, `ctrl+1`, …), move the selection,
 //! invoke an action, read state, wait until idle and read the lab log.
+//! LAB-08 adds `perf`: hotkey→present, keystroke→results, frame times and
+//! RSS per process (see `docs/spec/perf-budgets.toml`).
 
 use std::process::ExitCode;
 
@@ -77,6 +80,12 @@ enum Commands {
         #[arg(long, value_name = "DUR")]
         since: Option<String>,
     },
+    /// Print latency and memory numbers vs Perf Budgets (LAB-08).
+    Perf {
+        /// Print as JSON (hotkey→present, keystroke→results, frame times, RSS).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -119,6 +128,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
             ..request("action")
         },
         Commands::State { .. } => request("state"),
+        Commands::Perf { .. } => request("perf"),
         Commands::Wait { idle, timeout } => {
             if !idle {
                 eprintln!("zugctl: wait requires --idle");
@@ -163,6 +173,19 @@ fn run(cli: &Cli) -> Result<u8, String> {
                 serde_json::to_string_pretty(&state).map_err(|err| err.to_string())?
             );
         }
+        Commands::Perf { json } => {
+            let perf = response
+                .perf
+                .ok_or_else(|| "perf reply carried no snapshot".to_owned())?;
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&perf).map_err(|err| err.to_string())?
+                );
+            } else {
+                print_perf_human(&perf);
+            }
+        }
         Commands::Logs { .. } => {
             let lines = response.logs.unwrap_or_default();
             for line in &lines {
@@ -199,6 +222,41 @@ fn request(cmd: &str) -> RpcRequest {
     }
 }
 
+/// One-line-per-metric human summary (the `--json` form is the contract).
+fn print_perf_human(perf: &zug_lab::perf::PerfSnapshot) {
+    println!(
+        "hotkey_to_present_ms (p95): {:.3}",
+        perf.hotkey_to_present_ms
+    );
+    println!(
+        "keystroke_to_results_ms (p95): {:.3}",
+        perf.keystroke_to_results_ms
+    );
+    if let Some(cold_start_ms) = perf.cold_start_ms {
+        println!("cold_start_ms: {cold_start_ms:.1}");
+    } else {
+        println!("cold_start_ms: (not recorded)");
+    }
+    println!(
+        "frame_p95_ms: {:.2} (n={}, qpc={})",
+        perf.frame_p95_ms, perf.frame_count, perf.qpc_frequency
+    );
+    println!(
+        "rss_mb: {:.1} (private {:.1}, total {:.1} MiB)",
+        perf.rss_mb, perf.private_mb, perf.total_rss_mb
+    );
+    for process in &perf.processes {
+        println!(
+            "  process {}: {:.1} MiB rss, {:.1} MiB private",
+            process.name, process.rss_mb, process.private_mb
+        );
+    }
+    println!(
+        "samples: open={} type={} uptime_ms={}",
+        perf.open_count, perf.type_count, perf.uptime_ms
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +284,10 @@ mod tests {
         let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "state", "--json"])
             .expect("parse state");
         assert!(matches!(cli.command, Commands::State { json: true }));
+
+        let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "perf", "--json"])
+            .expect("parse perf");
+        assert!(matches!(cli.command, Commands::Perf { json: true }));
 
         let cli = Cli::try_parse_from(["zugctl", "--lab", "srch-02", "wait", "--idle"])
             .expect("parse wait");

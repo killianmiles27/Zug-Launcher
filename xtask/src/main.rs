@@ -7,13 +7,15 @@
 //!   spec show <ID>                  print one feature file
 //!   spec index                      regenerate docs/spec/INDEX.md
 //!
-//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest
+//!   check                           the gate: fmt, clippy, test, spec check, lab --selftest, perf --smoke
 //!   lab --selftest                  real `zug.exe --lab` instances, isolated and focus-safe
+//!   perf [--smoke] [--lab <name>]   budget probe (LAB-08): ephemeral instance, graded vs perf-budgets.toml
 //!
-//! Golden screenshots, perf and ui-lint are added by LAB-04…LAB-08.
+//! Golden screenshots and ui-lint are added by LAB-04…LAB-07.
 
 mod check;
 mod lab;
+mod perf;
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -490,13 +492,17 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("spec") => spec_main(&args[1..]),
         Some("lab") => lab::main(&args[1..]),
+        Some("perf") => perf::main(&args[1..]),
         Some("check") => check::main(),
         _ => {
-            eprintln!("usage: cargo xtask <spec|check|lab> ...");
+            eprintln!("usage: cargo xtask <spec|check|lab|perf> ...");
             eprintln!("  spec <check|ready|status|show|index> ...");
-            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest");
+            eprintln!("  check                    fmt, clippy, test, spec check, lab --selftest, perf --smoke");
             eprintln!(
                 "  lab --selftest           lab-mode self-test (real zug.exe --lab instances)"
+            );
+            eprintln!(
+                "  perf [--smoke]           budget probe: ephemeral lab instance vs perf-budgets.toml (LAB-08)"
             );
             ExitCode::from(2)
         }

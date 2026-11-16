@@ -17,5 +17,9 @@ serde_json = "1"
 # Only the pipe/msg features are needed: a current-user message-mode pipe plus
 # the file read/write calls that move JSON over it. The pipe is never
 # elevated and uses the default (current-user) security descriptor.
+# LAB-08: perf probe (QPC/QPF + GetProcessMemoryInfo for `zugctl perf`).
+# `Win32_System_Threading` is for OpenProcess/GetCurrentProcess,
+# `Win32_System_ProcessStatus` for GetProcessMemoryInfo,
+# `Win32_System_Performance` for QueryPerformanceCounter/Frequency.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Performance"] }

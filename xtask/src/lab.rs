@@ -14,6 +14,11 @@
 //! 3. **lab-02-zugctl** — a live `zug.exe --lab selftest-zugctl` is driven
 //!    through `zugctl` (open, key, select, type, action, state, wait, logs,
 //!    close, esc) and every command is asserted against the state snapshot.
+//! 4. **lab-08-perf** — a live `zug.exe --lab selftest-perf` is driven with
+//!    `open` + `type` and then `zugctl perf --json` is asserted for shape
+//!    (QPC frequency, sample counts, frame times, per-process RSS, cold
+//!    start). Strict budget grading belongs to `cargo xtask perf`, not the
+//!    selftest, so a slow CI box cannot flake the gate here.
 //!
 //! The scenario runner, frame capture and golden diffs are LAB-03…LAB-06; they
 //! will start instances through the same [`LabRun`] helper.
@@ -111,6 +116,7 @@ fn selftest() -> Result<SelftestReport, String> {
         single_instance(&root, &exe)?,
         concurrent_instances(&root, &exe)?,
         lab_02_zugctl(&root, &exe, &ctl)?,
+        lab_08_perf(&root, &exe, &ctl)?,
     ];
     let report = SelftestReport { root, scenarios };
     write_report(&report)?;
@@ -515,6 +521,145 @@ fn lab_02_zugctl(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, 
     })
 }
 
+/// Scenario 4 (LAB-08): the perf probe over a live pipe.
+///
+/// Sequence: open → type "hdr" → key down → wait --idle → perf --json →
+/// perf (human) → quit. The snapshot JSON is parsed and asserted for shape
+/// and sanity (positive QPC frequency, samples recorded, frames, RSS,
+/// cold start, this instance's pid). Budget verdicts are `cargo xtask perf`'s
+/// job, so the selftest uses loose sanity bounds instead of the tight
+/// budgets and never flakes on a busy box.
+fn lab_08_perf(root: &Path, exe: &Path, ctl: &Path) -> Result<ScenarioResult, String> {
+    println!("\n== scenario lab-08-perf ==");
+    let run_dir = root.join("perf");
+    std::fs::create_dir_all(&run_dir).map_err(|err| format!("{err}"))?;
+    let mut checks = Checks::default();
+
+    let mut run = LabRun::start(exe, &run_dir, "selftest-perf")?;
+    let status = run.wait_ready()?;
+    let localappdata = run.localappdata.clone();
+    let lab_name = "selftest-perf";
+
+    let ctl_out = |args: &[&str]| -> Result<(Option<i32>, String, String), String> {
+        let output = Command::new(ctl)
+            .arg("--lab")
+            .arg(lab_name)
+            .args(args)
+            .env("LOCALAPPDATA", &localappdata)
+            .env_remove("ZUG_DRY_RUN")
+            .output()
+            .map_err(|err| format!("cannot run zugctl {}: {err}", args.join(" ")))?;
+        Ok((
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    };
+
+    // Drive open+type so the probe has samples to grade.
+    let (code, _out, _err) = ctl_out(&["open"])?;
+    checks.expect("open succeeds", code == Some(0));
+    let (code, _out, _err) = ctl_out(&["type", "hdr"])?;
+    checks.expect("type hdr succeeds", code == Some(0));
+    let (code, _out, _err) = ctl_out(&["key", "down"])?;
+    checks.expect("key down succeeds", code == Some(0));
+    let (code, _out, _err) = ctl_out(&["wait", "--idle"])?;
+    checks.expect("wait --idle succeeds", code == Some(0));
+
+    // Live `zugctl perf --json` (the LAB-08 contract).
+    let (code, out, _err) = ctl_out(&["perf", "--json"])?;
+    let snapshot = parse_json(&out).unwrap_or(serde_json::Value::Null);
+    checks.expect("perf --json succeeds", code == Some(0));
+    checks.expect(
+        "snapshot reports this instance's pid",
+        json_usize(&snapshot, "pid") == Some(status.pid as usize),
+    );
+    checks.expect(
+        "QPC frequency is positive",
+        json_f64(&snapshot, "qpc_frequency").is_some_and(|f| f > 0.0),
+    );
+    checks.expect(
+        "open samples were recorded",
+        json_usize(&snapshot, "open_count").is_some_and(|n| n >= 1),
+    );
+    checks.expect(
+        "type/key samples were recorded",
+        json_usize(&snapshot, "type_count").is_some_and(|n| n >= 2),
+    );
+    checks.expect(
+        "hotkey latency is finite and non-negative",
+        json_f64(&snapshot, "hotkey_to_present_ms").is_some_and(|ms| ms.is_finite() && ms >= 0.0),
+    );
+    checks.expect(
+        "present and visible latencies agree (same lab p95)",
+        json_f64(&snapshot, "hotkey_to_present_ms")
+            == json_f64(&snapshot, "hotkey_to_visible_ms_p95"),
+    );
+    checks.expect(
+        "keystroke latency is finite and non-negative",
+        json_f64(&snapshot, "keystroke_to_results_ms")
+            .is_some_and(|ms| ms.is_finite() && ms >= 0.0),
+    );
+    checks.expect(
+        "cold start was recorded",
+        json_f64(&snapshot, "cold_start_ms").is_some_and(|ms| ms > 0.0),
+    );
+    checks.expect(
+        "frames were presented",
+        json_usize(&snapshot, "frame_count").is_some_and(|n| n >= 1),
+    );
+    checks.expect(
+        "frame times are present",
+        snapshot
+            .get("frame_times_ms")
+            .and_then(|times| times.as_array())
+            .is_some_and(|times| !times.is_empty()),
+    );
+    checks.expect(
+        "RSS per process is present for this pid",
+        snapshot
+            .get("processes")
+            .and_then(|processes| processes.as_array())
+            .is_some_and(|processes| {
+                processes.iter().any(|process| {
+                    process.get("pid").and_then(|pid| pid.as_u64()) == Some(status.pid as u64)
+                        && process
+                            .get("rss_mb")
+                            .and_then(|rss| rss.as_f64())
+                            .is_some_and(|rss| rss > 0.0)
+                })
+            }),
+    );
+    checks.expect(
+        "total RSS is positive",
+        json_f64(&snapshot, "total_rss_mb").is_some_and(|mb| mb > 0.0),
+    );
+
+    // Human-readable `perf` is also usable from a terminal.
+    let (code, out, _err) = ctl_out(&["perf"])?;
+    checks.expect("perf (human) succeeds", code == Some(0));
+    checks.expect(
+        "perf (human) prints a summary",
+        out.contains("hotkey_to_present_ms"),
+    );
+
+    // Clean exit.
+    let exit_code = run.quit_and_wait()?;
+    checks.expect("instance exits cleanly on quit", exit_code == Some(0));
+    checks.expect(
+        "final state is stopped",
+        run.read_status().map(|s| s.state) == Ok(LabState::Stopped),
+    );
+    checks.expect("no process left behind", !run.is_running());
+
+    checks.finish("lab-08-perf")?;
+    Ok(ScenarioResult {
+        name: "lab-08-perf",
+        checks: checks.entries,
+        run_dir,
+    })
+}
+
 fn parse_json(text: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(text).map_err(|err| format!("zugctl output is not JSON ({err}): {text}"))
 }
@@ -537,6 +682,10 @@ fn json_bool(value: &serde_json::Value, key: &str) -> Option<bool> {
 
 fn json_usize(value: &serde_json::Value, key: &str) -> Option<usize> {
     value.get(key)?.as_u64().map(|n| n as usize)
+}
+
+fn json_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
+    value.get(key)?.as_f64()
 }
 
 fn rows(value: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -639,9 +788,14 @@ impl Checks {
 fn write_report(report: &SelftestReport) -> Result<(), String> {
     let mut file = std::fs::File::create(report.root.join("report.md"))
         .map_err(|err| format!("cannot write report: {err}"))?;
-    writeln!(file, "# Lab self-test (LAB-01, LAB-02)\n").map_err(|err| err.to_string())?;
+    writeln!(file, "# Lab self-test (LAB-01, LAB-02, LAB-08)\n").map_err(|err| err.to_string())?;
     writeln!(file, "- binary: `zug.exe --lab <name>`").map_err(|err| err.to_string())?;
     writeln!(file, "- driver: `zugctl --lab <name> …`").map_err(|err| err.to_string())?;
+    writeln!(
+        file,
+        "- perf: `zugctl perf --json` (LAB-08, graded by `cargo xtask perf`)"
+    )
+    .map_err(|err| err.to_string())?;
     writeln!(file, "- date: {} ms\n", zug_lab::log::epoch_millis())
         .map_err(|err| err.to_string())?;
     for scenario in &report.scenarios {
@@ -656,7 +810,10 @@ fn write_report(report: &SelftestReport) -> Result<(), String> {
 }
 
 /// A lab instance started by the selftest, plus its isolated `LOCALAPPDATA`.
-struct LabRun {
+///
+/// `pub(crate)` so the LAB-08 budget probe (`xtask perf`) can reuse the
+/// same spawn/wait/quit plumbing without duplicating it.
+pub(crate) struct LabRun {
     name: String,
     child: Child,
     localappdata: PathBuf,
@@ -664,7 +821,7 @@ struct LabRun {
 }
 
 impl LabRun {
-    fn start(exe: &Path, run_dir: &Path, name: &str) -> Result<Self, String> {
+    pub(crate) fn start(exe: &Path, run_dir: &Path, name: &str) -> Result<Self, String> {
         let localappdata = run_dir.join("localappdata").join(name);
         std::fs::create_dir_all(&localappdata)
             .map_err(|err| format!("cannot create {}: {err}", localappdata.display()))?;
@@ -697,7 +854,7 @@ impl LabRun {
         self.child.id()
     }
 
-    fn is_running(&mut self) -> bool {
+    pub(crate) fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
 
@@ -710,7 +867,7 @@ impl LabRun {
         self.private_dir().join("status.json")
     }
 
-    fn read_status(&self) -> Result<LabStatus, String> {
+    pub(crate) fn read_status(&self) -> Result<LabStatus, String> {
         let path = self.status_path();
         let raw = std::fs::read_to_string(&path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
@@ -719,7 +876,7 @@ impl LabRun {
     }
 
     /// Waits for `status.json` with `state == ready`.
-    fn wait_ready(&mut self) -> Result<LabStatus, String> {
+    pub(crate) fn wait_ready(&mut self) -> Result<LabStatus, String> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             if let Ok(status) = self.read_status() {
@@ -749,7 +906,7 @@ impl LabRun {
     }
 
     /// Asks for a clean shutdown through the `quit` file and waits for the exit.
-    fn quit_and_wait(&mut self) -> Result<Option<i32>, String> {
+    pub(crate) fn quit_and_wait(&mut self) -> Result<Option<i32>, String> {
         let quit = self.private_dir().join("quit");
         std::fs::write(&quit, b"")
             .map_err(|err| format!("cannot write {}: {err}", quit.display()))?;
@@ -825,11 +982,11 @@ fn live_window(pid: u32, hwnd: isize) -> LiveWindow {
     }
 }
 
-fn zug_exe() -> Result<PathBuf, String> {
+pub(crate) fn zug_exe() -> Result<PathBuf, String> {
     build_lab_bin("zug-app", "zug")
 }
 
-fn zugctl_exe() -> Result<PathBuf, String> {
+pub(crate) fn zugctl_exe() -> Result<PathBuf, String> {
     build_lab_bin("zugctl", "zugctl")
 }
 
@@ -866,7 +1023,7 @@ fn exe_name(stem: &str) -> String {
     }
 }
 
-fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("xtask lives in <root>/xtask")
