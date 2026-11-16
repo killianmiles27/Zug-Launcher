@@ -4,7 +4,7 @@ title: Import from Raycast
 area: "Data & sync"
 priority: P2
 phase: 5
-status: in-review
+status: done
 depends_on: [CORE-22]
 crate: zug-config
 lane: muse
