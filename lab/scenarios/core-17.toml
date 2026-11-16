@@ -1,0 +1,92 @@
+# CORE-17 — IME & international input (CJK composition, dead keys, AltGr guard)
+#
+# The runner cannot drive a real IME candidate window (lab windows are
+# WS_EX_NOACTIVATE and never gain focus — AGENTS.md §2.2 — so no
+# WM_IME_STARTCOMPOSITION / WM_IME_COMPOSITION / WM_IME_ENDCOMPOSITION,
+# WM_DEADCHAR or WM_CHAR ever fires in lab mode, and the pipe has no
+# composition RPC). The composition policy itself is covered by unit
+# tests:
+#   crates/zug-platform/src/ime.rs  (message classification incl. GCS_*
+#     bitmasks + lParam==0 cancellation, AltGr = extended VK_RMENU with
+#     Ctrl so Euro layouts never swallow @ \ { [ as Ctrl+Alt shortcuts,
+#     UTF-16 surrogate decoding via WCharDecoder)
+#   crates/zug-app/src/ime.rs       (ImeInputState preedit text /
+#     cursor_utf16 / selection, commit/cancel, Escape cancels the
+#     composition first instead of hiding the launcher, Enter commits
+#     instead of launching, Down/Up/Tab navigate candidates, dead-key
+#     composition ´+e -> é, should_suppress_shortcut for AltGr)
+# This scenario proves the shell side on a live lab instance: a
+# Unicode/CJK query through the pipe (type supports UTF-8) renders
+# and edits without breaking the shell (backspace deletes one CJK
+# character, not a byte), and the search then behaves normally with
+# ui-lint clean within budget.
+# Run: cargo xtask lab --filter core-17
+
+id = "core-17"
+title = "IME input: CJK query renders, edits by character, search recovers"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+type = "你好"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "cjk-query"
+
+[[step]]
+key = "backspace"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "cjk-backspace"
+
+[[step]]
+key = "backspace"
+
+[[step]]
+type = "hdr"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "hdr-after-cjk"
+
+[[step]]
+key = "ctrl+k"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "actions-view"
+
+[[step]]
+key = "down"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "selection-moved"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Toggle HDR"
+row_count = 1
+query = "hdr"
+visible = true
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }
