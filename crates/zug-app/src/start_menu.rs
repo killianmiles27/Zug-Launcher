@@ -270,8 +270,8 @@ impl WinTapDetector {
 
         if self.win_down_ms.is_some() {
             self.chorded = true;
-            // Copilot key: Win+Shift+F23.
-            if event.vk == VK_F23 && self.any_shift() {
+            // Copilot key: Win+Shift+F23 (spec) or Left Ctrl+Left Win+F23 (Win11 firmware).
+            if event.vk == VK_F23 && (self.any_shift() || self.any_ctrl()) {
                 return WinTapOutcome::CopilotChord;
             }
             // AltGr arriving while Win is held is a chord, not a tap.
@@ -349,6 +349,7 @@ pub enum StartMenuHookStatus {
 pub struct StartMenuHook {
     status: StartMenuHookStatus,
     receiver: Option<mpsc::Receiver<u64>>,
+    copilot_receiver: Option<mpsc::Receiver<u64>>,
     shutdown: Option<Arc<AtomicBool>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -358,6 +359,14 @@ impl StartMenuHook {
     /// timestamp). `None` when no hook is live or no tap is pending.
     pub fn poll_tap(&self) -> Option<u64> {
         self.receiver.as_ref().and_then(|rx| rx.try_recv().ok())
+    }
+
+    /// Non-blocking drain of the next detected Copilot chord (`Win+Shift+F23`
+    /// or `LCtrl+LWin+F23`).
+    pub fn poll_copilot(&self) -> Option<u64> {
+        self.copilot_receiver
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
     }
 
     pub fn status(&self) -> &StartMenuHookStatus {
@@ -410,6 +419,7 @@ pub fn try_install(enabled: bool) -> StartMenuHook {
         return StartMenuHook {
             status: StartMenuHookStatus::Disabled,
             receiver: None,
+            copilot_receiver: None,
             shutdown: None,
             thread: None,
         };
@@ -422,6 +432,7 @@ pub fn try_install(enabled: bool) -> StartMenuHook {
         return StartMenuHook {
             status: StartMenuHookStatus::SuppressedInLab,
             receiver: None,
+            copilot_receiver: None,
             shutdown: None,
             thread: None,
         };
@@ -433,6 +444,7 @@ pub fn try_install(enabled: bool) -> StartMenuHook {
         return StartMenuHook {
             status: StartMenuHookStatus::DryRun,
             receiver: None,
+            copilot_receiver: None,
             shutdown: None,
             thread: None,
         };
@@ -446,6 +458,7 @@ pub fn try_install(enabled: bool) -> StartMenuHook {
         StartMenuHook {
             status: StartMenuHookStatus::Failed("Start Menu hook requires Windows".to_owned()),
             receiver: None,
+            copilot_receiver: None,
             shutdown: None,
             thread: None,
         }
@@ -490,16 +503,18 @@ fn inject_suppression_dummy() -> bool {
 #[cfg(windows)]
 fn install_windows() -> StartMenuHook {
     let (tx, rx) = mpsc::channel::<u64>();
+    let (copilot_tx, copilot_rx) = mpsc::channel::<u64>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&shutdown);
     let handle = std::thread::spawn(move || {
-        hook_thread(tx, thread_shutdown, ready_tx);
+        hook_thread(tx, copilot_tx, thread_shutdown, ready_tx);
     });
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(2)) {
         Ok(Ok(())) => StartMenuHook {
             status: StartMenuHookStatus::Installed,
             receiver: Some(rx),
+            copilot_receiver: Some(copilot_rx),
             shutdown: Some(shutdown),
             thread: Some(handle),
         },
@@ -508,17 +523,31 @@ fn install_windows() -> StartMenuHook {
             StartMenuHook {
                 status: StartMenuHookStatus::Failed(err),
                 receiver: None,
+                copilot_receiver: None,
                 shutdown: None,
                 thread: None,
             }
         }
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            shutdown.store(true, Ordering::Relaxed);
+            StartMenuHook {
+                status: StartMenuHookStatus::Failed(
+                    "hook thread timed out waiting for readiness".to_owned(),
+                ),
+                receiver: None,
+                copilot_receiver: None,
+                shutdown: None,
+                thread: None,
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
             StartMenuHook {
                 status: StartMenuHookStatus::Failed(
                     "hook thread exited before reporting readiness".to_owned(),
                 ),
                 receiver: None,
+                copilot_receiver: None,
                 shutdown: None,
                 thread: None,
             }
@@ -529,6 +558,7 @@ fn install_windows() -> StartMenuHook {
 #[cfg(windows)]
 fn hook_thread(
     tx: mpsc::Sender<u64>,
+    copilot_tx: mpsc::Sender<u64>,
     shutdown: Arc<AtomicBool>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
@@ -553,6 +583,7 @@ fn hook_thread(
         *cell.borrow_mut() = Some(HookState {
             detector: WinTapDetector::new(),
             tx: tx.clone(),
+            copilot_tx: copilot_tx.clone(),
             win_down_ms: None,
         });
     });
@@ -589,8 +620,8 @@ fn hook_thread(
     });
     // SAFETY: `hook` was returned by SetWindowsHookExW on this thread and
     // is unhooked here, exactly once.
-    unsafe {
-        let _ = UnhookWindowsHookEx(hook);
+    if let Err(err) = unsafe { UnhookWindowsHookEx(hook) } {
+        eprintln!("zug-app: UnhookWindowsHookEx failed for CORE-02 hook: {err}");
     }
 }
 
@@ -598,6 +629,7 @@ fn hook_thread(
 struct HookState {
     detector: WinTapDetector,
     tx: mpsc::Sender<u64>,
+    copilot_tx: mpsc::Sender<u64>,
     /// Win-down timestamp of the in-flight tap (for the tap event payload).
     win_down_ms: Option<u64>,
 }
@@ -653,14 +685,25 @@ unsafe extern "system" fn low_level_proc(
                 if event.is_win_key() && event.down && state.win_down_ms.is_none() {
                     state.win_down_ms = Some(event.timestamp_ms);
                 }
-                if state.detector.feed(event) == WinTapOutcome::TapDetected {
-                    // Suppress the Start menu BEFORE the Win-up is
-                    // forwarded (spec): inject the dummy key, then hand
-                    // the tap to the shell via the channel.
-                    let _ = inject_suppression_dummy();
-                    let _ = state
-                        .tx
-                        .send(state.win_down_ms.unwrap_or(event.timestamp_ms));
+                match state.detector.feed(event) {
+                    WinTapOutcome::TapDetected => {
+                        // Suppress the Start menu BEFORE Win-up is forwarded:
+                        // only open Zug when SendInput confirms delivery of both
+                        // VK_DUMMY events so UIPI/OS failures don't double-open.
+                        if inject_suppression_dummy() {
+                            let _ = state
+                                .tx
+                                .send(state.win_down_ms.unwrap_or(event.timestamp_ms));
+                        } else {
+                            eprintln!(
+                                "zug-app: Start Menu dummy SendInput blocked; skipping tap trigger"
+                            );
+                        }
+                    }
+                    WinTapOutcome::CopilotChord => {
+                        let _ = state.copilot_tx.send(event.timestamp_ms);
+                    }
+                    _ => {}
                 }
                 if event.is_win_key() && !event.down {
                     state.win_down_ms = None;
@@ -964,6 +1007,30 @@ mod tests {
         );
         assert_eq!(d.feed(KeyEvent::keyup(VK_F23, 60)), WinTapOutcome::Ignored);
         assert_eq!(d.feed(KeyEvent::keyup(VK_LWIN, 80)), WinTapOutcome::Ignored);
+    }
+
+    #[test]
+    fn ctrl_win_f23_is_also_copilot_chord() {
+        let mut d = tap();
+        assert_eq!(
+            d.feed(KeyEvent::keydown(VK_LCONTROL, 0)),
+            WinTapOutcome::Ignored
+        );
+        assert_eq!(
+            d.feed(KeyEvent::keydown(VK_LWIN, 10)),
+            WinTapOutcome::Ignored
+        );
+        assert_eq!(
+            d.feed(KeyEvent::keydown(VK_F23, 25)),
+            WinTapOutcome::CopilotChord
+        );
+        assert_eq!(d.feed(KeyEvent::keyup(VK_F23, 50)), WinTapOutcome::Ignored);
+        assert_eq!(d.feed(KeyEvent::keyup(VK_LWIN, 60)), WinTapOutcome::Ignored);
+        assert_eq!(
+            d.feed(KeyEvent::keyup(VK_LCONTROL, 70)),
+            WinTapOutcome::Ignored
+        );
+        assert_eq!(d.taps(), 0);
     }
 
     #[test]

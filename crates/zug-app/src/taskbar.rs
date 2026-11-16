@@ -193,6 +193,11 @@ impl TaskbarController {
         let Some(hwnd) = hwnd else {
             return TaskbarOutcome::RevealFailed;
         };
+        if is_taskbar_already_visible_native(hwnd) {
+            // Taskbar was already visible (e.g. pointer hover); do not take
+            // ownership so closing later won't forcibly hide it.
+            return TaskbarOutcome::NotAutoHide;
+        }
         if show_taskbar(hwnd, true) {
             self.revealed = true;
             self.reveals += 1;
@@ -233,6 +238,14 @@ impl TaskbarController {
 impl Default for TaskbarController {
     fn default() -> Self {
         Self::new(true)
+    }
+}
+
+impl Drop for TaskbarController {
+    fn drop(&mut self) {
+        if self.revealed {
+            let _ = self.restore();
+        }
     }
 }
 
@@ -297,13 +310,35 @@ pub fn find_taskbar_window() -> Option<isize> {
     }
 }
 
+/// Checks live window visibility ONLY when NOT in dry-run (so dry-run/lab
+/// tests with synthetic `hwnd` values never query Win32).
+fn is_taskbar_already_visible_native(hwnd: isize) -> bool {
+    if zug_platform::lab_mode() || zug_platform::dry_run_enabled() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        // SAFETY: `hwnd` was returned by `FindWindowW` outside dry-run.
+        unsafe { IsWindowVisible(HWND(hwnd as *mut _)).as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Shows (`show=true`) or hides (`show=false`) the taskbar window.
 ///
 /// Gated by [`zug_platform::skip_if_dry_run`] BEFORE any OS call: in lab
 /// mode (always dry-run) the exact `ShowWindow` intent is recorded and
 /// `true` is returned (dry-run "succeeds"), which is what makes the
-/// controller's dry-run evidence assertable. Returns `false` only when
-/// the real call fails (or off-Windows with no dry-run).
+/// controller's dry-run evidence assertable. Note that Win32 `ShowWindow`
+/// returns *previous* visibility (zero when revealing an already-hidden
+/// taskbar), so the native branch validates `IsWindow` and checks
+/// resulting `IsWindowVisible` state instead of `ShowWindow`'s return bool.
 pub fn show_taskbar(hwnd: isize, show: bool) -> bool {
     let command = if show { "SW_SHOW" } else { "SW_HIDE" };
     if zug_platform::skip_if_dry_run(
@@ -314,16 +349,22 @@ pub fn show_taskbar(hwnd: isize, show: bool) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
-        // SAFETY: `hwnd` came from FindWindowW (a valid taskbar handle
-        // owned by the shell); ShowWindow validates it again.
-        unsafe {
-            ShowWindow(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-                if show { SW_SHOW } else { SW_HIDE },
-            )
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsWindow, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWNA,
+        };
+        let handle = HWND(hwnd as *mut _);
+        // SAFETY: `IsWindow` validates `handle` before use.
+        if !unsafe { IsWindow(Some(handle)).as_bool() } {
+            return false;
         }
-        .as_bool()
+        // SAFETY: `handle` is a validated taskbar HWND; `ShowWindow` returns
+        // *previous* visibility (false when transitioning hidden → visible),
+        // so we verify the resulting visibility below instead.
+        unsafe {
+            let _ = ShowWindow(handle, if show { SW_SHOWNA } else { SW_HIDE });
+        }
+        unsafe { IsWindowVisible(handle).as_bool() == show }
     }
     #[cfg(not(windows))]
     {
@@ -483,7 +524,10 @@ mod tests {
         );
 
         // show_taskbar reports dry-run "success"; off-dry-run real runs are
-        // the coordinator's real-Windows check (AGENTS.md §4.5).
+        // the coordinator's real-Windows check (AGENTS.md §4.5). Drop
+        // controller2 before clearing the shared dry-run log so Drop's
+        // restore attempt doesn't linger in subsequent tests.
+        drop(controller2);
         restore_lab(prior_flag);
         zug_platform::log().clear();
     }
