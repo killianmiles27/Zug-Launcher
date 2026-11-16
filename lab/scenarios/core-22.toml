@@ -1,0 +1,54 @@
+# CORE-22 — Settings window
+#
+# What this proves end-to-end (live lab instance, real window, DXGI shot):
+# root search — the entry point to Zug settings — surfaces `Open Settings`
+# first for the query `settings`, within budget and lint-clean. The Settings
+# window itself (sidebar/pane over the live `config.toml` model, searchable
+# entries, comment-preserving saves) is proven headlessly in
+# `crates/zug-app/src/settings.rs` (window opens at 750x474, search
+# filtering, TOML round-trips, live-reload sync — 8 tests) and
+# `crates/zug-config/src/settings.rs` (11-page IA, the 25-entry catalog,
+# spec terms hotkey/gap/sensitivity/compact mode/open at login/interface
+# size). The root catalog export (`settings_search_items`) is likewise
+# covered by those unit tests; wiring it into the root catalog is a
+# root-search change outside this task's owned paths.
+# Run: cargo xtask lab --filter core-22
+
+id = "core-22"
+title = "Settings: root search surfaces Open Settings first, lint-clean"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+type = "settings"
+
+[[step]]
+shot = "settings-row"
+
+[[step]]
+key = "down"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+close = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "settings-closed"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Open Settings"
+row_count = 1
+query = "settings"
+visible = false
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

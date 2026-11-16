@@ -11,6 +11,21 @@ fn default_theme() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_gap_px() -> u32 {
+    8
+}
+fn default_sensitivity_pct() -> u32 {
+    60
+}
+fn default_scale_pct() -> u32 {
+    100
+}
+fn default_quick_ai_hotkey() -> String {
+    "Tab".to_string()
+}
+fn default_actions_hotkey() -> String {
+    "Ctrl+K".to_string()
+}
 
 /// `config.toml` — main settings (CORE-22 Settings UI is a view over this).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +45,47 @@ pub struct AppConfig {
     /// Start Zug at Windows logon.
     #[serde(default)]
     pub launch_at_login: bool,
+    /// Window inset in px (CORE-22 "gap" setting), `0..=64`.
+    #[serde(default = "default_gap_px")]
+    pub window_gap_px: u32,
+    /// Search sensitivity as a whole percent, `1..=100` (CORE-22).
+    #[serde(default = "default_sensitivity_pct")]
+    pub search_sensitivity_pct: u32,
+    /// Interface scale as a whole percent, `50..=200` (CORE-22).
+    #[serde(default = "default_scale_pct")]
+    pub interface_scale_pct: u32,
+    /// Compact (bar-only) window mode.
+    #[serde(default)]
+    pub compact_mode: bool,
+    /// Sync config files to a folder (DATA-02 owns the sync itself).
+    #[serde(default)]
+    pub cloud_sync_enabled: bool,
+    /// Folder config files sync to; empty disables sync.
+    #[serde(default)]
+    pub sync_folder: String,
+    /// Quick AI chord shown in the search bar hint.
+    #[serde(default = "default_quick_ai_hotkey")]
+    pub quick_ai_hotkey: String,
+    /// Actions menu chord.
+    #[serde(default = "default_actions_hotkey")]
+    pub actions_hotkey: String,
+    /// Full keyboard navigation of the result list.
+    #[serde(default = "default_true")]
+    pub keyboard_navigation: bool,
+}
+
+impl AppConfig {
+    /// A copy with every bounded field clamped into its documented range.
+    ///
+    /// The Settings model normalises before saving and before display, so
+    /// hand-edited TOML that drifts out of range cannot reach the UI.
+    pub fn clamped(&self) -> Self {
+        let mut cfg = self.clone();
+        cfg.window_gap_px = cfg.window_gap_px.clamp(0, 64);
+        cfg.search_sensitivity_pct = cfg.search_sensitivity_pct.clamp(1, 100);
+        cfg.interface_scale_pct = cfg.interface_scale_pct.clamp(50, 200);
+        cfg
+    }
 }
 
 impl Default for AppConfig {
@@ -40,6 +96,15 @@ impl Default for AppConfig {
             reduce_motion: false,
             show_quick_ai_hint: true,
             launch_at_login: false,
+            window_gap_px: default_gap_px(),
+            search_sensitivity_pct: default_sensitivity_pct(),
+            interface_scale_pct: default_scale_pct(),
+            compact_mode: false,
+            cloud_sync_enabled: false,
+            sync_folder: String::new(),
+            quick_ai_hotkey: default_quick_ai_hotkey(),
+            actions_hotkey: default_actions_hotkey(),
+            keyboard_navigation: true,
         }
     }
 }
@@ -153,5 +218,37 @@ mod tests {
         let p: Provider =
             toml::from_str("id = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\n").unwrap();
         assert_eq!(p.name, "openai");
+    }
+
+    #[test]
+    fn settings_fields_default_and_round_trip() {
+        let app = AppConfig::default();
+        assert_eq!(app.window_gap_px, 8);
+        assert_eq!(app.search_sensitivity_pct, 60);
+        assert_eq!(app.interface_scale_pct, 100);
+        assert!(!app.compact_mode);
+        assert!(!app.cloud_sync_enabled);
+        assert_eq!(app.sync_folder, "");
+        assert_eq!(app.quick_ai_hotkey, "Tab");
+        assert_eq!(app.actions_hotkey, "Ctrl+K");
+        assert!(app.keyboard_navigation);
+        let rendered = toml::to_string(&app).unwrap();
+        let back: AppConfig = toml::from_str(&rendered).unwrap();
+        assert_eq!(back, app, "every CORE-22 field round-trips");
+    }
+
+    #[test]
+    fn clamped_bounds_every_numeric_setting() {
+        let app = AppConfig {
+            window_gap_px: 999,
+            search_sensitivity_pct: 0,
+            interface_scale_pct: 900,
+            ..AppConfig::default()
+        };
+        let clamped = app.clamped();
+        assert_eq!(clamped.window_gap_px, 64);
+        assert_eq!(clamped.search_sensitivity_pct, 1);
+        assert_eq!(clamped.interface_scale_pct, 200);
+        assert_eq!(app.window_gap_px, 999, "clamped() must not mutate");
     }
 }
