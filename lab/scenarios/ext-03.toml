@@ -1,0 +1,63 @@
+# EXT-03 — Declarative UI primitives
+#
+# Executed end to end by `cargo xtask lab --filter ext-03`. The lab
+# instance (name `srch-ext-03`, not `ext-03`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths.
+#
+# The UI tree itself — List/Grid/Detail/Form/ActionPanel/MenuBarExtra/
+# Table/Chart/KanbanLite plus inline providers, JSON round-trips,
+# form validation, chart normalization — is proven offline by the
+# `zug-ext` unit tests (the tree is UI-free; the host renders with
+# `zug-ui` tokens):
+#   crates/zug-ext/src/ui.rs
+#     (every_variant_roundtrips_through_json, invalid_json_is_rejected,
+#      list_view_counts_and_iterates_rows,
+#      form_validation_accepts_a_complete_submission,
+#      form_validation_flags_missing_required,
+#      form_validation_flags_bad_dropdown_and_checkbox_values,
+#      form_validation_rejects_unknown_fields,
+#      chart_normalization_maps_min_to_zero_and_max_to_one,
+#      chart_flat_and_nonfinite_series_use_midline, table_rejects_ragged_rows,
+#      grid_counts_rows_with_ceil_division,
+#      kanban_counts_cards_and_finds_columns,
+#      inline_provider_roundtrips_through_json)
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-03"
+title = "Declarative UI primitives: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-03-empty"
+
+[[step]]
+type = "word"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-03-word-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Microsoft Word"
+query = "word"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

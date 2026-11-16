@@ -1,0 +1,65 @@
+# EXT-01 — Native extension runtime (WASM components)
+#
+# Executed end to end by `cargo xtask lab --filter ext-01`. The lab
+# instance (name `srch-ext-01`, not `ext-01`) ranks live through
+# `zug-search` over the `apps:realistic-pc` catalog — the same
+# `srch-` prefix pattern as `sys-01.toml` / `srch-sys-01`, since
+# `should_install_unified_search` (`crates/zug-app/src/lab.rs`) only
+# installs the evaluator for `srch-`/`app-` names and
+# `crates/zug-app/**` is outside this task's owned paths. Follow-up
+# for the coordinator: generalize that check to include `ext-` names.
+#
+# The runtime behaviour itself — real `wasmtime` execution of inline
+# WAT, capability enforcement, deterministic fuel/epoch limits,
+# component-model descriptor validation — is proven offline by the
+# `zug-ext` unit tests (no network, no wall clock):
+#   crates/zug-ext/src/manifest.rs
+#     (empty_manifest_is_fully_sandboxed,
+#      net_exact_and_case_insensitive, net_wildcard_matches_one_label_only,
+#      fs_prefix_and_separator_boundary, fs_dotdot_never_escapes_scope,
+#      invalid_entries_never_match, toml_roundtrip_preserves_capabilities,
+#      json_roundtrip_preserves_capabilities, canonical_bytes_are_order_stable)
+#   crates/zug-ext/src/runtime.rs
+#     (core_wat_executes_and_returns_expected_values,
+#      wasm_binary_module_executes_too, undeclared_net_is_denied_fail_closed,
+#      declared_net_is_allowed, fs_clipboard_and_shell_follow_their_flags,
+#      invalid_pointer_fails_closed_to_denied, fuel_bounds_the_infinite_loop,
+#      epoch_deadline_traps_the_loop_with_plenty_of_fuel,
+#      component_descriptors_validate_before_instantiation,
+#      missing_import_traps_loudly_at_call_time)
+# This scenario proves the lab-visible half: the launcher opens,
+# searches and stays lint-clean inside the keyboard budget, and both
+# contact-sheet states are recorded for visual review (AGENTS.md §4.4).
+
+id = "srch-ext-01"
+title = "WASM extension runtime: launcher opens, searches and stays lint-clean inside budget"
+fixtures = ["apps:realistic-pc"]
+
+[[step]]
+open = true
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-01-empty"
+
+[[step]]
+type = "arc"
+
+[[step]]
+sleep_ms = 300
+
+[[step]]
+shot = "ext-01-arc-query"
+
+[[step]]
+wait = true
+
+[[assert]]
+top = "Arc"
+query = "arc"
+visible = true
+selection = 0
+lint = "clean"
+perf = { keystroke_to_results_ms = 8 }

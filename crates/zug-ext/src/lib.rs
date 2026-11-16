@@ -1,1 +1,60 @@
-//! Extensions subsystem crate (`zug-ext`), populated by `EXT-*` features.
+//! Native WASM extension subsystem (`zug-ext`).
+//!
+//! Five features in one crate (AGENTS.md §1):
+//!
+//! * **EXT-01** — capability manifest ([`manifest`]) + real
+//!   [`wasmtime`] core runtime with component-model descriptors
+//!   ([`runtime`]). Every capability (`net` domains, `fs` paths,
+//!   `clipboard`, `shell`) is declared in the manifest and enforced
+//!   fail-closed by host checks; execution is bounded by deterministic
+//!   fuel + epoch deadlines so extensions can never hang the launcher.
+//! * **EXT-03** — pure declarative UI tree ([`ui`]): `List`, `Grid`,
+//!   `Detail`, `Form`, `ActionPanel`, `MenuBarExtra`, `Table`, `Chart`,
+//!   `KanbanLite`, plus inline result providers. The tree is UI-free
+//!   (colours/sizes live in `zug-ui` tokens) and JSON-round-trippable.
+//! * **EXT-04** — root search providers ([`search_provider`]): extension
+//!   items map to [`zug_search::SearchItem`]s and rank through the
+//!   blended `zug-search` pipeline with per-item fuzzy keywords and a
+//!   ranking prior.
+//! * **EXT-05** — extension events/hooks ([`events`]): clipboard change,
+//!   foreground-app change, file-scope change, cron schedule (parsed and
+//!   validated by [`cron::Schedule`], driven by [`zug_lab::FakeClock`]),
+//!   hotkey, `zug://ext/…` deeplinks, and a subscription dispatcher.
+//! * **EXT-06** — extension store & dev reload ([`store`]): install /
+//!   update by tag from a local folder or a git-repo descriptor through
+//!   the injectable [`store::RepoTransport`] trait (mocked offline in
+//!   tests, zero network calls), SHA-256 manifest-signature verification
+//!   (pure-Rust SHA-256, no extra crate), and dev-mode change detection.
+//!
+//! Git access uses the `RepoTransport` trait seam rather than a `gix`
+//! dependency: a production transport can shell out to `git` or embed
+//! `gix` behind the trait without the crate touching the network in
+//! tests.
+
+pub mod events;
+pub mod manifest;
+pub mod runtime;
+pub mod search_provider;
+pub mod store;
+pub mod ui;
+
+pub use events::{
+    parse_deeplink, parse_hotkey, CronTrigger, DeepLinkTarget, EventBus, EventKind, ExtensionEvent,
+    HotkeyCombo, Subscription, TriggerOutcome,
+};
+pub use manifest::{normalize_host, normalize_path, CapabilityManifest, ManifestError};
+pub use runtime::{
+    ExtensionInstance, ExtensionRuntime, HostCall, HostState, RuntimeError, RuntimeLimits,
+};
+pub use search_provider::{ExtensionItem, RootSearchProvider};
+pub use store::{
+    dev_reload_changes, manifest_signature, resolve_tag, sha256_hex, verify_signature,
+    ExtensionStore, FetchedExtension, InstalledExtension, LocalFolderTransport, ManifestDiff,
+    MockTransport, RepoTransport, StoreError,
+};
+pub use ui::{
+    validate_form, Accessory, AccessoryKind, ActionPanel, ChartKind, ChartView, DetailView,
+    ExtensionView, FormField, FormFieldKind, FormView, GridItem, GridView, InlineResult,
+    InlineResultProvider, KanbanColumn, KanbanLite, ListItem, ListSection, ListView, MenuBarExtra,
+    SearchListView, TableView, UiAction,
+};
