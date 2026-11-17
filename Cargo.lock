@@ -8797,6 +8797,7 @@ dependencies = [
 name = "zug-app"
 version = "0.1.0"
 dependencies = [
+ "clipboard-win",
  "gpui",
  "image",
  "serde_json",
