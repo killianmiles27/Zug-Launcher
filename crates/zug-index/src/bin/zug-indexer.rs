@@ -276,14 +276,16 @@ fn open_store(
 }
 
 /// SDDL for `\\.\pipe\zug-indexer`: LocalSystem + Administrators
-/// get full control (`GA`), Authenticated Users get read/write
-/// only (`GRGW`) so standard-user `zug.exe` can query the
-/// LocalSystem service without DACL-write or pipe-create rights.
-/// The binary feeds this to
-/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` and hands
-/// the result to `CreateNamedPipeW` (see `PipeSecurity`).
+/// get full control (`GA`), Authenticated Users get an explicit
+/// mask `0x0012018B` (`FILE_READ_DATA | FILE_WRITE_DATA |
+/// FILE_READ_EA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES |
+/// READ_CONTROL | SYNCHRONIZE`) so standard-user `zug.exe` can
+/// query the LocalSystem service without `FILE_CREATE_PIPE_INSTANCE`
+/// (`0x0004`) or `FILE_WRITE_EA`/`APPEND_DATA`. The binary feeds
+/// this to `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+/// and hands the result to `CreateNamedPipeW` (see `PipeSecurity`).
 fn pipe_security_descriptor() -> &'static str {
-    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)"
 }
 
 /// Whether a volume error is the non-elevated open failure that
@@ -485,14 +487,34 @@ fn clear_stop() {
     STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Full MFT rebuild for the tailer (journal recreated/wrapped, or
+/// a journal that only appeared after startup). Enumerates
+/// without holding the store lock, then prunes + applies under
+/// the lock. Returns the post-rebuild `(journal_id, cursor)`.
+fn rebuild_volume(
+    store: &SharedStore,
+    volume: &str,
+    baseline: (u64, i64),
+) -> Result<(u64, i64), String> {
+    let records =
+        enumerate_volume_usn(volume, 0).map_err(|error| format!("enumerate {volume}: {error}"))?;
+    {
+        let mut guard = lock_store(store);
+        prune_and_apply(&mut guard, &records, volume)?;
+    }
+    Ok(baseline)
+}
+
 /// Spawns the USN journal tailer. `journal` is the
 /// `(journal_id, next_usn)` sampled BEFORE the initial MFT
 /// enumeration (see [`run_initial_scan`]), so changes during the
-/// scan are tailed instead of missed; `None` means query fresh.
-/// The cursor only advances after a successful DB commit. A
+/// scan are tailed instead of missed. `None` means no journal was
+/// present at startup: when one later appears the tailer runs a
+/// full MFT rebuild (re-sampling `next_usn` before enumerating)
+/// instead of silently skipping from `0` to `next_usn`. A
 /// changed journal id or a wrapped (`first_usn > cursor`)
-/// journal triggers a full MFT rebuild (enumerate + prune +
-/// apply) instead of clamping the cursor. Exits when
+/// journal also triggers a full rebuild, and the cursor only
+/// advances after a successful DB commit. Exits when
 /// [`request_stop`] fires.
 fn spawn_usn_tailer(
     store: SharedStore,
@@ -519,15 +541,27 @@ fn spawn_usn_tailer(
                 if !have_state {
                     match query_usn_journal(&volume) {
                         Ok(info) => {
-                            journal_id = info.journal_id;
-                            cursor = info.next_usn;
-                            have_state = true;
+                            // No journal at startup: adopt the live
+                            // journal only via a full rebuild from the
+                            // pre-enumerate baseline, never by skipping
+                            // from 0 to `next_usn`.
+                            let baseline = (info.journal_id, info.next_usn);
+                            match rebuild_volume(&store, &volume, baseline) {
+                                Ok((id, next)) => {
+                                    journal_id = id;
+                                    cursor = next;
+                                    have_state = true;
+                                }
+                                Err(error) => {
+                                    eprintln!("zug-indexer: USN rebuild failed: {error}");
+                                }
+                            }
                         }
                         Err(error) => {
                             eprintln!("zug-indexer: USN journal query failed: {error}");
-                            continue;
                         }
                     }
+                    continue;
                 }
                 let info = match query_usn_journal(&volume) {
                     Ok(info) => info,
@@ -543,24 +577,13 @@ fn spawn_usn_tailer(
                         info.first_usn,
                     );
                     let baseline = (info.journal_id, info.next_usn);
-                    match enumerate_volume_usn(&volume, 0) {
-                        Ok(records) => {
-                            let applied = {
-                                let mut guard = lock_store(&store);
-                                prune_and_apply(&mut guard, &records, &volume)
-                            };
-                            match applied {
-                                Ok(()) => {
-                                    journal_id = baseline.0;
-                                    cursor = baseline.1;
-                                }
-                                Err(error) => {
-                                    eprintln!("zug-indexer: USN rebuild apply failed: {error}");
-                                }
-                            }
+                    match rebuild_volume(&store, &volume, baseline) {
+                        Ok((id, next)) => {
+                            journal_id = id;
+                            cursor = next;
                         }
                         Err(error) => {
-                            eprintln!("zug-indexer: USN rebuild enumerate failed: {error}");
+                            eprintln!("zug-indexer: USN rebuild failed: {error}");
                         }
                     }
                     continue;
@@ -597,16 +620,120 @@ fn spawn_usn_tailer(
         .expect("spawn USN tailer thread")
 }
 
+/// Pipe-serving thread handle (duplicated via `DuplicateHandle`)
+/// published for `CancelSynchronousIo`. Shared by the pipe loop
+/// (sets it on entry, clears + closes it via the guard below
+/// before thread exit) and by the STOP/Ctrl+C handlers (via
+/// [`wake_pipe_server`], so an idle/stalled client blocked in
+/// `ConnectNamedPipe`/`ReadFile`/`FlushFileBuffers` unblocks
+/// immediately). Stores `HANDLE.0 as isize`; `None` means the pipe
+/// loop is not running.
+#[cfg(windows)]
+static PIPE_THREAD_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
+
+/// Duplicates the current thread pseudo-handle for cross-thread
+/// `CancelSynchronousIo`. Returns `None` on failure (the pipe
+/// loop still runs; STOP then falls back to the self-connect).
+#[cfg(windows)]
+fn capture_current_thread() -> Option<isize> {
+    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    // SAFETY: `GetCurrentThread` returns a pseudo-handle; source
+    // and target are both the current process, so `DuplicateHandle`
+    // yields a real handle with the same access. The pseudo-handles
+    // themselves are never closed.
+    unsafe {
+        let process = GetCurrentProcess();
+        let current = GetCurrentThread();
+        let mut dup = HANDLE::default();
+        let result = DuplicateHandle(
+            process,
+            current,
+            process,
+            &mut dup,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        );
+        result.ok().map(|()| dup.0 as isize)
+    }
+}
+
+/// RAII owner of the duplicated pipe-thread handle: publishes it
+/// for `wake_pipe_server`, clears + closes it exactly once on
+/// drop (before the pipe thread exits).
+#[cfg(windows)]
+struct PipeThreadGuard {
+    handle: isize,
+}
+
+#[cfg(windows)]
+impl PipeThreadGuard {
+    fn new() -> Option<Self> {
+        let handle = capture_current_thread()?;
+        *PIPE_THREAD_HANDLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        Some(Self { handle })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeThreadGuard {
+    fn drop(&mut self) {
+        // Clear the cell (under the same mutex `wake` holds across
+        // its cancel) so no `CancelSynchronousIo` can target a
+        // closed handle.
+        {
+            let mut cell = PIPE_THREAD_HANDLE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cell = None;
+        }
+        // SAFETY: `handle` came from `capture_current_thread` and
+        // is closed exactly once here.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+                self.handle as *mut std::ffi::c_void,
+            ));
+        }
+    }
+}
+
 /// Best-effort self-connect to unblock a synchronous
-/// `ConnectNamedPipe`. The handler threads call this after setting
-/// the stop flag so the pipe loop wakes, notices the flag, and
-/// exits instead of waiting for a real client.
+/// `ConnectNamedPipe`. The handler threads call this (after
+/// [`cancel_blocked_pipe_io`]) once [`request_stop`] fires, so the
+/// pipe loop wakes, notices the flag, and exits instead of
+/// waiting for a real client.
 #[cfg(windows)]
 fn wake_pipe_server() {
+    cancel_blocked_pipe_io();
     let _ = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(PIPE_NAME);
+}
+
+/// Cancels synchronous pipe I/O blocked on the pipe-serving
+/// thread, so a stalled client in `ReadFile`/`FlushFileBuffers`
+/// (which a self-connect cannot wake) unblocks on STOP. Holds the
+/// cell lock across the call so the serving thread cannot clear
+/// + close the handle mid-cancel.
+#[cfg(windows)]
+fn cancel_blocked_pipe_io() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::IO::CancelSynchronousIo;
+    let cell = PIPE_THREAD_HANDLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(raw) = *cell {
+        // SAFETY: `raw` is the live duplicated handle published by
+        // `PipeThreadGuard` and cannot be closed while this lock
+        // is held (the guard clears under the same lock).
+        unsafe {
+            let _ = CancelSynchronousIo(HANDLE(raw as *mut std::ffi::c_void));
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -637,6 +764,7 @@ fn serve_pipe_loop(store: SharedStore, on_ready: Option<&dyn Fn()>) -> Result<()
     };
 
     let security = PipeSecurity::new()?;
+    let _pipe_thread = PipeThreadGuard::new();
     let pipe_name: Vec<u16> = PIPE_NAME.encode_utf16().chain(Some(0)).collect();
     let mut ready = false;
     while !stop_requested() {
@@ -822,10 +950,11 @@ impl Drop for PipeSecurity {
     }
 }
 
-/// `--console` Ctrl+C / Ctrl+Close handler. Only touches the atomic
-/// stop flag and a best-effort pipe wake — no locks, no allocation —
-/// so it is safe from signal context; the main loop does the real
-/// shutdown (joining the tailer, draining the pipe).
+/// `--console` Ctrl+C / Ctrl+Close handler. Touches the atomic
+/// stop flag and a best-effort wake (short lock, `CancelSynchronousIo`
+/// and a self-connect, with no allocation) so it is handler-safe;
+/// the main loop does the real shutdown (joining the tailer and
+/// draining the pipe).
 #[cfg(windows)]
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
     if ctrl_type == windows::Win32::System::Console::CTRL_C_EVENT
@@ -893,22 +1022,32 @@ fn run_console_windows(cli: &Cli) -> Result<(), String> {
     result
 }
 
-/// SCM `SERVICE_STATUS_HANDLE` as `usize` (raw pointer is not
-/// `Sync`; the service owns exactly one handle in its lifetime).
+/// All SCM status state behind one mutex: the status handle, the
+/// current state + checkpoint (re-reported verbatim on
+/// `INTERROGATE` so a query during shutdown never claims
+/// `SERVICE_STOPPED` early), and the `stopped_published` flag
+/// (so `SERVICE_STOPPED` is published exactly once). Every
+/// `SetServiceStatus` runs under this lock, so the handler thread
+/// (`INTERROGATE`/`STOP_PENDING`) and the service thread
+/// (`RUNNING`/`STOPPED`) can never race or double-publish.
+/// `handle` stores `SERVICE_STATUS_HANDLE.0 as usize` (`0` =
+/// not yet registered); the service owns exactly one handle for
+/// its lifetime.
 #[cfg(windows)]
-static SERVICE_HANDLE: Mutex<usize> = Mutex::new(0);
+struct ServiceStatusState {
+    handle: usize,
+    state_raw: u32,
+    checkpoint: u32,
+    stopped_published: bool,
+}
 
-/// Current SCM state as the `SERVICE_STATUS_CURRENT_STATE` value
-/// (last reported). `INTERROGATE` re-reports this verbatim so a
-/// query during shutdown never claims `SERVICE_STOPPED` before
-/// the service-thread cleanup has actually finished.
 #[cfg(windows)]
-static SERVICE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Last reported `dwCheckPoint` (pending states advance it so SCM
-/// can distinguish a heartbeating start/stop from a hung one).
-#[cfg(windows)]
-static SERVICE_CHECKPOINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SERVICE_STATUS: Mutex<ServiceStatusState> = Mutex::new(ServiceStatusState {
+    handle: 0,
+    state_raw: 0,
+    checkpoint: 0,
+    stopped_published: false,
+});
 
 /// CLI captured for the SCM service thread (the dispatcher starts
 /// the service long after `run_service` runs, so the arguments
@@ -916,9 +1055,17 @@ static SERVICE_CHECKPOINT: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 #[cfg(windows)]
 static SERVICE_CLI: Mutex<Option<Cli>> = Mutex::new(None);
 
+#[cfg(windows)]
+fn lock_service_status() -> std::sync::MutexGuard<'static, ServiceStatusState> {
+    SERVICE_STATUS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Reports `SERVICE_STATUS` to SCM (no-op when no handle is
-/// registered; failure is logged, never panics). Tracks the
-/// current state + checkpoint for `INTERROGATE`.
+/// registered; failure is logged, never panics). Serialized: the
+/// caller holds the status lock across `SetServiceStatus`, and
+/// `SERVICE_STOPPED` is published at most once ever.
 #[cfg(windows)]
 fn report_service_status(
     state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE,
@@ -926,16 +1073,34 @@ fn report_service_status(
     wait_hint: u32,
     exit_code: u32,
 ) {
+    let mut guard = lock_service_status();
+    report_with(&mut guard, state, checkpoint, wait_hint, exit_code);
+}
+
+#[cfg(windows)]
+fn report_with(
+    guard: &mut ServiceStatusState,
+    state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE,
+    checkpoint: u32,
+    wait_hint: u32,
+    exit_code: u32,
+) {
     use windows::Win32::System::Services::{
         SetServiceStatus, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_RUNNING,
-        SERVICE_STATUS_HANDLE, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
     };
-    SERVICE_STATE.store(state.0, std::sync::atomic::Ordering::SeqCst);
-    SERVICE_CHECKPOINT.store(checkpoint, std::sync::atomic::Ordering::SeqCst);
-    let raw = *SERVICE_HANDLE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let handle = SERVICE_STATUS_HANDLE(raw as *mut std::ffi::c_void);
+    guard.state_raw = state.0;
+    guard.checkpoint = checkpoint;
+    if state == SERVICE_STOPPED {
+        if guard.stopped_published {
+            return;
+        }
+        guard.stopped_published = true;
+    }
+    if guard.handle == 0 {
+        return;
+    }
+    let handle = SERVICE_STATUS_HANDLE(guard.handle as *mut std::ffi::c_void);
     if handle.is_invalid() {
         return;
     }
@@ -955,7 +1120,9 @@ fn report_service_status(
     };
     // SAFETY: `handle` came from `RegisterServiceCtrlHandlerExW`
     // in `service_main_inner` and is valid until the service exits
-    // (it is never closed); `status` outlives the call.
+    // (it is never closed); `status` outlives the call. The
+    // status lock serializes this call against the handler
+    // thread's reports.
     let result = unsafe { SetServiceStatus(handle, &status) };
     if let Err(error) = result {
         eprintln!("zug-indexer: SetServiceStatus failed: {error}");
@@ -977,10 +1144,9 @@ fn report_running() {
 #[cfg(windows)]
 fn report_stop_pending() {
     use windows::Win32::System::Services::SERVICE_STOP_PENDING;
-    let next = SERVICE_CHECKPOINT
-        .load(std::sync::atomic::Ordering::SeqCst)
-        .saturating_add(1);
-    report_service_status(SERVICE_STOP_PENDING, next, 30_000, 0);
+    let mut guard = lock_service_status();
+    let next = guard.checkpoint.saturating_add(1);
+    report_with(&mut guard, SERVICE_STOP_PENDING, next, 30_000, 0);
 }
 
 /// Re-reports the tracked current state (for `INTERROGATE`).
@@ -991,17 +1157,18 @@ fn report_stop_pending() {
 fn report_current_status() {
     use windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE;
     use windows::Win32::System::Services::{SERVICE_START_PENDING, SERVICE_STOP_PENDING};
-    let raw = SERVICE_STATE.load(std::sync::atomic::Ordering::SeqCst);
-    if raw == 0 {
+    let mut guard = lock_service_status();
+    if guard.state_raw == 0 {
         return;
     }
-    let checkpoint = SERVICE_CHECKPOINT.load(std::sync::atomic::Ordering::SeqCst);
-    let wait = if raw == SERVICE_START_PENDING.0 || raw == SERVICE_STOP_PENDING.0 {
+    let state = SERVICE_STATUS_CURRENT_STATE(guard.state_raw);
+    let checkpoint = guard.checkpoint;
+    let wait = if state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING {
         30_000
     } else {
         0
     };
-    report_service_status(SERVICE_STATUS_CURRENT_STATE(raw), checkpoint, wait, 0);
+    report_with(&mut guard, state, checkpoint, wait, 0);
 }
 
 /// Publishes `SERVICE_STOPPED` exactly once. Lives on the service
@@ -1110,9 +1277,7 @@ fn service_main_inner() {
             return;
         }
     };
-    *SERVICE_HANDLE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.0 as usize;
+    lock_service_status().handle = handle.0 as usize;
     // Owns the exactly-once STOPPED publish (normal + panic paths).
     let mut guard = ServiceStoppedGuard::new();
     report_start_pending(1);
@@ -1337,22 +1502,43 @@ mod tests {
     fn pipe_sddl_grants_authenticated_users() {
         let sddl = pipe_security_descriptor();
         assert!(sddl.starts_with("D:"), "{sddl}");
-        assert!(
-            sddl.contains("(A;;GRGW;;;AU)"),
-            "authenticated users read/write only: {sddl}"
+        assert_eq!(
+            sddl, "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)",
+            "explicit AU mask (no GA/GRGW): {sddl}"
         );
-        assert!(
-            !sddl.contains("(A;;GA;;;AU)"),
-            "authenticated users must not get full control: {sddl}"
-        );
-        assert!(
-            sddl.contains("(A;;GA;;;SY)"),
-            "local system full control: {sddl}"
-        );
-        assert!(
-            sddl.contains("(A;;GA;;;BA)"),
-            "administrators full control: {sddl}"
-        );
+        // Explicit mask: read/write data + EA/read attrs but no
+        // FILE_CREATE_PIPE_INSTANCE (0x0004) / FILE_WRITE_EA.
+        let mask = 0x0012_018bu32;
+        assert_eq!(mask & 0x0004, 0, "no pipe-create");
+        assert_ne!(mask & 0x0002, 0, "FILE_WRITE_DATA present");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_sddl_parses_on_windows() {
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+        let sddl = HSTRING::from(pipe_security_descriptor());
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: test-only parse of a string literal; `sd` is valid
+        // output storage for the converted descriptor, freed below
+        // with `LocalFree` exactly once.
+        let result = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                &sddl,
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        };
+        assert!(result.is_ok(), "SDDL must parse: {result:?}");
+        assert!(!sd.is_invalid(), "parsed descriptor must be valid");
+        // SAFETY: `sd` came from the converter above.
+        unsafe { LocalFree(Some(HLOCAL(sd.0))) };
     }
 
     #[test]
