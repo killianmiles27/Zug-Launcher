@@ -2,7 +2,7 @@
 
 Items that require human intervention (admin/UAC, real-Windows checks conflicting with Raycast, accounts/keys, or 3x repeated failures).
 
-- **CORE-01 (Global launcher hotkey `Alt+Space`)**: Code + 19 state-machine/hook unit tests + `zug-oracle` (`gpt-6.1-sol`) `APPROVE` are merged on `main`. Needs one real-Windows verification with **Raycast closed** (test physical `Alt+Space` toggle and conflict detection once wired to the main app / or run a real hotkey probe, then tick `one real run on Windows works with Raycast closed` in `docs/spec/features/CORE-01.md` and run `cargo xtask spec status CORE-01 done`).
+- **UI Visual Polish Pass (Deferred — User Request)**: User verified live desktop functionality (`Alt+Space`, Quick AI `Tab`, basic search/WM/SYS) on 2026-11-17 and noted `"we def have to do another ui pass another time"` to tighten visual parity with `docs/reference/raycast-*.png`. Keep `CORE-01` done and schedule a focused UI pass separately.
 
 - **SRCH-07 (Per-command hotkeys — hold-to-show & double-tap)**: Code + conflict detection + 7 state-machine/dry-run unit tests merged on `main` (`crates/zug-search/src/hotkeys.rs`). Needs one real-Windows verification with **Raycast closed** (once per-command hotkeys are bound on desktop, then tick `one real run on Windows works with Raycast closed` in `docs/spec/features/SRCH-07.md` and run `cargo xtask spec status SRCH-07 done`).
 
