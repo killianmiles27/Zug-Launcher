@@ -18,6 +18,7 @@ pub mod appearance;
 pub mod assets;
 pub mod autostart;
 pub mod capture;
+pub mod clipboard_self_write;
 pub mod deeplink;
 pub mod desktop_catalog;
 pub mod desktop_exec;
@@ -605,12 +606,11 @@ impl LauncherView {
                                 .flatten()
                         })
                 };
-                let (target_hwnd, results) = {
+                let (target_hwnd, deps) = {
                     let guard = exec.lock().expect("desktop exec lock poisoned");
-                    (guard.target_hwnd, Arc::clone(&guard.paste_results))
+                    (guard.target_hwnd, guard.paste_deps())
                 };
-                match item
-                    .map(|item| desktop_exec::paste_clipboard_item(&item, target_hwnd, results))
+                match item.map(|item| desktop_exec::paste_clipboard_item(&item, target_hwnd, deps))
                 {
                     Some(desktop_exec::ExecOutcome::Executed {
                         toast,

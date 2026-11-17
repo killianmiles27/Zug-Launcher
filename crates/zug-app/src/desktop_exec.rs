@@ -30,7 +30,9 @@
 //!   key-down handler never blocks. Without a target the item is only
 //!   copied to the clipboard.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use zug_apps::index::App;
 use zug_config::SettingsPage;
@@ -40,8 +42,9 @@ use zug_wm::planner::HalfStep;
 use zug_wm::types::FrameInset;
 use zug_wm::{ExecContext, FullscreenTracker, RestoreStack, WmCommand};
 
+use crate::clipboard_self_write::SelfWriteGuard;
 use crate::desktop_catalog::DesktopCatalog;
-use crate::desktop_hooks::DesktopHooks;
+use crate::desktop_hooks::{join_with_deadline, DesktopHooks};
 
 /// What one `Enter` on a desktop row did (or would do).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +99,11 @@ pub struct DesktopExecContext {
     pub clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
     /// Completed asynchronous paste operations, consumed by the view.
     pub paste_results: Arc<Mutex<Vec<Result<String, String>>>>,
+    /// Clipboard writes Zug makes itself (paste item, restore), shared
+    /// with the capture session so they are never recorded as copies.
+    pub self_writes: Arc<SelfWriteGuard>,
+    /// Paste worker threads, joined with a bounded wait on shutdown.
+    pub paste_workers: Arc<PasteWorkers>,
 }
 
 impl DesktopExecContext {
@@ -114,7 +122,28 @@ impl DesktopExecContext {
             desktop_hooks: None,
             clipboard_sink: None,
             paste_results: Arc::new(Mutex::new(Vec::new())),
+            self_writes: SelfWriteGuard::shared(),
+            paste_workers: Arc::new(PasteWorkers::default()),
         }
+    }
+
+    /// The shared state one paste needs, cloned out so the paste can run
+    /// after the context lock is released.
+    pub fn paste_deps(&self) -> PasteDeps {
+        PasteDeps {
+            results: Arc::clone(&self.paste_results),
+            self_writes: Arc::clone(&self.self_writes),
+            workers: Arc::clone(&self.paste_workers),
+        }
+    }
+
+    /// Joins every paste worker still running, waiting at most
+    /// [`PASTE_SHUTDOWN_JOIN_MS`] in total. Returns how many were still
+    /// running at the deadline (detached). Called on quit so a paste in
+    /// its settle/restore window finishes its clipboard restore first.
+    pub fn shutdown_pastes(&self) -> usize {
+        self.paste_workers
+            .join_all(Duration::from_millis(PASTE_SHUTDOWN_JOIN_MS))
     }
 
     /// Test context: like [`Self::new`] but calculator copies
@@ -241,6 +270,99 @@ const PASTE_FOCUS_POLL_MS: u64 = 10;
 /// Wait after the chord so the target reads the item before the previous
 /// clipboard is restored.
 const PASTE_RESTORE_DELAY_MS: u64 = 500;
+/// Bounded wait for in-flight paste workers on shutdown. A worst-case paste
+/// needs about `PASTE_SETTLE_MS + PASTE_FOCUS_VERIFY_MS +
+/// PASTE_RESTORE_DELAY_MS` (≈ 940 ms) to finish its clipboard restore, so
+/// the budget covers that with headroom while still bounding quit.
+const PASTE_SHUTDOWN_JOIN_MS: u64 = 1_500;
+/// How many times the clipboard is opened for a write before giving up
+/// (matches the capture-side reader), and the pause between attempts.
+const CLIPBOARD_OPEN_ATTEMPTS: u32 = 5;
+const CLIPBOARD_OPEN_RETRY_MS: u64 = 30;
+
+/// Serializes whole paste sequences. Two pastes interleaving would let the
+/// second one capture the first's pasted item as its "previous" clipboard
+/// and leave that item as the final clipboard.
+static PASTE_SERIAL: Mutex<()> = Mutex::new(());
+
+/// Runs `body` while holding the process-wide paste lock.
+fn with_paste_lock<T>(body: impl FnOnce() -> T) -> T {
+    let _guard: MutexGuard<'_, ()> = PASTE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    body()
+}
+
+/// Paste worker threads still owned by the launcher, so shutdown can join
+/// them instead of abandoning a clipboard restore.
+#[derive(Default)]
+pub struct PasteWorkers {
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl PasteWorkers {
+    /// Keeps `handle`, dropping handles of workers that already finished.
+    fn track(&self, handle: JoinHandle<()>) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|running| !running.is_finished());
+        handles.push(handle);
+    }
+
+    /// Joins every tracked worker within `budget` in total. Returns how
+    /// many were still running at the deadline and were detached.
+    pub fn join_all(&self, budget: Duration) -> usize {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        let deadline = std::time::Instant::now() + budget;
+        let mut detached = 0;
+        for handle in handles {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if !join_with_deadline(handle, remaining) {
+                detached += 1;
+            }
+        }
+        detached
+    }
+
+    /// Number of tracked workers that have not finished yet.
+    pub fn running(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|handle| !handle.is_finished())
+            .count()
+    }
+}
+
+/// Everything one paste needs beyond the item and the target: all cheap
+/// `Arc` clones taken from the [`DesktopExecContext`].
+#[derive(Clone)]
+pub struct PasteDeps {
+    /// Where the finished paste result is pushed for the view.
+    pub results: Arc<Mutex<Vec<Result<String, String>>>>,
+    /// Self-write suppression shared with the capture session.
+    pub self_writes: Arc<SelfWriteGuard>,
+    /// Tracks the worker so shutdown can join it.
+    pub workers: Arc<PasteWorkers>,
+}
+
+impl PasteDeps {
+    /// Fresh, unshared dependencies (tests).
+    pub fn new() -> Self {
+        Self {
+            results: Arc::new(Mutex::new(Vec::new())),
+            self_writes: Arc::new(SelfWriteGuard::new()),
+            workers: Arc::new(PasteWorkers::default()),
+        }
+    }
+}
+
+impl Default for PasteDeps {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// What a clipboard paste is allowed to do, decided before any Win32
 /// call runs.
@@ -286,10 +408,10 @@ pub fn paste_target_focused(target_hwnd: isize, foreground: Option<isize>) -> bo
 pub fn paste_clipboard_item(
     item: &zug_clip::item::ClipboardItem,
     target_hwnd: Option<isize>,
-    results: Arc<Mutex<Vec<Result<String, String>>>>,
+    deps: PasteDeps,
 ) -> ExecOutcome {
     match plan_clipboard_paste(target_hwnd) {
-        PastePlan::CopyOnly => match copy_item_to_clipboard(item) {
+        PastePlan::CopyOnly => match copy_item_to_clipboard(item, &deps.self_writes) {
             Ok(()) => ExecOutcome::Executed {
                 toast: "Copied (no target window)".to_owned(),
                 hide_launcher: true,
@@ -298,20 +420,25 @@ pub fn paste_clipboard_item(
         },
         PastePlan::PasteInto(hwnd) => {
             let item = item.clone();
+            let workers = Arc::clone(&deps.workers);
             let spawned = std::thread::Builder::new()
                 .name("zug-clip-paste".to_owned())
                 .spawn(move || {
-                    let result = run_background_paste(&item, hwnd);
-                    results
+                    let result =
+                        with_paste_lock(|| run_background_paste(&item, hwnd, &deps.self_writes));
+                    deps.results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(result);
                 });
             match spawned {
-                Ok(_) => ExecOutcome::Executed {
-                    toast: String::new(),
-                    hide_launcher: true,
-                },
+                Ok(handle) => {
+                    workers.track(handle);
+                    ExecOutcome::Executed {
+                        toast: String::new(),
+                        hide_launcher: true,
+                    }
+                }
                 Err(err) => ExecOutcome::Failed(format!("paste worker failed: {err}")),
             }
         }
@@ -321,12 +448,15 @@ pub fn paste_clipboard_item(
 /// The off-thread paste: settle, restore focus, verify it, paste.
 ///
 /// Runs entirely off the GPUI thread, so the 500 ms clipboard restore
-/// delay never blocks a keystroke.
+/// delay never blocks a keystroke. Callers hold the paste lock
+/// ([`with_paste_lock`]), so the previous clipboard read below is always
+/// the real pre-paste clipboard, never another paste's item.
 /// If focus cannot be confirmed the item is copied to the clipboard and
 /// **no** input is injected.
 fn run_background_paste(
     item: &zug_clip::item::ClipboardItem,
     target_hwnd: isize,
+    self_writes: &SelfWriteGuard,
 ) -> Result<String, String> {
     let previous = if zug_platform::dry_run_enabled() {
         None
@@ -343,11 +473,12 @@ fn run_background_paste(
     } else {
         restore.restored && wait_for_focus(target_hwnd)
     };
+    let previous_formats = previous.as_deref();
     if !confirmed {
-        copy_item_to_clipboard(item)?;
+        write_item_or_restore(item, previous_formats, self_writes)?;
         return Ok("Copied (no target window)".to_owned());
     }
-    copy_item_to_clipboard(item)?;
+    write_item_or_restore(item, previous_formats, self_writes)?;
     // Re-check focus after the clipboard write and before the chord: if
     // the target lost focus in between, the item stays copied and no
     // input is injected.
@@ -373,10 +504,49 @@ fn run_background_paste(
         || zug_platform::inject_input(&inputs).map_err(|err| err.to_string()),
         || std::thread::sleep(std::time::Duration::from_millis(PASTE_RESTORE_DELAY_MS)),
         || match &previous {
-            Some(formats) => write_clipboard_formats(formats),
+            Some(formats) => write_clipboard_formats(formats, self_writes),
             None => Ok(()),
         },
     )
+}
+
+/// Writes the pasted `item` to the clipboard. If that write fails after
+/// the previous clipboard was saved, best-effort puts the saved formats
+/// back before the error is returned (see [`restore_after_failed_write`]).
+fn write_item_or_restore(
+    item: &zug_clip::item::ClipboardItem,
+    previous: Option<&[zug_clip::item::FormatBlob]>,
+    self_writes: &SelfWriteGuard,
+) -> Result<(), String> {
+    restore_after_failed_write(
+        || copy_item_to_clipboard(item, self_writes),
+        || match previous {
+            Some(formats) => write_clipboard_formats(formats, self_writes),
+            None => Ok(()),
+        },
+    )
+}
+
+/// Runs `write`; if it fails, runs `restore` best-effort and returns the
+/// write's error (a failed restore is logged, never masks the original
+/// error). `write` may have emptied the clipboard before failing, which is
+/// why the saved clipboard must go back. The side effects are injected so
+/// the policy is unit-testable.
+pub(crate) fn restore_after_failed_write(
+    write: impl FnOnce() -> Result<(), String>,
+    restore: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match write() {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Err(restore_err) = restore() {
+                tracing::warn!(
+                    "clipboard restore after a failed paste write also failed: {restore_err}"
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Toast for a paste whose target lost focus after the clipboard write.
@@ -470,7 +640,10 @@ fn foreground_hwnd() -> Option<isize> {
 ///
 /// Dry-run first: the intent is recorded and the host clipboard is left
 /// untouched, so tests and lab never overwrite the user's clipboard.
-fn copy_item_to_clipboard(item: &zug_clip::item::ClipboardItem) -> Result<(), String> {
+fn copy_item_to_clipboard(
+    item: &zug_clip::item::ClipboardItem,
+    self_writes: &SelfWriteGuard,
+) -> Result<(), String> {
     let formats = zug_clip::paste::paste_formats(item, false);
     let names: Vec<&str> = formats.iter().map(|blob| blob.format.as_str()).collect();
     if zug_platform::skip_if_dry_run(
@@ -483,16 +656,42 @@ fn copy_item_to_clipboard(item: &zug_clip::item::ClipboardItem) -> Result<(), St
     ) {
         return Ok(());
     }
-    write_clipboard_formats(&formats)
+    write_clipboard_formats(&formats, self_writes)
 }
 
 /// Real clipboard write of already-collected formats (no dry-run gate:
 /// the caller gated it).
+///
+/// Every write is tagged `ExcludeClipboardContentFromMonitorProcessing`
+/// so other clipboard monitors skip it, and its resulting sequence number
+/// is recorded in `self_writes` so Zug's own capture session ignores it.
+/// The open is retried briefly, since another app may hold the clipboard.
 #[cfg(windows)]
-fn write_clipboard_formats(formats: &[zug_clip::item::FormatBlob]) -> Result<(), String> {
+fn write_clipboard_formats(
+    formats: &[zug_clip::item::FormatBlob],
+    self_writes: &SelfWriteGuard,
+) -> Result<(), String> {
     use clipboard_win::raw;
 
-    raw::open().map_err(|err| format!("OpenClipboard failed: {err}"))?;
+    let mut open_error = String::new();
+    let mut opened = false;
+    for attempt in 0..CLIPBOARD_OPEN_ATTEMPTS {
+        match raw::open() {
+            Ok(()) => {
+                opened = true;
+                break;
+            }
+            Err(err) => {
+                open_error = format!("OpenClipboard failed: {err}");
+                if attempt + 1 < CLIPBOARD_OPEN_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(CLIPBOARD_OPEN_RETRY_MS));
+                }
+            }
+        }
+    }
+    if !opened {
+        return Err(open_error);
+    }
     let outcome = (|| {
         raw::empty().map_err(|err| format!("EmptyClipboard failed: {err}"))?;
         for (index, blob) in formats.iter().enumerate() {
@@ -507,14 +706,34 @@ fn write_clipboard_formats(formats: &[zug_clip::item::FormatBlob]) -> Result<(),
             };
             written.map_err(|err| format!("SetClipboardData({}) failed: {err}", blob.format))?;
         }
+        if !formats
+            .iter()
+            .any(|blob| blob.format == zug_clip::privacy::FORMAT_EXCLUDE_MONITOR)
+        {
+            let marker = clipboard_format_id(zug_clip::privacy::FORMAT_EXCLUDE_MONITOR)
+                .ok_or_else(|| "RegisterClipboardFormatW(exclude-monitor) returned 0".to_owned())?;
+            // The marker's payload is ignored by monitors; one zero byte
+            // keeps the allocation non-empty.
+            raw::set_without_clear(marker, &[0u8])
+                .map_err(|err| format!("SetClipboardData(exclude-monitor) failed: {err}"))?;
+        }
         Ok(())
     })();
+    // The clipboard is still open, so no other app can change it: this is
+    // exactly the sequence number our writes produced. Recorded even when
+    // the write failed, because EmptyClipboard may already have changed it.
+    if let Some(sequence) = crate::desktop_hooks::clipboard_sequence_number() {
+        self_writes.record(sequence);
+    }
     let _ = raw::close();
     outcome
 }
 
 #[cfg(not(windows))]
-fn write_clipboard_formats(_formats: &[zug_clip::item::FormatBlob]) -> Result<(), String> {
+fn write_clipboard_formats(
+    _formats: &[zug_clip::item::FormatBlob],
+    _self_writes: &SelfWriteGuard,
+) -> Result<(), String> {
     Err("clipboard write is Windows only".to_owned())
 }
 
@@ -1195,7 +1414,7 @@ mod tests {
         let item = text_item("hdr calibration notes");
         for target in [None, Some(0), Some(-1)] {
             assert_eq!(
-                paste_clipboard_item(&item, target, Arc::new(Mutex::new(Vec::new()))),
+                paste_clipboard_item(&item, target, PasteDeps::new()),
                 ExecOutcome::Executed {
                     toast: "Copied (no target window)".to_owned(),
                     hide_launcher: true,
@@ -1313,6 +1532,124 @@ mod tests {
         );
         assert!(restored.get());
         assert_eq!(result, Err("clipboard busy".to_owned()));
+    }
+
+    #[test]
+    fn failed_item_write_restores_the_saved_clipboard_and_returns_the_error() {
+        use std::cell::{Cell, RefCell};
+        // The item write fails after the previous clipboard was saved: the
+        // restore runs and the original error is what the caller sees.
+        let restored = Cell::new(false);
+        let result = restore_after_failed_write(
+            || Err("SetClipboardData(13) failed".to_owned()),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("SetClipboardData(13) failed".to_owned()));
+        assert!(restored.get(), "the previous clipboard comes back");
+
+        // A failed restore is best-effort: it never masks the write error.
+        let result = restore_after_failed_write(
+            || Err("EmptyClipboard failed".to_owned()),
+            || Err("OpenClipboard failed".to_owned()),
+        );
+        assert_eq!(result, Err("EmptyClipboard failed".to_owned()));
+
+        // A successful write restores nothing.
+        let calls = RefCell::new(0usize);
+        let result = restore_after_failed_write(
+            || Ok(()),
+            || {
+                *calls.borrow_mut() += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(*calls.borrow(), 0, "no restore after a good write");
+    }
+
+    #[test]
+    fn paste_sequences_never_overlap_under_the_paste_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let inside = Arc::new(AtomicUsize::new(0));
+        let max_inside = Arc::new(AtomicUsize::new(0));
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                let inside = Arc::clone(&inside);
+                let max_inside = Arc::clone(&max_inside);
+                std::thread::spawn(move || {
+                    with_paste_lock(|| {
+                        let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_inside.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(15));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for run in runs {
+            run.join().expect("paste section");
+        }
+        assert_eq!(
+            max_inside.load(Ordering::SeqCst),
+            1,
+            "two paste sequences were inside the lock at once"
+        );
+    }
+
+    #[test]
+    fn shutdown_joins_finished_paste_workers_and_detaches_stuck_ones() {
+        let workers = PasteWorkers::default();
+        workers.track(std::thread::spawn(|| {}));
+        assert_eq!(
+            workers.join_all(Duration::from_millis(500)),
+            0,
+            "a finished worker is joined, not detached"
+        );
+
+        workers.track(std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2))
+        }));
+        assert_eq!(workers.running(), 1);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            workers.join_all(Duration::from_millis(50)),
+            1,
+            "a stuck worker is detached at the budget"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown stayed within its bounded wait"
+        );
+    }
+
+    #[test]
+    fn two_clipboard_pastes_both_finish_and_shutdown_waits_for_them() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let item = text_item("first");
+        let deps = PasteDeps::new();
+        let second = text_item("second");
+        for item in [&item, &second] {
+            assert_eq!(
+                paste_clipboard_item(item, Some(0x1234), deps.clone()),
+                ExecOutcome::Executed {
+                    toast: String::new(),
+                    hide_launcher: true,
+                }
+            );
+        }
+        // Shutdown waits for both serialized sequences to finish.
+        assert_eq!(
+            deps.workers
+                .join_all(Duration::from_millis(PASTE_SHUTDOWN_JOIN_MS)),
+            0
+        );
+        let results = deps.results.lock().expect("results").clone();
+        assert_eq!(results.len(), 2, "both pastes reported: {results:?}");
+        restore_dry_run(prior);
     }
 
     #[test]

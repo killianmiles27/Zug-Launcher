@@ -75,6 +75,28 @@ fn place_and_resize(hwnd: isize, handle: &gpui::WindowHandle<LauncherView>, cx: 
     });
 }
 
+/// Hides a visible launcher: close the view state, hide the warm window,
+/// restore the previous focus and put the taskbar back. This is the one
+/// hide path the Toggle trigger and a hold-to-show release both use.
+fn hide_visible_launcher(
+    desktop_state: &LabAppState,
+    warm: &mut window_lifecycle::PreWarmWindow,
+    previous_focus: &mut PreviousFocusTracker,
+    taskbar_controller: &mut taskbar::TaskbarController,
+) {
+    desktop_state.close();
+    let _ = warm.toggle();
+    let _ = previous_focus.restore_on_hide();
+    let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Whether a poll tick's hold-to-show release hides the launcher: only a
+/// release of a launcher that is currently visible does anything, and a
+/// release never dispatches a command.
+fn hold_release_hides(released: bool, visible: bool) -> bool {
+    released && visible
+}
+
 fn main() -> ExitCode {
     let lab = match LabRuntime::detect() {
         Ok(lab) => lab.map(Arc::new),
@@ -249,6 +271,16 @@ fn main() -> ExitCode {
                         }
                         if quit_requested.swap(false, Ordering::Relaxed) {
                             let _ = tray::hide_tray_icon(hwnd, tray::TRAY_UID);
+                            // Let an in-flight paste finish its clipboard restore,
+                            // within a bounded wait.
+                            if let Ok(guard) = exec_ctx.lock() {
+                                let detached = guard.shutdown_pastes();
+                                if detached > 0 {
+                                    eprintln!(
+                                        "zug: {detached} paste worker(s) still running at quit"
+                                    );
+                                }
+                            }
                             let _ = cx.update(|cx| cx.quit());
                             break;
                         }
@@ -304,10 +336,12 @@ fn main() -> ExitCode {
                         match event {
                             // A toggle on a visible launcher hides it.
                             Some(LauncherEvent::Toggle) if warm.state().is_visible() => {
-                                desktop_state.close();
-                                let _ = warm.toggle();
-                                let _ = previous_focus.restore_on_hide();
-                                let _ = taskbar_controller.on_launcher_close();
+                                hide_visible_launcher(
+                                    &desktop_state,
+                                    &mut warm,
+                                    &mut previous_focus,
+                                    &mut taskbar_controller,
+                                );
                             }
                             Some(event) => {
                                 if !warm.state().is_visible() {
@@ -359,6 +393,24 @@ fn main() -> ExitCode {
                             }
                             None => {}
                         }
+                        // SRCH-07 hold-to-show: the release of a held chord
+                        // hides the launcher that hold showed. It is drained
+                        // on every tick (so the queue never grows) and runs
+                        // after this tick's show, so a quick hold-and-release
+                        // ends hidden. It never dispatches a command.
+                        let released = desktop_hooks
+                            .lock()
+                            .ok()
+                            .and_then(|hooks| hooks.poll_command_hotkey_release())
+                            .is_some();
+                        if hold_release_hides(released, warm.state().is_visible()) {
+                            hide_visible_launcher(
+                                &desktop_state,
+                                &mut warm,
+                                &mut previous_focus,
+                                &mut taskbar_controller,
+                            );
+                        }
                     }
                 }
             })
@@ -369,4 +421,20 @@ fn main() -> ExitCode {
         lab.finish();
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_release_hides_only_a_visible_launcher() {
+        // A release of a visible launcher hides it.
+        assert!(hold_release_hides(true, true));
+        // A release while hidden (already closed by Esc, say) does nothing.
+        assert!(!hold_release_hides(true, false));
+        // No release, no hide, visible or not.
+        assert!(!hold_release_hides(false, true));
+        assert!(!hold_release_hides(false, false));
+    }
 }

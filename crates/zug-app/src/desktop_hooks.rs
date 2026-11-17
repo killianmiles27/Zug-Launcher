@@ -63,7 +63,7 @@ use zug_clip::item::FormatBlob;
 use zug_clip::privacy::PrivacyFilter;
 use zug_clip::winv::{install_win_v_hook, ReplaceWinVOptions, WinVHookHandle, WinVTrigger};
 use zug_clip::{ClipError, ClipboardStore};
-use zug_platform::hotkey::KeyEvent;
+use zug_platform::hotkey::{HotkeyDef, KeyEvent};
 use zug_search::hotkeys::{
     CommandHotkey, DoubleTapModifierStateMachine, DoubleTapOutcome, HoldOutcome,
     HoldToShowStateMachine, HotkeyMode, HotkeyRegistry, DEFAULT_DOUBLE_TAP_WINDOW_MS,
@@ -72,6 +72,7 @@ use zug_search::hotkeys::{
 use zug_snip::hook::{install_snippet_hook, SnippetHookHandle};
 use zug_snip::{ExpanderConfig, KeywordEntry};
 
+use crate::clipboard_self_write::SelfWriteGuard;
 use crate::hyper_hook::{try_install as hyper_try_install, HyperHook};
 use crate::start_menu::{try_install as start_menu_try_install, StartMenuHook};
 
@@ -125,6 +126,9 @@ pub struct DesktopHooksStatus {
     pub clipboard_encrypted: bool,
     /// Per-command hotkey handles registered.
     pub command_hotkeys: usize,
+    /// Command bindings dropped because their chord was already claimed
+    /// (by the launcher chord or an earlier binding).
+    pub command_hotkey_conflicts: usize,
 }
 
 /// Runtime controller owning every live desktop hook.
@@ -148,6 +152,11 @@ pub struct DesktopHooks {
     /// the same set (a config reload that did not touch hotkeys) is a
     /// no-op instead of a close/re-register cycle.
     hotkey_bindings: Vec<CommandHotkey>,
+    /// Chords that command bindings may not claim: the launcher chord.
+    reserved_hotkeys: Vec<HotkeyDef>,
+    /// Bindings the last [`DesktopHooks::set_command_hotkeys`] dropped as
+    /// conflicts (logged once per apply, counted in the status).
+    hotkey_conflicts: Vec<HotkeyConflict>,
 }
 
 impl DesktopHooks {
@@ -175,6 +184,8 @@ impl DesktopHooks {
             hotkeys: Vec::new(),
             command_hook: None,
             hotkey_bindings: Vec::new(),
+            reserved_hotkeys: vec![HotkeyDef::launcher_default()],
+            hotkey_conflicts: Vec::new(),
         };
         if zug_platform::dry_run_enabled() {
             return hooks;
@@ -204,10 +215,17 @@ impl DesktopHooks {
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_signal = Arc::clone(&signal);
         let thread_window = Arc::clone(&window);
+        let thread_self_writes = SelfWriteGuard::shared();
         let thread = std::thread::Builder::new()
             .name("zug-clip-capture".to_owned())
             .spawn(move || {
-                capture_loop(thread_store, thread_shutdown, thread_signal, thread_window)
+                capture_loop(
+                    thread_store,
+                    thread_shutdown,
+                    thread_signal,
+                    thread_window,
+                    thread_self_writes,
+                )
             });
         let Ok(thread) = thread else {
             return;
@@ -404,7 +422,20 @@ impl DesktopHooks {
             hook.close();
         }
         self.hotkey_bindings = bindings.clone();
-        let taps = registrable_bindings(bindings.clone());
+        // Conflicts are resolved before anything is registered, across
+        // every mode and against the launcher chord, so a duplicate chord
+        // is never handed to the platform (which would silently fall back
+        // to a keyboard hook and dispatch both commands).
+        let (kept, conflicts) = resolve_command_hotkey_conflicts(&bindings, &self.reserved_hotkeys);
+        for conflict in &conflicts {
+            tracing::warn!(
+                command_id = %conflict.command_id,
+                claimed_by = %conflict.claimed_by,
+                "command hotkey chord already claimed; binding not registered"
+            );
+        }
+        self.hotkey_conflicts = conflicts;
+        let taps = registrable_bindings(kept.clone());
         if !taps.is_empty() {
             let registry = HotkeyRegistry::from_entries(taps);
             let entries = registry.entries();
@@ -415,7 +446,7 @@ impl DesktopHooks {
                 }
             }
         }
-        self.command_hook = CommandHotkeyHook::install(&bindings);
+        self.command_hook = CommandHotkeyHook::install(&kept);
     }
 
     /// Number of active per-command hotkeys (registered taps plus
@@ -505,6 +536,7 @@ impl DesktopHooks {
                 .and_then(|store| store.lock().ok().map(|store| store.encryption_enabled()))
                 .unwrap_or(false),
             command_hotkeys: self.command_hotkey_count(),
+            command_hotkey_conflicts: self.hotkey_conflicts.len(),
         }
     }
 
@@ -1172,6 +1204,70 @@ pub fn registrable_bindings(
         .collect()
 }
 
+/// A command binding dropped because its chord is already claimed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotkeyConflict {
+    /// The binding that was not registered.
+    pub command_id: String,
+    /// Who holds the chord: `"launcher"` or the command id of the earlier
+    /// binding that won it.
+    pub claimed_by: String,
+}
+
+/// The identity a chord is claimed under.
+///
+/// A double-tap binding uses only its modifier key (`vk`); its other
+/// modifier flags are ignored at runtime, so two double-tap bindings on the
+/// same key conflict whatever flags they carry. Every other mode claims the
+/// full chord.
+fn chord_claim_key(binding: &CommandHotkey) -> HotkeyDef {
+    match binding.mode {
+        HotkeyMode::DoubleTapModifier => HotkeyDef {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: binding.def.vk,
+            no_repeat: false,
+        },
+        _ => binding.def,
+    }
+}
+
+/// Splits `bindings` into the ones that may be armed and the ones that
+/// conflict (SRCH-07 audit fix).
+///
+/// Every chord in `reserved` (the launcher chord) is claimed first, then
+/// the bindings are walked in order across **all** modes: the first binding
+/// for a chord is kept and every later one is reported as a
+/// [`HotkeyConflict`] instead of being registered. Pure, so the rule is
+/// unit-testable without Win32.
+pub fn resolve_command_hotkey_conflicts(
+    bindings: &[CommandHotkey],
+    reserved: &[HotkeyDef],
+) -> (Vec<CommandHotkey>, Vec<HotkeyConflict>) {
+    let mut claimed: std::collections::HashMap<HotkeyDef, String> = reserved
+        .iter()
+        .map(|def| (*def, "launcher".to_owned()))
+        .collect();
+    let mut kept = Vec::with_capacity(bindings.len());
+    let mut conflicts = Vec::new();
+    for binding in bindings {
+        let key = chord_claim_key(binding);
+        match claimed.get(&key) {
+            Some(owner) => conflicts.push(HotkeyConflict {
+                command_id: binding.command_id.clone(),
+                claimed_by: owner.clone(),
+            }),
+            None => {
+                claimed.insert(key, binding.command_id.clone());
+                kept.push(binding.clone());
+            }
+        }
+    }
+    (kept, conflicts)
+}
+
 // ── Hold-to-show / double-tap dispatcher (SRCH-07) ──
 
 /// What a fed key event or a poll decided for one per-command binding.
@@ -1792,13 +1888,14 @@ fn capture_loop(
     shutdown: Arc<AtomicBool>,
     signal: Arc<CaptureSignal>,
     window: Arc<CaptureWindow>,
+    self_writes: Arc<SelfWriteGuard>,
 ) {
     #[cfg(windows)]
-    if run_capture_message_loop(&store, &shutdown, &window).is_ok() {
+    if run_capture_message_loop(&store, &shutdown, &window, &self_writes).is_ok() {
         return;
     }
     let _ = &window;
-    polling_capture_loop(store, shutdown, signal);
+    polling_capture_loop(store, shutdown, signal, self_writes);
 }
 
 /// Sequence-gated capture session shared by the message loop: the
@@ -1807,13 +1904,15 @@ fn capture_loop(
 struct CaptureSession {
     filter: Option<PrivacyFilter>,
     tracker: SequenceTracker,
+    self_writes: Arc<SelfWriteGuard>,
 }
 
 impl CaptureSession {
-    fn new() -> Self {
+    fn new(self_writes: Arc<SelfWriteGuard>) -> Self {
         Self {
             filter: PrivacyFilter::with_defaults().ok(),
             tracker: SequenceTracker::default(),
+            self_writes,
         }
     }
 
@@ -1827,6 +1926,11 @@ impl CaptureSession {
         let Some(sequence) = clipboard_sequence_number() else {
             return;
         };
+        // Our own write: skip before the owner/foreground lookups too.
+        if self.self_writes.contains(sequence) {
+            self.tracker.observe(sequence);
+            return;
+        }
         let owner = clipboard_owner_app_name();
         let foreground = capture::foreground_app_name();
         let source = attribute_clipboard_source(owner.as_deref(), foreground.as_deref());
@@ -1835,6 +1939,7 @@ impl CaptureSession {
             sequence,
             &source,
             self.filter.as_ref(),
+            &self.self_writes,
             capture::read_clipboard_formats,
             store,
         );
@@ -1925,6 +2030,7 @@ fn run_capture_message_loop(
     store: &Arc<Mutex<ClipboardStore>>,
     shutdown: &Arc<AtomicBool>,
     window: &Arc<CaptureWindow>,
+    self_writes: &Arc<SelfWriteGuard>,
 ) -> Result<(), ()> {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1947,7 +2053,7 @@ fn run_capture_message_loop(
         window.thread_id.store(0, Ordering::Release);
         return Err(());
     }
-    let mut session = CaptureSession::new();
+    let mut session = CaptureSession::new(Arc::clone(self_writes));
     // Nothing on the clipboard before this point is a copy made while
     // history was running: WM_CLIPBOARDUPDATE only fires on changes, so
     // every message this loop sees is a real copy.
@@ -2119,6 +2225,7 @@ fn polling_capture_loop(
     store: Arc<Mutex<ClipboardStore>>,
     shutdown: Arc<AtomicBool>,
     signal: Arc<CaptureSignal>,
+    self_writes: Arc<SelfWriteGuard>,
 ) {
     let filter = PrivacyFilter::with_defaults().ok();
     let mut tracker = SequenceTracker::default();
@@ -2148,6 +2255,7 @@ fn polling_capture_loop(
             sequence,
             &source,
             filter.as_ref(),
+            &self_writes,
             capture::read_clipboard_formats,
             &store,
         );
@@ -2263,7 +2371,7 @@ fn process_image_stem(pid: u32) -> Option<String> {
 ///
 /// Returns `false` when the thread was still running at the deadline (the
 /// caller detaches it: shutdown must never hang on a stuck hook).
-fn join_with_deadline(thread: std::thread::JoinHandle<()>, budget: Duration) -> bool {
+pub(crate) fn join_with_deadline(thread: std::thread::JoinHandle<()>, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
     while !thread.is_finished() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
@@ -2288,10 +2396,15 @@ fn capture_sequence(
     sequence: u32,
     source: &str,
     filter: Option<&PrivacyFilter>,
+    self_writes: &SelfWriteGuard,
     read: impl FnOnce() -> Result<Vec<FormatBlob>, ClipError>,
     store: &Mutex<ClipboardStore>,
 ) -> Option<CaptureOutcome> {
-    if !tracker.observe(sequence) {
+    // A change Zug made itself (a paste's item write or its clipboard
+    // restore) is never a copy: skip it before reading anything, so the
+    // restored clipboard is not re-attributed to the paste target.
+    let fresh = tracker.observe(sequence);
+    if !fresh || self_writes.contains(sequence) {
         return None;
     }
     let formats = match read() {
@@ -2316,7 +2429,7 @@ fn capture_sequence(
 
 /// Current Win32 clipboard sequence number, or `None` under dry-run
 /// (the real call is recorded and skipped).
-fn clipboard_sequence_number() -> Option<u32> {
+pub(crate) fn clipboard_sequence_number() -> Option<u32> {
     if zug_platform::skip_if_dry_run("GetClipboardSequenceNumber", "clipboard=sequence") {
         return None;
     }
@@ -2485,6 +2598,137 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_restore_write_is_never_captured_as_a_copy() {
+        // The capture session is running, and the paste path's restore
+        // writes the previous clipboard back (sequence 42). That write must
+        // not be stored, nor read, nor re-attributed to the paste target.
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+        let store = Mutex::new(ClipboardStore::in_memory().expect("store"));
+        let filter = PrivacyFilter::with_defaults().expect("filter");
+        let self_writes = SelfWriteGuard::new();
+        let mut tracker = SequenceTracker::default();
+        let reads = std::cell::Cell::new(0usize);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(vec![text_blob("previous clipboard text")])
+        };
+
+        // The restore is run through the same policy the paste worker uses,
+        // so the guard records the sequence that write produced.
+        let restore_result = crate::desktop_exec::finish_paste(
+            || Ok(()),
+            || {},
+            || {
+                self_writes.record(42);
+                Ok(())
+            },
+        );
+        assert_eq!(restore_result, Ok("Pasted".to_owned()));
+
+        assert_eq!(
+            capture_sequence(
+                &mut tracker,
+                42,
+                "Notepad",
+                Some(&filter),
+                &self_writes,
+                read,
+                &store,
+            ),
+            None,
+            "our own restore write is skipped"
+        );
+        assert_eq!(reads.get(), 0, "the restored bytes are never read");
+        assert_eq!(
+            store.lock().expect("store").count().expect("count"),
+            0,
+            "nothing is stored for a self-write"
+        );
+
+        // A real copy that follows (sequence 43) is still captured.
+        let captured = capture_sequence(
+            &mut tracker,
+            43,
+            "Notepad",
+            Some(&filter),
+            &self_writes,
+            || Ok(vec![text_blob("a real copy")]),
+            &store,
+        );
+        assert!(captured.is_some(), "a genuine copy is not suppressed");
+        restore_dry_run(prior_flag);
+    }
+
+    #[test]
+    fn duplicate_chords_are_resolved_before_registration_across_modes() {
+        let launcher = zug_platform::hotkey::HotkeyDef::launcher_default();
+        let ctrl_c = HotkeyDef {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: VK_C,
+            no_repeat: false,
+        };
+        let bindings = vec![
+            CommandHotkey::tap("first-tap", ctrl_c),
+            CommandHotkey::tap("second-tap-same-chord", ctrl_c),
+            CommandHotkey::hold("hold-same-chord", ctrl_c, 300),
+            CommandHotkey::tap("steals-launcher", launcher),
+            CommandHotkey::double_tap("double-tap-shift", 0x10, 300),
+            CommandHotkey::double_tap("double-tap-shift-again", 0x10, 300),
+        ];
+
+        let (kept, conflicts) = resolve_command_hotkey_conflicts(&bindings, &[launcher]);
+        let kept_ids: Vec<&str> = kept.iter().map(|b| b.command_id.as_str()).collect();
+        assert_eq!(kept_ids, ["first-tap", "double-tap-shift"]);
+        assert_eq!(
+            conflicts,
+            vec![
+                HotkeyConflict {
+                    command_id: "second-tap-same-chord".to_owned(),
+                    claimed_by: "first-tap".to_owned(),
+                },
+                HotkeyConflict {
+                    command_id: "hold-same-chord".to_owned(),
+                    claimed_by: "first-tap".to_owned(),
+                },
+                HotkeyConflict {
+                    command_id: "steals-launcher".to_owned(),
+                    claimed_by: "launcher".to_owned(),
+                },
+                HotkeyConflict {
+                    command_id: "double-tap-shift-again".to_owned(),
+                    claimed_by: "double-tap-shift".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_reports_conflicts_in_status_and_registers_none_in_lab() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+        let mut hooks = DesktopHooks::start();
+        let ctrl_c = HotkeyDef {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: VK_C,
+            no_repeat: false,
+        };
+        hooks.set_command_hotkeys(vec![
+            CommandHotkey::tap("a", ctrl_c),
+            CommandHotkey::tap("b", ctrl_c),
+        ]);
+        assert_eq!(hooks.status().command_hotkey_conflicts, 1);
+        assert_eq!(hooks.command_hotkey_count(), 0, "lab registers nothing");
+        restore_dry_run(prior_flag);
+    }
+
+    #[test]
     fn join_with_deadline_returns_for_a_finished_thread_and_gives_up_on_a_stuck_one() {
         let done = std::thread::spawn(|| {});
         assert!(join_with_deadline(done, Duration::from_millis(500)));
@@ -2610,6 +2854,7 @@ mod tests {
                 sequence,
                 source,
                 Some(&filter),
+                &SelfWriteGuard::new(),
                 || {
                     reads.set(reads.get() + 1);
                     Ok(vec![text_blob(text)])
