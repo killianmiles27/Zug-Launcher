@@ -226,43 +226,101 @@ fn vk_for_bit(bit: u8) -> u16 {
 /// `KBDLLHOOKSTRUCT.flags` has no autorepeat bit (bit `0x40` is
 /// reserved), so repeat is derived here: a key-down for a key that
 /// is already physically down is an auto-repeat. AltGr is derived
-/// the same way: a physical left-Ctrl (`VK_CONTROL` without
-/// `LLKHF_EXTENDED`) held while the extended right-Alt (`VK_RMENU`)
-/// goes down. Only physical events are recorded — injected events
-/// never reach the tracker (fix #1).
+/// the same way: physical left-Ctrl held while physical right-Alt
+/// (`VK_RMENU`) is held, so `altgr` stays true across subsequent
+/// character events, not just on the right-Alt event itself.
+///
+/// Sided virtual-keys (`VK_LCONTROL`/`VK_RCONTROL`, `VK_LMENU`/
+/// `VK_RMENU`, `VK_LSHIFT`/`VK_RSHIFT`, `VK_LWIN`/`VK_RWIN`) plus
+/// the generic `VK_CONTROL`/`VK_MENU`/`VK_SHIFT` are all mapped:
+/// left/right Ctrl are tracked as booleans (the generic code plus
+/// `LLKHF_EXTENDED` disambiguates the side), every other modifier
+/// is derived from the held set. Only physical events are recorded
+/// — injected events never reach the tracker (fix #1).
 #[derive(Clone, Debug, Default)]
 struct PhysicalKeyTracker {
-    /// Virtual-key codes currently physically held.
+    /// Virtual-key codes currently physically held (sided codes as
+    /// reported, plus generics).
     down: HashSet<u32>,
     /// Whether physical left-Ctrl is currently held.
     left_ctrl_down: bool,
+    /// Whether physical right-Ctrl is currently held.
+    right_ctrl_down: bool,
 }
 
 impl PhysicalKeyTracker {
     /// Records one physical event and returns `(is_repeat, is_altgr)`
-    /// for it, computed *before* the held-set is updated.
+    /// for it. `is_repeat` is computed *before* the held-set update
+    /// (key-down while already held); `is_altgr` is computed
+    /// *after* it, so the right-Alt event itself and every
+    /// subsequent character event report AltGr while the combination
+    /// is held.
     fn record(&mut self, vk: u32, key_up: bool, extended: bool) -> (bool, bool) {
         let repeat = !key_up && self.down.contains(&vk);
-        let altgr = !key_up && extended && vk == vk::RMENU as u32 && self.left_ctrl_down;
         if key_up {
             self.down.remove(&vk);
         } else {
             self.down.insert(vk);
         }
-        if vk == vk::CONTROL as u32 && !extended {
+        // Sided Ctrl tracking: sided codes are unambiguous; the
+        // generic VK_CONTROL disambiguates via LLKHF_EXTENDED.
+        let left = vk == vk::LCONTROL as u32 || (vk == vk::CONTROL as u32 && !extended);
+        let right = vk == vk::RCONTROL as u32 || (vk == vk::CONTROL as u32 && extended);
+        if left {
             self.left_ctrl_down = !key_up;
         }
+        if right {
+            self.right_ctrl_down = !key_up;
+        }
+        let altgr = !key_up && self.left_ctrl_down && self.down.contains(&(vk::RMENU as u32));
         (repeat, altgr)
+    }
+
+    /// Whether any Ctrl (left, right or generic) is held.
+    fn has_ctrl(&self) -> bool {
+        self.left_ctrl_down || self.right_ctrl_down
+    }
+
+    /// Whether any Alt (left, right or generic) is held.
+    fn has_alt(&self) -> bool {
+        self.down.contains(&(vk::MENU as u32))
+            || self.down.contains(&(vk::LMENU as u32))
+            || self.down.contains(&(vk::RMENU as u32))
+    }
+
+    /// Whether any Shift (left, right or generic) is held.
+    fn has_shift(&self) -> bool {
+        self.down.contains(&(vk::SHIFT as u32))
+            || self.down.contains(&(vk::LSHIFT as u32))
+            || self.down.contains(&(vk::RSHIFT as u32))
+    }
+
+    /// Whether either Windows key is held.
+    fn has_win(&self) -> bool {
+        self.down.contains(&(vk::LWIN as u32)) || self.down.contains(&(vk::RWIN as u32))
+    }
+
+    /// Whether the physical modifier for a chord modifier `vk` is
+    /// held (sided-aware: a held left-Ctrl counts for `VK_CONTROL`).
+    fn modifier_held(&self, modifier: u16) -> bool {
+        match modifier {
+            vk::CONTROL => self.has_ctrl(),
+            vk::MENU => self.has_alt(),
+            vk::SHIFT => self.has_shift(),
+            vk::LWIN | vk::RWIN => self.has_win(),
+            _ => false,
+        }
     }
 }
 
 /// Plans a chord tap: modifiers down, key down, key up, owned
 /// modifiers up (reverse order).
 ///
-/// Modifiers the user is *physically* holding (in `physically_down`)
-/// are skipped entirely — we neither inject their down nor their up,
-/// so we can never release a modifier the user owns.
-fn plan_chord_tap(chord: &[u16], physically_down: &HashSet<u32>) -> Vec<InputEvent> {
+/// Modifiers the user is *physically* holding (per the sided-aware
+/// [`PhysicalKeyTracker`]) are skipped entirely — we neither inject
+/// their down nor their up, so we can never release a modifier the
+/// user owns.
+fn plan_chord_tap(chord: &[u16], held: &PhysicalKeyTracker) -> Vec<InputEvent> {
     if chord.is_empty() {
         return Vec::new();
     }
@@ -271,7 +329,7 @@ fn plan_chord_tap(chord: &[u16], physically_down: &HashSet<u32>) -> Vec<InputEve
     let mut inputs: Vec<InputEvent> = Vec::with_capacity(chord.len() * 2);
     let mut owned: Vec<u16> = Vec::new();
     for &modifier in modifiers {
-        if physically_down.contains(&(modifier as u32)) {
+        if held.modifier_held(modifier) {
             continue;
         }
         inputs.push((modifier, false));
@@ -292,7 +350,7 @@ fn plan_chord_tap(chord: &[u16], physically_down: &HashSet<u32>) -> Vec<InputEve
 /// inputs are the accepted prefix: downs set ownership bits / key
 /// set entries, ups clear them. Anything accepted is therefore
 /// tracked as still-injected and will be released by
-/// [`release_plan`] even if its matching up never went through.
+/// [`release_items`] even if its matching up never went through.
 fn apply_sent_inputs(
     inputs: &[InputEvent],
     sent: usize,
@@ -315,21 +373,54 @@ fn apply_sent_inputs(
     }
 }
 
+/// What one release keyup un-owns when the OS accepts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReleaseTag {
+    /// Clears one injected-modifier ownership bit.
+    ModBit(u8),
+    /// Removes one injected key from the owned set.
+    KeyVk(u32),
+}
+
 /// Plans the keyup burst releasing everything still injected
-/// (keys first, then modifiers in reverse ownership order).
-fn release_plan(injected_modifiers: u8, injected_keys: &HashSet<u32>) -> Vec<InputEvent> {
-    let mut ups: Vec<InputEvent> = Vec::with_capacity(injected_keys.len() + 4);
-    let mut keys: Vec<u16> = injected_keys.iter().map(|&vk| vk as u16).collect();
+/// (keys first, then modifiers in reverse ownership order), each
+/// keyup tagged with the ownership it clears when accepted.
+fn release_items(
+    injected_modifiers: u8,
+    injected_keys: &HashSet<u32>,
+) -> Vec<(InputEvent, ReleaseTag)> {
+    let mut ups: Vec<(InputEvent, ReleaseTag)> = Vec::with_capacity(injected_keys.len() + 4);
+    let mut keys: Vec<u32> = injected_keys.iter().copied().collect();
     keys.sort_unstable();
     for key in keys {
-        ups.push((key, true));
+        ups.push(((key as u16, true), ReleaseTag::KeyVk(key)));
     }
     for bit in [MOD_WIN, MOD_SHIFT, MOD_ALT, MOD_CTRL] {
         if injected_modifiers & bit != 0 {
-            ups.push((vk_for_bit(bit), true));
+            ups.push(((vk_for_bit(bit), true), ReleaseTag::ModBit(bit)));
         }
     }
     ups
+}
+
+/// Clears ownership only for release keyups `SendInput` accepted
+/// (the first `sent` items). Keyups the OS did NOT accept keep
+/// their ownership so a later release retries them — ownership is
+/// never forgotten before the release actually went through.
+fn apply_release_sent(
+    items: &[(InputEvent, ReleaseTag)],
+    sent: usize,
+    injected_modifiers: &mut u8,
+    injected_keys: &mut HashSet<u32>,
+) {
+    for (_, tag) in items.iter().take(sent.min(items.len())) {
+        match tag {
+            ReleaseTag::ModBit(bit) => *injected_modifiers &= !bit,
+            ReleaseTag::KeyVk(key) => {
+                injected_keys.remove(key);
+            }
+        }
+    }
 }
 
 // ── Windows hook installation ──
@@ -366,18 +457,25 @@ fn send_inputs(inputs: &[InputEvent]) -> usize {
     unsafe { SendInput(&owned, std::mem::size_of::<INPUT>() as i32) as usize }
 }
 
-/// Sends the keyup burst for everything still injected and clears
-/// the ownership state. No-op when nothing is injected. Contains no
+/// Sends the keyup burst for everything still injected. Ownership
+/// is cleared ONLY for keyups `SendInput` actually accepted (the
+/// accepted prefix); anything not accepted stays owned for the next
+/// release attempt. No-op when nothing is injected. Contains no
 /// I/O: safe to call from the hook callback and the unhook path.
 #[cfg(windows)]
 fn release_injected(state: &mut HookState) {
     if state.injected_modifiers == 0 && state.injected_keys.is_empty() {
         return;
     }
-    let ups = release_plan(state.injected_modifiers, &state.injected_keys);
-    state.injected_modifiers = 0;
-    state.injected_keys.clear();
-    let _ = send_inputs(&ups);
+    let items = release_items(state.injected_modifiers, &state.injected_keys);
+    let events: Vec<InputEvent> = items.iter().map(|(event, _)| *event).collect();
+    let sent = send_inputs(&events);
+    apply_release_sent(
+        &items,
+        sent,
+        &mut state.injected_modifiers,
+        &mut state.injected_keys,
+    );
 }
 
 #[cfg(windows)]
@@ -407,11 +505,21 @@ fn install_windows() -> HyperHook {
             }
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            shutdown.store(true, Ordering::Relaxed);
-            HyperHook {
+            // Never leak the stalled thread: hand its handles to a
+            // HyperHook and shut it down (sets the flag, posts
+            // WM_QUIT, joins) before reporting failure.
+            let mut stalled = HyperHook {
                 status: HyperHookStatus::Failed(
                     "hook thread timed out waiting for readiness".to_owned(),
                 ),
+                shutdown: Some(shutdown),
+                thread_id: Some(thread_id),
+                thread: Some(handle),
+            };
+            let status = stalled.status().clone();
+            stalled.shutdown_inner();
+            HyperHook {
+                status,
                 shutdown: None,
                 thread_id: None,
                 thread: None,
@@ -675,7 +783,7 @@ unsafe extern "system" fn low_level_proc(
                 // Clear any partial leftovers before the new chord so
                 // we never double-inject a modifier.
                 release_injected(state);
-                let plan = plan_chord_tap(&chord, &state.tracker.down);
+                let plan = plan_chord_tap(&chord, &state.tracker);
                 let sent = send_inputs(&plan);
                 apply_sent_inputs(
                     &plan,
@@ -820,6 +928,10 @@ mod tests {
         tracker.record(vk::CONTROL as u32, false, false);
         let (_, altgr) = tracker.record(vk::RMENU as u32, false, true);
         assert!(altgr, "LCtrl + extended RMenu is AltGr");
+        // AltGr stays active across subsequent character events.
+        let (_, altgr) = tracker.record(0x45u32, false, false); // E
+        assert!(altgr, "character event under AltGr still reports AltGr");
+        tracker.record(0x45u32, true, false);
         tracker.record(vk::RMENU as u32, true, true);
         tracker.record(vk::CONTROL as u32, true, false);
         // Right-Ctrl (extended) is not left-Ctrl: no AltGr.
@@ -829,10 +941,50 @@ mod tests {
     }
 
     #[test]
+    fn physical_tracker_maps_sided_vks() {
+        // Fix2-1: sided codes + generics all count for held checks.
+        let mut tracker = PhysicalKeyTracker::default();
+        tracker.record(vk::LCONTROL as u32, false, false);
+        assert!(tracker.has_ctrl());
+        assert!(tracker.left_ctrl_down);
+        tracker.record(vk::LCONTROL as u32, true, false);
+        assert!(!tracker.has_ctrl());
+        tracker.record(vk::RCONTROL as u32, false, true);
+        assert!(tracker.has_ctrl());
+        assert!(tracker.right_ctrl_down);
+        tracker.record(vk::RCONTROL as u32, true, true);
+        tracker.record(vk::CONTROL as u32, false, false); // generic left
+        assert!(tracker.has_ctrl() && tracker.left_ctrl_down);
+        tracker.record(vk::CONTROL as u32, true, false);
+        tracker.record(vk::CONTROL as u32, false, true); // generic right
+        assert!(tracker.has_ctrl() && tracker.right_ctrl_down);
+        tracker.record(vk::CONTROL as u32, true, true);
+        tracker.record(vk::LMENU as u32, false, false);
+        assert!(tracker.has_alt());
+        tracker.record(vk::LMENU as u32, true, false);
+        tracker.record(vk::LSHIFT as u32, false, false);
+        assert!(tracker.has_shift());
+        tracker.record(vk::LSHIFT as u32, true, false);
+        tracker.record(vk::RSHIFT as u32, false, true);
+        assert!(tracker.has_shift());
+        tracker.record(vk::RSHIFT as u32, true, true);
+        tracker.record(vk::RWIN as u32, false, false);
+        assert!(tracker.has_win());
+        tracker.record(vk::RWIN as u32, true, false);
+        assert!(!tracker.has_win());
+        // Sided AltGr: VK_LCONTROL + VK_RMENU.
+        tracker.record(vk::LCONTROL as u32, false, false);
+        let (_, altgr) = tracker.record(vk::RMENU as u32, false, true);
+        assert!(altgr, "sided VK_LCONTROL + VK_RMENU is AltGr");
+    }
+
+    #[test]
     fn chord_plan_skips_physically_held_modifiers() {
         // Fix #3: never inject/release a modifier the user holds.
+        // Fix2-1: a held SIDED left-Ctrl still counts for VK_CONTROL.
         let chord = vec![vk::CONTROL, vk::MENU, vk::SHIFT, vk::LWIN, 0x57];
-        let held: HashSet<u32> = [vk::CONTROL as u32].into_iter().collect();
+        let mut held = PhysicalKeyTracker::default();
+        held.record(vk::LCONTROL as u32, false, false);
         let plan = plan_chord_tap(&chord, &held);
         assert!(
             !plan.iter().any(|(key, _)| *key == vk::CONTROL),
@@ -843,7 +995,7 @@ mod tests {
         assert!(plan.contains(&(0x57, true)));
         assert_eq!(plan.last(), Some(&(vk::MENU, true)));
         // Empty chord plans nothing.
-        assert!(plan_chord_tap(&[], &held).is_empty());
+        assert!(plan_chord_tap(&[], &PhysicalKeyTracker::default()).is_empty());
     }
 
     #[test]
@@ -851,34 +1003,43 @@ mod tests {
         // Fix #3: a partially accepted burst leaves its accepted
         // downs owned, so the unhook/release path can clean them up.
         let chord = vec![vk::CONTROL, vk::MENU, vk::SHIFT, vk::LWIN, 0x57];
-        let plan = plan_chord_tap(&chord, &HashSet::new());
+        let plan = plan_chord_tap(&chord, &PhysicalKeyTracker::default());
         // Only Ctrl+Alt downs accepted.
         let (mut mods, mut keys) = (0u8, HashSet::new());
         apply_sent_inputs(&plan, 2, &mut mods, &mut keys);
         assert_eq!(mods, MOD_CTRL | MOD_ALT);
         assert!(keys.is_empty());
-        let ups = release_plan(mods, &keys);
+        let ups: Vec<InputEvent> = release_items(mods, &keys)
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
         assert_eq!(ups, vec![(vk::MENU, true), (vk::CONTROL, true)]);
         // Full burst accepted: nothing left owned.
         let (mut mods, mut keys) = (0u8, HashSet::new());
         apply_sent_inputs(&plan, plan.len(), &mut mods, &mut keys);
         assert_eq!(mods, 0);
         assert!(keys.is_empty());
-        assert!(release_plan(mods, &keys).is_empty());
+        assert!(release_items(mods, &keys).is_empty());
         // Key down accepted but key up not: the key stays owned.
         let (mut mods, mut keys) = (0u8, HashSet::new());
         apply_sent_inputs(&plan, plan.len() - 5, &mut mods, &mut keys);
         assert!(keys.contains(&0x57u32));
-        let ups = release_plan(mods, &keys);
+        let ups: Vec<InputEvent> = release_items(mods, &keys)
+            .into_iter()
+            .map(|(event, _)| event)
+            .collect();
         assert_eq!(ups[0], (0x57, true), "keys release before modifiers");
     }
 
     #[test]
-    fn release_plan_orders_keys_then_modifiers_reverse() {
+    fn release_items_order_tags_and_partial_acceptance() {
+        // Fix2-2: order + tags, and ownership clears ONLY for
+        // keyups SendInput accepted.
         let keys: HashSet<u32> = [0x57u32, 0x41u32].into_iter().collect();
-        let ups = release_plan(MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN, &keys);
+        let items = release_items(MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN, &keys);
+        let events: Vec<InputEvent> = items.iter().map(|(event, _)| *event).collect();
         assert_eq!(
-            ups,
+            events,
             vec![
                 (0x41, true),
                 (0x57, true),
@@ -888,6 +1049,20 @@ mod tests {
                 (vk::CONTROL, true),
             ]
         );
+        assert_eq!(items[0].1, ReleaseTag::KeyVk(0x41));
+        assert_eq!(items[3].1, ReleaseTag::ModBit(MOD_SHIFT));
+        // Only the first two keyups accepted: keys clear, modifiers
+        // (not accepted) stay owned for the next release attempt.
+        let (mut mods, mut keys) = (MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN, keys);
+        apply_release_sent(&items, 2, &mut mods, &mut keys);
+        assert!(keys.is_empty());
+        assert_eq!(mods, MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN);
+        // Nothing accepted: everything stays owned.
+        let (mut mods, mut keys) = (MOD_CTRL, HashSet::from([0x41u32]));
+        let items = release_items(mods, &keys);
+        apply_release_sent(&items, 0, &mut mods, &mut keys);
+        assert_eq!(mods, MOD_CTRL);
+        assert!(keys.contains(&0x41u32));
     }
 
     #[test]
