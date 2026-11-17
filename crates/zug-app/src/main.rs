@@ -19,7 +19,7 @@ use zug_app::{
     assets::ZugAssets,
     desktop_catalog::DesktopCatalog,
     desktop_exec::DesktopExecContext,
-    desktop_hooks::{self, DesktopHooks},
+    desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
@@ -306,6 +306,10 @@ fn main() -> ExitCode {
                         // no-ops unless the matching hook is live (never
                         // in lab: lab returned before this branch).
                         let mut event: Option<LauncherEvent> = None;
+                        // SRCH-07 hold-to-show: a hold's release arrives as
+                        // `Hide` from the same ordered queue as its `Show`,
+                        // so it is only ever taken after that show.
+                        let mut hold_released = false;
                         if hotkey.try_recv().is_some()
                             && !manual_paused
                             && !game_monitor.should_pause_hotkey(true)
@@ -318,8 +322,16 @@ fn main() -> ExitCode {
                                     event = Some(LauncherEvent::Toggle);
                                 } else if hooks.poll_winv() {
                                     event = Some(LauncherEvent::OpenClipboardHistory);
-                                } else if let Some(command_id) = hooks.poll_command_hotkey() {
-                                    event = Some(LauncherEvent::RunCommand(command_id));
+                                } else {
+                                    match hooks.poll_command_hotkey() {
+                                        Some(CommandHotkeyTrigger::Show(command_id)) => {
+                                            event = Some(LauncherEvent::RunCommand(command_id));
+                                        }
+                                        Some(CommandHotkeyTrigger::Hide(_)) => {
+                                            hold_released = true;
+                                        }
+                                        None => {}
+                                    }
                                 }
                             }
                         }
@@ -394,16 +406,9 @@ fn main() -> ExitCode {
                             None => {}
                         }
                         // SRCH-07 hold-to-show: the release of a held chord
-                        // hides the launcher that hold showed. It is drained
-                        // on every tick (so the queue never grows) and runs
-                        // after this tick's show, so a quick hold-and-release
-                        // ends hidden. It never dispatches a command.
-                        let released = desktop_hooks
-                            .lock()
-                            .ok()
-                            .and_then(|hooks| hooks.poll_command_hotkey_release())
-                            .is_some();
-                        if hold_release_hides(released, warm.state().is_visible()) {
+                        // hides a visible launcher. It never dispatches a
+                        // command.
+                        if hold_release_hides(hold_released, warm.state().is_visible()) {
                             hide_visible_launcher(
                                 &desktop_state,
                                 &mut warm,

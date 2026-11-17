@@ -39,8 +39,9 @@
 //!   `WH_KEYBOARD_LL` pump thread feeding
 //!   [`zug_search::hotkeys::HoldToShowStateMachine`] /
 //!   [`zug_search::hotkeys::DoubleTapModifierStateMachine`].
-//!   [`DesktopHooks::poll_command_hotkey`] drains the show triggers and
-//!   [`DesktopHooks::poll_command_hotkey_release`] the hold releases.
+//!   [`DesktopHooks::poll_command_hotkey`] drains the hold/double-tap
+//!   triggers from one ordered queue, one per poll: a hold's release
+//!   (`Hide`) is always returned after its own `Show`.
 //!
 //! Construction is non-lab only: [`DesktopHooks::start`] refuses every
 //! install in lab/dry-run (each underlying installer also refuses on
@@ -403,8 +404,7 @@ impl DesktopHooks {
     /// * [`HotkeyMode::HoldToShow`] and [`HotkeyMode::DoubleTapModifier`]
     ///   are fed to the state machines in `zug_search::hotkeys` from one
     ///   dedicated `WH_KEYBOARD_LL` pump thread ([`CommandHotkeyHook`])
-    ///   and drained by [`Self::poll_command_hotkey`] /
-    ///   [`Self::poll_command_hotkey_release`]. The hook is suppressed in
+    ///   and drained by [`Self::poll_command_hotkey`]. The hook is suppressed in
     ///   lab/dry-run (AGENTS.md §2.2), so those bindings simply stay
     ///   inactive there.
     ///
@@ -465,31 +465,22 @@ impl DesktopHooks {
         &self.hotkey_bindings
     }
 
-    /// Drains the next per-command hotkey trigger, if any, returning
-    /// the command id it launches.
+    /// Drains the next per-command trigger, if any.
     ///
-    /// Taps fire on the chord (CORE-01-style), a hold-to-show binding
-    /// fires once the chord has been held past its threshold, and a
-    /// double-tap binding on the second modifier tap. Drain
-    /// [`Self::poll_command_hotkey_release`] for the matching hide of a
-    /// hold-to-show binding.
-    pub fn poll_command_hotkey(&self) -> Option<String> {
+    /// Taps fire on the chord (CORE-01-style) and come back as
+    /// `Show`. Hook-driven bindings come from one ordered queue, one
+    /// trigger per call: a hold-to-show binding's `Show` once the chord
+    /// has been held past its threshold, a double-tap binding's `Show`
+    /// on the second modifier tap, and the `Hide` of a hold when the
+    /// chord is released. A `Hide` is never returned before its own
+    /// `Show`.
+    pub fn poll_command_hotkey(&self) -> Option<CommandHotkeyTrigger> {
         for (command_id, handle) in &self.hotkeys {
             if handle.try_recv().is_ok() {
-                return Some(command_id.clone());
+                return Some(CommandHotkeyTrigger::Show(command_id.clone()));
             }
         }
-        self.command_hook
-            .as_ref()
-            .and_then(CommandHotkeyHook::poll_show)
-    }
-
-    /// Drains the next "hide again" release of a hold-to-show binding,
-    /// returning the command id whose hold ended.
-    pub fn poll_command_hotkey_release(&self) -> Option<String> {
-        self.command_hook
-            .as_ref()
-            .and_then(CommandHotkeyHook::poll_release)
+        self.command_hook.as_ref().and_then(CommandHotkeyHook::poll)
     }
 
     // ── Toggle helpers (command rows) ──
@@ -1401,11 +1392,37 @@ struct CommandHotkeyHook {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Show/hide triggers drained from the pump, in arrival order.
+/// Hold/double-tap triggers drained from the pump, in arrival order.
+///
+/// One queue for both kinds, so a hold's `Hide` can never overtake its own
+/// `Show`.
 #[derive(Default)]
 struct CommandHotkeyPending {
-    show: VecDeque<String>,
-    hide: VecDeque<String>,
+    queue: VecDeque<CommandHotkeyTrigger>,
+}
+
+impl CommandHotkeyPending {
+    /// Appends `trigger`. A `Hide` for a command whose `Show` is still
+    /// queued means the hold ended before its show ran: that `Show` is
+    /// cancelled so the command never runs. The `Hide` stays queued and
+    /// hides a visible launcher, so the net result is hidden with no
+    /// dispatch.
+    fn push(&mut self, trigger: CommandHotkeyTrigger) {
+        if let CommandHotkeyTrigger::Hide(command_id) = &trigger {
+            let pending_show = self.queue.iter().rposition(
+                |queued| matches!(queued, CommandHotkeyTrigger::Show(id) if id == command_id),
+            );
+            if let Some(index) = pending_show {
+                self.queue.remove(index);
+            }
+        }
+        self.queue.push_back(trigger);
+    }
+
+    /// The next trigger in arrival order, if any.
+    fn pop(&mut self) -> Option<CommandHotkeyTrigger> {
+        self.queue.pop_front()
+    }
 }
 
 impl CommandHotkeyHook {
@@ -1456,38 +1473,17 @@ impl CommandHotkeyHook {
         self.bindings.len()
     }
 
-    /// Drains the channel into the pending queues.
-    fn drain(&self) {
+    /// Drains the channel into the pending queue, then returns the next
+    /// trigger in order, if any.
+    fn poll(&self) -> Option<CommandHotkeyTrigger> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         while let Ok(trigger) = self.receiver.try_recv() {
-            let mut pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            match trigger {
-                CommandHotkeyTrigger::Show(command_id) => pending.show.push_back(command_id),
-                CommandHotkeyTrigger::Hide(command_id) => pending.hide.push_back(command_id),
-            }
+            pending.push(trigger);
         }
-    }
-
-    /// Next command to show, if any.
-    fn poll_show(&self) -> Option<String> {
-        self.drain();
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .show
-            .pop_front()
-    }
-
-    /// Next hold release, if any.
-    fn poll_release(&self) -> Option<String> {
-        self.drain();
-        self.pending
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .hide
-            .pop_front()
+        pending.pop()
     }
 
     /// Stops the pump: sets the shutdown flag, posts `WM_QUIT` to its
@@ -2957,5 +2953,96 @@ mod tests {
         assert_eq!(registrable.len(), 1);
         assert_eq!(registrable[0].command_id, "clipboard-history");
         assert_eq!(registrable[0].mode, HotkeyMode::Tap);
+    }
+
+    /// A hook with no Win32 pump: the channel is fed directly by the test.
+    fn queue_only_hook() -> (CommandHotkeyHook, mpsc::Sender<CommandHotkeyTrigger>) {
+        let (tx, receiver) = mpsc::channel();
+        let hook = CommandHotkeyHook {
+            bindings: Vec::new(),
+            receiver,
+            pending: Mutex::new(CommandHotkeyPending::default()),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            thread: None,
+        };
+        (hook, tx)
+    }
+
+    /// One poll tick, mirroring `main.rs`: a `Show` dispatches its command
+    /// and shows the launcher; a `Hide` hides a visible launcher (it never
+    /// dispatches).
+    fn hold_tick(hook: &CommandHotkeyHook, dispatched: &mut Vec<String>, visible: &mut bool) {
+        match hook.poll() {
+            Some(CommandHotkeyTrigger::Show(command_id)) => {
+                dispatched.push(command_id);
+                *visible = true;
+            }
+            Some(CommandHotkeyTrigger::Hide(_)) => *visible = false,
+            None => {}
+        }
+    }
+
+    #[test]
+    fn hold_show_and_release_queued_behind_another_trigger_end_hidden_without_redispatch() {
+        let (hook, tx) = queue_only_hook();
+        // All three arrive before the first poll of the tick: another
+        // command's show is in front of the hold's show and release.
+        tx.send(CommandHotkeyTrigger::Show("other".into())).unwrap();
+        tx.send(CommandHotkeyTrigger::Show("hold".into())).unwrap();
+        tx.send(CommandHotkeyTrigger::Hide("hold".into())).unwrap();
+
+        let mut dispatched = Vec::new();
+        let mut visible = false;
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["other".to_owned()]);
+        assert!(visible);
+
+        // The release cancels the still-pending show of "hold", and the
+        // release itself hides the launcher that "other" showed.
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert!(!visible);
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["other".to_owned()]);
+        assert!(!visible);
+        assert!(hook.poll().is_none());
+    }
+
+    #[test]
+    fn hold_release_after_its_own_show_hides_once_and_never_redispatches() {
+        let (hook, tx) = queue_only_hook();
+        tx.send(CommandHotkeyTrigger::Show("hold".into())).unwrap();
+
+        let mut dispatched = Vec::new();
+        let mut visible = false;
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["hold".to_owned()]);
+        assert!(visible);
+
+        tx.send(CommandHotkeyTrigger::Hide("hold".into())).unwrap();
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert!(!visible);
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["hold".to_owned()]);
+    }
+
+    #[test]
+    fn release_of_one_hold_does_not_cancel_another_commands_show() {
+        let (hook, tx) = queue_only_hook();
+        tx.send(CommandHotkeyTrigger::Show("hold-a".into()))
+            .unwrap();
+        tx.send(CommandHotkeyTrigger::Show("hold-b".into()))
+            .unwrap();
+        tx.send(CommandHotkeyTrigger::Hide("hold-a".into()))
+            .unwrap();
+
+        let mut dispatched = Vec::new();
+        let mut visible = false;
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["hold-b".to_owned()]);
+        hold_tick(&hook, &mut dispatched, &mut visible);
+        assert_eq!(dispatched, vec!["hold-b".to_owned()]);
+        assert!(!visible);
     }
 }
