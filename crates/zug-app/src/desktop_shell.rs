@@ -19,9 +19,174 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::FocusHandle;
+use zug_ai::{ChatRequest, Message, ModelRef, QuickAiSession};
 use zug_lab::LabAppState;
 
 use crate::desktop_exec::DesktopExecContext;
+
+/// Inline Quick AI mode (DESK-03): Tab from root search toggles it, pre-filling prompt from the typed query. Enter dispatches on a background thread; Esc/Tab returns to root.
+#[derive(Clone, Debug)]
+pub struct QuickAiState {
+    pub active: bool,
+    pub prompt: String,
+    pub session: QuickAiSession,
+    pub status: String,
+    pub pending: bool,
+}
+
+fn quick_ai_default_model() -> ModelRef {
+    ModelRef::new("openai", "gpt-4o-mini")
+}
+
+fn quick_ai_initial_status(session: &QuickAiSession) -> String {
+    if let Some(answer) = session.last_answer() {
+        answer.to_owned()
+    } else {
+        "Add your AI key in Settings, then press Enter to ask.".to_owned()
+    }
+}
+
+impl QuickAiState {
+    pub fn new() -> Self {
+        let session = QuickAiSession::new(quick_ai_default_model());
+        let status = quick_ai_initial_status(&session);
+        Self {
+            active: false,
+            prompt: String::new(),
+            session,
+            status,
+            pending: false,
+        }
+    }
+    pub fn enter(&mut self, prefill: &str) {
+        self.active = true;
+        self.prompt = prefill.to_owned();
+        self.status = quick_ai_initial_status(&self.session);
+        self.session.touch();
+    }
+    pub fn exit(&mut self) {
+        self.active = false;
+        self.session.touch();
+    }
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+    pub fn push_text(&mut self, text: &str) {
+        self.prompt.push_str(text);
+        self.session.touch();
+    }
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.prompt.pop().is_some();
+        if deleted {
+            self.session.touch();
+        }
+        deleted
+    }
+    pub fn model_label(&self) -> String {
+        let model = self.session.model();
+        if model.is_set() {
+            format!("{} / {}", model.provider, model.model)
+        } else {
+            "No model configured".to_owned()
+        }
+    }
+}
+
+impl Default for QuickAiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("Type a question first, then press Enter.".to_owned());
+    }
+    let dir = zug_config::ConfigPaths::from_env().dir;
+    let registry =
+        zug_ai::load_registry(&dir).unwrap_or_else(|_| zug_ai::ProviderRegistry::empty());
+    let model = session.model().clone();
+    let (provider_id, model_id) = if model.is_set() {
+        (model.provider.clone(), model.model.clone())
+    } else {
+        match registry.all_models().first() {
+            Some((provider, model)) => (provider.clone(), model.clone()),
+            None => ("openai".to_owned(), "gpt-4o-mini".to_owned()),
+        }
+    };
+    let (kind, auth, base_url) = match registry.find_provider(&provider_id) {
+        Some(entry) => (
+            Some(entry.adapter_kind()),
+            Some(entry.auth_style()),
+            entry.effective_base_url(),
+        ),
+        None => (None, None, String::new()),
+    };
+    let store = zug_ai::CredentialManagerStore::new();
+    let api_key = zug_ai::SecretStore::get(&store, &provider_id).map_err(|err| err.to_string())?;
+    let needs_key = auth.is_some_and(|style| style != zug_ai::AuthStyle::None);
+    if api_key.is_none() && (needs_key || registry.find_provider(&provider_id).is_none()) {
+        return Err(format!(
+            "No API key for {provider_id} - add one in Settings, AI (BYOK)."
+        ));
+    }
+    let adapter = zug_ai::adapter_for(&provider_id, kind, auth);
+    let mut messages = session.messages();
+    messages.push(Message::user(prompt.to_owned()));
+    let request = ChatRequest {
+        model: model_id,
+        messages,
+        temperature: None,
+        reasoning_effort: None,
+        stream: false,
+        system: None,
+        conversation_id: None,
+    };
+    let transport = zug_ai::transport::ReqwestTransport::new();
+    let response = zug_ai::transport::send_chat(
+        adapter.as_ref(),
+        &transport,
+        &base_url,
+        &request,
+        api_key.as_ref(),
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(response.text)
+}
+
+pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
+    let (prompt, session) = {
+        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        if guard.pending {
+            return;
+        }
+        let prompt = guard.prompt.clone();
+        let session = guard.session.clone();
+        if prompt.trim().is_empty() {
+            guard.status = "Type a question first, then press Enter.".to_owned();
+            return;
+        }
+        guard.pending = true;
+        guard.status = "Thinking...".to_owned();
+        guard.session.touch();
+        (prompt, session)
+    };
+    std::thread::spawn(move || {
+        let outcome = run_quick_ai(&prompt, &session);
+        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        guard.pending = false;
+        match outcome {
+            Ok(answer) => {
+                guard.session.append_exchange(prompt, answer.clone());
+                guard.status = answer;
+            }
+            Err(message) => {
+                guard.status = message;
+            }
+        }
+    });
+}
 
 /// GPUI-side desktop state owned by [`crate::LauncherView`].
 ///
@@ -40,6 +205,8 @@ pub struct DesktopShell {
     pub quit_requested: Arc<AtomicBool>,
     /// Root focus handle tracked by the rendered element.
     pub focus: FocusHandle,
+    /// Inline Quick AI mode (Tab toggles it).
+    pub quick_ai: Arc<Mutex<QuickAiState>>,
 }
 
 impl std::fmt::Debug for DesktopShell {
@@ -76,8 +243,8 @@ pub enum DesktopKeyAction {
     Up,
     /// Down: move the selection down (or to the next Settings page).
     Down,
-    /// Tab: move the selection down (or to the next Settings page).
-    Tab,
+    /// Tab: toggle inline Quick AI mode (DESK-03).
+    QuickAi,
     /// Shift+Tab: move the selection up (or to the previous Settings page).
     ShiftTab,
     /// Ctrl+K: toggle the actions overlay.
@@ -116,7 +283,7 @@ pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
             return if modifiers.shift {
                 DesktopKeyAction::ShiftTab
             } else {
-                DesktopKeyAction::Tab
+                DesktopKeyAction::QuickAi
             };
         }
         _ => {}
@@ -245,13 +412,59 @@ mod tests {
         );
         assert_eq!(map_key_down(&plain("up")), DesktopKeyAction::Up);
         assert_eq!(map_key_down(&plain("down")), DesktopKeyAction::Down);
-        assert_eq!(map_key_down(&plain("tab")), DesktopKeyAction::Tab);
+        // DESK-03: Tab toggles Quick AI; Shift+Tab still navigates.
+        assert_eq!(map_key_down(&plain("tab")), DesktopKeyAction::QuickAi);
         assert_eq!(map_key_down(&shift("tab")), DesktopKeyAction::ShiftTab);
         // Shift+letter still types (only Ctrl/Alt/Win block typing).
         assert_eq!(
             map_key_down(&shift("a")),
             DesktopKeyAction::Type("a".to_owned())
         );
+    }
+
+    #[test]
+    fn quick_ai_state_toggles_prefills_and_edits() {
+        let mut state = QuickAiState::new();
+        assert!(!state.is_active());
+        assert!(state.model_label().contains("gpt-4o-mini"));
+        state.enter("hello");
+        assert!(state.is_active());
+        assert_eq!(state.prompt, "hello");
+        state.push_text(" world");
+        assert_eq!(state.prompt, "hello world");
+        assert!(state.pop_char());
+        assert_eq!(state.prompt, "hello worl");
+        state.exit();
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn quick_ai_without_key_shows_setup_prompt_offline() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let session = QuickAiSession::new(ModelRef::new("openai", "gpt-4o-mini"));
+        // Dry-run CredentialManagerStore reports no key, so this never
+        // touches the network: a clear BYOK setup message instead.
+        let err = run_quick_ai("hello", &session).expect_err("no key in dry-run");
+        assert!(err.contains("No API key"), "setup prompt: {err}");
+        assert!(
+            err.contains("Settings"),
+            "setup prompt points at Settings: {err}"
+        );
+        assert_eq!(
+            run_quick_ai("   ", &session).expect_err("empty prompt"),
+            "Type a question first, then press Enter."
+        );
+        // Async submit on an empty prompt stays offline and sets the hint.
+        let shared = Arc::new(Mutex::new(QuickAiState::new()));
+        submit_quick_ai(Arc::clone(&shared));
+        let guard = shared.lock().expect("lock");
+        assert!(guard.status.contains("Type a question"));
+        assert!(!guard.pending);
+        drop(guard);
+        zug_platform::set_lab_mode(prior_flag);
     }
 
     #[test]

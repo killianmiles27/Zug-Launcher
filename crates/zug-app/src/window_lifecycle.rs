@@ -305,10 +305,25 @@ pub fn discover_main_hwnd() -> Option<isize> {
 /// Window options for the pre-warmed hidden window: the same token geometry
 /// as [`crate::window_options`], but created hidden and unfocused so the
 /// window can be painted without ever appearing on screen.
+///
+/// DESK-03: desktop launcher only — a frameless floating popup (no
+/// `WS_CAPTION`/`WS_SYSMENU`, no taskbar entry), non-resizable and
+/// non-minimizable, with a transparent titlebar so the OS titlebar never
+/// shows over the 750×474 glass.
 pub fn prewarm_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         show: false,
         focus: false,
+        kind: gpui::WindowKind::PopUp,
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        is_resizable: false,
+        is_minimizable: false,
+        is_movable: true,
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(crate::WINDOW_TITLE.into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
         ..crate::window_options(cx)
     }
 }
@@ -446,6 +461,35 @@ mod tests {
             options.window_bounds.as_ref().map(|b| b.get_bounds().size),
             base.window_bounds.as_ref().map(|b| b.get_bounds().size)
         );
+    }
+
+    #[test]
+    fn prewarm_options_are_frameless_popup() {
+        let cx = gpui::TestAppContext::single();
+        let options = cx.update(|cx| prewarm_window_options(cx));
+        // DESK-03: frameless floating popup, exactly 750×474.
+        assert_eq!(options.kind, gpui::WindowKind::PopUp);
+        assert_eq!(
+            options.window_decorations,
+            Some(gpui::WindowDecorations::Client)
+        );
+        assert!(!options.is_resizable, "popup must not resize");
+        assert!(!options.is_minimizable, "popup must not minimize");
+        assert!(options.is_movable, "popup stays draggable");
+        let titlebar = options.titlebar.as_ref().expect("popup titlebar");
+        assert_eq!(
+            titlebar.title.as_ref().map(ToString::to_string),
+            Some(crate::WINDOW_TITLE.to_owned())
+        );
+        assert!(titlebar.appears_transparent, "no OS titlebar over glass");
+        assert!(titlebar.traffic_light_position.is_none());
+        let size = options
+            .window_bounds
+            .as_ref()
+            .map(|b| b.get_bounds().size)
+            .expect("token bounds");
+        assert_eq!(size.width, gpui::px(750.0));
+        assert_eq!(size.height, gpui::px(474.0));
     }
 
     #[test]
