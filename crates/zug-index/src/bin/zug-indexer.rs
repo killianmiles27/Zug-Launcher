@@ -1918,6 +1918,16 @@ mod tests {
         let mask = 0x0012_018bu32;
         assert_eq!(mask & 0x0004, 0, "no pipe-create");
         assert_ne!(mask & 0x0002, 0, "FILE_WRITE_DATA present");
+        // The UI client requests exactly this mask: if the two ever
+        // drift apart, a standard user is denied with os error 5.
+        assert_eq!(zug_index::protocol::PIPE_CLIENT_ACCESS_MASK, mask);
+        assert!(
+            sddl.contains(&format!(
+                "(A;;0x{:08x};;;AU)",
+                zug_index::protocol::PIPE_CLIENT_ACCESS_MASK
+            )),
+            "AU ACE grants exactly PIPE_CLIENT_ACCESS_MASK: {sddl}"
+        );
     }
 
     #[cfg(windows)]
@@ -2064,13 +2074,22 @@ mod tests {
         OverlappedPipe::new(handle, stop).expect("OverlappedPipe::new")
     }
 
+    /// Opens a test pipe with the **production** client access mask
+    /// ([`zug_index::protocol::PIPE_CLIENT_ACCESS_MASK`]) instead of
+    /// `GENERIC_READ | GENERIC_WRITE`, so the round-trip tests double as
+    /// a check that the rights the UI asks for are inside the server
+    /// DACL.
+    #[cfg(windows)]
+    fn open_test_client(name: &str) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .access_mode(zug_index::protocol::PIPE_CLIENT_ACCESS_MASK)
+            .open(name)
+    }
+
     #[cfg(windows)]
     fn connect_client(name: &str) -> std::fs::File {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(name)
-            .expect("client connects")
+        open_test_client(name).expect("client connects")
     }
 
     /// Connects to a *server loop* instance, retrying briefly: the loop
@@ -2081,11 +2100,7 @@ mod tests {
     fn connect_client_when_ready(name: &str) -> std::fs::File {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(name)
-            {
+            match open_test_client(name) {
                 Ok(client) => return client,
                 Err(error) if std::time::Instant::now() >= deadline => {
                     panic!("client never connected to {name}: {error}")
@@ -2129,6 +2144,77 @@ mod tests {
         client.flush().expect("flush client");
         assert_eq!(read_frame(&mut client).expect("read response"), b"pong");
         drop(client);
+        server.join().expect("server thread");
+        clear_stop();
+    }
+
+    /// The production client path end to end: `protocol::pipe_client_query`
+    /// must connect to an instance created with the production
+    /// [`PipeSecurity`] DACL
+    /// (`D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)`) and complete a
+    /// full framed request/response.
+    ///
+    /// Regression test for the os-error-5 bug: the client used to open the
+    /// pipe with `GENERIC_READ | GENERIC_WRITE`, and `GENERIC_WRITE` expands
+    /// to `FILE_APPEND_DATA` = `FILE_CREATE_PIPE_INSTANCE` (0x4), which the
+    /// AU ACE deliberately withholds (no rogue pipe instances). Requesting
+    /// `PIPE_CLIENT_ACCESS_MASK` keeps the open inside the grant, so it
+    /// succeeds for a standard-user token (matched by `AU`) and for an
+    /// elevated one (matched by `BA`).
+    #[cfg(windows)]
+    #[test]
+    fn pipe_client_query_uses_the_production_dacl() {
+        use zug_index::protocol::{
+            decode_request, encode_response, pipe_client_query, IndexHit, IndexRequest,
+            IndexResponse, PROTOCOL_VERSION,
+        };
+        // `pipe_client_query` is dry-run gated: with `ZUG_DRY_RUN`/lab it
+        // records the intent and never opens a pipe, so there is nothing
+        // live to prove here.
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        let _serial = lock_stop_tests();
+        clear_stop();
+        let name = test_pipe_name("client-mask-dacl");
+        // Created exactly like `serve_pipe_loop` creates the production
+        // instance: same SDDL, same overlapped flags.
+        let security = PipeSecurity::new().expect("production SDDL");
+        let handle = create_pipe_instance(&wide(&name), Some(&security)).expect("CreateNamedPipeW");
+        let pipe = OverlappedPipe::new(handle, stop_event_handle().expect("STOP_EVENT"))
+            .expect("OverlappedPipe::new");
+        let server = std::thread::spawn(move || {
+            assert!(pipe.connect_or_stop().expect("connect"), "client connects");
+            let mut reader: &OverlappedPipe = &pipe;
+            let frame = read_frame(&mut reader).expect("request frame");
+            let text = String::from_utf8(frame).expect("utf8 request");
+            let request = decode_request(&text).expect("decode request");
+            assert_eq!(request.query, "invoice");
+            let response = IndexResponse {
+                version: PROTOCOL_VERSION,
+                hits: vec![IndexHit {
+                    path: r"C:\Users\dev\Documents\invoice-2025-01.pdf".to_owned(),
+                    file_name: "invoice-2025-01.pdf".to_owned(),
+                    is_dir: false,
+                    size_bytes: 48_211,
+                    modified_unix: 1,
+                }],
+                indexed_count: 1,
+                elapsed_ms: 0,
+            };
+            let json = encode_response(&response).expect("encode response");
+            let mut writer: &OverlappedPipe = &pipe;
+            write_frame(&mut writer, json.as_bytes()).expect("response frame");
+            assert!(
+                pipe.wait_for_client_close(CLIENT_CLOSE_TIMEOUT),
+                "client closes after reading the response"
+            );
+        });
+        let request = IndexRequest::new("invoice", 5);
+        let response =
+            pipe_client_query(&name, &request).expect("pipe_client_query over the production DACL");
+        assert_eq!(response.hits.len(), 1, "the response frame arrives");
+        assert_eq!(response.hits[0].file_name, "invoice-2025-01.pdf");
         server.join().expect("server thread");
         clear_stop();
     }
@@ -2248,12 +2334,12 @@ mod tests {
             let on_ready = || {
                 let _ = ready_tx.send(());
             };
-            // Default DACL on purpose: the production `PipeSecurity`
-            // DACL grants Authenticated Users no FILE_APPEND_DATA /
-            // FILE_WRITE_EA, so a client that asks for GENERIC_WRITE
-            // (as `protocol::pipe_client_query` does) is denied. That
-            // is a FILE-01 client/DACL question, not this test's.
-            serve_pipe_at(&loop_name, store, Some(&on_ready), None)
+            // Production DACL on purpose: the loop only ever talks to a
+            // client that requests `PIPE_CLIENT_ACCESS_MASK`, so the
+            // hardened AU ACE (no FILE_CREATE_PIPE_INSTANCE) still lets
+            // the exchange through.
+            let security = PipeSecurity::new().expect("production SDDL");
+            serve_pipe_at(&loop_name, store, Some(&on_ready), Some(&security))
         });
         ready_rx
             .recv_timeout(std::time::Duration::from_secs(2))
