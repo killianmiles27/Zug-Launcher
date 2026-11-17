@@ -20,6 +20,7 @@ pub mod capture;
 pub mod deeplink;
 pub mod desktop_catalog;
 pub mod desktop_exec;
+pub mod desktop_shell;
 pub mod diagnostics;
 pub mod focus;
 pub mod game_mode;
@@ -42,18 +43,22 @@ pub mod watchdog;
 pub mod window_lifecycle;
 pub mod window_mode;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui::{
-    div, img, px, size, App, Bounds, Context, Div, FontWeight, IntoElement, ParentElement, Render,
-    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    div, img, px, size, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
 };
 use zug_config::ConfigStore;
 use zug_config::SettingsPage;
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
 use zug_ui::{Rgba, Tokens};
+
+pub use desktop_shell::{map_key_down, DesktopKeyAction};
 
 /// Window title, also used by the lab layout dump in LAB-02.
 pub const WINDOW_TITLE: &str = "Zug";
@@ -136,6 +141,10 @@ pub struct LauncherView {
     started: Instant,
     /// Window mode from `config.toml` (`compact_mode`).
     window_mode: window_mode::WindowModeConfig,
+    /// Non-lab desktop shell state (DESK-02). `None` for [`Self::new`]
+    /// and lab windows, so lab layout dumps never track focus or
+    /// handle keys.
+    desktop: Option<desktop_shell::DesktopShell>,
 }
 
 impl Default for LauncherView {
@@ -154,6 +163,7 @@ impl Default for LauncherView {
             toast_manager: hud::ToastManager::new(),
             started: Instant::now(),
             window_mode: Self::configured_window_mode(),
+            desktop: None,
         }
     }
 }
@@ -170,6 +180,50 @@ impl LauncherView {
             app_state: Some(app_state),
             ..Self::default()
         }
+    }
+
+    /// Non-lab interactive desktop window (DESK-02).
+    ///
+    /// Shares `state` with the `main.rs` poll loop and the desktop
+    /// catalog evaluator, and holds a real GPUI [`gpui::FocusHandle`]
+    /// via `cx.focus_handle()` so [`Self::focus_desktop`] can route
+    /// keys to the root element. Lab constructors never set
+    /// `desktop`, keeping their render identical to before.
+    pub fn desktop(
+        state: Arc<LabAppState>,
+        exec: Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: Arc<AtomicBool>,
+        quit_requested: Arc<AtomicBool>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        Self {
+            app_state: Some(Arc::clone(&state)),
+            desktop: Some(desktop_shell::DesktopShell {
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                focus,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Moves keyboard focus to the desktop root (`window.focus`).
+    /// No-op for lab / standalone views (no desktop shell).
+    pub fn focus_desktop(&self, window: &mut Window) {
+        if let Some(desktop) = &self.desktop {
+            window.focus(&desktop.focus);
+        }
+    }
+
+    /// Asks GPUI to repaint the desktop shell from the shared state.
+    /// Clears the snapshot cache so the next frame re-reads
+    /// `LabAppState` even when its version did not move.
+    pub fn sync_from_desktop(&mut self, cx: &mut Context<Self>) {
+        self.viewed_version = None;
+        cx.notify();
     }
 
     /// Navy-black window tint from `[color]`.
@@ -327,6 +381,195 @@ impl LauncherView {
             self.toasts_mirrored = snapshot.toasts.len();
         }
     }
+
+    /// Shows one footer toast from desktop dispatch (DESK-02).
+    ///
+    /// Mirrors [`Self::sync_shell_state`]'s mirror: the toast lands in
+    /// `toast_manager` (30 s TTL) and `last_toast_text` is the footer
+    /// fallback after expiry.
+    fn show_desktop_toast(&mut self, message: String, kind: hud::ToastKind) {
+        let now = self.toast_now_ms();
+        self.toast_manager
+            .show(hud::Toast::new_at(kind, message.clone(), now).with_ttl(30_000));
+        self.last_toast_text = message;
+    }
+
+    /// Cycles the Settings sidebar one page (DESK-02 desktop keys).
+    fn cycle_settings_page(&mut self, forward: bool) {
+        if let Some(view) = &self.settings {
+            let current = view.state().model_snapshot().page;
+            let pages = SettingsPage::ALL;
+            let pos = pages.iter().position(|page| *page == current).unwrap_or(0);
+            let next = if forward {
+                (pos + 1) % pages.len()
+            } else {
+                (pos + pages.len() - 1) % pages.len()
+            };
+            view.state().select_page(pages[next]);
+        }
+    }
+
+    /// Desktop keyboard handling (DESK-02).
+    ///
+    /// Only attached when `desktop` is `Some` ([`Self::desktop`]), via
+    /// `.track_focus(&desktop.focus)` and
+    /// `.on_key_down(cx.listener(Self::handle_desktop_key_down))` on
+    /// the root element in [`Render`], so lab renders never see it.
+    /// Steps through [`desktop_shell::map_key_down`]: Escape closes
+    /// actions / Settings / launcher, Enter dispatches the selected
+    /// row through [`desktop_exec::execute_desktop_row`], printable
+    /// text types, and the Ctrl chords map to actions / favorites /
+    /// jumps.
+    fn handle_desktop_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        let action = desktop_shell::map_key_down(&event.keystroke);
+        let Some((state, exec, hide_requested, quit_requested)) =
+            self.desktop.as_ref().map(|desktop| {
+                (
+                    Arc::clone(&desktop.state),
+                    Arc::clone(&desktop.exec),
+                    Arc::clone(&desktop.hide_requested),
+                    Arc::clone(&desktop.quit_requested),
+                )
+            })
+        else {
+            return;
+        };
+        let snapshot = state.snapshot();
+        match action {
+            DesktopKeyAction::Ignore => {}
+            DesktopKeyAction::Escape => {
+                if snapshot.actions_open {
+                    let _ = state.press_key("ctrl+k");
+                    cx.notify();
+                } else if self.settings_open {
+                    self.settings_open = false;
+                    cx.notify();
+                } else {
+                    state.close();
+                    hide_requested.store(true, Ordering::Relaxed);
+                    cx.notify();
+                }
+            }
+            DesktopKeyAction::Activate => {
+                if self.settings_open {
+                    cx.notify();
+                    return;
+                }
+                let Some(row) = snapshot.rows.get(snapshot.selection).cloned() else {
+                    cx.notify();
+                    return;
+                };
+                let outcome = {
+                    let mut guard = exec.lock().expect("desktop exec lock poisoned");
+                    desktop_exec::execute_desktop_row(&row.id, &snapshot.query, &mut guard)
+                };
+                match outcome {
+                    desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } => {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::NeedsConfirm { toast } => {
+                        self.show_desktop_toast(toast, hud::ToastKind::Info);
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::OpenSettings(page) => {
+                        self.open_settings();
+                        if let Some(page) = page {
+                            if let Some(view) = &self.settings {
+                                view.state().select_page(page);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::Quit => {
+                        quit_requested.store(true, Ordering::Relaxed);
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::Failed(err) => {
+                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                        cx.notify();
+                    }
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                let _ = state.press_key("backspace");
+                cx.notify();
+            }
+            DesktopKeyAction::Up
+            | DesktopKeyAction::Down
+            | DesktopKeyAction::Tab
+            | DesktopKeyAction::ShiftTab => {
+                if self.settings_open {
+                    match action {
+                        DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                            self.cycle_settings_page(false);
+                        }
+                        DesktopKeyAction::Down | DesktopKeyAction::Tab => {
+                            self.cycle_settings_page(true);
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                } else {
+                    let chord = match action {
+                        DesktopKeyAction::Up => "up",
+                        DesktopKeyAction::Down => "down",
+                        DesktopKeyAction::Tab => "tab",
+                        DesktopKeyAction::ShiftTab => "shift+tab",
+                        _ => "up",
+                    };
+                    let _ = state.press_key(chord);
+                    cx.notify();
+                }
+            }
+            DesktopKeyAction::ToggleActions => {
+                let _ = state.press_key("ctrl+k");
+                cx.notify();
+            }
+            DesktopKeyAction::OpenSettings => {
+                self.open_settings();
+                cx.notify();
+            }
+            DesktopKeyAction::ToggleFavorite => {
+                if !self.settings_open {
+                    if let Some(row) = snapshot.rows.get(snapshot.selection) {
+                        let _ = search::toggle_favorite(&row.id);
+                        let catalog = exec
+                            .lock()
+                            .expect("desktop exec lock poisoned")
+                            .catalog
+                            .clone();
+                        state.set_search_evaluator(desktop_catalog::DesktopCatalog::evaluator(
+                            catalog,
+                        ));
+                        let _ = state.snapshot();
+                    }
+                }
+                cx.notify();
+            }
+            DesktopKeyAction::JumpTo(digit) => {
+                let _ = state.press_key(&format!("ctrl+{digit}"));
+                cx.notify();
+            }
+            DesktopKeyAction::Type(text) => {
+                let _ = state.type_text(&text);
+                cx.notify();
+            }
+        }
+    }
 }
 
 /// What [`LauncherView::sync_shell_state`] does with one lab event.
@@ -370,7 +613,7 @@ fn reaction_for(kind: &str, detail: &str) -> ShellReaction {
 }
 
 impl Render for LauncherView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.glass_attempted {
             if glass::try_apply_glass().is_some() {
                 self.glass_applied = true;
@@ -382,7 +625,16 @@ impl Render for LauncherView {
             }
             // No HWND yet (headless / window not created): retry next frame.
         }
+        // DESK-02: interactive keys attach only in desktop mode. Lab
+        // (`with_app_state`) and standalone (`new`) keep the plain glass
+        // root so layout dumps and ui-lint nodes never change.
         let root = glass::glass_root();
+        let root = if let Some(desktop) = &self.desktop {
+            let listener = cx.listener(Self::handle_desktop_key_down);
+            root.track_focus(&desktop.focus).on_key_down(listener)
+        } else {
+            root
+        };
         let snapshot = self.snapshot_for_render();
         if !snapshot.visible {
             // Closed launcher: the bare window (the dump does the same).
@@ -1160,5 +1412,71 @@ mod tests {
         assert_eq!(view.events_seen, 0);
         assert_eq!(view.toasts_mirrored, 0);
         assert_eq!(view.last_toast_text, "Ready");
+    }
+
+    #[test]
+    fn desktop_keeps_lab_constructors_untouched_and_holds_focus() {
+        // DESK-02: new() and with_app_state() keep desktop None so lab
+        // renders never track focus; desktop() holds a real FocusHandle.
+        let plain = LauncherView::new();
+        assert!(plain.desktop.is_none());
+        let lab_state = Arc::new(LabAppState::new());
+        let lab = LauncherView::with_app_state(Arc::clone(&lab_state));
+        assert!(lab.app_state().is_some());
+        assert!(lab.desktop.is_none());
+        let mut cx = TestAppContext::single();
+        let options = cx.update(|cx| window_options(cx));
+        let state = Arc::new(LabAppState::new());
+        let catalog = Arc::new(crate::desktop_catalog::DesktopCatalog::empty_catalog_for_test());
+        state.set_search_evaluator(crate::desktop_catalog::DesktopCatalog::evaluator(
+            Arc::clone(&catalog),
+        ));
+        let exec = Arc::new(Mutex::new(crate::desktop_exec::DesktopExecContext::new(
+            catalog,
+        )));
+        let hide = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let state_open = Arc::clone(&state);
+        let exec_open = Arc::clone(&exec);
+        let hide_open = Arc::clone(&hide);
+        let quit_open = Arc::clone(&quit);
+        let handle = cx
+            .update(|cx| {
+                cx.open_window(options, move |_, cx| {
+                    cx.new(move |cx| {
+                        LauncherView::desktop(state_open, exec_open, hide_open, quit_open, cx)
+                    })
+                })
+            })
+            .expect("open the desktop window headlessly");
+        handle
+            .update(&mut cx, |view, window, cx| {
+                view.focus_desktop(window);
+                view.sync_from_desktop(cx);
+                view.desktop.is_some()
+            })
+            .expect("focus the desktop view headlessly");
+        // The desktop state carries the catalog evaluator.
+        assert!(state.has_search_evaluator());
+    }
+
+    #[test]
+    fn desktop_map_key_down_is_stable() {
+        // Re-exported pure mapping stays testable from the crate root.
+        let letter = gpui::Keystroke {
+            modifiers: gpui::Modifiers::none(),
+            key: "x".to_owned(),
+            key_char: Some("x".to_owned()),
+        };
+        assert_eq!(
+            map_key_down(&letter),
+            DesktopKeyAction::Type("x".to_owned())
+        );
+        let escape = gpui::Keystroke {
+            modifiers: gpui::Modifiers::none(),
+            key: "escape".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(map_key_down(&escape), DesktopKeyAction::Escape);
     }
 }

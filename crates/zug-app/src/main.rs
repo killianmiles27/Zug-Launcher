@@ -10,13 +10,21 @@
 //!   keyboard hook, and never takes focus. See [`zug_app::lab`].
 
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{App, AppContext, Application, AsyncApp};
 use zug_app::{
-    game_mode, hotkey::AppHotkey, lab::LabRuntime, taskbar, update, window_lifecycle, LauncherView,
+    desktop_catalog::DesktopCatalog,
+    desktop_exec::DesktopExecContext,
+    game_mode,
+    hotkey::{AppHotkey, HotkeyStatus},
+    lab::LabRuntime,
+    restore_focus::PreviousFocusTracker,
+    taskbar, tray, update, window_lifecycle, LauncherView,
 };
+use zug_lab::LabAppState;
 
 fn main() -> ExitCode {
     let lab = match LabRuntime::detect() {
@@ -52,6 +60,18 @@ fn main() -> ExitCode {
             return;
         }
 
+        // DESK-02: live desktop backend. The catalog is built once,
+        // the shared state ranks through it, and the executor rows are
+        // dispatched from the view. Lab mode returned above, so none of
+        // this ever runs in lab.
+        let show_requested = std::env::args().any(|arg| arg == "--show");
+        let catalog = Arc::new(DesktopCatalog::build());
+        let desktop_state = Arc::new(LabAppState::new());
+        desktop_state.set_search_evaluator(DesktopCatalog::evaluator(Arc::clone(&catalog)));
+        let exec_ctx = Arc::new(Mutex::new(DesktopExecContext::new(Arc::clone(&catalog))));
+        let hide_requested = Arc::new(AtomicBool::new(false));
+        let quit_requested = Arc::new(AtomicBool::new(false));
+
         // CORE-03: pre-warmed hidden window. `open_window` with
         // `show: false` allocates the swapchain and paints the first frame
         // during creation — the frame is ready, the OS window never appears —
@@ -62,10 +82,25 @@ fn main() -> ExitCode {
         // Lab mode returns before this branch, so no hotkey or hook is ever
         // installed while testing (AGENTS.md §2.2).
         let handle = cx
-            .open_window(window_lifecycle::prewarm_window_options(cx), |_, cx| {
-                cx.new(|_| LauncherView::new())
+            .open_window(window_lifecycle::prewarm_window_options(cx), {
+                let desktop_state = Arc::clone(&desktop_state);
+                let exec_ctx = Arc::clone(&exec_ctx);
+                let hide_requested = Arc::clone(&hide_requested);
+                let quit_requested = Arc::clone(&quit_requested);
+                move |_, cx| {
+                    cx.new(move |cx| {
+                        LauncherView::desktop(
+                            desktop_state,
+                            exec_ctx,
+                            hide_requested,
+                            quit_requested,
+                            cx,
+                        )
+                    })
+                }
             })
             .expect("failed to open the pre-warmed Zug launcher window");
+        let hwnd = window_lifecycle::discover_main_hwnd().unwrap_or(0);
         let hotkey = AppHotkey::try_install();
         // CORE-15: foreground game detection. The WinEvent hook is installed
         // here (non-lab only) and polled on foreground-change events in the
@@ -79,22 +114,54 @@ fn main() -> ExitCode {
         // (Raycast parity). Non-lab only — lab returns before this branch
         // and the controller's queries are dry-run-aware regardless.
         let mut taskbar_controller = taskbar::TaskbarController::new(true);
-        let mut warm = window_lifecycle::PreWarmWindow::new(
-            window_lifecycle::discover_main_hwnd().unwrap_or(0),
-        );
+        let mut warm = window_lifecycle::PreWarmWindow::new(hwnd);
+        let mut previous_focus = PreviousFocusTracker::new(hwnd);
         // GPUI already drew one frame inside `open_window`, so the swapchain
         // is warm before the window is parked hidden.
         warm.mark_painted();
         let _ = warm.warm_up();
+        // Tray icon (CORE-13): dry-run safe — lab never reaches this
+        // branch and live runs use the platform wrapper.
+        let _ = tray::show_tray_icon(hwnd, 0);
+        // Hotkey status: Conflict/Failed must not strand the user
+        // without a window, so they force an immediate show below.
+        let hotkey_conflict: Option<String> = match hotkey.status() {
+            HotkeyStatus::Conflict(detail) => Some(format!(
+                "zug: Alt+Space conflict ({detail}) — showing launcher"
+            )),
+            HotkeyStatus::Failed(msg) => {
+                Some(format!("zug: Alt+Space failed ({msg}) — showing launcher"))
+            }
+            _ => None,
+        };
+        if let Some(message) = &hotkey_conflict {
+            eprintln!("{message}");
+        }
+        let show_immediately = show_requested || hotkey_conflict.is_some();
+        if show_immediately {
+            previous_focus.capture_before_show();
+            if let Ok(mut guard) = exec_ctx.lock() {
+                guard.target_hwnd = previous_focus.previous();
+            }
+            desktop_state.open();
+            let _ = warm.toggle();
+            let _ = taskbar_controller.on_launcher_open();
+            let _ = handle.update(cx, |view, window, cx| {
+                view.focus_desktop(window);
+                cx.notify();
+            });
+        } else {
+            eprintln!("zug: ready (Alt+Space to toggle)");
+        }
         // Kept alive by the App registry; held here across the poll loop so
         // the handle outlives every toggle.
         if let Some(guard) = rollback_guard.as_ref() {
             guard.mark_healthy();
         }
-        let _handle = handle;
         cx.spawn(move |cx: &mut AsyncApp| {
             // Clone the async context so the future owns it ('static).
-            let cx = cx.clone();
+            // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
+            let mut cx = cx.clone();
             async move {
                 loop {
                     cx.background_executor()
@@ -103,11 +170,44 @@ fn main() -> ExitCode {
                     if game_monitor.take_foreground_event() {
                         game_monitor.poll();
                     }
-                    if hotkey.try_recv().is_some() && !game_monitor.should_pause_hotkey(true) {
-                        let report = warm.toggle();
-                        if report.visible {
+                    if quit_requested.swap(false, Ordering::Relaxed) {
+                        let _ = tray::hide_tray_icon(hwnd, tray::TRAY_UID);
+                        let _ = cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    // Esc / Enter set `hide_requested` in the view;
+                    // hide + restore focus here so the Win32 hide stays
+                    // on the poll thread. Guarded to visible so a stale
+                    // flag can never re-show the window via `toggle`.
+                    if hide_requested.swap(false, Ordering::Relaxed) && warm.state().is_visible() {
+                        let _ = warm.toggle();
+                        let _ = previous_focus.restore_on_hide();
+                        let _ = taskbar_controller.on_launcher_close();
+                    }
+                    let manual_paused = exec_ctx
+                        .lock()
+                        .map(|guard| guard.game_mode_paused)
+                        .unwrap_or(false);
+                    if hotkey.try_recv().is_some()
+                        && !manual_paused
+                        && !game_monitor.should_pause_hotkey(true)
+                    {
+                        if !warm.state().is_visible() {
+                            previous_focus.capture_before_show();
+                            if let Ok(mut guard) = exec_ctx.lock() {
+                                guard.target_hwnd = previous_focus.previous();
+                            }
+                            desktop_state.open();
+                            let _ = warm.toggle();
                             let _ = taskbar_controller.on_launcher_open();
+                            let _ = handle.update(&mut cx, |view, window, cx| {
+                                view.focus_desktop(window);
+                                cx.notify();
+                            });
                         } else {
+                            desktop_state.close();
+                            let _ = warm.toggle();
+                            let _ = previous_focus.restore_on_hide();
                             let _ = taskbar_controller.on_launcher_close();
                         }
                     }
