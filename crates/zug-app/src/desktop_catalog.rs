@@ -31,10 +31,20 @@ use std::sync::Arc;
 
 use zug_apps::index::{discover, App};
 use zug_config::ConfigStore;
+use zug_lab::state::{
+    Row as LabRow, ScoreBreakdown as LabScore, SearchResults, Section as LabSection,
+};
 use zug_links::{preset_quicklinks, ExtendedQuicklink};
-use zug_search::{ItemKind, SearchItem};
+use zug_search::{
+    flatten_sections, group_into_sections, rank, split_favorites, ItemKind, ScoredItem, SearchItem,
+};
 use zug_sys::catalog::{catalog as sys_catalog, search_item as sys_search_item, SystemCommand};
 use zug_wm::{all_wm_commands, WmCommand};
+
+/// Rows the desktop window shows. The 474 px window (`376px` list area)
+/// fills cleanly with 8 rows; the lab budget (`MAX_DISPLAY_ROWS`, 6)
+/// stays untouched so lab/search tests remain identical.
+pub const DESKTOP_DISPLAY_ROWS: usize = 8;
 
 /// Unified live row list plus the launch maps the executor needs.
 #[derive(Clone, Debug)]
@@ -88,13 +98,14 @@ impl DesktopCatalog {
 
     /// Evaluator for [`zug_lab::state::SearchEvaluator`] consumers.
     ///
-    /// Ranks `query` over [`Self::items`] via
-    /// [`crate::search::evaluate_for`] — calculator queries
-    /// short-circuit exactly as in the lab evaluator, and
-    /// favorites/recent logic is shared. This never mutates
+    /// Ranks `query` over [`Self::items`] via [`crate::search::evaluate_for`]'s
+    /// ranking — calculator queries short-circuit exactly as in the lab
+    /// evaluator, and favorites/recent logic is shared — but truncates to
+    /// [`DESKTOP_DISPLAY_ROWS`] (8) instead of the lab `MAX_DISPLAY_ROWS`
+    /// (6) so the 474 px window fills. This never mutates
     /// [`crate::search`]'s process-wide catalog.
     pub fn evaluator(catalog: Arc<Self>) -> zug_lab::state::SearchEvaluator {
-        Arc::new(move |query: &str| crate::search::evaluate_for(catalog.items(), query))
+        Arc::new(move |query: &str| desktop_evaluate(&catalog.items, query))
     }
 
     /// The discovered app behind a `SearchItem` id, if any.
@@ -152,14 +163,25 @@ impl DesktopCatalog {
         let mut wm_map = HashMap::new();
         let mut quicklink_map = HashMap::new();
         for app in apps {
-            let item = app.search_item();
+            // DESK-03: real discovered apps sit above repetitive
+            // volume/media commands on an empty query (those are
+            // lowered below), but under the boosted built-ins.
+            let mut item = app.search_item();
+            item.frecency = 0.45;
+            item.popularity_prior = 0.04;
             if seen.insert(item.id.clone()) {
                 apps_map.insert(item.id.clone(), app);
                 items.push(item);
             }
         }
         for command in system_commands {
-            let item = sys_search_item(command);
+            let mut item = sys_search_item(command);
+            // DESK-03: keep repetitive volume/media commands off the
+            // empty-query top-8 — built-ins + real apps take the room.
+            if is_volume_or_media(command) {
+                item.frecency = 0.05;
+                item.popularity_prior = 0.01;
+            }
             if seen.insert(item.id.clone()) {
                 system_map.insert(item.id.clone(), command);
                 items.push(item);
@@ -228,6 +250,119 @@ pub(crate) fn quicklink_id(name: &str) -> String {
     format!("quicklink:{slug}")
 }
 
+/// Whether a system command is a repetitive volume/media adjustment.
+///
+/// DESK-03: these carry the highest raw frecencies in `zug-sys`
+/// (volume-up/down at 0.70), which would crowd the empty-query top-8.
+/// The desktop catalog lowers them so built-ins + real apps take the
+/// room; the lab catalog (`zug-sys` direct) is untouched.
+fn is_volume_or_media(command: SystemCommand) -> bool {
+    matches!(
+        command,
+        SystemCommand::VolumeUp
+            | SystemCommand::VolumeDown
+            | SystemCommand::SetVolume0
+            | SystemCommand::SetVolume25
+            | SystemCommand::SetVolume50
+            | SystemCommand::SetVolume75
+            | SystemCommand::SetVolume100
+            | SystemCommand::MuteVolume
+            | SystemCommand::UnmuteVolume
+            | SystemCommand::PlayOrPauseMedia
+            | SystemCommand::NextTrack
+            | SystemCommand::PreviousTrack
+            | SystemCommand::SeekForward
+            | SystemCommand::SeekBackward
+    )
+}
+
+/// Desktop evaluation: [`crate::search::evaluate_for`] ranking with the
+/// [`DESKTOP_DISPLAY_ROWS`] budget instead of the lab 6.
+///
+/// Calculator queries delegate (single row, budget-independent).
+/// Otherwise the shared favorites inject + split runs exactly as in
+/// `search::evaluate_for`, with `room = 8 - favorites`.
+fn desktop_evaluate(catalog: &[SearchItem], query: &str) -> SearchResults {
+    if crate::search::is_calculator_query(query) {
+        // The engine gates inside `evaluate_for`; delegating keeps the
+        // calculator row identical to the lab.
+        return crate::search::evaluate_for(catalog, query);
+    }
+    let ranked = rank(query, catalog);
+    let sections = {
+        let favorites = crate::search::favorites();
+        let guard = favorites.lock().expect("favorites lock poisoned");
+        if guard.is_empty() {
+            group_into_sections(ranked.into_iter().take(DESKTOP_DISPLAY_ROWS).collect())
+        } else {
+            let ranked = desktop_favorites_injected(ranked, catalog, query, guard.ids());
+            let (favorite_rows, rest) = split_favorites(ranked, guard.ids());
+            let room = DESKTOP_DISPLAY_ROWS.saturating_sub(favorite_rows.len());
+            let mut sections = Vec::new();
+            if !favorite_rows.is_empty() {
+                sections.push(zug_search::SearchSection {
+                    id: "favorites".to_owned(),
+                    title: "Favorites".to_owned(),
+                    rows: favorite_rows,
+                });
+            }
+            sections.extend(group_into_sections(rest.into_iter().take(room).collect()));
+            sections
+        }
+    };
+    let rows = flatten_sections(&sections)
+        .iter()
+        .map(desktop_stored_row)
+        .collect::<Vec<_>>();
+    SearchResults {
+        sections: sections
+            .iter()
+            .map(|section| LabSection {
+                id: section.id.clone(),
+                title: section.title.clone(),
+            })
+            .collect(),
+        rows,
+    }
+}
+
+/// Mirrors `search::with_favorites_injected` (crate-private there): a
+/// favorite that ranked below the budget still pins to the top.
+fn desktop_favorites_injected(
+    mut ranked: Vec<ScoredItem>,
+    catalog: &[SearchItem],
+    query: &str,
+    favorite_ids: &[String],
+) -> Vec<ScoredItem> {
+    for id in favorite_ids {
+        if ranked.iter().any(|scored| &scored.item.id == id) {
+            continue;
+        }
+        let Some(item) = catalog.iter().find(|item| &item.id == id) else {
+            continue;
+        };
+        if let Some(scored) = rank(query, std::slice::from_ref(item)).into_iter().next() {
+            ranked.push(scored);
+        }
+    }
+    ranked
+}
+
+fn desktop_stored_row(scored: &ScoredItem) -> LabRow {
+    let item = &scored.item;
+    LabRow {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        subtitle: item.subtitle.clone(),
+        tag: item.kind.type_tag().to_owned(),
+        score: LabScore {
+            total: scored.breakdown.total.clamp(0.0, 1.0),
+            match_score: scored.breakdown.match_score.clamp(0.0, 1.0),
+            frecency: f64::from(item.frecency),
+        },
+    }
+}
+
 fn wm_search_item(command: WmCommand) -> SearchItem {
     SearchItem::new(command.id, command.title, ItemKind::Command)
         .subtitle(command.subtitle)
@@ -263,6 +398,8 @@ fn quicklink_search_item(quicklink: &ExtendedQuicklink, id: &str) -> SearchItem 
 ///
 /// Titles/subtitles mirror [`crate::search::search_catalog`]'s
 /// built-ins for parity where the lab catalog already carries them.
+/// DESK-03: core built-ins are boosted so an empty query opens with
+/// a clean mix of top commands + real installed apps, like Raycast.
 pub(crate) fn builtin_items() -> Vec<SearchItem> {
     vec![
         SearchItem::new("open-settings", "Open Settings", ItemKind::Command)
@@ -272,8 +409,8 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
                     .iter()
                     .map(|word| (*word).to_owned()),
             )
-            .frecency(0.60)
-            .popularity_prior(0.05),
+            .frecency(0.85)
+            .popularity_prior(0.06),
         SearchItem::new("toggle-game-mode", "Toggle Game Mode", ItemKind::Command)
             .subtitle("Pause hotkeys in games")
             .keywords(
@@ -290,8 +427,8 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
                     .iter()
                     .map(|word| (*word).to_owned()),
             )
-            .frecency(0.70)
-            .popularity_prior(0.05),
+            .frecency(0.85)
+            .popularity_prior(0.06),
         SearchItem::new("quick-ai", "Quick AI", ItemKind::Command)
             .subtitle("Ask AI about selection")
             .keywords(
@@ -299,8 +436,8 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
                     .iter()
                     .map(|word| (*word).to_owned()),
             )
-            .frecency(0.60)
-            .popularity_prior(0.05),
+            .frecency(0.85)
+            .popularity_prior(0.06),
         SearchItem::new("search-files", "Search Files", ItemKind::Command)
             .subtitle("Find files by name")
             .keywords(
@@ -308,8 +445,8 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
                     .iter()
                     .map(|word| (*word).to_owned()),
             )
-            .frecency(0.60)
-            .popularity_prior(0.05),
+            .frecency(0.85)
+            .popularity_prior(0.06),
         SearchItem::new("check-updates", "Check for Updates", ItemKind::Command)
             .subtitle("Update Zug via Velopack")
             .keywords(
@@ -490,5 +627,90 @@ mod tests {
         assert!(pages.iter().any(|item| item.id == "settings:about"));
         let catalog = DesktopCatalog::assemble(vec![], vec![], vec![], vec![], vec![], pages);
         assert_eq!(catalog.items().len(), zug_config::SettingsPage::ALL.len());
+    }
+
+    #[test]
+    fn desktop_evaluator_shows_eight_rows() {
+        // DESK-03: the desktop window fills with 8 rows (lab stays 6).
+        assert_eq!(DESKTOP_DISPLAY_ROWS, 8);
+        assert_eq!(zug_search::MAX_DISPLAY_ROWS, 6, "lab budget untouched");
+        let catalog = Arc::new(DesktopCatalog::assemble(
+            vec![],
+            sys_catalog(),
+            all_wm_commands(),
+            vec![],
+            builtin_items(),
+            vec![],
+        ));
+        let evaluator = DesktopCatalog::evaluator(Arc::clone(&catalog));
+        let empty = evaluator("");
+        assert_eq!(
+            empty.rows.len(),
+            DESKTOP_DISPLAY_ROWS,
+            "empty query fills the 474px window with 8 rows: {:?}",
+            empty
+                .rows
+                .iter()
+                .map(|row| row.title.clone())
+                .collect::<Vec<_>>()
+        );
+        // A typed query is truncated to the same budget.
+        let e = evaluator("e");
+        assert!(e.rows.len() <= DESKTOP_DISPLAY_ROWS);
+    }
+
+    #[test]
+    fn desktop_empty_query_prefers_builtins_and_apps_over_volume_media() {
+        let catalog = Arc::new(DesktopCatalog::assemble(
+            vec![test_app("Arc", r"C:\Apps\Arc.exe")],
+            vec![
+                SystemCommand::VolumeUp,
+                SystemCommand::VolumeDown,
+                SystemCommand::MuteVolume,
+                SystemCommand::NextTrack,
+            ],
+            vec![],
+            vec![],
+            builtin_items(),
+            vec![],
+        ));
+        let frecency = |id: &str| {
+            catalog
+                .items()
+                .iter()
+                .find(|item| item.id == id)
+                .map(|item| item.frecency)
+                .expect("item present")
+        };
+        // Boosted built-ins sit above lowered volume/media.
+        for builtin in [
+            "search-files",
+            "clipboard-history",
+            "quick-ai",
+            "open-settings",
+        ] {
+            assert!(
+                frecency(builtin) > frecency("volume-up"),
+                "{builtin} must outrank volume-up: {} vs {}",
+                frecency(builtin),
+                frecency("volume-up")
+            );
+        }
+        // Real discovered apps also sit above volume/media.
+        assert!(
+            frecency(r"C:\Apps\Arc.exe") > frecency("volume-up"),
+            "discovered apps must outrank volume-up"
+        );
+        let evaluator = DesktopCatalog::evaluator(Arc::clone(&catalog));
+        let empty = evaluator("");
+        let titles: Vec<&str> = empty.rows.iter().map(|row| row.title.as_str()).collect();
+        assert!(
+            titles.contains(&"Search Files"),
+            "Search Files opens the empty query: {titles:?}"
+        );
+        assert!(
+            !titles.contains(&"Raise Volume"),
+            "volume commands must not crowd the top-8: {titles:?}"
+        );
     }
 }

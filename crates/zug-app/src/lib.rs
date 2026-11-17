@@ -15,6 +15,7 @@ pub mod a11y;
 pub mod animations;
 pub mod app_icons;
 pub mod appearance;
+pub mod assets;
 pub mod autostart;
 pub mod capture;
 pub mod deeplink;
@@ -48,9 +49,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gpui::{
-    div, img, px, size, App, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions,
+    div, img, px, size, svg, App, Bounds, Context, Div, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Styled, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_config::ConfigStore;
 use zug_config::SettingsPage;
@@ -205,6 +206,7 @@ impl LauncherView {
                 hide_requested,
                 quit_requested,
                 focus,
+                quick_ai: Arc::new(Mutex::new(desktop_shell::QuickAiState::new())),
             }),
             ..Self::default()
         }
@@ -428,20 +430,56 @@ impl LauncherView {
     ) {
         use desktop_shell::DesktopKeyAction;
         let action = desktop_shell::map_key_down(&event.keystroke);
-        let Some((state, exec, hide_requested, quit_requested)) =
+        let Some((state, exec, hide_requested, quit_requested, quick_ai)) =
             self.desktop.as_ref().map(|desktop| {
                 (
                     Arc::clone(&desktop.state),
                     Arc::clone(&desktop.exec),
                     Arc::clone(&desktop.hide_requested),
                     Arc::clone(&desktop.quit_requested),
+                    Arc::clone(&desktop.quick_ai),
                 )
             })
         else {
             return;
         };
         let snapshot = state.snapshot();
+        // DESK-03: inline Quick AI owns keys while active. Typing edits
+        // the prompt, Backspace deletes, Enter dispatches async, and
+        // Esc/Tab returns to root search. Root-search keys are untouched.
+        if quick_ai.lock().expect("quick ai lock poisoned").is_active() {
+            match action {
+                DesktopKeyAction::Escape | DesktopKeyAction::QuickAi => {
+                    quick_ai.lock().expect("quick ai lock poisoned").exit();
+                    cx.notify();
+                }
+                DesktopKeyAction::Backspace => {
+                    quick_ai.lock().expect("quick ai lock poisoned").pop_char();
+                    cx.notify();
+                }
+                DesktopKeyAction::Type(text) => {
+                    quick_ai
+                        .lock()
+                        .expect("quick ai lock poisoned")
+                        .push_text(&text);
+                    cx.notify();
+                }
+                DesktopKeyAction::Activate => {
+                    desktop_shell::submit_quick_ai(Arc::clone(&quick_ai));
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
+            DesktopKeyAction::QuickAi => {
+                quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .enter(&snapshot.query);
+                cx.notify();
+            }
             DesktopKeyAction::Ignore => {}
             DesktopKeyAction::Escape => {
                 if snapshot.actions_open {
@@ -465,6 +503,16 @@ impl LauncherView {
                     cx.notify();
                     return;
                 };
+                // Quick AI row also opens the inline Quick AI shell
+                // (Tab does the same from anywhere in root search).
+                if row.id == "quick-ai" {
+                    quick_ai
+                        .lock()
+                        .expect("quick ai lock poisoned")
+                        .enter(&snapshot.query);
+                    cx.notify();
+                    return;
+                }
                 let outcome = {
                     let mut guard = exec.lock().expect("desktop exec lock poisoned");
                     desktop_exec::execute_desktop_row(&row.id, &snapshot.query, &mut guard)
@@ -508,16 +556,13 @@ impl LauncherView {
                 let _ = state.press_key("backspace");
                 cx.notify();
             }
-            DesktopKeyAction::Up
-            | DesktopKeyAction::Down
-            | DesktopKeyAction::Tab
-            | DesktopKeyAction::ShiftTab => {
+            DesktopKeyAction::Up | DesktopKeyAction::Down | DesktopKeyAction::ShiftTab => {
                 if self.settings_open {
                     match action {
                         DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
                             self.cycle_settings_page(false);
                         }
-                        DesktopKeyAction::Down | DesktopKeyAction::Tab => {
+                        DesktopKeyAction::Down => {
                             self.cycle_settings_page(true);
                         }
                         _ => {}
@@ -527,7 +572,6 @@ impl LauncherView {
                     let chord = match action {
                         DesktopKeyAction::Up => "up",
                         DesktopKeyAction::Down => "down",
-                        DesktopKeyAction::Tab => "tab",
                         DesktopKeyAction::ShiftTab => "shift+tab",
                         _ => "up",
                     };
@@ -644,6 +688,18 @@ impl Render for LauncherView {
             return root;
         }
         self.sync_shell_state(&snapshot, window);
+        // DESK-03: inline Quick AI replaces the shell while active.
+        // Checked before Settings so Esc/Tab there still returns cleanly.
+        if let Some(desktop) = &self.desktop {
+            if desktop
+                .quick_ai
+                .lock()
+                .expect("quick ai lock poisoned")
+                .is_active()
+            {
+                return root.child(quick_ai_shell(Arc::clone(&desktop.quick_ai)));
+            }
+        }
         if self.settings_open {
             if let Some(view) = &self.settings {
                 return root.child(settings::settings_shell(view.state()));
@@ -669,7 +725,11 @@ impl Render for LauncherView {
                 .map(|toast| toast.title.clone())
                 .unwrap_or_else(|| self.last_toast_text.clone())
         };
-        root.child(root_shell(snapshot, &toast_text))
+        let desktop_state = self
+            .desktop
+            .as_ref()
+            .map(|desktop| Arc::clone(&desktop.state));
+        root.child(root_shell(snapshot, &toast_text, desktop_state))
     }
 }
 
@@ -797,7 +857,15 @@ fn action_panel(snapshot: &StateSnapshot) -> Div {
 /// divider, footer. Full-size relative column so it paints above the
 /// absolute glass layers. When `Ctrl+K` opened the action panel
 /// (`snapshot.actions_open`), the panel overlays the list.
-fn root_shell(snapshot: StateSnapshot, toast_text: &str) -> impl IntoElement {
+///
+/// `desktop_state` is `Some` only in `LauncherView::desktop` mode:
+/// rows get their click handler from it (never in lab).
+fn root_shell(
+    snapshot: StateSnapshot,
+    toast_text: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> impl IntoElement {
+    let selected_row = snapshot.rows.get(snapshot.selection);
     let mut shell = div()
         .relative()
         .flex()
@@ -805,9 +873,9 @@ fn root_shell(snapshot: StateSnapshot, toast_text: &str) -> impl IntoElement {
         .size_full()
         .child(search_bar(&snapshot))
         .child(divider())
-        .child(result_list(&snapshot))
+        .child(result_list(&snapshot, desktop_state))
         .child(divider())
-        .child(footer(toast_text));
+        .child(footer(toast_text, selected_row));
     if snapshot.actions_open {
         shell = shell.child(action_panel(&snapshot));
     }
@@ -888,7 +956,47 @@ fn favorites_strip_element() -> Option<impl IntoElement> {
     Some(element)
 }
 
-/// 56 px search bar: logo, query/placeholder, Quick AI hint.
+/// Zugspitze glyph (DESK-03): the crisp embedded SVG, tinted accent.
+///
+/// The asset source (`assets::ZugAssets`) is registered in `main.rs`;
+/// headless unit tests paint a sized empty element instead — still no
+/// fallback letter box anywhere.
+fn zug_glyph(size_px: f32) -> impl IntoElement {
+    svg()
+        .path(crate::assets::GLYPH_PATH)
+        .size(px(size_px))
+        .text_color(gpui_color(Tokens::get().color.accent))
+}
+
+/// Glacier-blue cursor caret: 2×20 px `accent` bar (DESK-03).
+fn caret() -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .w(px(tokens.layout.spacing[0] / 2.0))
+        .h(px(tokens.layout.logo_size))
+        .rounded(px(glass::hairline_thickness()))
+        .bg(gpui_color(tokens.color.accent))
+}
+
+/// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 6 px radius).
+fn kbd_chip(label: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.type_tag;
+    div()
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
+        .rounded(px(6.0))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.kbd_border))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_secondary))
+        .child(label.to_owned())
+}
+
+/// 56 px search bar: glyph, query with caret, Quick AI hint + Tab chip.
 fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -898,6 +1006,24 @@ fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
     } else {
         (snapshot.query.clone(), tokens.color.text_primary)
     };
+    let text_div = div()
+        .text_size(px(input.size))
+        .font_weight(FontWeight(input.weight as f32))
+        .text_color(gpui_color(color))
+        .truncate()
+        .child(text);
+    let mut input_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .overflow_hidden();
+    if snapshot.query.is_empty() {
+        input_row = input_row.child(caret()).child(text_div);
+    } else {
+        input_row = input_row.child(text_div).child(caret());
+    }
     div()
         .flex()
         .flex_row()
@@ -905,37 +1031,20 @@ fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
         .gap(px(layout.spacing[2]))
         .h(px(layout.search_bar_height))
         .px(px(layout.spacing[3]))
+        .child(zug_glyph(layout.logo_size))
+        .child(input_row)
         .child(
             div()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(layout.logo_size))
-                .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.accent_soft))
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.accent))
-                        .child("Z"),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .text_size(px(input.size))
-                .font_weight(FontWeight(input.weight as f32))
-                .text_color(gpui_color(color))
-                .truncate()
-                .child(text),
-        )
-        .child(
-            div()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
                 .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
                 .text_color(gpui_color(tokens.color.text_secondary))
-                .child("Quick AI  Tab"),
+                .child("Quick AI")
+                .child(kbd_chip("Tab")),
         )
 }
 
@@ -947,7 +1056,10 @@ fn divider() -> impl IntoElement {
 }
 
 /// Sectioned result list: one header per group, 40 px rows.
-fn result_list(snapshot: &StateSnapshot) -> impl IntoElement {
+fn result_list(
+    snapshot: &StateSnapshot,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let mut list = div()
@@ -988,7 +1100,13 @@ fn result_list(snapshot: &StateSnapshot) -> impl IntoElement {
             .unwrap_or_else(|| "Commands".to_owned());
         list = list.child(section_header(&title));
         for row in &snapshot.rows {
-            list = list.child(list_row(row, index == snapshot.selection, &snapshot.query));
+            list = list.child(list_row(
+                row,
+                index,
+                index == snapshot.selection,
+                &snapshot.query,
+                desktop_state.clone(),
+            ));
             index += 1;
         }
         return list;
@@ -1015,7 +1133,13 @@ fn result_list(snapshot: &StateSnapshot) -> impl IntoElement {
             list = list.child(section_header(&title));
             current = Some(title);
         }
-        list = list.child(list_row(row, index == snapshot.selection, &snapshot.query));
+        list = list.child(list_row(
+            row,
+            index,
+            index == snapshot.selection,
+            &snapshot.query,
+            desktop_state.clone(),
+        ));
         index += 1;
     }
     list
@@ -1034,13 +1158,58 @@ fn section_header(title: &str) -> impl IntoElement {
         .child(title.to_owned())
 }
 
+/// Subtle category glyph for rows without a real app icon.
+///
+/// Pure so the glyph table is unit-testable: quicklinks point out,
+/// Settings gears, apps tile — never a raw initial letter.
+fn category_glyph(row: &Row) -> &'static str {
+    if row.id.starts_with("quicklink:") {
+        "\u{2197}"
+    } else if row.id.starts_with("settings:") || row.tag == "Windows Settings" {
+        "\u{2699}"
+    } else if row.tag == "Application" {
+        "\u{25A3}"
+    } else {
+        "\u{203A}"
+    }
+}
+
+/// Desktop-only click: selects the row in the shared state.
+///
+/// `None` in lab/standalone (handler never attached), so lab layout
+/// dumps and ui-lint keep the rows non-interactive.
+fn with_desktop_click(
+    row_div: Div,
+    desktop_state: &Option<Arc<LabAppState>>,
+    index: usize,
+) -> gpui::Stateful<Div> {
+    // Identical element identity in both branches; only the desktop
+    // branch attaches the mouse handler (never in lab).
+    if let Some(state) = desktop_state.as_ref() {
+        let state = Arc::clone(state);
+        row_div
+            .id(("zug-row", index))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                let _ = state.select(index);
+            })
+    } else {
+        row_div.id(("zug-row", index))
+    }
+}
+
 /// One list row: the live calculator card for `Calculator` rows
 /// (CALC-01..04), a regular row otherwise.
-fn list_row(row: &Row, selected: bool, query: &str) -> Div {
+fn list_row(
+    row: &Row,
+    index: usize,
+    selected: bool,
+    query: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> gpui::Stateful<Div> {
     if row.tag == "Calculator" {
-        calculator_card(row, selected, query)
+        with_desktop_click(calculator_card(row, selected, query), &desktop_state, index)
     } else {
-        result_row(row, selected, query)
+        with_desktop_click(result_row(row, selected, query), &desktop_state, index)
     }
 }
 
@@ -1125,35 +1294,32 @@ fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
     )
     .child(
         div()
-            .px(px(layout.spacing[1]))
-            .py(px(layout.spacing[0]))
-            .rounded(px(layout.row_radius))
-            .bg(gpui_color(tokens.color.tag_bg))
             .text_size(px(tag_style.size))
             .font_weight(FontWeight(tag_style.weight as f32))
-            .text_color(gpui_color(tokens.color.tag_text))
+            .text_color(gpui_color(tokens.color.text_tertiary))
             .child(calc_card.tag.clone()),
     )
 }
 
-/// One 40 px result row: icon badge, title + subtitle, type tag.
+/// One 40 px result row: single horizontal line (DESK-03, Raycast
+/// parity) — icon, `Title` + inline `Subtitle`, unboxed type label.
 ///
 /// When the whole query is an exact alias of this row (SRCH-06), the
-/// alias badge renders on the title line next to the title — the
-/// display alias the user typed, like Raycast's alias tag.
+/// alias badge renders inline after the subtitle — the display alias
+/// the user typed, like Raycast's alias tag.
 fn result_row(row: &Row, selected: bool, query: &str) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let subtitle_style = &tokens.type_.row_subtitle;
     let tag_style = &tokens.type_.type_tag;
-    let initial = row.title.chars().next().unwrap_or('?').to_string();
     let mut row_div = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[1]))
         .h(px(layout.row_height))
-        .px(px(layout.spacing[1]))
+        .px(px(layout.spacing[2]))
+        .mx(px(layout.spacing[1]))
         .rounded(px(layout.row_radius));
     if selected {
         row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
@@ -1163,76 +1329,81 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .items_center()
         .justify_center()
         .size(px(layout.row_icon))
-        .rounded(px(layout.row_radius))
+        .rounded(px(6.0))
         .bg(gpui_color(tokens.color.tag_bg));
     if row.tag == "Application" {
         if let Some(image) = app_icons::get(&row.id).0 {
             icon = icon.child(img(image).size(px(layout.row_icon)));
         } else {
-            icon = icon.child(initial.clone());
+            icon = icon.child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .child(category_glyph(row)),
+            );
         }
     } else {
         icon = icon.child(
             div()
                 .text_size(px(subtitle_style.size))
                 .font_weight(FontWeight(subtitle_style.weight as f32))
-                .text_color(gpui_color(tokens.color.tag_text))
-                .child(initial),
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child(category_glyph(row)),
         );
     }
-    row_div
-        .child(icon)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .child(result_title(row, query))
-                .child(
-                    div()
-                        .text_size(px(subtitle_style.size))
-                        .font_weight(FontWeight(subtitle_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .truncate()
-                        .child(row.subtitle.clone()),
-                ),
-        )
-        .child(
-            div()
-                .px(px(layout.spacing[1]))
-                .py(px(layout.spacing[0]))
-                .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.tag_bg))
-                .text_size(px(tag_style.size))
-                .font_weight(FontWeight(tag_style.weight as f32))
-                .text_color(gpui_color(tokens.color.tag_text))
-                .child(row.tag.clone()),
-        )
+    row_div.child(icon).child(result_middle(row, query)).child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(tag_style.size))
+            .font_weight(FontWeight(tag_style.weight as f32))
+            .text_color(gpui_color(tokens.color.text_tertiary))
+            .child(row.tag.clone()),
+    )
 }
 
-/// The result-row title line (SRCH-06): the row title, plus the alias
-/// badge chip when the whole query is an exact alias of this row.
-fn result_title(row: &Row, query: &str) -> Div {
+/// The result-row middle (DESK-03): `Title` + inline `Subtitle` on
+/// ONE line, plus the alias badge when the whole query is an exact
+/// alias of this row (SRCH-06).
+///
+/// The redundant `Application` subtitle on apps is omitted — the
+/// title carries the row; repeating the kind under it is noise.
+fn result_middle(row: &Row, query: &str) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
     let tag_style = &tokens.type_.type_tag;
-    let title = div()
-        .flex_1()
-        .text_size(px(title_style.size))
-        .font_weight(FontWeight(title_style.weight as f32))
-        .text_color(gpui_color(tokens.color.text_primary))
-        .truncate()
-        .child(row.title.clone());
     let mut line = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[0]))
-        .child(title);
+        .gap(px(layout.spacing[1]))
+        .flex_1()
+        .overflow_hidden()
+        .child(
+            div()
+                .text_size(px(title_style.size))
+                .font_weight(FontWeight(title_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .truncate()
+                .child(row.title.clone()),
+        );
+    let redundant_app = row.tag == "Application" && row.subtitle == "Application";
+    if !redundant_app {
+        line = line.child(
+            div()
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_tertiary))
+                .truncate()
+                .child(row.subtitle.clone()),
+        );
+    }
     if let Some(alias) = search::alias_badge(&row.id, query) {
         line = line.child(
             div()
+                .flex_shrink_0()
                 .px(px(layout.spacing[0]))
                 .rounded(px(layout.row_radius))
                 .bg(gpui_color(tokens.color.tag_bg))
@@ -1245,15 +1416,34 @@ fn result_title(row: &Row, query: &str) -> Div {
     line
 }
 
+/// Primary action label for the footer, from the selected row.
+///
+/// Pure so the label table is unit-testable headlessly.
+fn primary_action_label(row: Option<&Row>) -> &'static str {
+    match row {
+        Some(row) if row.tag == "Calculator" => "Copy Answer",
+        Some(row) if row.id.starts_with("settings:") || row.tag == "Windows Settings" => {
+            "Open Settings"
+        }
+        Some(row) if row.id == "quick-ai" => "Ask AI",
+        Some(row) if row.tag == "Application" => "Open Application",
+        Some(row) if row.id.starts_with("quicklink:") => "Open Quicklink",
+        Some(row) if row.id.starts_with("window-") => "Move Window",
+        Some(_) => "Open Command",
+        None => "Open",
+    }
+}
+
 /// The 40 px footer: toast/context left, actions right.
 ///
 /// `toast_text` is the HUD `ToastManager`'s current toast (or the last
 /// mirrored snapshot toast, or `Ready`), threaded from the view so the
 /// manager stays the single footer source.
-fn footer(toast_text: &str) -> impl IntoElement {
+fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
+    let label = primary_action_label(selected_row);
     div()
         .flex()
         .flex_row()
@@ -1264,18 +1454,168 @@ fn footer(toast_text: &str) -> impl IntoElement {
         .px(px(layout.spacing[3]))
         .child(
             div()
-                .text_size(px(style.size))
-                .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .truncate()
-                .child(toast_text.to_owned()),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .child(zug_glyph(layout.logo_size))
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .truncate()
+                        .child(toast_text.to_owned()),
+                ),
         )
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
                 .text_size(px(style.size))
                 .font_weight(FontWeight(style.weight as f32))
                 .text_color(gpui_color(tokens.color.text_secondary))
-                .child("↵ | Actions Ctrl K"),
+                .child(label)
+                .child(kbd_chip("\u{21B5}"))
+                .child("|")
+                .child("Actions")
+                .child(kbd_chip("Ctrl"))
+                .child(kbd_chip("K")),
+        )
+}
+
+/// Crisp inline Quick AI shell (DESK-03): Tab-entered view.
+///
+/// Header "<- Quick AI" + model badge, prompt bar with caret, a
+/// message/response card (or BYOK setup prompt), and the
+/// "Ask AI [Enter] | Back [Esc]" footer. All token colours/sizes.
+fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let (prompt, status, model_label) = {
+        let guard = shared.lock().expect("quick ai lock poisoned");
+        let status = if guard.status.is_empty() {
+            "Add your AI key in Settings, then press Enter to ask.".to_owned()
+        } else {
+            guard.status.clone()
+        };
+        (guard.prompt.clone(), status, guard.model_label())
+    };
+    let (prompt_text, prompt_color) = if prompt.is_empty() {
+        ("Ask AI...".to_owned(), tokens.color.text_tertiary)
+    } else {
+        (prompt.clone(), tokens.color.text_primary)
+    };
+    let input = &tokens.type_.search_input;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let mut prompt_row = div()
+        .flex()
+        .flex_1()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[0]))
+        .overflow_hidden()
+        .child(
+            div()
+                .text_size(px(input.size))
+                .font_weight(FontWeight(input.weight as f32))
+                .text_color(gpui_color(prompt_color))
+                .truncate()
+                .child(prompt_text),
+        );
+    if !prompt.is_empty() {
+        prompt_row = prompt_row.child(caret());
+    }
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(layout.spacing[2]))
+                .h(px(layout.search_bar_height))
+                .px(px(layout.spacing[3]))
+                .child(
+                    div()
+                        .text_size(px(title_style.size))
+                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child("<- Quick AI"),
+                )
+                .child(
+                    div()
+                        .px(px(layout.spacing[1]))
+                        .py(px(layout.spacing[0]))
+                        .rounded(px(6.0))
+                        .bg(gpui_color(tokens.color.kbd_bg))
+                        .border(px(glass::hairline_thickness()))
+                        .border_color(gpui_color(tokens.color.kbd_border))
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .child(model_label),
+                ),
+        )
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .h(px(layout.search_bar_height))
+                .px(px(layout.spacing[3]))
+                .child(zug_glyph(layout.logo_size))
+                .child(prompt_row),
+        )
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .flex_col()
+                .gap(px(layout.spacing[1]))
+                .px(px(layout.spacing[3]))
+                .py(px(layout.spacing[2]))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px(px(layout.spacing[2]))
+                        .py(px(layout.spacing[2]))
+                        .rounded(px(layout.row_radius))
+                        .bg(gpui_color(tokens.color.accent_soft))
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child(status),
+                ),
+        )
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .h(px(layout.footer_height))
+                .px(px(layout.spacing[3]))
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child("Ask AI")
+                .child(kbd_chip("Enter"))
+                .child("|")
+                .child("Back")
+                .child(kbd_chip("Esc")),
         )
 }
 
@@ -1478,5 +1818,62 @@ mod tests {
             key_char: None,
         };
         assert_eq!(map_key_down(&escape), DesktopKeyAction::Escape);
+    }
+
+    #[test]
+    fn desk03_footer_labels_and_category_glyphs() {
+        fn row(id: &str, tag: &str) -> Row {
+            Row {
+                id: id.to_owned(),
+                title: format!("Title {id}"),
+                subtitle: "Sub".to_owned(),
+                tag: tag.to_owned(),
+                score: zug_lab::state::ScoreBreakdown {
+                    total: 0.5,
+                    match_score: 0.5,
+                    frecency: 0.5,
+                },
+            }
+        }
+        assert_eq!(primary_action_label(None), "Open");
+        assert_eq!(
+            primary_action_label(Some(&row("arc", "Application"))),
+            "Open Application"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("toggle-hdr", "Command"))),
+            "Open Command"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("settings:general", "Windows Settings"))),
+            "Open Settings"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("__zug_calculator", "Calculator"))),
+            "Copy Answer"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("window-left-half", "Command"))),
+            "Move Window"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("quicklink:docs", "Command"))),
+            "Open Quicklink"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("quick-ai", "Command"))),
+            "Ask AI"
+        );
+        // Glyphs are symbols, never raw initial letters.
+        for (id, tag, glyph) in [
+            ("quicklink:docs", "Command", "\u{2197}"),
+            ("settings:about", "Windows Settings", "\u{2699}"),
+            ("arc", "Application", "\u{25A3}"),
+            ("toggle-hdr", "Command", "\u{203A}"),
+        ] {
+            let r = row(id, tag);
+            assert_eq!(category_glyph(&r), glyph, "{id}");
+            assert!(!glyph.chars().all(|c| c.is_ascii_alphabetic()));
+        }
     }
 }
