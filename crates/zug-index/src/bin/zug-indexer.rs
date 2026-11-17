@@ -37,9 +37,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use zug_index::protocol::{is_connected_error, PIPE_NAME};
+use zug_index::protocol::{
+    answer_request, decode_request, encode_response, is_connected_error, read_frame, write_frame,
+    PIPE_NAME,
+};
 use zug_index::service::SERVICE_NAME;
 use zug_index::store::IndexStore;
+use zug_index::usn::UsnRecord;
 use zug_index::volume::{enumerate_volume_usn, query_usn_journal, read_usn_journal, VolumeError};
 use zug_index::walker::{walk_roots, WalkOptions};
 use zug_index::{IgnoreRules, IndexSnapshot};
@@ -271,13 +275,15 @@ fn open_store(
     Ok((store, db_path))
 }
 
-/// SDDL for `\\.\pipe\zug-indexer`: LocalSystem + Administrators +
-/// Authenticated Users get full control (`GA`), so standard-user
-/// `zug.exe` can query the LocalSystem service. The binary feeds
-/// this to `ConvertStringSecurityDescriptorToSecurityDescriptorW`
-/// and hands the result to `CreateNamedPipeW` (see `PipeSecurity`).
+/// SDDL for `\\.\pipe\zug-indexer`: LocalSystem + Administrators
+/// get full control (`GA`), Authenticated Users get read/write
+/// only (`GRGW`) so standard-user `zug.exe` can query the
+/// LocalSystem service without DACL-write or pipe-create rights.
+/// The binary feeds this to
+/// `ConvertStringSecurityDescriptorToSecurityDescriptorW` and hands
+/// the result to `CreateNamedPipeW` (see `PipeSecurity`).
 fn pipe_security_descriptor() -> &'static str {
-    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)"
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
 }
 
 /// Whether a volume error is the non-elevated open failure that
@@ -309,6 +315,29 @@ struct ScanOutcome {
     elapsed_ms: u64,
     source: ScanSource,
     db_path: PathBuf,
+    /// Journal `(journal_id, next_usn)` sampled BEFORE MFT
+    /// enumeration so changes during the scan are not missed when
+    /// tailing starts (`None` when unavailable / fallback walk).
+    journal: Option<(u64, i64)>,
+}
+
+/// Prunes stale rows for `volume`, then applies `records`.
+/// Used for full MFT rebuilds (initial scan + tailer rebuild):
+/// files deleted while the service was offline disappear instead
+/// of staying indexed forever. `remove_volume(..., false)` clears
+/// the volume rows; the apply then upserts the fresh snapshot.
+fn prune_and_apply(
+    store: &mut IndexStore,
+    records: &[UsnRecord],
+    volume: &str,
+) -> Result<(), String> {
+    store
+        .remove_volume(volume, false)
+        .map_err(|err| format!("prune stale rows for {volume}: {err}"))?;
+    store
+        .apply_usn_records_detailed(records, volume)
+        .map_err(|err| format!("apply records for {volume}: {err}"))?;
+    Ok(())
 }
 
 /// Runs one MFT enumeration for `volume` (or the fallback walk when
@@ -336,13 +365,18 @@ fn run_initial_scan(
             elapsed_ms: 0,
             source: ScanSource::Mft,
             db_path: db_path.to_path_buf(),
+            journal: None,
         });
     }
+    // Sample the journal cursor BEFORE enumerating: changes made
+    // during the (seconds-long) enumeration must be tailed, not
+    // lost between enumeration and tailer start.
+    let journal_before = query_usn_journal(volume).ok();
     match enumerate_volume_usn(volume, 0) {
         Ok(records) => {
-            store
-                .apply_usn_records_detailed(&records, volume)
-                .map_err(|err| format!("apply MFT records for {volume}: {err}"))?;
+            // Full MFT rebuild: prune stale rows for this volume so
+            // offline deletions disappear, then apply the snapshot.
+            prune_and_apply(store, &records, volume)?;
             let entries = store
                 .count()
                 .map_err(|err| format!("count after MFT scan: {err}"))?;
@@ -351,6 +385,7 @@ fn run_initial_scan(
                 elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                 source: ScanSource::Mft,
                 db_path: db_path.to_path_buf(),
+                journal: journal_before.map(|info| (info.journal_id, info.next_usn)),
             })
         }
         Err(error) if allow_fallback && is_access_denied(&error) => {
@@ -378,6 +413,9 @@ fn run_initial_scan(
                 elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
                 source: ScanSource::FallbackWalk,
                 db_path: db_path.to_path_buf(),
+                // Partial walk (profile only): no prune of the whole
+                // volume and no journal to seed the tailer from.
+                journal: None,
             })
         }
         Err(error) => {
@@ -447,17 +485,26 @@ fn clear_stop() {
     STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Spawns the USN journal tailer: polls `read_usn_journal` for
-/// `volume` from the journal `next_usn`, applies new records, and
-/// advances the cursor. Journal wrap (`first_usn > cursor`) resets
-/// the cursor. Exits when [`request_stop`] fires.
-fn spawn_usn_tailer(store: SharedStore, volume: String) -> std::thread::JoinHandle<()> {
+/// Spawns the USN journal tailer. `journal` is the
+/// `(journal_id, next_usn)` sampled BEFORE the initial MFT
+/// enumeration (see [`run_initial_scan`]), so changes during the
+/// scan are tailed instead of missed; `None` means query fresh.
+/// The cursor only advances after a successful DB commit. A
+/// changed journal id or a wrapped (`first_usn > cursor`)
+/// journal triggers a full MFT rebuild (enumerate + prune +
+/// apply) instead of clamping the cursor. Exits when
+/// [`request_stop`] fires.
+fn spawn_usn_tailer(
+    store: SharedStore,
+    volume: String,
+    journal: Option<(u64, i64)>,
+) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("zug-indexer-usn".to_owned())
         .spawn(move || {
-            let mut cursor = query_usn_journal(&volume)
-                .map(|info| info.next_usn)
-                .unwrap_or(0);
+            let (mut journal_id, mut cursor, mut have_state) = journal
+                .map(|(id, next)| (id, next, true))
+                .unwrap_or((0, 0, false));
             loop {
                 // 1 s poll in 200 ms slices so STOP is prompt.
                 for _ in 0..5 {
@@ -469,10 +516,54 @@ fn spawn_usn_tailer(store: SharedStore, volume: String) -> std::thread::JoinHand
                 if stop_requested() {
                     return;
                 }
-                if let Ok(info) = query_usn_journal(&volume) {
-                    if cursor < info.first_usn {
-                        cursor = info.first_usn;
+                if !have_state {
+                    match query_usn_journal(&volume) {
+                        Ok(info) => {
+                            journal_id = info.journal_id;
+                            cursor = info.next_usn;
+                            have_state = true;
+                        }
+                        Err(error) => {
+                            eprintln!("zug-indexer: USN journal query failed: {error}");
+                            continue;
+                        }
                     }
+                }
+                let info = match query_usn_journal(&volume) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        eprintln!("zug-indexer: USN journal query failed: {error}");
+                        continue;
+                    }
+                };
+                if info.journal_id != journal_id || cursor < info.first_usn {
+                    eprintln!(
+                        "zug-indexer: USN journal changed (id {journal_id} -> {}, cursor {cursor} vs first {}) rebuilding",
+                        info.journal_id,
+                        info.first_usn,
+                    );
+                    let baseline = (info.journal_id, info.next_usn);
+                    match enumerate_volume_usn(&volume, 0) {
+                        Ok(records) => {
+                            let applied = {
+                                let mut guard = lock_store(&store);
+                                prune_and_apply(&mut guard, &records, &volume)
+                            };
+                            match applied {
+                                Ok(()) => {
+                                    journal_id = baseline.0;
+                                    cursor = baseline.1;
+                                }
+                                Err(error) => {
+                                    eprintln!("zug-indexer: USN rebuild apply failed: {error}");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("zug-indexer: USN rebuild enumerate failed: {error}");
+                        }
+                    }
+                    continue;
                 }
                 match read_usn_journal(&volume, cursor) {
                     Ok(records) => {
@@ -480,12 +571,21 @@ fn spawn_usn_tailer(store: SharedStore, volume: String) -> std::thread::JoinHand
                             continue;
                         }
                         let max_usn = records.iter().map(|record| record.usn).max();
-                        {
+                        let applied = {
                             let mut guard = lock_store(&store);
-                            let _ = guard.apply_usn_records_detailed(&records, &volume);
-                        }
-                        if let Some(last) = max_usn {
-                            cursor = last.saturating_add(1);
+                            guard.apply_usn_records_detailed(&records, &volume)
+                        };
+                        match applied {
+                            // Only advance past committed USNs; a failed
+                            // commit retries the same records next poll.
+                            Ok(_) => {
+                                if let Some(last) = max_usn {
+                                    cursor = last.saturating_add(1);
+                                }
+                            }
+                            Err(error) => {
+                                eprintln!("zug-indexer: USN journal commit failed: {error}");
+                            }
                         }
                     }
                     Err(error) => {
@@ -513,29 +613,32 @@ fn wake_pipe_server() {
 fn wake_pipe_server() {}
 
 #[cfg(not(windows))]
-fn serve_pipe_loop(_store: SharedStore) -> Result<(), String> {
+fn serve_pipe_loop(_store: SharedStore, _on_ready: Option<&dyn Fn()>) -> Result<(), String> {
     Err("named pipes require Windows".to_owned())
 }
 
 /// Synchronous pipe server loop (Windows): one `CreateNamedPipeW`
-/// instance per accept, then one framed exchange via
-/// [`zug_index::protocol::handle_stream`]. The DACL comes from
-/// [`PipeSecurity`] so standard users can connect. Every HANDLE is
-/// owned exactly once: either closed manually after a failed
-/// connect, or adopted by [`std::fs::File`] (whose `Drop` closes it)
-/// after a successful one.
+/// instance per accept, then one framed exchange. The DACL comes
+/// from [`PipeSecurity`] so standard users can connect. Every
+/// HANDLE is owned exactly once: either closed manually after a
+/// failed connect, or adopted by [`std::fs::File`] (whose `Drop`
+/// closes it) after a successful one.
+/// `on_ready` runs once, after the first pipe instance is created
+/// (the SCM service uses it to report `SERVICE_RUNNING` only once
+/// MFT + pipe are both ready).
 #[cfg(windows)]
-fn serve_pipe_loop(store: SharedStore) -> Result<(), String> {
+fn serve_pipe_loop(store: SharedStore, on_ready: Option<&dyn Fn()>) -> Result<(), String> {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::Storage::FileSystem::FlushFileBuffers;
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     let security = PipeSecurity::new()?;
     let pipe_name: Vec<u16> = PIPE_NAME.encode_utf16().chain(Some(0)).collect();
+    let mut ready = false;
     while !stop_requested() {
         // SAFETY: `pipe_name` is NUL-terminated and alive for the
         // call; `security.sa` points at the live SD owned by
@@ -547,7 +650,7 @@ fn serve_pipe_loop(store: SharedStore) -> Result<(), String> {
             CreateNamedPipeW(
                 windows::core::PCWSTR(pipe_name.as_ptr()),
                 PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 0,
                 0,
@@ -562,6 +665,14 @@ fn serve_pipe_loop(store: SharedStore) -> Result<(), String> {
             eprintln!("zug-indexer: CreateNamedPipeW failed: {}", last_io_error());
             std::thread::sleep(std::time::Duration::from_millis(200));
             continue;
+        }
+        // First pipe instance exists: the service may now report
+        // RUNNING (MFT + pipe are both ready). Fired exactly once.
+        if !ready {
+            ready = true;
+            if let Some(done) = on_ready {
+                done();
+            }
         }
         // SAFETY: `server` is a live pipe handle; blocks until a
         // client connects (or the stop handler's wake-connect).
@@ -595,9 +706,40 @@ fn serve_pipe_loop(store: SharedStore) -> Result<(), String> {
                 continue;
             }
         };
-        {
-            let guard = lock_store(&store);
-            let _ = zug_index::protocol::handle_stream(&mut file, &mut writer, &guard);
+        // Read + decode outside the store mutex: the request read
+        // is blocking pipe I/O and must never hold the lock the USN
+        // tailer needs for writes.
+        let decoded = (|| {
+            let frame = read_frame(&mut file)?;
+            let text = String::from_utf8(frame)
+                .map_err(|err| zug_index::protocol::ProtocolError::Json(err.to_string()))?;
+            decode_request(&text)
+        })();
+        match decoded {
+            Ok(request) => {
+                let answer = {
+                    let guard = lock_store(&store);
+                    answer_request(&guard, &request)
+                };
+                match answer {
+                    Ok(response) => match encode_response(&response) {
+                        Ok(json) => {
+                            if let Err(error) = write_frame(&mut writer, json.as_bytes()) {
+                                eprintln!("zug-indexer: write response failed: {error}");
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("zug-indexer: encode response failed: {error}");
+                        }
+                    },
+                    Err(error) => {
+                        eprintln!("zug-indexer: pipe client failed: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("zug-indexer: pipe client failed: {error}");
+            }
         }
         // SAFETY: `server` is still the live pipe handle (the two
         // `File`s own it and outlive these calls; `Disconnect` must
@@ -742,8 +884,8 @@ fn run_console_windows(cli: &Cli) -> Result<(), String> {
     );
     println!("zug-indexer console: serving {PIPE_NAME} (Ctrl+C to stop)");
     let shared: SharedStore = Arc::new(Mutex::new(store));
-    let tailer = spawn_usn_tailer(Arc::clone(&shared), cli.volume.clone());
-    let result = serve_pipe_loop(shared);
+    let tailer = spawn_usn_tailer(Arc::clone(&shared), cli.volume.clone(), outcome.journal);
+    let result = serve_pipe_loop(shared, None);
     request_stop();
     wake_pipe_server();
     let _ = tailer.join();
@@ -756,6 +898,18 @@ fn run_console_windows(cli: &Cli) -> Result<(), String> {
 #[cfg(windows)]
 static SERVICE_HANDLE: Mutex<usize> = Mutex::new(0);
 
+/// Current SCM state as the `SERVICE_STATUS_CURRENT_STATE` value
+/// (last reported). `INTERROGATE` re-reports this verbatim so a
+/// query during shutdown never claims `SERVICE_STOPPED` before
+/// the service-thread cleanup has actually finished.
+#[cfg(windows)]
+static SERVICE_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Last reported `dwCheckPoint` (pending states advance it so SCM
+/// can distinguish a heartbeating start/stop from a hung one).
+#[cfg(windows)]
+static SERVICE_CHECKPOINT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// CLI captured for the SCM service thread (the dispatcher starts
 /// the service long after `run_service` runs, so the arguments
 /// are stashed here first).
@@ -763,13 +917,21 @@ static SERVICE_HANDLE: Mutex<usize> = Mutex::new(0);
 static SERVICE_CLI: Mutex<Option<Cli>> = Mutex::new(None);
 
 /// Reports `SERVICE_STATUS` to SCM (no-op when no handle is
-/// registered; failure is logged, never panics).
+/// registered; failure is logged, never panics). Tracks the
+/// current state + checkpoint for `INTERROGATE`.
 #[cfg(windows)]
-fn report_service_status(state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE) {
+fn report_service_status(
+    state: windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE,
+    checkpoint: u32,
+    wait_hint: u32,
+    exit_code: u32,
+) {
     use windows::Win32::System::Services::{
         SetServiceStatus, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_RUNNING,
-        SERVICE_START_PENDING, SERVICE_STATUS_HANDLE, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_STATUS_HANDLE, SERVICE_WIN32_OWN_PROCESS,
     };
+    SERVICE_STATE.store(state.0, std::sync::atomic::Ordering::SeqCst);
+    SERVICE_CHECKPOINT.store(checkpoint, std::sync::atomic::Ordering::SeqCst);
     let raw = *SERVICE_HANDLE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -786,14 +948,10 @@ fn report_service_status(state: windows::Win32::System::Services::SERVICE_STATUS
         } else {
             0
         },
-        dwWin32ExitCode: 0,
+        dwWin32ExitCode: exit_code,
         dwServiceSpecificExitCode: 0,
-        dwCheckPoint: 0,
-        dwWaitHint: if state == SERVICE_START_PENDING {
-            30_000
-        } else {
-            0
-        },
+        dwCheckPoint: checkpoint,
+        dwWaitHint: wait_hint,
     };
     // SAFETY: `handle` came from `RegisterServiceCtrlHandlerExW`
     // in `service_main_inner` and is valid until the service exits
@@ -801,6 +959,89 @@ fn report_service_status(state: windows::Win32::System::Services::SERVICE_STATUS
     let result = unsafe { SetServiceStatus(handle, &status) };
     if let Err(error) = result {
         eprintln!("zug-indexer: SetServiceStatus failed: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn report_start_pending(checkpoint: u32) {
+    use windows::Win32::System::Services::SERVICE_START_PENDING;
+    report_service_status(SERVICE_START_PENDING, checkpoint, 30_000, 0);
+}
+
+#[cfg(windows)]
+fn report_running() {
+    use windows::Win32::System::Services::SERVICE_RUNNING;
+    report_service_status(SERVICE_RUNNING, 0, 0, 0);
+}
+
+#[cfg(windows)]
+fn report_stop_pending() {
+    use windows::Win32::System::Services::SERVICE_STOP_PENDING;
+    let next = SERVICE_CHECKPOINT
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .saturating_add(1);
+    report_service_status(SERVICE_STOP_PENDING, next, 30_000, 0);
+}
+
+/// Re-reports the tracked current state (for `INTERROGATE`).
+/// Never fabricates `SERVICE_STOPPED`: before the service-thread
+/// cleanup finishes the tracked state is `START_PENDING`,
+/// `RUNNING`, or `STOP_PENDING`, which is what gets reported.
+#[cfg(windows)]
+fn report_current_status() {
+    use windows::Win32::System::Services::SERVICE_STATUS_CURRENT_STATE;
+    use windows::Win32::System::Services::{SERVICE_START_PENDING, SERVICE_STOP_PENDING};
+    let raw = SERVICE_STATE.load(std::sync::atomic::Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let checkpoint = SERVICE_CHECKPOINT.load(std::sync::atomic::Ordering::SeqCst);
+    let wait = if raw == SERVICE_START_PENDING.0 || raw == SERVICE_STOP_PENDING.0 {
+        30_000
+    } else {
+        0
+    };
+    report_service_status(SERVICE_STATUS_CURRENT_STATE(raw), checkpoint, wait, 0);
+}
+
+/// Publishes `SERVICE_STOPPED` exactly once. Lives on the service
+/// thread stack: `Drop` covers both normal shutdown and panic
+/// unwinding, and a panic forces exit code 1 instead of the
+/// clean `NO_ERROR`, so init failures never look clean to SCM.
+#[cfg(windows)]
+struct ServiceStoppedGuard {
+    published: bool,
+    exit_code: u32,
+}
+
+#[cfg(windows)]
+impl ServiceStoppedGuard {
+    fn new() -> Self {
+        Self {
+            published: false,
+            exit_code: 0,
+        }
+    }
+
+    fn publish(&mut self) {
+        use windows::Win32::System::Services::SERVICE_STOPPED;
+        if self.published {
+            return;
+        }
+        self.published = true;
+        let code = if std::thread::panicking() {
+            1
+        } else {
+            self.exit_code
+        };
+        report_service_status(SERVICE_STOPPED, 0, 0, code);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ServiceStoppedGuard {
+    fn drop(&mut self) {
+        self.publish();
     }
 }
 
@@ -818,21 +1059,16 @@ unsafe extern "system" fn service_control_handler(
 ) -> u32 {
     use windows::Win32::System::Services::{
         SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_RUNNING, SERVICE_STOPPED, SERVICE_STOP_PENDING,
     };
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             request_stop();
-            report_service_status(SERVICE_STOP_PENDING);
+            report_stop_pending();
             wake_pipe_server();
             0
         }
         SERVICE_CONTROL_INTERROGATE => {
-            report_service_status(if stop_requested() {
-                SERVICE_STOPPED
-            } else {
-                SERVICE_RUNNING
-            });
+            report_current_status();
             0
         }
         _ => ERROR_CALL_NOT_IMPLEMENTED,
@@ -850,13 +1086,13 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PW
 }
 
 /// Body of [`service_main`] (plain Rust; called once per service
-/// start). Reports START_PENDING → RUNNING → STOPPED and serves
-/// until `SERVICE_CONTROL_STOP` sets the stop flag.
+/// start). Phases: `START_PENDING` (checkpoint 1 → 2 across the
+/// MFT scan) → `RUNNING` only after MFT + first pipe instance →
+/// `STOP_PENDING` on STOP → `STOPPED` exactly once via
+/// [`ServiceStoppedGuard`] when this function returns.
 #[cfg(windows)]
 fn service_main_inner() {
-    use windows::Win32::System::Services::{
-        RegisterServiceCtrlHandlerExW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STOPPED,
-    };
+    use windows::Win32::System::Services::RegisterServiceCtrlHandlerExW;
     clear_stop();
     let service_name = windows::core::HSTRING::from(SERVICE_NAME);
     // SAFETY: `service_name` outlives the registration call; the
@@ -877,7 +1113,9 @@ fn service_main_inner() {
     *SERVICE_HANDLE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = handle.0 as usize;
-    report_service_status(SERVICE_START_PENDING);
+    // Owns the exactly-once STOPPED publish (normal + panic paths).
+    let mut guard = ServiceStoppedGuard::new();
+    report_start_pending(1);
     let cli = SERVICE_CLI
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -891,9 +1129,10 @@ fn service_main_inner() {
     let (shared, tailer) = match open_store(false, cli.db_path.as_deref()) {
         Ok((store, db_path)) => {
             let mut store = store;
-            match run_initial_scan(&cli.volume, cli.allow_fallback, &mut store, &db_path) {
-                Ok(outcome) => {
-                    eprintln!(
+            let scan_journal =
+                match run_initial_scan(&cli.volume, cli.allow_fallback, &mut store, &db_path) {
+                    Ok(outcome) => {
+                        eprintln!(
                         "zug-indexer service volume={} entries={} elapsed_ms={} db={} source={}",
                         cli.volume,
                         outcome.entries,
@@ -901,17 +1140,20 @@ fn service_main_inner() {
                         outcome.db_path.display(),
                         outcome.source.as_str(),
                     );
-                }
-                Err(error) => {
-                    // The service still goes RUNNING with whatever
-                    // is already in `index.db`: the tailer retries
-                    // the journal from scratch, and the UI sees the
-                    // persisted index instead of a dead service.
-                    eprintln!("zug-indexer service: initial scan failed: {error}");
-                }
-            }
+                        outcome.journal
+                    }
+                    Err(error) => {
+                        // The service still goes RUNNING with whatever
+                        // is already in `index.db`: the tailer retries
+                        // the journal from scratch, and the UI sees the
+                        // persisted index instead of a dead service.
+                        eprintln!("zug-indexer service: initial scan failed: {error}");
+                        None
+                    }
+                };
+            report_start_pending(2);
             let shared: SharedStore = Arc::new(Mutex::new(store));
-            let tailer = spawn_usn_tailer(Arc::clone(&shared), cli.volume.clone());
+            let tailer = spawn_usn_tailer(Arc::clone(&shared), cli.volume.clone(), scan_journal);
             (Some(shared), Some(tailer))
         }
         Err(error) => {
@@ -919,21 +1161,29 @@ fn service_main_inner() {
             (None, None)
         }
     };
-    report_service_status(SERVICE_RUNNING);
     // Serve until `SERVICE_CONTROL_STOP` sets the stop flag (the
-    // handler also wakes the pipe loop). Without a store there is
-    // nothing to serve, so fall straight through to STOPPED and
+    // handler also wakes the pipe loop). `RUNNING` fires from the
+    // pipe loop's first-instance callback. Without a store there
+    // is nothing to serve, so fall straight through to STOPPED and
     // let the failed start surface in SCM instead of a zombie
     // RUNNING service with no index.
     if let Some(shared) = shared {
-        if let Err(error) = serve_pipe_loop(shared) {
+        let on_ready = || report_running();
+        if let Err(error) = serve_pipe_loop(shared, Some(&on_ready)) {
             eprintln!("zug-indexer service: {error}");
+            guard.exit_code = 1;
         }
+    } else {
+        guard.exit_code = 1;
     }
+    // If the pipe loop failed to create its pipe, the tailer is
+    // still polling the stop flag: signal it BEFORE joining so
+    // shutdown can never deadlock waiting for the tailer.
+    request_stop();
+    wake_pipe_server();
     if let Some(tailer) = tailer {
         let _ = tailer.join();
     }
-    report_service_status(SERVICE_STOPPED);
 }
 
 /// (service) Launches via `StartServiceCtrlDispatcherW`. When not
@@ -1088,11 +1338,21 @@ mod tests {
         let sddl = pipe_security_descriptor();
         assert!(sddl.starts_with("D:"), "{sddl}");
         assert!(
-            sddl.contains("AU"),
-            "authenticated users read/write: {sddl}"
+            sddl.contains("(A;;GRGW;;;AU)"),
+            "authenticated users read/write only: {sddl}"
         );
-        assert!(sddl.contains("SY"), "local system: {sddl}");
-        assert!(sddl.contains("BA"), "administrators: {sddl}");
+        assert!(
+            !sddl.contains("(A;;GA;;;AU)"),
+            "authenticated users must not get full control: {sddl}"
+        );
+        assert!(
+            sddl.contains("(A;;GA;;;SY)"),
+            "local system full control: {sddl}"
+        );
+        assert!(
+            sddl.contains("(A;;GA;;;BA)"),
+            "administrators full control: {sddl}"
+        );
     }
 
     #[test]
