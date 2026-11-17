@@ -238,6 +238,9 @@ const PASTE_SETTLE_MS: u64 = 40;
 const PASTE_FOCUS_VERIFY_MS: u64 = 400;
 /// Poll interval inside [`PASTE_FOCUS_VERIFY_MS`].
 const PASTE_FOCUS_POLL_MS: u64 = 10;
+/// Wait after the chord so the target reads the item before the previous
+/// clipboard is restored.
+const PASTE_RESTORE_DELAY_MS: u64 = 500;
 
 /// What a clipboard paste is allowed to do, decided before any Win32
 /// call runs.
@@ -345,8 +348,16 @@ fn run_background_paste(
         return Ok("Copied (no target window)".to_owned());
     }
     copy_item_to_clipboard(item)?;
-    if !zug_platform::dry_run_enabled() && !paste_target_focused(target_hwnd, foreground_hwnd()) {
-        return Ok("Copied (focus shifted before paste)".to_owned());
+    // Re-check focus after the clipboard write and before the chord: if
+    // the target lost focus in between, the item stays copied and no
+    // input is injected.
+    if pre_inject_gate(
+        zug_platform::dry_run_enabled(),
+        target_hwnd,
+        foreground_hwnd,
+    ) == InjectGate::FocusShifted
+    {
+        return Ok(FOCUS_SHIFTED_TOAST.to_owned());
     }
     let table = zug_clip::paste::TerminalTable::with_defaults();
     let inputs: Vec<_> = table
@@ -358,16 +369,64 @@ fn run_background_paste(
             key_up: key.key_up,
         })
         .collect();
-    if let Err(err) = zug_platform::inject_input(&inputs) {
-        if let Some(formats) = &previous {
-            let _ = write_clipboard_formats(formats);
-        }
+    finish_paste(
+        || zug_platform::inject_input(&inputs).map_err(|err| err.to_string()),
+        || std::thread::sleep(std::time::Duration::from_millis(PASTE_RESTORE_DELAY_MS)),
+        || match &previous {
+            Some(formats) => write_clipboard_formats(formats),
+            None => Ok(()),
+        },
+    )
+}
+
+/// Toast for a paste whose target lost focus after the clipboard write.
+const FOCUS_SHIFTED_TOAST: &str = "Copied (focus shifted before paste)";
+
+/// Verdict of the last check before the paste chord is injected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InjectGate {
+    /// Focus is confirmed (or dry-run): the chord may be injected.
+    Inject,
+    /// Focus moved after the clipboard write: inject nothing.
+    FocusShifted,
+}
+
+/// Decides whether the paste chord may be injected.
+///
+/// Dry-run records intent and never queries the host, so `foreground`
+/// is only called live. Otherwise the target must be the foreground
+/// window ([`paste_target_focused`]). Pure given `foreground`, so the
+/// rule is unit-testable.
+pub(crate) fn pre_inject_gate(
+    dry_run: bool,
+    target_hwnd: isize,
+    foreground: impl FnOnce() -> Option<isize>,
+) -> InjectGate {
+    if dry_run || paste_target_focused(target_hwnd, foreground()) {
+        InjectGate::Inject
+    } else {
+        InjectGate::FocusShifted
+    }
+}
+
+/// Injects the paste chord, then restores the previous clipboard.
+///
+/// On success it waits (`settle`) so the target reads the item before the
+/// old clipboard returns, then restores. On an injection error (for
+/// example UIPI blocking the input) it restores at once and returns the
+/// error, so the user's clipboard is never left holding the pasted item.
+/// The side effects are injected so this policy is unit-testable.
+pub(crate) fn finish_paste(
+    inject: impl FnOnce() -> Result<(), String>,
+    settle: impl FnOnce(),
+    restore: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    if let Err(err) = inject() {
+        let _ = restore();
         return Err(format!("paste injection failed: {err}"));
     }
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    if let Some(formats) = &previous {
-        write_clipboard_formats(formats)?;
-    }
+    settle();
+    restore()?;
     Ok("Pasted".to_owned())
 }
 
@@ -1163,6 +1222,97 @@ mod tests {
             "nothing to focus for a copy-only paste: {entries:?}"
         );
         restore_dry_run(prior);
+    }
+
+    #[test]
+    fn focus_shift_after_the_clipboard_write_skips_the_injection() {
+        // Live: the target lost focus between the write and the chord.
+        assert_eq!(
+            pre_inject_gate(false, 0x1234, || Some(0x999)),
+            InjectGate::FocusShifted
+        );
+        assert_eq!(
+            pre_inject_gate(false, 0x1234, || None),
+            InjectGate::FocusShifted
+        );
+        // Still focused: the chord goes in.
+        assert_eq!(
+            pre_inject_gate(false, 0x1234, || Some(0x1234)),
+            InjectGate::Inject
+        );
+        // Dry-run never probes the foreground window and always records
+        // the intent.
+        let mut probed = false;
+        assert_eq!(
+            pre_inject_gate(true, 0x1234, || {
+                probed = true;
+                Some(0x999)
+            }),
+            InjectGate::Inject
+        );
+        assert!(!probed, "dry-run must not query the host foreground");
+        assert_eq!(FOCUS_SHIFTED_TOAST, "Copied (focus shifted before paste)");
+    }
+
+    #[test]
+    fn injection_error_restores_the_clipboard_and_reports_the_error() {
+        use std::cell::Cell;
+        let restored = Cell::new(false);
+        let settled = Cell::new(false);
+        let result = finish_paste(
+            || Err("access denied (UIPI)".to_owned()),
+            || settled.set(true),
+            || {
+                restored.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            Err("paste injection failed: access denied (UIPI)".to_owned())
+        );
+        assert!(restored.get(), "the previous clipboard comes back");
+        assert!(!settled.get(), "nothing was injected, so no settle wait");
+
+        // A failed restore must not mask the injection error.
+        let result = finish_paste(
+            || Err("blocked".to_owned()),
+            || {},
+            || Err("restore failed".to_owned()),
+        );
+        assert_eq!(result, Err("paste injection failed: blocked".to_owned()));
+    }
+
+    #[test]
+    fn successful_injection_settles_then_restores_and_reports_pasted() {
+        use std::cell::Cell;
+        let order = std::cell::RefCell::new(Vec::new());
+        let result = finish_paste(
+            || {
+                order.borrow_mut().push("inject");
+                Ok(())
+            },
+            || order.borrow_mut().push("settle"),
+            || {
+                order.borrow_mut().push("restore");
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok("Pasted".to_owned()));
+        assert_eq!(order.borrow().as_slice(), ["inject", "settle", "restore"]);
+
+        // A restore failure after a good paste is reported.
+        let restored = Cell::new(false);
+        let result = finish_paste(
+            || Ok(()),
+            || {},
+            || {
+                restored.set(true);
+                Err("clipboard busy".to_owned())
+            },
+        );
+        assert!(restored.get());
+        assert_eq!(result, Err("clipboard busy".to_owned()));
     }
 
     #[test]
