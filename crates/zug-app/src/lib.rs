@@ -691,12 +691,12 @@ impl Render for LauncherView {
         // DESK-03: inline Quick AI replaces the shell while active.
         // Checked before Settings so Esc/Tab there still returns cleanly.
         if let Some(desktop) = &self.desktop {
-            if desktop
-                .quick_ai
-                .lock()
-                .expect("quick ai lock poisoned")
-                .is_active()
-            {
+            let qa = desktop.quick_ai.lock().expect("quick ai lock poisoned");
+            if qa.is_active() {
+                if qa.pending {
+                    window.request_animation_frame();
+                }
+                drop(qa);
                 return root.child(quick_ai_shell(Arc::clone(&desktop.quick_ai)));
             }
         }
