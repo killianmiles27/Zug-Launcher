@@ -1,3 +1,12 @@
+# >>> LATEST PICKUP (2026-11-17 15:00) — read this first, supersedes sections below where they conflict
+
+- **fix-app-audit** now @ `d05d571` (3 new commits on top of `efcdbb6`, all by Claude Haiku High, each with fmt/clippy/`cargo test -p zug-app`/`RUST_TEST_THREADS=1 cargo xtask check` green):
+  - Wonder Max Oracle round 1 -> REQUEST_CHANGES (2xP1, 3xP2) -> fixed in `b6b31dc` (self-write capture suppression via new `clipboard_self_write.rs`, restore-on-write-failure, hold-release, hotkey conflict resolution, serialized+joined paste workers). zug-app tests 320 passed.
+  - Oracle round 2 -> REQUEST_CHANGES (1xP2 hold Show/Hide ordering) -> fixed in `d05d571` (single ordered trigger queue). zug-app tests 323 passed.
+  - **Oracle round 3 IN FLIGHT** in Orca terminal `term_0e77e8db-9593-4549-9e47-4b7dc0e11e72` (Pi Wonder Max, started 14:59). Verdict will be written to `<worktree>/.localwork-tmp/oracle-verdict.md`; prompt/diffs/previous verdicts are in that same `.localwork-tmp/` (untracked, never stage it; delete before handoff).
+  - If APPROVE: merge to main, `orca terminal close` the oracle terminal, `Remove-Item -Recurse -Force .localwork-tmp` in the worktree, then `orca worktree rm --worktree "path:C:/Users/Thepr/orca/workspaces/Zug-Launcher/fix-app-audit" --delete-branch`. If REQUEST_CHANGES: same loop (Claude Haiku High fixer via `orca agent launch --agent claude ... --model claude-haiku-5-5 --effort high`, brief in .localwork-tmp, then fresh Wonder oracle).
+- **zug-snip race fixed** on local branch `fix/snip-lab-switch-race` @ `43f14fd` (adds `LAB_SWITCH` guard to `helpers_are_inert_off_windows_and_never_panic`). Verified: `cargo test -p zug-snip --lib` 100 consecutive parallel runs, 0 failures (73 passed each); fmt + `clippy -D warnings` clean. Not yet merged — merge after fix-app-audit.
+- **Remaining:** steps 4-5 below (full `RUST_TEST_THREADS=1 cargo xtask check` + parallel `cargo test --workspace` on main, update STATE/LOG/DECISIONS, archive this HANDOFF, rebuild `zug.exe` + `zug-indexer.exe`, hand NEEDS-USER checks to user).
 # Coordinator Handoff â€” Zug Launcher
 
 - **Updated:** 2026-11-17 14:01 (`main` @ `109c458`)
