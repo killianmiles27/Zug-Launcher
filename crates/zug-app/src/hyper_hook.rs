@@ -313,13 +313,32 @@ impl PhysicalKeyTracker {
     }
 }
 
+/// Applies one event to the OS-visible modifier tracker: ONLY
+/// non-swallowed (passed-through) events are recorded, because a
+/// swallowed event never reaches the OS. This is what makes
+/// `Caps↓, LShift↓, W↓` plan a full Hyper+W chord: the swallowed
+/// `LShift↓` is physically down but NOT OS-held, so `Shift` is
+/// injected like every other chord modifier.
+fn apply_os_tracking(
+    os_tracker: &mut PhysicalKeyTracker,
+    vk: u32,
+    key_up: bool,
+    extended: bool,
+    swallowed: bool,
+) {
+    if !swallowed {
+        let _ = os_tracker.record(vk, key_up, extended);
+    }
+}
+
 /// Plans a chord tap: modifiers down, key down, key up, owned
 /// modifiers up (reverse order).
 ///
-/// Modifiers the user is *physically* holding (per the sided-aware
-/// [`PhysicalKeyTracker`]) are skipped entirely — we neither inject
-/// their down nor their up, so we can never release a modifier the
-/// user owns.
+/// Modifiers already held *by the OS* (per the OS-visible tracker
+/// fed by [`apply_os_tracking`]) are skipped entirely — we neither
+/// inject their down nor their up, so we can never release a
+/// modifier the user owns. Physically held but swallowed modifiers
+/// are NOT OS-held and are therefore injected.
 fn plan_chord_tap(chord: &[u16], held: &PhysicalKeyTracker) -> Vec<InputEvent> {
     if chord.is_empty() {
         return Vec::new();
@@ -601,6 +620,7 @@ fn hook_thread(
             machine: HyperMachine::new(HyperConfig::default()),
             chorded: HashSet::new(),
             tracker: PhysicalKeyTracker::default(),
+            os_tracker: PhysicalKeyTracker::default(),
             injected_modifiers: 0,
             injected_keys: HashSet::new(),
         });
@@ -643,10 +663,17 @@ fn run_pump(shutdown: &Arc<AtomicBool>, hook: windows::Win32::UI::WindowsAndMess
     }
     // Release anything still injected (e.g. a partially accepted
     // SendInput whose keyups never went through) before unhooking.
+    // Bounded retry: an unaccepted keyup stays owned, so each
+    // attempt can progress (or give up after 4 tries, never hang).
     HOOK_STATE.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             if let Some(state) = slot.as_mut() {
-                release_injected(state);
+                for _ in 0..4 {
+                    if state.injected_modifiers == 0 && state.injected_keys.is_empty() {
+                        break;
+                    }
+                    release_injected(state);
+                }
             }
         }
     });
@@ -661,8 +688,12 @@ struct HookState {
     /// Chord keys whose original keyup must be swallowed (their tap
     /// was already injected by the chord burst).
     chorded: HashSet<u32>,
-    /// Physically held keys (repeat + AltGr derivation, ownership).
+    /// Physically held keys (repeat + AltGr derivation).
     tracker: PhysicalKeyTracker,
+    /// OS-visible held keys: only events passed through to the OS
+    /// (see [`apply_os_tracking`]). Chord planning consults this,
+    /// never the physical tracker.
+    os_tracker: PhysicalKeyTracker,
     /// Modifiers we injected down and have not yet released.
     injected_modifiers: u8,
     /// Key downs we injected and have not yet released.
@@ -783,7 +814,7 @@ unsafe extern "system" fn low_level_proc(
                 // Clear any partial leftovers before the new chord so
                 // we never double-inject a modifier.
                 release_injected(state);
-                let plan = plan_chord_tap(&chord, &state.tracker);
+                let plan = plan_chord_tap(&chord, &state.os_tracker);
                 let sent = send_inputs(&plan);
                 apply_sent_inputs(
                     &plan,
@@ -792,7 +823,11 @@ unsafe extern "system" fn low_level_proc(
                     &mut state.injected_keys,
                 );
             }
-            HyperAction::PassThrough => {}
+            HyperAction::PassThrough => {
+                // Visible to the OS: record it so chord planning
+                // knows which modifiers the OS already holds.
+                apply_os_tracking(&mut state.os_tracker, vk_u32, !down, extended, false);
+            }
         }
     });
     if swallow {
@@ -996,6 +1031,89 @@ mod tests {
         assert_eq!(plan.last(), Some(&(vk::MENU, true)));
         // Empty chord plans nothing.
         assert!(plan_chord_tap(&[], &PhysicalKeyTracker::default()).is_empty());
+    }
+
+    #[test]
+    fn swallowed_shift_is_still_injected_in_chord() {
+        // Fix3-1 regression, mirroring low_level_proc: Caps↓,
+        // LShift↓, W↓. The machine swallows LShift↓, so the OS
+        // never holds Shift; the W chord plan must inject Shift.
+        fn feed(
+            machine: &mut HyperMachine,
+            physical: &mut PhysicalKeyTracker,
+            os: &mut PhysicalKeyTracker,
+            vk: u32,
+            key_up: bool,
+            extended: bool,
+            time_ms: u64,
+        ) -> HyperAction {
+            let (repeat, altgr) = physical.record(vk, key_up, extended);
+            let action = machine.feed(KeyEvent {
+                vk: vk as u16,
+                key_up,
+                injected: false,
+                repeat,
+                altgr,
+                time_ms,
+            });
+            let swallowed = action != HyperAction::PassThrough;
+            apply_os_tracking(os, vk, key_up, extended, swallowed);
+            action
+        }
+        let mut machine = HyperMachine::new(HyperConfig {
+            quick_press: QuickPress::OriginalKey,
+            ..HyperConfig::default()
+        });
+        let mut physical = PhysicalKeyTracker::default();
+        let mut os = PhysicalKeyTracker::default();
+        assert_eq!(
+            feed(
+                &mut machine,
+                &mut physical,
+                &mut os,
+                vk::CAPITAL as u32,
+                false,
+                false,
+                0
+            ),
+            HyperAction::Suppress
+        );
+        assert_eq!(
+            feed(
+                &mut machine,
+                &mut physical,
+                &mut os,
+                vk::LSHIFT as u32,
+                false,
+                false,
+                10
+            ),
+            HyperAction::Suppress,
+            "modifiers held alongside Hyper are swallowed"
+        );
+        assert!(physical.has_shift(), "Shift is physically held");
+        assert!(
+            !os.has_shift(),
+            "swallowed: the OS never received LShift down"
+        );
+        let action = feed(&mut machine, &mut physical, &mut os, 0x57, false, false, 50);
+        let HyperAction::SendChord(chord) = action else {
+            panic!("expected a chord, got {action:?}");
+        };
+        let plan = plan_chord_tap(&chord, &os);
+        assert!(
+            plan.contains(&(vk::SHIFT, false)) && plan.contains(&(vk::SHIFT, true)),
+            "chord must inject Shift (full Hyper+W): {plan:?}"
+        );
+        // Contrast: a passed-through Shift IS OS-held and skipped.
+        let mut os2 = PhysicalKeyTracker::default();
+        apply_os_tracking(&mut os2, vk::LSHIFT as u32, false, false, false);
+        assert!(os2.has_shift());
+        let plan2 = plan_chord_tap(&chord, &os2);
+        assert!(
+            !plan2.iter().any(|(key, _)| *key == vk::SHIFT),
+            "OS-held Shift must be skipped: {plan2:?}"
+        );
     }
 
     #[test]
