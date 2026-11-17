@@ -24,6 +24,31 @@ pub const MAX_VOLUME_LEN: usize = 32;
 /// `ERROR_PIPE_CONNECTED` (client already connected on overlapped I/O).
 pub const ERROR_PIPE_CONNECTED: u32 = 535;
 
+/// `CreateFileW` dwDesiredAccess the UI client asks for when it opens
+/// `\\.\pipe\zug-indexer`.
+///
+/// It is the exact `0x0012_018B` mask the indexer's DACL grants
+/// Authenticated Users (`D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)`,
+/// see `pipe_security_descriptor` in `bin/zug-indexer.rs`):
+///
+/// - `FILE_READ_DATA` (0x0001) — receive the response frame.
+/// - `FILE_WRITE_DATA` (0x0002) — send the request frame.
+/// - `FILE_READ_EA` (0x0008) — part of the server's mask; no effect on a pipe.
+/// - `FILE_READ_ATTRIBUTES` (0x0080).
+/// - `FILE_WRITE_ATTRIBUTES` (0x0100).
+/// - `READ_CONTROL` (0x0002_0000).
+/// - `SYNCHRONIZE` (0x0010_0000).
+///
+/// `GENERIC_READ` / `GENERIC_WRITE` must NOT be used here: at access-check
+/// time `GENERIC_WRITE` expands to `FILE_GENERIC_WRITE`, which includes
+/// `FILE_APPEND_DATA` (0x0004) — on a named pipe that bit is
+/// `FILE_CREATE_PIPE_INSTANCE`. The hardened AU ACE withholds it on purpose so
+/// an unprivileged client cannot spawn rogue pipe instances, so a client that
+/// asks for `GENERIC_READ | GENERIC_WRITE` is denied with
+/// `ERROR_ACCESS_DENIED` (os error 5). Requesting this explicit mask keeps the
+/// client inside the DACL's grant while still allowing a full duplex exchange.
+pub const PIPE_CLIENT_ACCESS_MASK: u32 = 0x0012_018B;
+
 /// Whether a `ConnectNamedPipe` failure code actually means a client is
 /// already connected (`ERROR_PIPE_CONNECTED` on overlapped pipes).
 pub fn is_connected_error(code: u32) -> bool {
@@ -336,7 +361,7 @@ pub fn pipe_client_query(
 ) -> Result<IndexResponse, ProtocolError> {
     if zug_platform::skip_if_dry_run(
         "CreateFileW",
-        format!("lpFileName={pipe_name:?} dwDesiredAccess=GENERIC_READ|GENERIC_WRITE dwShareMode=0 dwCreationDisposition=OPEN_EXISTING"),
+        format!("lpFileName={pipe_name:?} dwDesiredAccess=0x{PIPE_CLIENT_ACCESS_MASK:08X} dwShareMode=FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE dwCreationDisposition=OPEN_EXISTING"),
     ) {
         return Ok(IndexResponse::empty(0));
     }
@@ -409,9 +434,15 @@ fn pipe_client_query_windows(
 ) -> Result<IndexResponse, ProtocolError> {
     use std::fs::OpenOptions;
     use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    // Explicit dwDesiredAccess instead of `.read(true).write(true)`: the
+    // latter asks for `GENERIC_READ | GENERIC_WRITE`, whose `GENERIC_WRITE`
+    // expansion requests `FILE_CREATE_PIPE_INSTANCE` (0x4) and is denied by
+    // the hardened AU ACE (`ERROR_ACCESS_DENIED`, os error 5). See
+    // [`PIPE_CLIENT_ACCESS_MASK`]. Share mode stays at the std default
+    // (READ | WRITE | DELETE), which a pipe client accepts.
     let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
+        .access_mode(PIPE_CLIENT_ACCESS_MASK)
         .open(pipe_name)
         .map_err(|err| ProtocolError::Io(format!("pipe open: {err}")))?;
     let json = encode_request(request).map_err(|err| ProtocolError::Json(err.to_string()))?;
@@ -580,6 +611,62 @@ mod tests {
         assert!(is_connected_error(535));
         assert!(!is_connected_error(5));
         assert!(!is_connected_error(38));
+    }
+
+    /// The client mask must stay inside the DACL's AU grant: no
+    /// `FILE_APPEND_DATA` (= `FILE_CREATE_PIPE_INSTANCE` on a pipe), no
+    /// `FILE_WRITE_EA`, no `DELETE`/`WRITE_DAC`/`WRITE_OWNER`, and no
+    /// `GENERIC_*` alias (those re-request `FILE_APPEND_DATA` at access
+    /// check time).
+    #[test]
+    fn pipe_client_access_mask_stays_inside_the_au_grant() {
+        const FILE_READ_DATA: u32 = 0x0001;
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        const FILE_APPEND_DATA: u32 = 0x0004;
+        const FILE_READ_EA: u32 = 0x0008;
+        const FILE_WRITE_EA: u32 = 0x0010;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const DELETE: u32 = 0x0001_0000;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+        const WRITE_OWNER: u32 = 0x0008_0000;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const GENERIC_READ: u32 = 0x8000_0000;
+
+        // Exactly the mask the AU ACE grants (see
+        // `pipe_security_descriptor` in `bin/zug-indexer.rs`).
+        assert_eq!(PIPE_CLIENT_ACCESS_MASK, 0x0012_018B);
+        assert_eq!(
+            PIPE_CLIENT_ACCESS_MASK,
+            FILE_READ_DATA
+                | FILE_WRITE_DATA
+                | FILE_READ_EA
+                | FILE_READ_ATTRIBUTES
+                | FILE_WRITE_ATTRIBUTES
+                | READ_CONTROL
+                | SYNCHRONIZE
+        );
+        // FILE_CREATE_PIPE_INSTANCE is FILE_APPEND_DATA on a pipe — the
+        // bit the hardened DACL withholds so clients cannot spawn
+        // instances of their own.
+        assert_eq!(PIPE_CLIENT_ACCESS_MASK & FILE_APPEND_DATA, 0);
+        for denied in [FILE_WRITE_EA, DELETE, WRITE_DAC, WRITE_OWNER] {
+            assert_eq!(
+                PIPE_CLIENT_ACCESS_MASK & denied,
+                0,
+                "mask must not ask for 0x{denied:08X}"
+            );
+        }
+        for alias in [GENERIC_READ, GENERIC_WRITE, GENERIC_ALL] {
+            assert_eq!(
+                PIPE_CLIENT_ACCESS_MASK & alias,
+                0,
+                "a GENERIC_* bit would re-request FILE_APPEND_DATA"
+            );
+        }
     }
 
     #[test]
