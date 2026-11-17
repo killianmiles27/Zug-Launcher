@@ -1,0 +1,494 @@
+//! Live desktop catalog for non-lab standalone mode (DESK-01).
+//!
+//! [`DesktopCatalog`] is the desktop backend's unified row list: real
+//! installed apps, system commands, window-management commands,
+//! quicklinks and built-ins merged into one item slice for
+//! [`crate::search::evaluate_for`] ranking. It is deliberately
+//! separate from [`crate::search::search_catalog`]: the lab/fixture
+//! catalog stays exactly as the SRCH/CALC/CORE scenarios pin it —
+//! this module only *reads* the shared evaluators and crates, and
+//! the unit tests below prove the ranking and lookups without
+//! mutating anything in [`crate::search`].
+//!
+//! The `DesktopCatalog::build` constructor performs the live
+//! discovery (Start Menu + UWP apps, system and window commands,
+//! presets + user quicklinks, built-ins and Settings page links).
+//! `build` is safe in tests and
+//! lab: `zug_apps::index::discover` is dry-run gated, so under
+//! `ZUG_DRY_RUN=1` / lab it returns no apps instead of scanning the
+//! host. Tests that need determinism on any host use
+//! [`DesktopCatalog::assemble`] (crate-internal) or
+//! [`DesktopCatalog::empty_catalog_for_test`].
+//!
+//! Deduplication is by `SearchItem.id`, first wins, in catalog
+//! order (apps → system commands → window commands → quicklinks →
+//! built-ins → Settings page links), with one exception: quicklink
+//! ids are name slugs (`quicklink:<slug>`), so a user quicklink with
+//! the same name as a preset replaces the preset (user wins).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use zug_apps::index::{discover, App};
+use zug_config::ConfigStore;
+use zug_links::{preset_quicklinks, ExtendedQuicklink};
+use zug_search::{ItemKind, SearchItem};
+use zug_sys::catalog::{catalog as sys_catalog, search_item as sys_search_item, SystemCommand};
+use zug_wm::{all_wm_commands, WmCommand};
+
+/// Unified live row list plus the launch maps the executor needs.
+#[derive(Clone, Debug)]
+pub struct DesktopCatalog {
+    items: Vec<SearchItem>,
+    apps: HashMap<String, App>,
+    system_commands: HashMap<String, SystemCommand>,
+    wm_commands: HashMap<String, WmCommand>,
+    quicklinks: HashMap<String, ExtendedQuicklink>,
+}
+
+impl DesktopCatalog {
+    /// Builds the live desktop catalog (non-lab standalone mode).
+    ///
+    /// * apps via `zug_apps::index::discover(&[], true)` (Start Menu,
+    ///   UWP store apps and PATH);
+    /// * every system command from `zug_sys::catalog::catalog()`;
+    /// * every window command from `zug_wm::all_wm_commands()`;
+    /// * preset quicklinks plus the user's `quicklinks.toml` entries;
+    /// * built-ins (`open-settings`, `toggle-game-mode`,
+    ///   `clipboard-history`, `quick-ai`, `search-files`,
+    ///   `check-updates`, `quit-zug`);
+    /// * Settings page deep links (`settings:<page>`).
+    pub fn build() -> Self {
+        let apps = discover(&[], true);
+        let system_commands = sys_catalog();
+        let wm_commands = all_wm_commands();
+        let mut quicklinks = preset_quicklinks();
+        for entry in &ConfigStore::from_env().snapshot().quicklinks {
+            quicklinks.push(ExtendedQuicklink::from_config(entry));
+        }
+        let builtins = builtin_items();
+        let settings_pages: Vec<SearchItem> = crate::settings::settings_search_items()
+            .into_iter()
+            .filter(|item| item.id.starts_with("settings:") && !item.id.contains('/'))
+            .collect();
+        Self::assemble(
+            apps,
+            system_commands,
+            wm_commands,
+            quicklinks,
+            builtins,
+            settings_pages,
+        )
+    }
+
+    /// The unified rankable items, in catalog order.
+    pub fn items(&self) -> &[SearchItem] {
+        &self.items
+    }
+
+    /// Evaluator for [`zug_lab::state::SearchEvaluator`] consumers.
+    ///
+    /// Ranks `query` over [`Self::items`] via
+    /// [`crate::search::evaluate_for`] — calculator queries
+    /// short-circuit exactly as in the lab evaluator, and
+    /// favorites/recent logic is shared. This never mutates
+    /// [`crate::search`]'s process-wide catalog.
+    pub fn evaluator(catalog: Arc<Self>) -> zug_lab::state::SearchEvaluator {
+        Arc::new(move |query: &str| crate::search::evaluate_for(catalog.items(), query))
+    }
+
+    /// The discovered app behind a `SearchItem` id, if any.
+    pub fn app_by_id(&self, id: &str) -> Option<&App> {
+        self.apps.get(id)
+    }
+
+    /// The system command behind a `SearchItem` id, if any.
+    pub fn system_command_by_id(&self, id: &str) -> Option<SystemCommand> {
+        self.system_commands.get(id).copied()
+    }
+
+    /// The window-management command behind a `SearchItem` id, if any.
+    pub fn wm_command_by_id(&self, id: &str) -> Option<WmCommand> {
+        self.wm_commands.get(id).copied()
+    }
+
+    /// The quicklink behind a `SearchItem` id (`quicklink:<slug>`), if any.
+    pub fn quicklink_by_id(&self, id: &str) -> Option<&ExtendedQuicklink> {
+        self.quicklinks.get(id)
+    }
+
+    /// An empty catalog for unit tests (no items, no maps).
+    pub fn empty_catalog_for_test() -> Self {
+        Self::assemble(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Assembles a catalog from parts, deduplicating by item id.
+    ///
+    /// Shared by [`Self::build`], [`Self::empty_catalog_for_test`]
+    /// and the unit tests in this crate (which inject synthetic
+    /// parts instead of touching the host). Order is apps →
+    /// system → window → quicklinks → built-ins → Settings pages;
+    /// first id wins except that a later quicklink replaces an
+    /// earlier one with the same name slug (user wins over preset).
+    pub(crate) fn assemble(
+        apps: Vec<App>,
+        system_commands: Vec<SystemCommand>,
+        wm_commands: Vec<WmCommand>,
+        quicklinks: Vec<ExtendedQuicklink>,
+        builtins: Vec<SearchItem>,
+        settings_pages: Vec<SearchItem>,
+    ) -> Self {
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut apps_map = HashMap::new();
+        let mut system_map = HashMap::new();
+        let mut wm_map = HashMap::new();
+        let mut quicklink_map = HashMap::new();
+        for app in apps {
+            let item = app.search_item();
+            if seen.insert(item.id.clone()) {
+                apps_map.insert(item.id.clone(), app);
+                items.push(item);
+            }
+        }
+        for command in system_commands {
+            let item = sys_search_item(command);
+            if seen.insert(item.id.clone()) {
+                system_map.insert(item.id.clone(), command);
+                items.push(item);
+            }
+        }
+        for command in wm_commands {
+            let item = wm_search_item(command);
+            if seen.insert(item.id.clone()) {
+                wm_map.insert(item.id.clone(), command);
+                items.push(item);
+            }
+        }
+        // Quicklinks overwrite on slug collision so user entries beat
+        // presets with the same name (otherwise first wins). Only an
+        // earlier quicklink can be overwritten: the `quicklink:` prefix
+        // cannot collide with app/system/window ids, so any other
+        // collision keeps the first row (invariant: maps match items).
+        for quicklink in quicklinks {
+            let id = quicklink_id(&quicklink.name);
+            if let Some(existing) = quicklink_map.get_mut(&id) {
+                let item = quicklink_search_item(&quicklink, &id);
+                if let Some(row) = items.iter_mut().find(|row| row.id == id) {
+                    *row = item;
+                }
+                *existing = quicklink;
+            } else if seen.insert(id.clone()) {
+                let item = quicklink_search_item(&quicklink, &id);
+                quicklink_map.insert(id, quicklink);
+                items.push(item);
+            }
+        }
+        for item in builtins {
+            if seen.insert(item.id.clone()) {
+                items.push(item);
+            }
+        }
+        for item in settings_pages {
+            if seen.insert(item.id.clone()) {
+                items.push(item);
+            }
+        }
+        Self {
+            items,
+            apps: apps_map,
+            system_commands: system_map,
+            wm_commands: wm_map,
+            quicklinks: quicklink_map,
+        }
+    }
+}
+
+/// Stable quicklink id for a quicklink name: `quicklink:<slug>` where
+/// the slug lowercases and maps every run of non-alphanumerics to one
+/// `-`. Blank names slug to `quicklink:untitled`.
+pub(crate) fn quicklink_id(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug = if slug.is_empty() { "untitled" } else { slug };
+    format!("quicklink:{slug}")
+}
+
+fn wm_search_item(command: WmCommand) -> SearchItem {
+    SearchItem::new(command.id, command.title, ItemKind::Command)
+        .subtitle(command.subtitle)
+        .keywords(command.keywords.iter().map(|word| (*word).to_owned()))
+        .aliases(command.aliases.iter().map(|word| (*word).to_owned()))
+        .frecency(0.45)
+        .popularity_prior(0.03)
+}
+
+fn quicklink_search_item(quicklink: &ExtendedQuicklink, id: &str) -> SearchItem {
+    let subtitle = if quicklink.description.is_empty() {
+        "Quicklink".to_owned()
+    } else {
+        quicklink.description.clone()
+    };
+    let mut keywords = vec!["quicklink".to_owned()];
+    for word in quicklink.name.split_whitespace() {
+        keywords.push(word.to_ascii_lowercase());
+    }
+    if !quicklink.description.is_empty() {
+        for word in quicklink.description.split_whitespace() {
+            keywords.push(word.to_ascii_lowercase());
+        }
+    }
+    SearchItem::new(id, quicklink.name.clone(), ItemKind::Command)
+        .subtitle(subtitle)
+        .keywords(keywords)
+        .frecency(0.55)
+        .popularity_prior(0.03)
+}
+
+/// Built-in launcher commands the desktop shell always offers.
+///
+/// Titles/subtitles mirror [`crate::search::search_catalog`]'s
+/// built-ins for parity where the lab catalog already carries them.
+pub(crate) fn builtin_items() -> Vec<SearchItem> {
+    vec![
+        SearchItem::new("open-settings", "Open Settings", ItemKind::Command)
+            .subtitle("Zug settings")
+            .keywords(
+                ["open settings", "settings", "preferences", "zug settings"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.05),
+        SearchItem::new("toggle-game-mode", "Toggle Game Mode", ItemKind::Command)
+            .subtitle("Pause hotkeys in games")
+            .keywords(
+                ["toggle", "game mode", "gaming", "pause hotkeys"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.65)
+            .popularity_prior(0.05),
+        SearchItem::new("clipboard-history", "Clipboard History", ItemKind::Command)
+            .subtitle("Search copied items")
+            .keywords(
+                ["clipboard", "history", "copy", "copied"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.70)
+            .popularity_prior(0.05),
+        SearchItem::new("quick-ai", "Quick AI", ItemKind::Command)
+            .subtitle("Ask AI about selection")
+            .keywords(
+                ["quick ai", "ai", "ask", "ask ai"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.05),
+        SearchItem::new("search-files", "Search Files", ItemKind::Command)
+            .subtitle("Find files by name")
+            .keywords(
+                ["search files", "find files", "file search", "files"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.05),
+        SearchItem::new("check-updates", "Check for Updates", ItemKind::Command)
+            .subtitle("Update Zug via Velopack")
+            .keywords(
+                ["check", "updates", "update", "velopack", "upgrade"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.65)
+            .popularity_prior(0.05),
+        SearchItem::new("quit-zug", "Quit Zug", ItemKind::Command)
+            .subtitle("Exit Zug Launcher")
+            .keywords(
+                ["quit zug", "exit zug", "quit", "exit", "close zug"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.50)
+            .popularity_prior(0.05),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zug_sys::catalog::SystemCommand;
+
+    fn test_app(title: &str, target: &str) -> App {
+        App {
+            title: title.to_owned(),
+            target: Some(target.to_owned()),
+            aumid: None,
+            launch_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn deduplicates_by_id_and_keeps_lookups_consistent() {
+        let app = test_app("Editor", r"C:\Apps\Editor.exe");
+        let dup_app = test_app("Editor again", r"C:\Apps\Editor.exe");
+        let catalog = DesktopCatalog::assemble(
+            vec![app, dup_app],
+            vec![SystemCommand::VolumeUp, SystemCommand::VolumeUp],
+            vec![all_wm_commands()[0], all_wm_commands()[0]],
+            vec![
+                ExtendedQuicklink::new("Docs", "https://example.test/{argument}"),
+                ExtendedQuicklink::new("Docs", "https://user.test/{argument}"),
+            ],
+            builtin_items(),
+            builtin_items(),
+        );
+        let ids: Vec<&str> = catalog
+            .items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "every item id is unique: {ids:?}");
+        // App dedup: one Editor row, one launch map entry.
+        assert_eq!(
+            catalog
+                .app_by_id(r"C:\Apps\Editor.exe")
+                .map(|app| app.title.as_str()),
+            Some("Editor"),
+            "the first (kept) app is the lookup winner"
+        );
+        let app_items: Vec<_> = catalog
+            .items()
+            .iter()
+            .filter(|item| item.kind == ItemKind::App)
+            .collect();
+        assert_eq!(app_items.len(), 1, "same-target apps collapse to one row");
+        assert_eq!(
+            catalog.system_command_by_id("volume-up"),
+            Some(SystemCommand::VolumeUp)
+        );
+        let wm_id = all_wm_commands()[0].id;
+        assert_eq!(
+            catalog.wm_command_by_id(wm_id).map(|cmd| cmd.id),
+            Some(wm_id)
+        );
+        // Quicklink collision: the last (user) entry wins.
+        let ql = catalog
+            .quicklink_by_id("quicklink:docs")
+            .expect("quicklink");
+        assert_eq!(ql.url, "https://user.test/{argument}");
+        // Built-ins passed twice still surface once.
+        assert_eq!(
+            catalog
+                .items()
+                .iter()
+                .filter(|item| item.id == "quick-ai")
+                .count(),
+            1
+        );
+        assert_eq!(catalog.app_by_id("no-such-app"), None);
+        assert_eq!(catalog.system_command_by_id("no-such-command"), None);
+    }
+
+    #[test]
+    fn evaluator_ranks_desktop_items_without_touching_the_lab_catalog() {
+        let before = crate::search::catalog_arc().len();
+        let catalog = Arc::new(DesktopCatalog::assemble(
+            vec![],
+            sys_catalog(),
+            all_wm_commands(),
+            vec![],
+            builtin_items(),
+            vec![],
+        ));
+        let evaluator = DesktopCatalog::evaluator(Arc::clone(&catalog));
+        let hdr = evaluator("hdr");
+        assert_eq!(
+            hdr.rows.first().map(|row| row.title.as_str()),
+            Some("Toggle HDR"),
+            "system commands rank by keyword like the lab catalog"
+        );
+        assert_eq!(
+            hdr.rows.first().map(|row| row.id.as_str()),
+            Some("toggle-hdr")
+        );
+        let left = evaluator("snap left");
+        assert_eq!(
+            left.rows.first().map(|row| row.id.as_str()),
+            Some("window-left-half")
+        );
+        let settings = evaluator("open settings");
+        assert!(settings.rows.iter().any(|row| row.id == "open-settings"));
+        // Ranking the desktop catalog must not mutate crate::search.
+        assert_eq!(crate::search::catalog_arc().len(), before);
+        assert!(catalog.app_by_id("definitely-not-an-app-id").is_none());
+        assert_eq!(
+            catalog.system_command_by_id("toggle-hdr"),
+            Some(SystemCommand::ToggleHdr)
+        );
+    }
+
+    #[test]
+    fn empty_catalog_evaluates_to_no_rows() {
+        let empty = DesktopCatalog::empty_catalog_for_test();
+        assert!(empty.items().is_empty());
+        assert_eq!(empty.app_by_id("x"), None);
+        assert_eq!(empty.system_command_by_id("x"), None);
+        assert_eq!(empty.wm_command_by_id("x"), None);
+        assert_eq!(empty.quicklink_by_id("x"), None);
+        let evaluator = DesktopCatalog::evaluator(Arc::new(empty));
+        assert!(evaluator("hdr").rows.is_empty());
+        assert!(evaluator("").rows.is_empty());
+    }
+
+    #[test]
+    fn quicklink_ids_slug_stably() {
+        assert_eq!(quicklink_id("GitHub search"), "quicklink:github-search");
+        assert_eq!(quicklink_id("Rust  Docs!"), "quicklink:rust-docs");
+        assert_eq!(quicklink_id("  "), "quicklink:untitled");
+        let catalog =
+            DesktopCatalog::assemble(vec![], vec![], vec![], preset_quicklinks(), vec![], vec![]);
+        let github = catalog
+            .quicklink_by_id("quicklink:github-search")
+            .expect("preset");
+        assert_eq!(github.name, "GitHub search");
+        assert_eq!(github.url, "https://github.com/search?q={argument}");
+        // Every preset renders through the desktop catalog item.
+        for item in catalog.items() {
+            assert!(item.id.starts_with("quicklink:"), "{item:?}");
+        }
+    }
+
+    #[test]
+    fn settings_page_links_are_built_ins_of_their_own() {
+        let pages: Vec<SearchItem> = crate::settings::settings_search_items()
+            .into_iter()
+            .filter(|item| item.id.starts_with("settings:") && !item.id.contains('/'))
+            .collect();
+        assert_eq!(pages.len(), zug_config::SettingsPage::ALL.len());
+        assert!(pages.iter().any(|item| item.id == "settings:general"));
+        assert!(pages.iter().any(|item| item.id == "settings:about"));
+        let catalog = DesktopCatalog::assemble(vec![], vec![], vec![], vec![], vec![], pages);
+        assert_eq!(catalog.items().len(), zug_config::SettingsPage::ALL.len());
+    }
+}

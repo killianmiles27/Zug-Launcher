@@ -18,6 +18,8 @@ pub mod appearance;
 pub mod autostart;
 pub mod capture;
 pub mod deeplink;
+pub mod desktop_catalog;
+pub mod desktop_exec;
 pub mod diagnostics;
 pub mod focus;
 pub mod game_mode;

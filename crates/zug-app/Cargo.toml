@@ -30,6 +30,13 @@ zug-wm = { workspace = true }
 zug-ai = { workspace = true }
 tracing = "0.1"
 velopack = "1.2"
+# DESK-01: calculator `Enter to copy` writes the formatted answer via
+# `clipboard_win::set_clipboard_string` (Windows-only, `cfg(windows)`).
+# "5" matches `zug-clip`'s pin, so Cargo.lock stays single-versioned
+# (5.4.3). `zug-index`/`zug-snip` are not needed: the desktop
+# `search-files`/`clipboard-history` rows report status toasts
+# without importing either crate.
+clipboard-win = "5"
 # LAB-03: frame capture (`zugctl shot`). `image` encodes the PNG in
 # crates/zug-app/src/capture.rs (same 0.25 line `gpui` uses); PNG only.
 image = { workspace = true }
