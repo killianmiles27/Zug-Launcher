@@ -188,6 +188,251 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
     });
 }
 
+/// Active inline sub-view of the desktop shell (DESK-04B).
+///
+/// Pure state so the view routing is unit-testable headlessly:
+/// `Root` is root search, `QuickAi` mirrors
+/// [`QuickAiState::is_active`], `ClipboardHistory` is CLIP-04/05 and
+/// `FileSearch` is FILE-01..10. Esc from any sub-view returns to
+/// `Root`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveSubView {
+    /// Root search.
+    #[default]
+    Root,
+    /// Inline Quick AI (Tab).
+    QuickAi,
+    /// Clipboard History (Enter on `Clipboard History`, or Win+V).
+    ClipboardHistory,
+    /// File Search (Enter on `Search Files`).
+    FileSearch,
+}
+
+/// One rendered Clipboard History row (CLIP-04): the preview title
+/// plus kind + source app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardRow {
+    /// Stable clipboard item id.
+    pub id: String,
+    /// Display title (rename, else preview first line).
+    pub title: String,
+    /// `Source App · Kind` subtitle.
+    pub subtitle: String,
+}
+
+/// Clipboard History sub-view state (CLIP-04/05): the filter query
+/// and the selected row. Rows are derived on demand from the shared
+/// [`zug_clip::ClipboardStore`] via [`clipboard_rows`], so the view
+/// can never show a stale list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardHistoryState {
+    /// Filter text typed in the sub-view search bar.
+    pub query: String,
+    /// Selected row index (clamped against the live row count).
+    pub selection: usize,
+}
+
+impl ClipboardHistoryState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enters the sub-view with an empty query (the Win+V /
+    /// `history_query_on_trigger` default: everything, newest first).
+    pub fn enter(&mut self) {
+        self.query.clear();
+        self.selection = 0;
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize, row_count: usize) {
+        if row_count == 0 {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, row_count.saturating_sub(1) as isize) as usize;
+    }
+}
+
+/// Clipboard rows for `query`: the newest store items filtered by
+/// [`zug_clip::view::filter_history`] (text + source app + rename),
+/// newest first. Empty store or bad query yields no rows, never a
+/// panic.
+///
+/// ```ignore
+/// let rows = clipboard_rows(&store, "hdr");
+/// ```
+pub fn clipboard_rows(store: &zug_clip::ClipboardStore, query: &str) -> Vec<ClipboardRow> {
+    let items = store.list_recent(200).unwrap_or_default();
+    let history_query = zug_clip::view::HistoryQuery {
+        search: query.to_owned(),
+        kind: zug_clip::view::KindFilter::All,
+        source_app: None,
+    };
+    zug_clip::view::filter_history(&items, &history_query)
+        .into_iter()
+        .map(|item| ClipboardRow {
+            id: item.id.clone(),
+            title: item.display_title(),
+            subtitle: format!("{} | {}", item.source_app, item.kind.label()),
+        })
+        .collect()
+}
+
+/// File Search sub-view state (FILE-01..10): the query, the
+/// selection and the cached hits. Hits are recomputed by
+/// [`query_file_hits`] whenever the query changes, so rendering is
+/// a pure read of this state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileSearchState {
+    /// Search text (`ext:`/`kind:` filters included).
+    pub query: String,
+    /// Selected hit index.
+    pub selection: usize,
+    /// Cached hits for the current query.
+    pub hits: Vec<zug_index::entry::FileEntry>,
+}
+
+impl FileSearchState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enters the sub-view, pre-filling `prefill` (the root query)
+    /// and computing the first hit list.
+    pub fn enter(&mut self, prefill: &str) {
+        self.query = prefill.to_owned();
+        self.selection = 0;
+        self.refresh();
+    }
+
+    /// Recomputes hits for the current query.
+    pub fn refresh(&mut self) {
+        self.hits = query_file_hits(&self.query);
+        if self.selection >= self.hits.len() {
+            self.selection = self.hits.len().saturating_sub(1);
+        }
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+        self.refresh();
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+            self.refresh();
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.hits.is_empty() {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, self.hits.len().saturating_sub(1) as isize) as usize;
+    }
+
+    /// The selected hit, if any.
+    pub fn selected(&self) -> Option<&zug_index::entry::FileEntry> {
+        self.hits.get(self.selection)
+    }
+}
+
+/// File hits for `query`: the indexer named pipe
+/// (`\\.\pipe\zug-indexer`) first, and — when the service is
+/// unavailable or returns nothing — a clean fallback walk of
+/// `%USERPROFILE%\Desktop`, `Documents` and `Downloads` via
+/// [`zug_index::walk_roots`] + [`zug_index::search_files`]. Under
+/// dry-run/lab the fallback is the fixture tree, so tests never
+/// scan the host.
+pub fn query_file_hits(query: &str) -> Vec<zug_index::entry::FileEntry> {
+    if !zug_platform::dry_run_enabled() {
+        let request = zug_index::protocol::IndexRequest::new(query, 50);
+        if let Ok(response) =
+            zug_index::protocol::pipe_client_query(zug_index::protocol::PIPE_NAME, &request)
+        {
+            if !response.hits.is_empty() {
+                return response
+                    .hits
+                    .into_iter()
+                    .map(|hit| {
+                        zug_index::entry::FileEntry::new(
+                            std::path::Path::new(&hit.path),
+                            if hit.is_dir {
+                                zug_index::entry::EntryKind::Folder
+                            } else {
+                                zug_index::entry::EntryKind::File
+                            },
+                            hit.size_bytes,
+                        )
+                    })
+                    .collect();
+            }
+        }
+    }
+    let snapshot = fallback_snapshot();
+    let options = zug_index::search::SearchFilesOptions {
+        limit: 50,
+        ..Default::default()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|dur| dur.as_secs() as i64)
+        .unwrap_or(0);
+    zug_index::search::search_files(&snapshot, query, &options, now)
+        .into_iter()
+        .map(|hit| hit.entry)
+        .collect()
+}
+
+/// The fallback index snapshot: the lab fixture tree under
+/// dry-run, otherwise a walk of the user's shell folders.
+fn fallback_snapshot() -> zug_index::entry::IndexSnapshot {
+    if zug_platform::dry_run_enabled() {
+        return zug_index::walker::fixture_tree_snapshot();
+    }
+    let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) else {
+        return zug_index::entry::IndexSnapshot::new(Vec::new(), "C:");
+    };
+    let profile = std::path::PathBuf::from(profile);
+    let roots: Vec<std::path::PathBuf> = ["Desktop", "Documents", "Downloads"]
+        .into_iter()
+        .map(|folder| profile.join(folder))
+        .filter(|path| path.is_dir())
+        .collect();
+    if roots.is_empty() {
+        return zug_index::entry::IndexSnapshot::new(Vec::new(), "C:");
+    }
+    let options = zug_index::walker::WalkOptions {
+        roots,
+        max_depth: Some(5),
+        threads: 4,
+        follow_symlinks: false,
+    };
+    let ignore = zug_index::ignore::IgnoreRules::with_defaults();
+    let entries = zug_index::walker::walk_roots(&options, &ignore);
+    zug_index::entry::IndexSnapshot::new(entries, "C:")
+}
+
 /// GPUI-side desktop state owned by [`crate::LauncherView`].
 ///
 /// `state` is the `LabAppState` the view snapshots for rendering and
@@ -207,6 +452,14 @@ pub struct DesktopShell {
     pub focus: FocusHandle,
     /// Inline Quick AI mode (Tab toggles it).
     pub quick_ai: Arc<Mutex<QuickAiState>>,
+    /// Active inline sub-view (DESK-04B): root search, Quick AI,
+    /// Clipboard History or File Search. Pure view state — lab
+    /// constructors keep `Root` and never render a sub-view.
+    pub sub_view: ActiveSubView,
+    /// Clipboard History sub-view state (CLIP-04/05).
+    pub clipboard: ClipboardHistoryState,
+    /// File Search sub-view state (FILE-01..10).
+    pub files: FileSearchState,
 }
 
 impl std::fmt::Debug for DesktopShell {
@@ -223,6 +476,7 @@ impl std::fmt::Debug for DesktopShell {
                 &self.quit_requested.load(Ordering::Relaxed),
             )
             .field("focus", &self.focus)
+            .field("sub_view", &self.sub_view)
             .finish()
     }
 }
@@ -493,6 +747,72 @@ mod tests {
             map_key_down(&plain_no_char("3")),
             DesktopKeyAction::Type("3".to_owned())
         );
+    }
+
+    #[test]
+    fn active_sub_view_defaults_to_root_and_states_edit() {
+        assert_eq!(ActiveSubView::default(), ActiveSubView::Root);
+        let mut clip = ClipboardHistoryState::new();
+        clip.enter();
+        clip.push_text("hdr");
+        assert_eq!(clip.query, "hdr");
+        clip.move_selection(1, 3);
+        assert_eq!(clip.selection, 1);
+        clip.move_selection(9, 3);
+        assert_eq!(clip.selection, 2, "selection clamps to the last row");
+        assert!(clip.pop_char());
+        assert_eq!(clip.query, "hd");
+        assert_eq!(clip.selection, 0, "editing resets the selection");
+    }
+
+    #[test]
+    fn clipboard_rows_filter_by_query() {
+        let _guard = crate::lab::lab_test_guard();
+        let mut store = zug_clip::ClipboardStore::in_memory().expect("store");
+        let blob = |text: &str| {
+            zug_clip::item::FormatBlob::new(
+                zug_clip::item::FORMAT_UNICODE_TEXT,
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )
+        };
+        let hdr = zug_clip::item::build_item(vec![blob("hdr calibration")], "Notepad++", 1000)
+            .expect("item");
+        let other =
+            zug_clip::item::build_item(vec![blob("hello world")], "Arc", 2000).expect("item");
+        store.insert(&hdr).expect("insert");
+        store.insert(&other).expect("insert");
+        let all = clipboard_rows(&store, "");
+        assert_eq!(all.len(), 2);
+        assert!(all[0].subtitle.contains("Arc"), "newest first: {all:?}");
+        let filtered = clipboard_rows(&store, "hdr");
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].title.contains("hdr"));
+        assert!(filtered[0].subtitle.contains("Text"));
+    }
+
+    #[test]
+    fn file_search_falls_back_to_the_fixture_tree_in_dry_run() {
+        // Dry-run: the pipe returns nothing, so the fallback is the
+        // fixture tree — the invoice PDF is findable without scanning
+        // the host.
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let hits = query_file_hits("invoice");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.file_name().starts_with("invoice_") && hit.extension() == "pdf"),
+            "fixture fallback must find invoice PDFs: {hits:?}"
+        );
+        let mut state = FileSearchState::new();
+        state.enter("notes");
+        assert!(!state.hits.is_empty());
+        state.move_selection(1);
+        assert!(state.selected().is_some());
+        state.pop_char();
+        assert_eq!(state.query, "note");
+        zug_platform::set_lab_mode(prior_flag);
     }
 
     #[test]

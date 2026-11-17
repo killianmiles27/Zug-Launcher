@@ -34,6 +34,7 @@ use zug_wm::planner::HalfStep;
 use zug_wm::{ExecContext, FullscreenTracker, RestoreStack, WmCommand};
 
 use crate::desktop_catalog::DesktopCatalog;
+use crate::desktop_hooks::DesktopHooks;
 
 /// What one `Enter` on a desktop row did (or would do).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +50,10 @@ pub enum ExecOutcome {
     OpenSettings(Option<SettingsPage>),
     /// Quit Zug (the shell's exit path).
     Quit,
+    /// Open the inline Clipboard History sub-view (CLIP-04/05).
+    OpenClipboardHistory,
+    /// Open the inline File Search sub-view (FILE-01..10).
+    OpenFileSearch,
     /// The row could not run; `0` shows why in the footer.
     Failed(String),
 }
@@ -70,6 +75,10 @@ pub struct DesktopExecContext {
     pub fullscreen: FullscreenTracker,
     /// Half-step cycle state for repeated `window-*-half` commands.
     pub half_cycle: Option<HalfStep>,
+    /// Live desktop hooks (DESK-04B): Start Menu / Win+V / Hyper /
+    /// snippets toggles dispatch through it. `None` in tests and lab,
+    /// where toggles report a dry-run toast instead of installing.
+    pub desktop_hooks: Option<Arc<Mutex<DesktopHooks>>>,
     /// Test sink for calculator copies: when `Some`, copies land
     /// here instead of the host clipboard (the dry-run intent is
     /// still recorded).
@@ -88,6 +97,7 @@ impl DesktopExecContext {
             game_mode_paused: false,
             fullscreen: FullscreenTracker::new(),
             half_cycle: None,
+            desktop_hooks: None,
             clipboard_sink: None,
         }
     }
@@ -124,24 +134,20 @@ pub fn execute_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) 
             }
         }
         "check-updates" => execute_check_updates(),
-        "clipboard-history" => ExecOutcome::Executed {
-            toast: format!(
-                "Clipboard History: {} — history is not wired in desktop mode yet",
-                mode_label()
-            ),
-            hide_launcher: false,
-        },
+        "clipboard-history" => ExecOutcome::OpenClipboardHistory,
         "quick-ai" => ExecOutcome::Executed {
             toast: "Quick AI: no selection to send".to_owned(),
             hide_launcher: false,
         },
-        "search-files" => ExecOutcome::Executed {
-            toast: format!(
-                "Search Files: no index wired in desktop mode yet ({})",
-                mode_label()
-            ),
-            hide_launcher: false,
-        },
+        "search-files" => ExecOutcome::OpenFileSearch,
+        "toggle-start-menu" => {
+            execute_hook_toggle(ctx, "Replace Start Menu", |hooks| hooks.toggle_start_menu())
+        }
+        "toggle-winv" => execute_hook_toggle(ctx, "Replace Win+V", |hooks| hooks.toggle_winv()),
+        "toggle-hyper-key" => execute_hook_toggle(ctx, "Hyper Key", |hooks| hooks.toggle_hyper()),
+        "toggle-snippets" => {
+            execute_hook_toggle(ctx, "Snippet Expansion", |hooks| hooks.toggle_snippets())
+        }
         "quit-zug" => ExecOutcome::Quit,
         _ => {
             if let Some(rest) = id.strip_prefix("settings:") {
@@ -163,6 +169,64 @@ pub fn execute_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) 
                 ExecOutcome::Failed(format!("unknown row id: {id:?}"))
             }
         }
+    }
+}
+
+/// Toggles one desktop hook through the live [`DesktopHooks`]
+/// controller and toasts the new state. Without a controller
+/// (tests/lab) the toggle reports a dry-run toast and installs
+/// nothing.
+fn execute_hook_toggle(
+    ctx: &mut DesktopExecContext,
+    label: &str,
+    toggle: impl FnOnce(&mut DesktopHooks) -> bool,
+) -> ExecOutcome {
+    match ctx.desktop_hooks.clone() {
+        Some(hooks) => {
+            let on = {
+                let mut guard = hooks.lock().expect("desktop hooks lock poisoned");
+                toggle(&mut guard)
+            };
+            ExecOutcome::Executed {
+                toast: format!("{} {}", label, if on { "on" } else { "off" }),
+                hide_launcher: false,
+            }
+        }
+        None => ExecOutcome::Executed {
+            toast: format!("{label}: hooks unavailable in {} mode", mode_label()),
+            hide_launcher: false,
+        },
+    }
+}
+
+/// Opens one file hit (FILE-08 `open`): launches it with the
+/// default app. Dry-run safe — the intent lands in the dry-run log.
+pub fn open_file(entry: &zug_index::entry::FileEntry) -> ExecOutcome {
+    match zug_index::actions::run_action(zug_index::actions::ACTION_OPEN, entry) {
+        Ok(Some(_)) => ExecOutcome::Executed {
+            toast: format!("Opened {}", entry.file_name()),
+            hide_launcher: true,
+        },
+        Ok(None) => ExecOutcome::Failed(format!("open is not available for {}", entry.file_name())),
+        Err(err) => ExecOutcome::Failed(format!("open failed: {err}")),
+    }
+}
+
+/// Pastes one clipboard item to the previous window (CLIP-05):
+/// restores focus, writes the clipboard and injects the paste
+/// chord via [`zug_clip::paste_to_active`]. Dry-run safe.
+pub fn paste_clipboard_item(
+    item: &zug_clip::item::ClipboardItem,
+    target_hwnd: Option<isize>,
+) -> ExecOutcome {
+    let table = zug_clip::paste::TerminalTable::with_defaults();
+    let options = zug_clip::paste::PasteOptions::full(target_hwnd.unwrap_or(0), "");
+    match zug_clip::paste::paste_to_active(item, &options, &table) {
+        Ok(report) => ExecOutcome::Executed {
+            toast: format!("Pasted {}", report.chord.name()),
+            hide_launcher: true,
+        },
+        Err(err) => ExecOutcome::Failed(format!("paste failed: {err}")),
     }
 }
 
@@ -694,15 +758,46 @@ mod tests {
             execute_desktop_row("quit-zug", "", &mut ctx),
             ExecOutcome::Quit
         );
-        for id in ["clipboard-history", "quick-ai", "search-files"] {
+        // DESK-04B: clipboard-history / search-files open sub-views;
+        // quick-ai keeps its info toast (no selection to send).
+        assert_eq!(
+            execute_desktop_row("clipboard-history", "", &mut ctx),
+            ExecOutcome::OpenClipboardHistory
+        );
+        assert_eq!(
+            execute_desktop_row("search-files", "", &mut ctx),
+            ExecOutcome::OpenFileSearch
+        );
+        match execute_desktop_row("quick-ai", "", &mut ctx) {
+            ExecOutcome::Executed {
+                hide_launcher: false,
+                ..
+            } => {}
+            other => panic!("quick-ai: expected info toast, got {other:?}"),
+        }
+        // DESK-04B: hook toggles without a controller report dry-run
+        // toasts and install nothing.
+        for id in [
+            "toggle-start-menu",
+            "toggle-winv",
+            "toggle-hyper-key",
+            "toggle-snippets",
+        ] {
             match execute_desktop_row(id, "", &mut ctx) {
                 ExecOutcome::Executed {
                     hide_launcher: false,
-                    ..
-                } => {}
-                other => panic!("{id}: expected info toast, got {other:?}"),
+                    toast,
+                } => assert!(toast.contains("dry run"), "{id}: {toast}"),
+                other => panic!("{id}: expected dry-run toggle toast, got {other:?}"),
             }
         }
+        assert!(
+            zug_platform::log()
+                .entries()
+                .iter()
+                .all(|entry| entry.api != "SetWindowsHookExW"),
+            "toggles without a controller must not install a hook"
+        );
         restore_dry_run(prior);
     }
 

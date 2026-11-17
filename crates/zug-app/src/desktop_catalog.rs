@@ -456,6 +456,72 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
             )
             .frecency(0.65)
             .popularity_prior(0.05),
+        // DESK-04B: desktop hook toggles (Start Menu / Win+V / Hyper /
+        // snippets). They dispatch through `DesktopHooks` in the live
+        // shell; in lab they report dry-run toasts.
+        SearchItem::new(
+            "toggle-start-menu",
+            "Toggle Replace Start Menu",
+            ItemKind::Command,
+        )
+        .subtitle("Replace the Start Menu with Zug")
+        .keywords(
+            [
+                "toggle",
+                "replace start menu",
+                "start menu",
+                "win key",
+                "windows key",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .frecency(0.60)
+        .popularity_prior(0.04),
+        SearchItem::new("toggle-winv", "Toggle Replace Win+V", ItemKind::Command)
+            .subtitle("Replace Win+V with Clipboard History")
+            .keywords(
+                [
+                    "toggle",
+                    "replace win+v",
+                    "win+v",
+                    "win v",
+                    "winv",
+                    "clipboard",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.04),
+        SearchItem::new("toggle-hyper-key", "Toggle Hyper Key", ItemKind::Command)
+            .subtitle("Caps Lock as Ctrl+Alt+Shift+Win")
+            .keywords(
+                ["toggle", "hyper key", "hyper", "caps lock", "caps"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.04),
+        SearchItem::new(
+            "toggle-snippets",
+            "Toggle Snippet Expansion",
+            ItemKind::Command,
+        )
+        .subtitle("Expand snippets while typing")
+        .keywords(
+            [
+                "toggle",
+                "snippet expansion",
+                "snippets",
+                "text expander",
+                "expand",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .frecency(0.60)
+        .popularity_prior(0.04),
         SearchItem::new("quit-zug", "Quit Zug", ItemKind::Command)
             .subtitle("Exit Zug Launcher")
             .keywords(
