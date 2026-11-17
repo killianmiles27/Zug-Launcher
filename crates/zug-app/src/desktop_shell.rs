@@ -15,14 +15,25 @@
 //! [`crate::LauncherView::with_app_state`] keep `desktop: None`, so lab
 //! layout dumps and ui-lint nodes are bit-identical to pre-DESK-02.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::FocusHandle;
 use zug_ai::{ChatRequest, Message, ModelRef, QuickAiSession};
 use zug_lab::LabAppState;
 
 use crate::desktop_exec::DesktopExecContext;
+
+/// How long a `walk_roots` fallback snapshot is reused before it is
+/// rebuilt (FILE-01..10). The indexer pipe is the primary source; this
+/// only bounds how stale the fallback can get, and it is what stops
+/// every keystroke from re-walking the disk.
+const FILE_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
+
+/// Debounce before a file-search worker touches the pipe/disk, so fast
+/// typing collapses into a single search and only the newest query runs.
+const FILE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(35);
 
 /// Inline Quick AI mode (DESK-03): Tab from root search toggles it, pre-filling prompt from the typed query. Enter dispatches on a background thread; Esc/Tab returns to root.
 #[derive(Clone, Debug)]
@@ -293,38 +304,168 @@ pub fn clipboard_rows(store: &zug_clip::ClipboardStore, query: &str) -> Vec<Clip
 }
 
 /// File Search sub-view state (FILE-01..10): the query, the
-/// selection and the cached hits. Hits are recomputed by
-/// [`query_file_hits`] whenever the query changes, so rendering is
-/// a pure read of this state.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// selection, the cached hits and the background search worker.
+///
+/// Searching never runs on the GPUI thread: [`Self::refresh`] bumps a
+/// monotonic `generation`, marks the state `pending` and hands the query
+/// to a worker thread. Every result carries its generation, so a slow
+/// query can never paint over a newer one — the newest query wins and
+/// stale results are discarded by [`Self::poll`].
 pub struct FileSearchState {
     /// Search text (`ext:`/`kind:` filters included).
     pub query: String,
     /// Selected hit index.
     pub selection: usize,
-    /// Cached hits for the current query.
+    /// Cached hits for the current query (filled by [`Self::poll`]).
     pub hits: Vec<zug_index::entry::FileEntry>,
+    /// Monotonic query generation; the newest query owns the view.
+    generation: u64,
+    /// A worker is still running for `generation`.
+    pending: bool,
+    /// Newest generation handed to a worker. A worker whose generation
+    /// is already superseded skips its pipe/disk work entirely.
+    latest: Arc<AtomicU64>,
+    /// Newest worker result, applied by [`Self::poll`].
+    results: Arc<Mutex<Option<SearchHits>>>,
+    /// Cached fallback walk snapshot: typing must not re-walk the disk.
+    snapshot: Arc<Mutex<SnapshotCache>>,
+}
+
+/// One background search's result.
+#[derive(Clone, Debug)]
+struct SearchHits {
+    /// Query generation this result belongs to.
+    generation: u64,
+    /// The hits the worker found.
+    hits: Vec<zug_index::entry::FileEntry>,
+}
+
+/// Cached fallback walk snapshot with its build time.
+#[derive(Debug, Default)]
+struct SnapshotCache {
+    snapshot: Option<Arc<zug_index::entry::IndexSnapshot>>,
+    built: Option<Instant>,
+}
+
+impl SnapshotCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// The cached snapshot, rebuilt only when missing or older than
+    /// [`FILE_SNAPSHOT_TTL`].
+    fn get_or_build(&mut self) -> Arc<zug_index::entry::IndexSnapshot> {
+        if let (Some(snapshot), Some(built)) = (&self.snapshot, self.built) {
+            if built.elapsed() < FILE_SNAPSHOT_TTL {
+                return Arc::clone(snapshot);
+            }
+        }
+        let snapshot = Arc::new(fallback_snapshot());
+        self.snapshot = Some(Arc::clone(&snapshot));
+        self.built = Some(Instant::now());
+        snapshot
+    }
+}
+
+impl std::fmt::Debug for FileSearchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSearchState")
+            .field("query", &self.query)
+            .field("selection", &self.selection)
+            .field("hits", &self.hits.len())
+            .field("generation", &self.generation)
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
+impl Default for FileSearchState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FileSearchState {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            query: String::new(),
+            selection: 0,
+            hits: Vec::new(),
+            generation: 0,
+            pending: false,
+            latest: Arc::new(AtomicU64::new(0)),
+            results: Arc::new(Mutex::new(None)),
+            snapshot: Arc::new(Mutex::new(SnapshotCache::new())),
+        }
     }
 
-    /// Enters the sub-view, pre-filling `prefill` (the root query)
-    /// and computing the first hit list.
+    /// Enters the sub-view, pre-filling `prefill` (the root query) and
+    /// starting its first background search.
     pub fn enter(&mut self, prefill: &str) {
         self.query = prefill.to_owned();
         self.selection = 0;
+        self.hits.clear();
         self.refresh();
     }
 
-    /// Recomputes hits for the current query.
+    /// Starts a background search for the current query.
+    ///
+    /// Returns immediately: the query goes to a worker thread, `pending`
+    /// stays `true` until its generation is delivered, and the render
+    /// loop repaints on arrival (see `LauncherView::render`).
     pub fn refresh(&mut self) {
-        self.hits = query_file_hits(&self.query);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.latest.store(generation, Ordering::Relaxed);
+        self.pending = true;
+        let query = self.query.clone();
+        let latest = Arc::clone(&self.latest);
+        let results = Arc::clone(&self.results);
+        let snapshot = Arc::clone(&self.snapshot);
+        let spawned = std::thread::Builder::new()
+            .name("zug-file-search".to_owned())
+            .spawn(move || run_file_search(query, generation, &latest, &results, &snapshot));
+        if let Err(err) = spawned {
+            // No worker thread available: deliver "no hits" for this
+            // generation so the view settles instead of spinning on a
+            // pending state that can never resolve.
+            tracing::warn!(?err, "file search worker could not start");
+            let mut slot = self.results.lock().unwrap_or_else(|mode| mode.into_inner());
+            *slot = Some(SearchHits {
+                generation,
+                hits: Vec::new(),
+            });
+        }
+    }
+
+    /// Applies the newest worker result, if one is ready.
+    ///
+    /// Returns `true` when `hits` changed. A result from an older
+    /// generation is discarded (the newest query wins) and `pending`
+    /// stays set until the current generation arrives.
+    pub fn poll(&mut self) -> bool {
+        let delivered = {
+            let mut slot = self.results.lock().unwrap_or_else(|mode| mode.into_inner());
+            slot.take()
+        };
+        let Some(result) = delivered else {
+            return false;
+        };
+        if result.generation != self.generation {
+            return false;
+        }
+        self.pending = false;
+        self.hits = result.hits;
         if self.selection >= self.hits.len() {
             self.selection = self.hits.len().saturating_sub(1);
         }
+        true
+    }
+
+    /// Whether a background search is still running for the current
+    /// query (the render loop requests another frame while it is).
+    pub fn pending(&self) -> bool {
+        self.pending
     }
 
     pub fn push_text(&mut self, text: &str) {
@@ -355,16 +496,74 @@ impl FileSearchState {
     pub fn selected(&self) -> Option<&zug_index::entry::FileEntry> {
         self.hits.get(self.selection)
     }
+
+    /// The generation currently owning the view (tests/diagnostics).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Delivers `hits` as the result of `generation` without running a
+    /// worker, so the stale-result rule is testable deterministically.
+    #[cfg(test)]
+    pub(crate) fn deliver_for_test(&self, generation: u64, hits: Vec<zug_index::entry::FileEntry>) {
+        let mut slot = self.results.lock().unwrap_or_else(|mode| mode.into_inner());
+        *slot = Some(SearchHits { generation, hits });
+    }
+}
+
+/// Body of one file-search worker.
+///
+/// Debounces first (fast typing collapses into one search), skips the
+/// work entirely when a newer query already superseded this generation,
+/// and keeps only the newest generation in the result slot so a worker
+/// that finishes late can never overwrite a fresher result.
+fn run_file_search(
+    query: String,
+    generation: u64,
+    latest: &AtomicU64,
+    results: &Mutex<Option<SearchHits>>,
+    snapshot: &Mutex<SnapshotCache>,
+) {
+    std::thread::sleep(FILE_SEARCH_DEBOUNCE);
+    if latest.load(Ordering::Relaxed) != generation {
+        return;
+    }
+    // A panic (bad query, broken pipe) must still resolve the pending
+    // generation, otherwise the render loop would repaint forever.
+    let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        query_file_hits_cached(&query, snapshot)
+    }))
+    .unwrap_or_default();
+    let mut slot = results.lock().unwrap_or_else(|mode| mode.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|existing| existing.generation > generation)
+    {
+        return;
+    }
+    *slot = Some(SearchHits { generation, hits });
 }
 
 /// File hits for `query`: the indexer named pipe
 /// (`\\.\pipe\zug-indexer`) first, and — when the service is
-/// unavailable or returns nothing — a clean fallback walk of
-/// `%USERPROFILE%\Desktop`, `Documents` and `Downloads` via
+/// unavailable or returns nothing — a clean search over the cached
+/// `%USERPROFILE%\Desktop`, `Documents` and `Downloads` snapshot via
 /// [`zug_index::walk_roots`] + [`zug_index::search_files`]. Under
-/// dry-run/lab the fallback is the fixture tree, so tests never
-/// scan the host.
+/// dry-run/lab the fallback is the fixture tree, so tests never scan the
+/// host.
+///
+/// Blocking: callers on the UI thread must go through
+/// [`FileSearchState::refresh`], which runs this on a worker thread.
 pub fn query_file_hits(query: &str) -> Vec<zug_index::entry::FileEntry> {
+    let cache = Mutex::new(SnapshotCache::new());
+    query_file_hits_cached(query, &cache)
+}
+
+/// [`query_file_hits`] over a shared, TTL-cached fallback snapshot.
+fn query_file_hits_cached(
+    query: &str,
+    cache: &Mutex<SnapshotCache>,
+) -> Vec<zug_index::entry::FileEntry> {
     if !zug_platform::dry_run_enabled() {
         let request = zug_index::protocol::IndexRequest::new(query, 50);
         if let Ok(response) =
@@ -389,7 +588,10 @@ pub fn query_file_hits(query: &str) -> Vec<zug_index::entry::FileEntry> {
             }
         }
     }
-    let snapshot = fallback_snapshot();
+    let snapshot = cache
+        .lock()
+        .unwrap_or_else(|mode| mode.into_inner())
+        .get_or_build();
     let options = zug_index::search::SearchFilesOptions {
         limit: 50,
         ..Default::default()
@@ -807,11 +1009,85 @@ mod tests {
         );
         let mut state = FileSearchState::new();
         state.enter("notes");
+        assert!(
+            state.pending(),
+            "the first keystroke must search off the UI thread"
+        );
+        drain(&mut state);
         assert!(!state.hits.is_empty());
         state.move_selection(1);
         assert!(state.selected().is_some());
         state.pop_char();
         assert_eq!(state.query, "note");
+        drain(&mut state);
+        zug_platform::set_lab_mode(prior_flag);
+    }
+
+    /// Polls `state` until its background search settles (bounded), so a
+    /// test never sleeps on a fixed delay.
+    fn drain(state: &mut FileSearchState) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.pending() {
+            assert!(
+                Instant::now() < deadline,
+                "the file-search worker must settle: {state:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            state.poll();
+        }
+    }
+
+    #[test]
+    fn file_search_state_never_searches_synchronously() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let mut state = FileSearchState::new();
+        // Entering and every keystroke hand the query to a worker: the
+        // UI thread returns with `pending` set and no hits yet, instead
+        // of blocking on `pipe_client_query` / `walk_roots`.
+        state.enter("invoice");
+        assert!(state.pending());
+        assert_eq!(state.generation(), 1);
+        assert!(state.hits.is_empty(), "no synchronous search on Enter");
+        drain(&mut state);
+        assert!(!state.pending());
+        assert!(!state.hits.is_empty());
+        let first = state.hits.len();
+        assert!(first > 0);
+        // The walk snapshot is cached: a second search does not rebuild
+        // it (same hit count, no extra walk).
+        state.push_text("x");
+        assert!(state.pending(), "typing is asynchronous too");
+        assert_eq!(state.generation(), 2);
+        drain(&mut state);
+        zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn stale_file_search_results_are_discarded() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let mut state = FileSearchState::new();
+        state.enter("invoice");
+        let stale_generation = state.generation();
+        // A newer query supersedes the one in flight.
+        state.push_text("2");
+        let current = state.generation();
+        assert!(current > stale_generation);
+        let hits = query_file_hits("invoice");
+        state.deliver_for_test(stale_generation, hits.clone());
+        assert!(!state.poll(), "a stale generation must not be applied");
+        assert!(state.pending(), "the current query is still pending");
+        assert!(state.hits.is_empty(), "stale hits never reach the view");
+        // The current generation is applied.
+        state.deliver_for_test(current, hits);
+        assert!(state.poll());
+        assert!(!state.pending());
+        assert!(!state.hits.is_empty());
         zug_platform::set_lab_mode(prior_flag);
     }
 

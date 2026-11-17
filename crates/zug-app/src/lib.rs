@@ -219,18 +219,23 @@ impl LauncherView {
 
     /// Opens the Clipboard History sub-view on the desktop shell
     /// (DESK-04B): Enter on `Clipboard History`, or a Win+V hook
-    /// trigger from `main.rs`. No-op for lab/standalone views.
+    /// trigger from `main.rs`. Leaves inline Quick AI, so the requested
+    /// view is the one that renders. No-op for lab/standalone views.
     pub fn open_clipboard_history(&mut self) {
         if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::ClipboardHistory;
             desktop.clipboard.enter();
         }
     }
 
     /// Opens the File Search sub-view, pre-filled with `prefill`
-    /// (the root query). No-op for lab/standalone views.
+    /// (the root query). Leaves inline Quick AI, and searches off the UI
+    /// thread (see [`desktop_shell::FileSearchState`]). No-op for
+    /// lab/standalone views.
     pub fn open_file_search(&mut self, prefill: &str) {
         if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::FileSearch;
             desktop.files.enter(prefill);
         }
@@ -240,6 +245,7 @@ impl LauncherView {
     /// lab/standalone views.
     pub fn enter_root(&mut self) {
         if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::Root;
         }
     }
@@ -250,6 +256,103 @@ impl LauncherView {
             .as_ref()
             .map(|desktop| desktop.sub_view)
             .unwrap_or(desktop_shell::ActiveSubView::Root)
+    }
+
+    /// Opens the Settings route (CORE-22), lazily creating its view. No
+    /// marker is left for lab/standalone views beyond the route flag.
+    pub fn open_settings(&mut self) {
+        self.open_settings_route();
+    }
+
+    /// Enters the inline Quick AI prompt (DESK-03) pre-filled with
+    /// `prefill`. No-op for lab/standalone views.
+    pub fn enter_quick_ai(&mut self, prefill: &str) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        desktop
+            .quick_ai
+            .lock()
+            .expect("quick ai lock poisoned")
+            .enter(prefill);
+        desktop.sub_view = desktop_shell::ActiveSubView::QuickAi;
+    }
+
+    /// Routes one per-command hotkey trigger (SRCH-07) to its command.
+    ///
+    /// The command id comes from [`desktop_shell::DesktopKeyAction`]'s
+    /// counterpart on the hook side (`DesktopHooks::poll_command_hotkey`,
+    /// applied by `main.rs`). It happens exactly like `Enter` on that row:
+    /// `clipboard-history` / `search-files` open their sub-views,
+    /// `open-settings` and `settings:<page>` open Settings, `quick-ai`
+    /// opens the inline prompt, `quit-zug` quits, and every other id runs
+    /// [`desktop_exec::execute_desktop_row`] — a hotkey can therefore
+    /// launch an app, run a system command or toggle a hook.
+    ///
+    /// Returns `true` when the launcher must stay visible. No-op
+    /// returning `true` for lab/standalone views.
+    pub fn dispatch_command_hotkey(&mut self, command_id: &str, cx: &mut Context<Self>) -> bool {
+        use desktop_exec::ExecOutcome;
+        let Some(desktop) = self.desktop.as_ref() else {
+            return true;
+        };
+        let state = Arc::clone(&desktop.state);
+        let exec = Arc::clone(&desktop.exec);
+        let hide_requested = Arc::clone(&desktop.hide_requested);
+        let quit_requested = Arc::clone(&desktop.quit_requested);
+        // Quick AI owns an inline prompt rather than a row outcome.
+        if command_id == "quick-ai" {
+            self.enter_quick_ai("");
+            cx.notify();
+            return true;
+        }
+        let outcome = {
+            let mut guard = exec.lock().expect("desktop exec lock poisoned");
+            desktop_exec::execute_desktop_row(command_id, "", &mut guard)
+        };
+        let (visible, message) = match outcome {
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher,
+            } => {
+                if hide_launcher {
+                    state.close();
+                    hide_requested.store(true, Ordering::Relaxed);
+                }
+                (!hide_launcher, Some((toast, hud::ToastKind::Success)))
+            }
+            ExecOutcome::NeedsConfirm { toast } => (true, Some((toast, hud::ToastKind::Info))),
+            ExecOutcome::OpenSettings(page) => {
+                self.open_settings_route();
+                if let Some(page) = page {
+                    if let Some(view) = &self.settings {
+                        view.state().select_page(page);
+                    }
+                }
+                (true, None)
+            }
+            ExecOutcome::OpenClipboardHistory => {
+                self.open_clipboard_history();
+                (true, None)
+            }
+            ExecOutcome::OpenFileSearch => {
+                self.open_file_search("");
+                (true, None)
+            }
+            ExecOutcome::Quit => {
+                quit_requested.store(true, Ordering::Relaxed);
+                (false, None)
+            }
+            ExecOutcome::Failed(err) => (
+                true,
+                Some((format!("Error: {err}"), hud::ToastKind::Failure)),
+            ),
+        };
+        if let Some((message, kind)) = message {
+            self.show_desktop_toast(message, kind);
+        }
+        cx.notify();
+        visible
     }
 
     /// Moves keyboard focus to the desktop root (`window.focus`).
@@ -342,7 +445,7 @@ impl LauncherView {
     /// of the shell reads, so in lab mode it opens the isolated lab
     /// `config.toml` — where `autostart_row` shows the current
     /// `Open at login` mode (CORE-12) from the platform read.
-    fn open_settings(&mut self) {
+    fn open_settings_route(&mut self) {
         if self.settings.is_none() {
             self.settings = Some(settings::SettingsView::new(Arc::new(
                 ConfigStore::from_env(),
@@ -380,9 +483,9 @@ impl LauncherView {
             let mut toggled = false;
             for event in &snapshot.events[self.events_seen..] {
                 match reaction_for(&event.kind, &event.detail) {
-                    ShellReaction::OpenSettings => self.open_settings(),
+                    ShellReaction::OpenSettings => self.open_settings_route(),
                     ShellReaction::OpenSettingsPage(page) => {
-                        self.open_settings();
+                        self.open_settings_route();
                         if let Some(view) = &self.settings {
                             view.state().select_page(page);
                         }
@@ -562,6 +665,11 @@ impl LauncherView {
                 self.enter_root();
             }
             DesktopKeyAction::Activate => {
+                // Apply a result that landed since the last frame so the
+                // row the user sees is the row that opens.
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.poll();
+                }
                 let selected = self
                     .desktop
                     .as_ref()
@@ -755,7 +863,7 @@ impl LauncherView {
                         cx.notify();
                     }
                     desktop_exec::ExecOutcome::OpenSettings(page) => {
-                        self.open_settings();
+                        self.open_settings_route();
                         if let Some(page) = page {
                             if let Some(view) = &self.settings {
                                 view.state().select_page(page);
@@ -813,7 +921,7 @@ impl LauncherView {
                 cx.notify();
             }
             DesktopKeyAction::OpenSettings => {
-                self.open_settings();
+                self.open_settings_route();
                 cx.notify();
             }
             DesktopKeyAction::ToggleFavorite => {
@@ -931,7 +1039,7 @@ impl Render for LauncherView {
         }
         // DESK-04B: Clipboard History / File Search replace the shell
         // while active (desktop-only, like Quick AI above).
-        if let Some(desktop) = &self.desktop {
+        if let Some(desktop) = &mut self.desktop {
             match desktop.sub_view {
                 desktop_shell::ActiveSubView::ClipboardHistory => {
                     let rows = clipboard_rows_for(&desktop.exec, &desktop.clipboard.query);
@@ -940,10 +1048,20 @@ impl Render for LauncherView {
                     return root.child(clipboard_shell(rows, &query, selection));
                 }
                 desktop_shell::ActiveSubView::FileSearch => {
+                    // FILE-01..10: the hits arrive from a background
+                    // worker. Apply whatever landed and keep requesting
+                    // frames while the current query is still running,
+                    // so results paint the instant they arrive instead
+                    // of waiting for the next input event.
+                    desktop.files.poll();
+                    if desktop.files.pending() {
+                        window.request_animation_frame();
+                    }
                     let hits = desktop.files.hits.clone();
                     let query = desktop.files.query.clone();
                     let selection = desktop.files.selection;
-                    return root.child(file_shell(hits, &query, selection));
+                    let pending = desktop.files.pending();
+                    return root.child(file_shell(hits, &query, selection, pending));
                 }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
             }
@@ -1760,7 +1878,9 @@ fn clipboard_rows_for(
 
 /// Shared inline sub-view shell (DESK-04B): `<- Title` header,
 /// search bar with placeholder, rows and an action footer. All
-/// token colours/sizes. `rows` are `(title, subtitle, tag)`.
+/// token colours/sizes. `rows` are `(title, subtitle, tag)`;
+/// `empty_label` is what the list shows when there are no rows (a
+/// pending background search says so instead of claiming no results).
 fn subview_shell(
     title: &str,
     placeholder: &str,
@@ -1768,6 +1888,7 @@ fn subview_shell(
     rows: &[(String, String, String)],
     selection: usize,
     action_label: &str,
+    empty_label: &str,
 ) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -1800,7 +1921,7 @@ fn subview_shell(
                         .text_size(px(subtitle_style.size))
                         .font_weight(FontWeight(subtitle_style.weight as f32))
                         .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child("No results"),
+                        .child(empty_label.to_owned()),
                 ),
         );
     }
@@ -1935,16 +2056,20 @@ fn clipboard_shell(
         &display,
         selection,
         "Paste",
+        "No results",
     )
 }
 
 /// File Search shell (DESK-04B, FILE-01..10): `Search files (or
 /// ext:rs, kind:doc)...`, file name + parent dir per row. `Enter`
-/// opens the selected file, `Esc` returns to root search.
+/// opens the selected file, `Esc` returns to root search. `pending`
+/// says whether the background search for this query is still running,
+/// so an empty list reads `Searching...` instead of `No results`.
 fn file_shell(
     hits: Vec<zug_index::entry::FileEntry>,
     query: &str,
     selection: usize,
+    pending: bool,
 ) -> impl IntoElement {
     let display: Vec<(String, String, String)> = hits
         .into_iter()
@@ -1953,6 +2078,11 @@ fn file_shell(
             (entry.file_name(), entry.parent_dir(), tag)
         })
         .collect();
+    let empty_label = if pending {
+        "Searching..."
+    } else {
+        "No results"
+    };
     subview_shell(
         "Search Files",
         "Search files (or ext:rs, kind:doc)...",
@@ -1960,7 +2090,18 @@ fn file_shell(
         &display,
         selection,
         "Open",
+        empty_label,
     )
+}
+
+/// Leaves inline Quick AI, if it is active. Sub-view switches go
+/// through this so a stale `active` flag can never paint the Quick AI
+/// prompt over the view the user asked for.
+fn exit_quick_ai(desktop: &desktop_shell::DesktopShell) {
+    let mut quick_ai = desktop.quick_ai.lock().expect("quick ai lock poisoned");
+    if quick_ai.is_active() {
+        quick_ai.exit();
+    }
 }
 
 /// Crisp inline Quick AI shell (DESK-03): Tab-entered view.
@@ -2274,6 +2415,127 @@ mod tests {
             .expect("focus the desktop view headlessly");
         // The desktop state carries the catalog evaluator.
         assert!(state.has_search_evaluator());
+    }
+
+    /// A headless desktop window over a test catalog, plus the flags the
+    /// `main.rs` poll loop would read.
+    struct DesktopHarness {
+        cx: TestAppContext,
+        handle: gpui::WindowHandle<LauncherView>,
+        hide: Arc<AtomicBool>,
+        quit: Arc<AtomicBool>,
+    }
+
+    fn desktop_harness() -> DesktopHarness {
+        let cx = TestAppContext::single();
+        let options = cx.update(|cx| window_options(cx));
+        let state = Arc::new(LabAppState::new());
+        let catalog = Arc::new(crate::desktop_catalog::DesktopCatalog::empty_catalog_for_test());
+        state.set_search_evaluator(crate::desktop_catalog::DesktopCatalog::evaluator(
+            Arc::clone(&catalog),
+        ));
+        state.open();
+        let exec = Arc::new(Mutex::new(crate::desktop_exec::DesktopExecContext::new(
+            catalog,
+        )));
+        let hide = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let state_open = Arc::clone(&state);
+        let exec_open = Arc::clone(&exec);
+        let hide_open = Arc::clone(&hide);
+        let quit_open = Arc::clone(&quit);
+        let handle = cx
+            .update(|cx| {
+                cx.open_window(options, move |_, cx| {
+                    cx.new(move |cx| {
+                        LauncherView::desktop(state_open, exec_open, hide_open, quit_open, cx)
+                    })
+                })
+            })
+            .expect("open the desktop window headlessly");
+        DesktopHarness {
+            cx,
+            handle,
+            hide,
+            quit,
+        }
+    }
+
+    #[test]
+    fn command_hotkeys_route_to_every_desktop_command() {
+        // SRCH-07: a per-command hotkey trigger lands on its command —
+        // sub-views, Settings, Quick AI, plain rows and quit — instead of
+        // dumping the user back on root search.
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        // Keep the Settings route away from the real user config.
+        let config_dir =
+            std::env::temp_dir().join(format!("zug-app-hotkeys-{}", std::process::id()));
+        std::fs::create_dir_all(&config_dir).expect("temp config dir");
+        let prior_config_dir = std::env::var_os(zug_config::paths::CONFIG_DIR_ENV);
+        std::env::set_var(zug_config::paths::CONFIG_DIR_ENV, &config_dir);
+
+        let mut harness = desktop_harness();
+        harness
+            .handle
+            .update(&mut harness.cx, |view, _window, cx| {
+                assert!(view.dispatch_command_hotkey("clipboard-history", cx));
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::ClipboardHistory
+                );
+                assert!(view.dispatch_command_hotkey("search-files", cx));
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::FileSearch
+                );
+                assert!(view.dispatch_command_hotkey("quick-ai", cx));
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::QuickAi
+                );
+                let quick_ai_active = view
+                    .desktop
+                    .as_ref()
+                    .expect("desktop")
+                    .quick_ai
+                    .lock()
+                    .expect("quick ai")
+                    .is_active();
+                assert!(quick_ai_active, "quick-ai opens the inline prompt");
+                view.enter_root();
+                assert!(view.dispatch_command_hotkey("open-settings", cx));
+                assert!(view.settings_open, "open-settings reaches Settings");
+                view.settings_open = false;
+                assert!(view.dispatch_command_hotkey("settings:launcher", cx));
+                assert!(view.settings_open, "deep links reach Settings too");
+                view.settings_open = false;
+                // A hook toggle row runs through the same dispatcher and
+                // reports its dry-run toast instead of doing nothing.
+                assert!(view.dispatch_command_hotkey("toggle-start-menu", cx));
+                assert!(
+                    view.last_toast_text.contains("Start Menu"),
+                    "toggle toast: {}",
+                    view.last_toast_text
+                );
+                // An unknown id fails loudly but keeps the launcher open.
+                assert!(view.dispatch_command_hotkey("no-such-command", cx));
+                assert!(view.last_toast_text.contains("Error:"));
+                // quit-zug asks the process to exit and reports "hidden".
+                assert!(!view.dispatch_command_hotkey("quit-zug", cx));
+            })
+            .expect("dispatch command hotkeys headlessly");
+        assert!(harness.quit.load(Ordering::Relaxed));
+        assert!(!harness.hide.load(Ordering::Relaxed));
+
+        match prior_config_dir {
+            Some(value) => std::env::set_var(zug_config::paths::CONFIG_DIR_ENV, value),
+            None => std::env::remove_var(zug_config::paths::CONFIG_DIR_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&config_dir);
+        zug_platform::set_lab_mode(prior_flag);
     }
 
     #[test]
