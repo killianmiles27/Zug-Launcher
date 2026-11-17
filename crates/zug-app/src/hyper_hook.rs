@@ -12,8 +12,28 @@
 //! && !zug_platform::dry_run_enabled()`), returning
 //! [`HyperHookStatus::SuppressedInLab`] before any OS call
 //! (AGENTS.md §2.2). The refusal is recorded on the dry-run surface.
-//! Injected events (our own `SendInput` chords, `LLKHF_INJECTED`) pass
-//! through the machine untouched, so the hook can never recurse.
+//!
+//! Hook callback policy (zustand-oracle audit, DESK-04B-fix):
+//!
+//! * `LLKHF_INJECTED` is checked FIRST: our own `SendInput` events
+//!   return `CallNextHookEx` immediately, before any state is read or
+//!   modified, so the hook can never swallow or re-interpret its own
+//!   chords (no feedback loop).
+//! * No `eprintln!`/blocking I/O anywhere in the callback: a
+//!   `WH_KEYBOARD_LL` hook that exceeds the low-level timeout is
+//!   silently unhooked by Windows, so the callback only does
+//!   in-memory state work plus `SendInput` / `CallNextHookEx`.
+//! * The hook thread pumps a blocking `GetMessageW` loop (no
+//!   `PeekMessage` + sleep): `WM_QUIT` posted via
+//!   `PostThreadMessageW` by [`HyperHook::close`] wakes it cleanly.
+//! * Physical vs injected key ownership is tracked explicitly
+//!   ([`PhysicalKeyTracker`], `injected_modifiers`,
+//!   `injected_keys`): modifiers the user physically holds are never
+//!   injected or released by us, and any injected modifier/key still
+//!   down when Caps Lock is released, a new chord starts, or the
+//!   hook thread exits is released with a keyup burst — including
+//!   after a partially accepted `SendInput` (see
+//!   [`apply_sent_inputs`]).
 //!
 //! Ownership: [`HyperHook`] owns the hook thread; `close()` (and
 //! `Drop`) posts `WM_QUIT` to the hook thread, unhooks on that thread
@@ -25,10 +45,19 @@ use std::sync::{mpsc, Arc};
 
 pub use zug_platform::hotkey::{LLKHF_EXTENDED, LLKHF_INJECTED};
 
-use zug_win::hyper::{HyperAction, HyperConfig, HyperMachine};
+use zug_win::hyper::{vk, HyperAction, HyperConfig, HyperMachine};
 
 /// `VK_CAPITAL` (Caps Lock) — the default Hyper key.
 pub const VK_CAPITAL: u32 = 0x0014;
+
+/// Injected-modifier ownership bits (see [`modifier_bit`]).
+pub const MOD_CTRL: u8 = 1;
+/// Injected-modifier ownership bits (see [`modifier_bit`]).
+pub const MOD_ALT: u8 = 2;
+/// Injected-modifier ownership bits (see [`modifier_bit`]).
+pub const MOD_SHIFT: u8 = 4;
+/// Injected-modifier ownership bits (see [`modifier_bit`]).
+pub const MOD_WIN: u8 = 8;
 
 /// Install status of the Hyper hook (WINT-04).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,61 +187,171 @@ pub fn hyper_hook_allowed() -> bool {
         && !zug_platform::dry_run_enabled()
 }
 
-/// Injects one key down+up (the quick-press re-injection: Caps Lock
-/// toggle or Escape). Returns `true` when the OS accepted both.
-#[cfg(windows)]
-fn inject_key_tap(vk: u16) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    };
-    let down = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                ..Default::default()
-            },
-        },
-    };
-    let up = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                dwFlags: KEYEVENTF_KEYUP,
-                ..Default::default()
-            },
-        },
-    };
-    // SAFETY: both INPUT records are fully initialized and the
-    // two-element array outlives the call; SendInput copies the
-    // records synchronously.
-    let sent = unsafe { SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32) };
-    sent == 2
+// ── Pure hook policy (unit-tested, no Win32) ──
+
+/// One planned `SendInput` event: `(virtual-key, key-up?)`.
+type InputEvent = (u16, bool);
+
+/// Whether a `KBDLLHOOKSTRUCT.flags` word marks our own injected
+/// event. The hook callback checks this FIRST — before `chorded`,
+/// Caps Lock, or any state — and chains injected events untouched.
+fn event_is_injected(flags: u32) -> bool {
+    flags & LLKHF_INJECTED != 0
 }
 
-/// Injects a full chord tap: modifiers down, key down, key up,
-/// modifiers up (reverse order). Because the modifiers are released
-/// inside the same `SendInput` burst, no held modifier can stick
-/// past the chord — releasing Caps Lock needs no extra cleanup.
-#[cfg(windows)]
-fn inject_chord(chord: &[u16]) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    };
+/// Ownership bit for a modifier virtual-key (0 for non-modifiers).
+fn modifier_bit(vk: u16) -> u8 {
+    match vk {
+        vk::CONTROL => MOD_CTRL,
+        vk::MENU => MOD_ALT,
+        vk::SHIFT => MOD_SHIFT,
+        vk::LWIN | vk::RWIN => MOD_WIN,
+        _ => 0,
+    }
+}
+
+/// The virtual-key for an ownership bit (0 for an unknown bit).
+fn vk_for_bit(bit: u8) -> u16 {
+    match bit {
+        MOD_CTRL => vk::CONTROL,
+        MOD_ALT => vk::MENU,
+        MOD_SHIFT => vk::SHIFT,
+        MOD_WIN => vk::LWIN,
+        _ => 0,
+    }
+}
+
+/// Tracks physically held keys from the hook stream.
+///
+/// `KBDLLHOOKSTRUCT.flags` has no autorepeat bit (bit `0x40` is
+/// reserved), so repeat is derived here: a key-down for a key that
+/// is already physically down is an auto-repeat. AltGr is derived
+/// the same way: a physical left-Ctrl (`VK_CONTROL` without
+/// `LLKHF_EXTENDED`) held while the extended right-Alt (`VK_RMENU`)
+/// goes down. Only physical events are recorded — injected events
+/// never reach the tracker (fix #1).
+#[derive(Clone, Debug, Default)]
+struct PhysicalKeyTracker {
+    /// Virtual-key codes currently physically held.
+    down: HashSet<u32>,
+    /// Whether physical left-Ctrl is currently held.
+    left_ctrl_down: bool,
+}
+
+impl PhysicalKeyTracker {
+    /// Records one physical event and returns `(is_repeat, is_altgr)`
+    /// for it, computed *before* the held-set is updated.
+    fn record(&mut self, vk: u32, key_up: bool, extended: bool) -> (bool, bool) {
+        let repeat = !key_up && self.down.contains(&vk);
+        let altgr = !key_up && extended && vk == vk::RMENU as u32 && self.left_ctrl_down;
+        if key_up {
+            self.down.remove(&vk);
+        } else {
+            self.down.insert(vk);
+        }
+        if vk == vk::CONTROL as u32 && !extended {
+            self.left_ctrl_down = !key_up;
+        }
+        (repeat, altgr)
+    }
+}
+
+/// Plans a chord tap: modifiers down, key down, key up, owned
+/// modifiers up (reverse order).
+///
+/// Modifiers the user is *physically* holding (in `physically_down`)
+/// are skipped entirely — we neither inject their down nor their up,
+/// so we can never release a modifier the user owns.
+fn plan_chord_tap(chord: &[u16], physically_down: &HashSet<u32>) -> Vec<InputEvent> {
     if chord.is_empty() {
-        return false;
+        return Vec::new();
     }
     let (modifiers, key) = chord.split_at(chord.len() - 1);
     let key = key[0];
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(chord.len() * 2);
-    let push = |inputs: &mut Vec<INPUT>, vk: u16, up: bool| {
-        inputs.push(INPUT {
+    let mut inputs: Vec<InputEvent> = Vec::with_capacity(chord.len() * 2);
+    let mut owned: Vec<u16> = Vec::new();
+    for &modifier in modifiers {
+        if physically_down.contains(&(modifier as u32)) {
+            continue;
+        }
+        inputs.push((modifier, false));
+        owned.push(modifier);
+    }
+    inputs.push((key, false));
+    inputs.push((key, true));
+    for &modifier in owned.iter().rev() {
+        inputs.push((modifier, true));
+    }
+    inputs
+}
+
+/// Applies a `SendInput` result to the injected-ownership state.
+///
+/// `SendInput` returns the number of inputs actually inserted, which
+/// may be less than requested (partial success). The first `sent`
+/// inputs are the accepted prefix: downs set ownership bits / key
+/// set entries, ups clear them. Anything accepted is therefore
+/// tracked as still-injected and will be released by
+/// [`release_plan`] even if its matching up never went through.
+fn apply_sent_inputs(
+    inputs: &[InputEvent],
+    sent: usize,
+    injected_modifiers: &mut u8,
+    injected_keys: &mut HashSet<u32>,
+) {
+    for (vk, key_up) in inputs.iter().take(sent.min(inputs.len())) {
+        let bit = modifier_bit(*vk);
+        if *key_up {
+            if bit != 0 {
+                *injected_modifiers &= !bit;
+            } else {
+                injected_keys.remove(&(*vk as u32));
+            }
+        } else if bit != 0 {
+            *injected_modifiers |= bit;
+        } else {
+            injected_keys.insert(*vk as u32);
+        }
+    }
+}
+
+/// Plans the keyup burst releasing everything still injected
+/// (keys first, then modifiers in reverse ownership order).
+fn release_plan(injected_modifiers: u8, injected_keys: &HashSet<u32>) -> Vec<InputEvent> {
+    let mut ups: Vec<InputEvent> = Vec::with_capacity(injected_keys.len() + 4);
+    let mut keys: Vec<u16> = injected_keys.iter().map(|&vk| vk as u16).collect();
+    keys.sort_unstable();
+    for key in keys {
+        ups.push((key, true));
+    }
+    for bit in [MOD_WIN, MOD_SHIFT, MOD_ALT, MOD_CTRL] {
+        if injected_modifiers & bit != 0 {
+            ups.push((vk_for_bit(bit), true));
+        }
+    }
+    ups
+}
+
+// ── Windows hook installation ──
+
+/// Converts a planned input burst to `INPUT` records and sends it.
+/// Returns the number of inputs the OS accepted.
+#[cfg(windows)]
+fn send_inputs(inputs: &[InputEvent]) -> usize {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    if inputs.is_empty() {
+        return 0;
+    }
+    let owned: Vec<INPUT> = inputs
+        .iter()
+        .map(|(vk, key_up)| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    dwFlags: if up {
+                    wVk: VIRTUAL_KEY(*vk),
+                    dwFlags: if *key_up {
                         KEYEVENTF_KEYUP
                     } else {
                         windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0)
@@ -220,20 +359,25 @@ fn inject_chord(chord: &[u16]) -> bool {
                     ..Default::default()
                 },
             },
-        });
-    };
-    for &vk in modifiers {
-        push(&mut inputs, vk, false);
-    }
-    push(&mut inputs, key, false);
-    push(&mut inputs, key, true);
-    for &vk in modifiers.iter().rev() {
-        push(&mut inputs, vk, true);
-    }
-    // SAFETY: `inputs` holds initialized INPUT records whose count
+        })
+        .collect();
+    // SAFETY: `owned` holds initialized INPUT records whose count
     // matches `size`; SendInput copies them synchronously.
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    sent as usize == inputs.len()
+    unsafe { SendInput(&owned, std::mem::size_of::<INPUT>() as i32) as usize }
+}
+
+/// Sends the keyup burst for everything still injected and clears
+/// the ownership state. No-op when nothing is injected. Contains no
+/// I/O: safe to call from the hook callback and the unhook path.
+#[cfg(windows)]
+fn release_injected(state: &mut HookState) {
+    if state.injected_modifiers == 0 && state.injected_keys.is_empty() {
+        return;
+    }
+    let ups = release_plan(state.injected_modifiers, &state.injected_keys);
+    state.injected_modifiers = 0;
+    state.injected_keys.clear();
+    let _ = send_inputs(&ups);
 }
 
 #[cfg(windows)]
@@ -348,6 +492,9 @@ fn hook_thread(
         *cell.borrow_mut() = Some(HookState {
             machine: HyperMachine::new(HyperConfig::default()),
             chorded: HashSet::new(),
+            tracker: PhysicalKeyTracker::default(),
+            injected_modifiers: 0,
+            injected_keys: HashSet::new(),
         });
     });
     let _ = ready_tx.send(Ok(()));
@@ -358,41 +505,46 @@ fn hook_thread(
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
+/// Blocking message pump: `GetMessageW` sleeps until a message
+/// arrives, so `WM_QUIT` (posted by `close()` via
+/// `PostThreadMessageW`) wakes the loop immediately — no polling,
+/// no latency. On exit, anything still injected is released BEFORE
+/// unhooking, so no modifier or key can stick past shutdown.
 #[cfg(windows)]
 fn run_pump(shutdown: &Arc<AtomicBool>, hook: windows::Win32::UI::WindowsAndMessaging::HHOOK) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, TranslateMessage, UnhookWindowsHookEx, PM_REMOVE, WM_QUIT,
+        DispatchMessageW, GetMessageW, TranslateMessage, UnhookWindowsHookEx,
     };
-    'outer: loop {
+    loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break 'outer;
-            }
-            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            // SAFETY: `msg` is valid storage for one retrieved message.
-            let has = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
-            if !has.as_bool() {
-                break;
-            }
-            if msg.message == WM_QUIT {
-                break 'outer;
-            }
-            // SAFETY: `msg` was filled by PeekMessageW above.
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        // SAFETY: `msg` is valid storage for one retrieved message;
+        // GetMessageW blocks until a message arrives. Returns 0 on
+        // WM_QUIT (our shutdown signal) and nonzero otherwise.
+        let ret = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        // SAFETY: `msg` was filled by GetMessageW above.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    // Release anything still injected (e.g. a partially accepted
+    // SendInput whose keyups never went through) before unhooking.
+    HOOK_STATE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if let Some(state) = slot.as_mut() {
+                release_injected(state);
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    });
     // SAFETY: `hook` was returned by SetWindowsHookExW on this thread
     // and is unhooked here, exactly once.
-    if let Err(err) = unsafe { UnhookWindowsHookEx(hook) } {
-        eprintln!("zug-app: UnhookWindowsHookEx failed for WINT-04 hook: {err}");
-    }
+    let _ = unsafe { UnhookWindowsHookEx(hook) };
 }
 
 #[cfg(windows)]
@@ -400,7 +552,13 @@ struct HookState {
     machine: HyperMachine,
     /// Chord keys whose original keyup must be swallowed (their tap
     /// was already injected by the chord burst).
-    chorded: HashSet<u16>,
+    chorded: HashSet<u32>,
+    /// Physically held keys (repeat + AltGr derivation, ownership).
+    tracker: PhysicalKeyTracker,
+    /// Modifiers we injected down and have not yet released.
+    injected_modifiers: u8,
+    /// Key downs we injected and have not yet released.
+    injected_keys: HashSet<u32>,
 }
 
 #[cfg(windows)]
@@ -412,8 +570,12 @@ std::thread_local! {
 /// [`zug_win::hyper::KeyEvent`], feed the thread-local machine, and
 /// act on its verdict — swallow the Hyper key, inject the quick key
 /// (quick tap) or the full chord (held chord), chain everything
-/// else to `CallNextHookEx`. Injected events pass through the
-/// machine untouched (no feedback loop) and are always chained.
+/// else to `CallNextHookEx`.
+///
+/// Callback rules: injected events chain immediately (checked first,
+/// before any state); no I/O of any kind; every `SendInput` result
+/// is folded into the injected-ownership state so leftovers are
+/// always released (Caps Lock release, next chord, or unhook).
 #[cfg(windows)]
 unsafe extern "system" fn low_level_proc(
     code: i32,
@@ -436,6 +598,13 @@ unsafe extern "system" fn low_level_proc(
     }
     // SAFETY: see the contract comment above; the struct outlives the call.
     let ks = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+    let flags = ks.flags.0;
+    // FIX #1: injected events (our own SendInput chords) chain FIRST,
+    // before chorded/CapsLock checks or any state mutation, so we can
+    // never swallow our own events.
+    if event_is_injected(flags) {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
     let down = match wparam.0 {
         x if x == WM_KEYDOWN as usize || x == WM_SYSKEYDOWN as usize => true,
         x if x == WM_KEYUP as usize || x == WM_SYSKEYUP as usize => false,
@@ -443,53 +612,79 @@ unsafe extern "system" fn low_level_proc(
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
     };
-    let flags = ks.flags.0;
-    let event = zug_win::hyper::KeyEvent {
-        vk: ks.vkCode as u16,
-        key_up: !down,
-        injected: flags & LLKHF_INJECTED != 0,
-        repeat: flags & 0x40 != 0, // LLKHF_DOWN: auto-repeat of a held key
-        altgr: false,
-        time_ms: u64::from(ks.time),
-    };
+    let vk_u32 = ks.vkCode;
+    let vk = vk_u32 as u16;
+    let extended = flags & LLKHF_EXTENDED != 0;
+    let time_ms = u64::from(ks.time);
     let mut swallow = false;
     HOOK_STATE.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            if let Some(state) = slot.as_mut() {
-                // The keyup of a chorded key: its tap already went out
-                // inside the chord burst, so swallow the stray keyup
-                // (the machine would pass it through, which the app
-                // never saw a keydown for).
-                if !down
-                    && event.vk != zug_win::hyper::vk::CAPITAL
-                    && state.chorded.remove(&event.vk)
-                {
-                    swallow = true;
-                    return;
-                }
-                match state.machine.feed(event) {
-                    HyperAction::Suppress => swallow = true,
-                    HyperAction::SendQuickKey(vk) => {
-                        swallow = true;
-                        // Re-inject the quick key (Caps Lock toggle /
-                        // Escape) so a quick tap still works while the
-                        // real Caps Lock events stay suppressed.
-                        if !inject_key_tap(vk) {
-                            eprintln!(
-                                "zug-app: Hyper quick-key SendInput blocked for vk=0x{vk:02X}"
-                            );
-                        }
-                    }
-                    HyperAction::SendChord(chord) => {
-                        swallow = true;
-                        state.chorded.insert(event.vk);
-                        if !inject_chord(&chord) {
-                            eprintln!("zug-app: Hyper chord SendInput blocked");
-                        }
-                    }
-                    HyperAction::PassThrough => {}
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        // FIX #2: physical tracking (no reserved-bit repeat, real
+        // AltGr) happens for every physical event, before any
+        // swallow decision, so held-key state never drifts.
+        let (repeat, altgr) = state.tracker.record(vk_u32, !down, extended);
+        // The keyup of a chorded key: its tap already went out inside
+        // the chord burst, so swallow the stray keyup (the machine
+        // would pass it through, which the app never saw a keydown
+        // for).
+        if !down && vk != vk::CAPITAL && state.chorded.remove(&vk_u32) {
+            swallow = true;
+            return;
+        }
+        let event = zug_win::hyper::KeyEvent {
+            vk,
+            key_up: !down,
+            injected: false,
+            repeat,
+            altgr,
+            time_ms,
+        };
+        match state.machine.feed(event) {
+            HyperAction::Suppress => {
+                swallow = true;
+                // Caps Lock released: release anything still injected
+                // (partial SendInput leftovers). Full taps already
+                // released everything, so this is normally a no-op.
+                if !down && vk == vk::CAPITAL {
+                    release_injected(state);
                 }
             }
+            HyperAction::SendQuickKey(quick) => {
+                swallow = true;
+                // Re-inject the quick key (Caps Lock toggle / Escape)
+                // so a quick tap still works while the real Caps
+                // Lock events stay suppressed. Ownership is recorded
+                // from the accepted prefix of the burst.
+                let plan: [InputEvent; 2] = [(quick, false), (quick, true)];
+                let sent = send_inputs(&plan);
+                apply_sent_inputs(
+                    &plan,
+                    sent,
+                    &mut state.injected_modifiers,
+                    &mut state.injected_keys,
+                );
+            }
+            HyperAction::SendChord(chord) => {
+                swallow = true;
+                state.chorded.insert(vk_u32);
+                // Clear any partial leftovers before the new chord so
+                // we never double-inject a modifier.
+                release_injected(state);
+                let plan = plan_chord_tap(&chord, &state.tracker.down);
+                let sent = send_inputs(&plan);
+                apply_sent_inputs(
+                    &plan,
+                    sent,
+                    &mut state.injected_modifiers,
+                    &mut state.injected_keys,
+                );
+            }
+            HyperAction::PassThrough => {}
         }
     });
     if swallow {
@@ -544,33 +739,27 @@ mod tests {
         // preserved), a held key yields the full Hyper chord.
         let mut machine = HyperMachine::new(HyperConfig::default());
         assert_eq!(
-            machine.feed(KeyEvent::down(zug_win::hyper::vk::CAPITAL, 0)),
+            machine.feed(KeyEvent::down(vk::CAPITAL, 0)),
             HyperAction::Suppress
         );
         assert_eq!(
-            machine.feed(KeyEvent::up(zug_win::hyper::vk::CAPITAL, 120)),
-            HyperAction::SendQuickKey(zug_win::hyper::vk::CAPITAL)
+            machine.feed(KeyEvent::up(vk::CAPITAL, 120)),
+            HyperAction::SendQuickKey(vk::CAPITAL)
         );
 
         let mut machine = HyperMachine::new(HyperConfig {
             quick_press: QuickPress::OriginalKey,
             ..HyperConfig::default()
         });
-        machine.feed(KeyEvent::down(zug_win::hyper::vk::CAPITAL, 0));
+        machine.feed(KeyEvent::down(vk::CAPITAL, 0));
         assert_eq!(
             machine.feed(KeyEvent::down(0x57, 50)), // W
-            HyperAction::SendChord(vec![
-                zug_win::hyper::vk::CONTROL,
-                zug_win::hyper::vk::MENU,
-                zug_win::hyper::vk::SHIFT,
-                zug_win::hyper::vk::LWIN,
-                0x57,
-            ])
+            HyperAction::SendChord(vec![vk::CONTROL, vk::MENU, vk::SHIFT, vk::LWIN, 0x57,])
         );
         // Releasing Hyper after a chord sends no quick key and the
         // chord burst already released every modifier (cleanup).
         assert_eq!(
-            machine.feed(KeyEvent::up(zug_win::hyper::vk::CAPITAL, 120)),
+            machine.feed(KeyEvent::up(vk::CAPITAL, 120)),
             HyperAction::Suppress
         );
 
@@ -578,7 +767,7 @@ mod tests {
         let mut machine = HyperMachine::new(HyperConfig::default());
         let injected = KeyEvent {
             injected: true,
-            ..KeyEvent::down(zug_win::hyper::vk::CAPITAL, 0)
+            ..KeyEvent::down(vk::CAPITAL, 0)
         };
         assert_eq!(machine.feed(injected), HyperAction::PassThrough);
         assert!(!machine.is_held());
@@ -587,8 +776,151 @@ mod tests {
     #[test]
     fn constants_match_win32() {
         assert_eq!(VK_CAPITAL, 0x0014);
-        assert_eq!(zug_win::hyper::vk::CAPITAL, 0x14);
+        assert_eq!(vk::CAPITAL, 0x14);
         assert_eq!(LLKHF_INJECTED, 0x10);
         assert_eq!(LLKHF_EXTENDED, 0x01);
+    }
+
+    #[test]
+    fn injected_flag_is_the_first_check() {
+        // Fix #1 policy primitive: only LLKHF_INJECTED marks an event
+        // as ours; extended/physical events are not injected.
+        assert!(event_is_injected(LLKHF_INJECTED));
+        assert!(event_is_injected(LLKHF_INJECTED | LLKHF_EXTENDED));
+        assert!(!event_is_injected(0));
+        assert!(!event_is_injected(LLKHF_EXTENDED));
+    }
+
+    #[test]
+    fn physical_tracker_derives_repeat_without_reserved_bit() {
+        // Fix #2: repeat = key-down while already physically down.
+        let mut tracker = PhysicalKeyTracker::default();
+        let key = 0x57u32; // W
+        let (repeat, _) = tracker.record(key, false, false);
+        assert!(!repeat, "first press is not a repeat");
+        assert!(tracker.down.contains(&key));
+        let (repeat, _) = tracker.record(key, false, false);
+        assert!(repeat, "second down without an up is an auto-repeat");
+        let (repeat, _) = tracker.record(key, true, false);
+        assert!(!repeat, "key-up is never a repeat");
+        assert!(!tracker.down.contains(&key));
+        let (repeat, _) = tracker.record(key, false, false);
+        assert!(!repeat, "press after release is fresh");
+    }
+
+    #[test]
+    fn physical_tracker_derives_real_altgr() {
+        // Fix #2: AltGr = physical left-Ctrl + extended right-Alt.
+        let mut tracker = PhysicalKeyTracker::default();
+        // Right-Alt alone is not AltGr.
+        let (_, altgr) = tracker.record(vk::RMENU as u32, false, true);
+        assert!(!altgr);
+        tracker.record(vk::RMENU as u32, true, true);
+        // Left-Ctrl (VK_CONTROL, not extended) then right-Alt.
+        tracker.record(vk::CONTROL as u32, false, false);
+        let (_, altgr) = tracker.record(vk::RMENU as u32, false, true);
+        assert!(altgr, "LCtrl + extended RMenu is AltGr");
+        tracker.record(vk::RMENU as u32, true, true);
+        tracker.record(vk::CONTROL as u32, true, false);
+        // Right-Ctrl (extended) is not left-Ctrl: no AltGr.
+        tracker.record(vk::CONTROL as u32, false, true);
+        let (_, altgr) = tracker.record(vk::RMENU as u32, false, true);
+        assert!(!altgr, "RCtrl + RMenu is not AltGr");
+    }
+
+    #[test]
+    fn chord_plan_skips_physically_held_modifiers() {
+        // Fix #3: never inject/release a modifier the user holds.
+        let chord = vec![vk::CONTROL, vk::MENU, vk::SHIFT, vk::LWIN, 0x57];
+        let held: HashSet<u32> = [vk::CONTROL as u32].into_iter().collect();
+        let plan = plan_chord_tap(&chord, &held);
+        assert!(
+            !plan.iter().any(|(key, _)| *key == vk::CONTROL),
+            "physically held Ctrl must not appear in the plan: {plan:?}"
+        );
+        assert!(plan.contains(&(vk::MENU, false)));
+        assert!(plan.contains(&(0x57, false)));
+        assert!(plan.contains(&(0x57, true)));
+        assert_eq!(plan.last(), Some(&(vk::MENU, true)));
+        // Empty chord plans nothing.
+        assert!(plan_chord_tap(&[], &held).is_empty());
+    }
+
+    #[test]
+    fn partial_send_input_keeps_accepted_prefix_owned() {
+        // Fix #3: a partially accepted burst leaves its accepted
+        // downs owned, so the unhook/release path can clean them up.
+        let chord = vec![vk::CONTROL, vk::MENU, vk::SHIFT, vk::LWIN, 0x57];
+        let plan = plan_chord_tap(&chord, &HashSet::new());
+        // Only Ctrl+Alt downs accepted.
+        let (mut mods, mut keys) = (0u8, HashSet::new());
+        apply_sent_inputs(&plan, 2, &mut mods, &mut keys);
+        assert_eq!(mods, MOD_CTRL | MOD_ALT);
+        assert!(keys.is_empty());
+        let ups = release_plan(mods, &keys);
+        assert_eq!(ups, vec![(vk::MENU, true), (vk::CONTROL, true)]);
+        // Full burst accepted: nothing left owned.
+        let (mut mods, mut keys) = (0u8, HashSet::new());
+        apply_sent_inputs(&plan, plan.len(), &mut mods, &mut keys);
+        assert_eq!(mods, 0);
+        assert!(keys.is_empty());
+        assert!(release_plan(mods, &keys).is_empty());
+        // Key down accepted but key up not: the key stays owned.
+        let (mut mods, mut keys) = (0u8, HashSet::new());
+        apply_sent_inputs(&plan, plan.len() - 5, &mut mods, &mut keys);
+        assert!(keys.contains(&0x57u32));
+        let ups = release_plan(mods, &keys);
+        assert_eq!(ups[0], (0x57, true), "keys release before modifiers");
+    }
+
+    #[test]
+    fn release_plan_orders_keys_then_modifiers_reverse() {
+        let keys: HashSet<u32> = [0x57u32, 0x41u32].into_iter().collect();
+        let ups = release_plan(MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN, &keys);
+        assert_eq!(
+            ups,
+            vec![
+                (0x41, true),
+                (0x57, true),
+                (vk::LWIN, true),
+                (vk::SHIFT, true),
+                (vk::MENU, true),
+                (vk::CONTROL, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn machine_altgr_and_repeat_events_from_tracker_pass_through() {
+        // End-to-end policy: tracker-derived AltGr/repeat feed the
+        // machine, which passes AltGr through and suppresses repeats.
+        let mut tracker = PhysicalKeyTracker::default();
+        let mut machine = HyperMachine::new(HyperConfig::default());
+        machine.feed(KeyEvent::down(vk::CAPITAL, 0));
+        tracker.record(vk::CONTROL as u32, false, false);
+        let (repeat, altgr) = tracker.record(vk::RMENU as u32, false, true);
+        assert!((repeat, altgr) == (false, true));
+        let event = KeyEvent {
+            vk: vk::RMENU,
+            key_up: false,
+            injected: false,
+            repeat,
+            altgr,
+            time_ms: 50,
+        };
+        assert_eq!(machine.feed(event), HyperAction::PassThrough);
+        // Auto-repeat of the hyper key is suppressed, not re-timed.
+        tracker.record(vk::CAPITAL as u32, false, false);
+        let (repeat, _) = tracker.record(vk::CAPITAL as u32, false, false);
+        assert!(repeat);
+        let event = KeyEvent {
+            vk: vk::CAPITAL,
+            key_up: false,
+            injected: false,
+            repeat,
+            altgr: false,
+            time_ms: 80,
+        };
+        assert_eq!(machine.feed(event), HyperAction::Suppress);
     }
 }
