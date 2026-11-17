@@ -433,10 +433,8 @@ impl DesktopHooks {
     /// drop).
     ///
     /// Shutdown is bounded: the clipboard listener is unregistered, the
-    /// capture thread is woken through its condition variable (no
-    /// fixed poll sleep to wait out) and joined. The thread's own work
-    /// is bounded too — one `OpenClipboard` attempt with its 5×30 ms
-    /// retry budget and one store insert.
+    /// capture thread is woken through its condition variable and is
+    /// detached if it has not finished within 500 ms.
     pub fn close(&mut self) {
         if let Some(hook) = self.start_menu.take() {
             hook.close();
@@ -464,7 +462,15 @@ impl DesktopHooks {
             signal.notify();
         }
         if let Some(thread) = self.capture_thread.take() {
-            let _ = thread.join();
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            } else {
+                tracing::warn!("clipboard capture did not stop within 500 ms; detaching");
+            }
         }
         self.clipboard_store = None;
     }

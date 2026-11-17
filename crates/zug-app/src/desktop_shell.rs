@@ -415,6 +415,8 @@ impl FileSearchState {
     /// loop repaints on arrival (see `LauncherView::render`).
     pub fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.hits.clear();
+        self.selection = 0;
         let generation = self.generation;
         self.latest.store(generation, Ordering::Relaxed);
         self.pending = true;
@@ -494,7 +496,11 @@ impl FileSearchState {
 
     /// The selected hit, if any.
     pub fn selected(&self) -> Option<&zug_index::entry::FileEntry> {
-        self.hits.get(self.selection)
+        if self.pending {
+            None
+        } else {
+            self.hits.get(self.selection)
+        }
     }
 
     /// The generation currently owning the view (tests/diagnostics).
@@ -1060,6 +1066,11 @@ mod tests {
         // it (same hit count, no extra walk).
         state.push_text("x");
         assert!(state.pending(), "typing is asynchronous too");
+        assert!(state.hits.is_empty(), "old results disappear immediately");
+        assert!(
+            state.selected().is_none(),
+            "pending results cannot be opened"
+        );
         assert_eq!(state.generation(), 2);
         drain(&mut state);
         zug_platform::set_lab_mode(prior_flag);

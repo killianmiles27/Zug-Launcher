@@ -605,13 +605,20 @@ impl LauncherView {
                                 .flatten()
                         })
                 };
-                let target_hwnd = exec.lock().expect("desktop exec lock poisoned").target_hwnd;
-                match item.map(|item| desktop_exec::paste_clipboard_item(&item, target_hwnd)) {
+                let (target_hwnd, results) = {
+                    let guard = exec.lock().expect("desktop exec lock poisoned");
+                    (guard.target_hwnd, Arc::clone(&guard.paste_results))
+                };
+                match item
+                    .map(|item| desktop_exec::paste_clipboard_item(&item, target_hwnd, results))
+                {
                     Some(desktop_exec::ExecOutcome::Executed {
                         toast,
                         hide_launcher,
                     }) => {
-                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if !toast.is_empty() {
+                            self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        }
                         if hide_launcher {
                             state.close();
                             hide_requested.store(true, Ordering::Relaxed);
@@ -669,6 +676,10 @@ impl LauncherView {
                 // row the user sees is the row that opens.
                 if let Some(desktop) = &mut self.desktop {
                     desktop.files.poll();
+                    if desktop.files.pending() {
+                        cx.notify();
+                        return;
+                    }
                 }
                 let selected = self
                     .desktop
@@ -995,6 +1006,23 @@ fn reaction_for(kind: &str, detail: &str) -> ShellReaction {
 
 impl Render for LauncherView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let paste_results = self
+            .desktop
+            .as_ref()
+            .map(|desktop| {
+                let exec = desktop.exec.lock().expect("desktop exec lock poisoned");
+                let mut results = exec.paste_results.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *results)
+            })
+            .unwrap_or_default();
+        for result in paste_results {
+            match result {
+                Ok(toast) => self.show_desktop_toast(toast, hud::ToastKind::Success),
+                Err(err) => {
+                    self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure)
+                }
+            }
+        }
         if !self.glass_attempted {
             if glass::try_apply_glass().is_some() {
                 self.glass_applied = true;

@@ -94,6 +94,8 @@ pub struct DesktopExecContext {
     /// here instead of the host clipboard (the dry-run intent is
     /// still recorded).
     pub clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
+    /// Completed asynchronous paste operations, consumed by the view.
+    pub paste_results: Arc<Mutex<Vec<Result<String, String>>>>,
 }
 
 impl DesktopExecContext {
@@ -111,6 +113,7 @@ impl DesktopExecContext {
             half_cycle: None,
             desktop_hooks: None,
             clipboard_sink: None,
+            paste_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -273,13 +276,14 @@ pub fn paste_target_focused(target_hwnd: isize, foreground: Option<isize>) -> bo
 /// Pastes one clipboard item to the previous window (CLIP-05).
 ///
 /// With a valid `target_hwnd` the Win32 sequence runs on a worker thread
-/// ([`run_background_paste`]) and the toast says `Pasted`; without one
+/// ([`run_background_paste`]) and reports its result asynchronously; without one
 /// the item is only copied to the clipboard (`Copied (no target
 /// window)`) and nothing is injected. Dry-run safe: every call is
 /// recorded, and a copy-only paste records `copy_only=true`.
 pub fn paste_clipboard_item(
     item: &zug_clip::item::ClipboardItem,
     target_hwnd: Option<isize>,
+    results: Arc<Mutex<Vec<Result<String, String>>>>,
 ) -> ExecOutcome {
     match plan_clipboard_paste(target_hwnd) {
         PastePlan::CopyOnly => match copy_item_to_clipboard(item) {
@@ -293,10 +297,16 @@ pub fn paste_clipboard_item(
             let item = item.clone();
             let spawned = std::thread::Builder::new()
                 .name("zug-clip-paste".to_owned())
-                .spawn(move || run_background_paste(&item, hwnd));
+                .spawn(move || {
+                    let result = run_background_paste(&item, hwnd);
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(result);
+                });
             match spawned {
                 Ok(_) => ExecOutcome::Executed {
-                    toast: "Pasted".to_owned(),
+                    toast: String::new(),
                     hide_launcher: true,
                 },
                 Err(err) => ExecOutcome::Failed(format!("paste worker failed: {err}")),
@@ -308,10 +318,18 @@ pub fn paste_clipboard_item(
 /// The off-thread paste: settle, restore focus, verify it, paste.
 ///
 /// Runs entirely off the GPUI thread, so the 500 ms clipboard restore
-/// inside [`zug_clip::paste::paste_to_active`] never blocks a keystroke.
+/// delay never blocks a keystroke.
 /// If focus cannot be confirmed the item is copied to the clipboard and
 /// **no** input is injected.
-fn run_background_paste(item: &zug_clip::item::ClipboardItem, target_hwnd: isize) {
+fn run_background_paste(
+    item: &zug_clip::item::ClipboardItem,
+    target_hwnd: isize,
+) -> Result<String, String> {
+    let previous = if zug_platform::dry_run_enabled() {
+        None
+    } else {
+        zug_clip::capture::read_clipboard_formats().ok()
+    };
     std::thread::sleep(std::time::Duration::from_millis(PASTE_SETTLE_MS));
     let restore = zug_platform::restore_focus::restore_previous_foreground(target_hwnd);
     let confirmed = if zug_platform::dry_run_enabled() {
@@ -323,12 +341,34 @@ fn run_background_paste(item: &zug_clip::item::ClipboardItem, target_hwnd: isize
         restore.restored && wait_for_focus(target_hwnd)
     };
     if !confirmed {
-        let _ = copy_item_to_clipboard(item);
-        return;
+        copy_item_to_clipboard(item)?;
+        return Ok("Copied (no target window)".to_owned());
+    }
+    copy_item_to_clipboard(item)?;
+    if !zug_platform::dry_run_enabled() && !paste_target_focused(target_hwnd, foreground_hwnd()) {
+        return Ok("Copied (focus shifted before paste)".to_owned());
     }
     let table = zug_clip::paste::TerminalTable::with_defaults();
-    let options = zug_clip::paste::PasteOptions::full(target_hwnd, "");
-    let _ = zug_clip::paste::paste_to_active(item, &options, &table);
+    let inputs: Vec<_> = table
+        .chord_for("")
+        .key_inputs()
+        .into_iter()
+        .map(|key| zug_platform::KeyInput {
+            virtual_key: key.virtual_key,
+            key_up: key.key_up,
+        })
+        .collect();
+    if let Err(err) = zug_platform::inject_input(&inputs) {
+        if let Some(formats) = &previous {
+            let _ = write_clipboard_formats(formats);
+        }
+        return Err(format!("paste injection failed: {err}"));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if let Some(formats) = &previous {
+        write_clipboard_formats(formats)?;
+    }
+    Ok("Pasted".to_owned())
 }
 
 /// Waits (bounded) for `target_hwnd` to become the foreground window.
@@ -1096,7 +1136,7 @@ mod tests {
         let item = text_item("hdr calibration notes");
         for target in [None, Some(0), Some(-1)] {
             assert_eq!(
-                paste_clipboard_item(&item, target),
+                paste_clipboard_item(&item, target, Arc::new(Mutex::new(Vec::new()))),
                 ExecOutcome::Executed {
                     toast: "Copied (no target window)".to_owned(),
                     hide_launcher: true,
