@@ -19,6 +19,7 @@ use zug_app::{
     assets::ZugAssets,
     desktop_catalog::DesktopCatalog,
     desktop_exec::DesktopExecContext,
+    desktop_hooks::DesktopHooks,
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
@@ -89,6 +90,14 @@ fn main() -> ExitCode {
             let desktop_state = Arc::new(LabAppState::new());
             desktop_state.set_search_evaluator(DesktopCatalog::evaluator(Arc::clone(&catalog)));
             let exec_ctx = Arc::new(Mutex::new(DesktopExecContext::new(Arc::clone(&catalog))));
+            // DESK-04B: live desktop hooks (clipboard capture, Start
+            // Menu / Win+V / Hyper / snippets, command hotkeys).
+            // Non-lab only — lab returned above, so none of this
+            // installs while testing (AGENTS.md §2.2).
+            let desktop_hooks = Arc::new(Mutex::new(DesktopHooks::start()));
+            if let Ok(mut guard) = exec_ctx.lock() {
+                guard.desktop_hooks = Some(Arc::clone(&desktop_hooks));
+            }
             let hide_requested = Arc::new(AtomicBool::new(false));
             let quit_requested = Arc::new(AtomicBool::new(false));
 
@@ -121,6 +130,11 @@ fn main() -> ExitCode {
                 })
                 .expect("failed to open the pre-warmed Zug launcher window");
             let hwnd = window_lifecycle::discover_main_hwnd().unwrap_or(0);
+            // DESK-04B: register the launcher window for clipboard
+            // updates (CLIP-01) once the HWND is known.
+            if let Ok(hooks) = desktop_hooks.lock() {
+                hooks.set_clipboard_window(hwnd);
+            }
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
             place_and_resize(hwnd, &handle, cx);
             let hotkey = AppHotkey::try_install();
@@ -246,6 +260,114 @@ fn main() -> ExitCode {
                                 let _ = previous_focus.restore_on_hide();
                                 let _ = taskbar_controller.on_launcher_close();
                             }
+                        }
+                        // DESK-04B: desktop hook triggers. A bare-Win
+                        // tap toggles Zug (Start Menu replacement);
+                        // Win+V opens Zug directly to Clipboard
+                        // History; a per-command hotkey opens Zug on
+                        // its command's sub-view when it has one.
+                        // All three are no-ops unless the matching
+                        // hook is live (never in lab: lab returned
+                        // before this branch).
+                        let start_menu_tap = desktop_hooks
+                            .lock()
+                            .map(|hooks| hooks.poll_start_menu_tap())
+                            .unwrap_or(false);
+                        if start_menu_tap {
+                            if warm.state().is_visible() {
+                                desktop_state.close();
+                                let _ = warm.toggle();
+                                let _ = previous_focus.restore_on_hide();
+                                let _ = taskbar_controller.on_launcher_close();
+                            } else {
+                                previous_focus.capture_before_show();
+                                if let Ok(mut guard) = exec_ctx.lock() {
+                                    guard.target_hwnd = previous_focus.previous();
+                                }
+                                desktop_state.open();
+                                let _ = placement::place_on_target(
+                                    hwnd,
+                                    zug_platform::monitor::MonitorTarget::Cursor,
+                                );
+                                let layout = &zug_ui::Tokens::get().layout;
+                                let target =
+                                    size(px(layout.window_width), px(layout.window_height));
+                                let _ = handle.update(&mut cx, |_, window, _| {
+                                    window.resize(target);
+                                });
+                                let _ = warm.toggle();
+                                let _ = taskbar_controller.on_launcher_open();
+                                let _ = handle.update(&mut cx, |view, window, cx| {
+                                    view.enter_root();
+                                    view.focus_desktop(window);
+                                    cx.notify();
+                                });
+                            }
+                        }
+                        let winv_triggered = desktop_hooks
+                            .lock()
+                            .map(|hooks| hooks.poll_winv())
+                            .unwrap_or(false);
+                        if winv_triggered {
+                            if !warm.state().is_visible() {
+                                previous_focus.capture_before_show();
+                                if let Ok(mut guard) = exec_ctx.lock() {
+                                    guard.target_hwnd = previous_focus.previous();
+                                }
+                                desktop_state.open();
+                                let _ = placement::place_on_target(
+                                    hwnd,
+                                    zug_platform::monitor::MonitorTarget::Cursor,
+                                );
+                                let layout = &zug_ui::Tokens::get().layout;
+                                let target =
+                                    size(px(layout.window_width), px(layout.window_height));
+                                let _ = handle.update(&mut cx, |_, window, _| {
+                                    window.resize(target);
+                                });
+                                let _ = warm.toggle();
+                                let _ = taskbar_controller.on_launcher_open();
+                            }
+                            let _ = handle.update(&mut cx, |view, window, cx| {
+                                view.open_clipboard_history();
+                                view.focus_desktop(window);
+                                cx.notify();
+                            });
+                        }
+                        let command_hotkey = desktop_hooks
+                            .lock()
+                            .map(|hooks| hooks.poll_command_hotkey())
+                            .ok()
+                            .flatten();
+                        if let Some(command_id) = command_hotkey {
+                            if !warm.state().is_visible() {
+                                previous_focus.capture_before_show();
+                                if let Ok(mut guard) = exec_ctx.lock() {
+                                    guard.target_hwnd = previous_focus.previous();
+                                }
+                                desktop_state.open();
+                                let _ = placement::place_on_target(
+                                    hwnd,
+                                    zug_platform::monitor::MonitorTarget::Cursor,
+                                );
+                                let layout = &zug_ui::Tokens::get().layout;
+                                let target =
+                                    size(px(layout.window_width), px(layout.window_height));
+                                let _ = handle.update(&mut cx, |_, window, _| {
+                                    window.resize(target);
+                                });
+                                let _ = warm.toggle();
+                                let _ = taskbar_controller.on_launcher_open();
+                            }
+                            let _ = handle.update(&mut cx, |view, window, cx| {
+                                match command_id.as_str() {
+                                    "clipboard-history" => view.open_clipboard_history(),
+                                    "search-files" => view.open_file_search(""),
+                                    _ => view.enter_root(),
+                                }
+                                view.focus_desktop(window);
+                                cx.notify();
+                            });
                         }
                     }
                 }

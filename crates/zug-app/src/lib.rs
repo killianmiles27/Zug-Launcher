@@ -21,6 +21,7 @@ pub mod capture;
 pub mod deeplink;
 pub mod desktop_catalog;
 pub mod desktop_exec;
+pub mod desktop_hooks;
 pub mod desktop_shell;
 pub mod diagnostics;
 pub mod focus;
@@ -28,6 +29,7 @@ pub mod game_mode;
 pub mod glass;
 pub mod hotkey;
 pub mod hud;
+pub mod hyper_hook;
 pub mod ime;
 pub mod inactivity;
 pub mod lab;
@@ -207,9 +209,47 @@ impl LauncherView {
                 quit_requested,
                 focus,
                 quick_ai: Arc::new(Mutex::new(desktop_shell::QuickAiState::new())),
+                sub_view: desktop_shell::ActiveSubView::Root,
+                clipboard: desktop_shell::ClipboardHistoryState::new(),
+                files: desktop_shell::FileSearchState::new(),
             }),
             ..Self::default()
         }
+    }
+
+    /// Opens the Clipboard History sub-view on the desktop shell
+    /// (DESK-04B): Enter on `Clipboard History`, or a Win+V hook
+    /// trigger from `main.rs`. No-op for lab/standalone views.
+    pub fn open_clipboard_history(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            desktop.sub_view = desktop_shell::ActiveSubView::ClipboardHistory;
+            desktop.clipboard.enter();
+        }
+    }
+
+    /// Opens the File Search sub-view, pre-filled with `prefill`
+    /// (the root query). No-op for lab/standalone views.
+    pub fn open_file_search(&mut self, prefill: &str) {
+        if let Some(desktop) = &mut self.desktop {
+            desktop.sub_view = desktop_shell::ActiveSubView::FileSearch;
+            desktop.files.enter(prefill);
+        }
+    }
+
+    /// Returns the desktop shell to root search. No-op for
+    /// lab/standalone views.
+    pub fn enter_root(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            desktop.sub_view = desktop_shell::ActiveSubView::Root;
+        }
+    }
+
+    /// The active desktop sub-view (`Root` for lab/standalone).
+    pub fn active_sub_view(&self) -> desktop_shell::ActiveSubView {
+        self.desktop
+            .as_ref()
+            .map(|desktop| desktop.sub_view)
+            .unwrap_or(desktop_shell::ActiveSubView::Root)
     }
 
     /// Moves keyboard focus to the desktop root (`window.focus`).
@@ -411,6 +451,168 @@ impl LauncherView {
         }
     }
 
+    /// Clipboard History sub-view keys (DESK-04B, CLIP-04/05).
+    ///
+    /// Desktop-only: only reached when `sub_view` is
+    /// `ClipboardHistory`, so lab renders never see it.
+    fn handle_clipboard_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        let clip_query = self
+            .desktop
+            .as_ref()
+            .map(|desktop| desktop.clipboard.query.clone())
+            .unwrap_or_default();
+        let rows = clipboard_rows_for(exec, &clip_query);
+        match action {
+            DesktopKeyAction::Escape => {
+                self.enter_root();
+            }
+            DesktopKeyAction::Activate => {
+                let Some(desktop) = &self.desktop else {
+                    return;
+                };
+                let Some(row) = rows.get(desktop.clipboard.selection) else {
+                    cx.notify();
+                    return;
+                };
+                let item = {
+                    let guard = exec.lock().expect("desktop exec lock poisoned");
+                    guard
+                        .desktop_hooks
+                        .as_ref()
+                        .and_then(|hooks| {
+                            hooks
+                                .lock()
+                                .expect("desktop hooks lock poisoned")
+                                .clipboard_store()
+                        })
+                        .and_then(|store| {
+                            store
+                                .lock()
+                                .expect("clipboard store lock poisoned")
+                                .get(&row.id)
+                                .ok()
+                                .flatten()
+                        })
+                };
+                let target_hwnd = exec.lock().expect("desktop exec lock poisoned").target_hwnd;
+                match item.map(|item| desktop_exec::paste_clipboard_item(&item, target_hwnd)) {
+                    Some(desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    }) => {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Some(desktop_exec::ExecOutcome::Failed(err)) => {
+                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                    }
+                    _ => {}
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.pop_char();
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.move_selection(-1, rows.len());
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.move_selection(1, rows.len());
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.push_text(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// File Search sub-view keys (DESK-04B, FILE-01..10).
+    ///
+    /// Desktop-only: only reached when `sub_view` is `FileSearch`.
+    fn handle_file_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match action {
+            DesktopKeyAction::Escape => {
+                self.enter_root();
+            }
+            DesktopKeyAction::Activate => {
+                let selected = self
+                    .desktop
+                    .as_ref()
+                    .and_then(|desktop| desktop.files.selected().cloned());
+                let Some(entry) = selected else {
+                    cx.notify();
+                    return;
+                };
+                match desktop_exec::open_file(&entry) {
+                    desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } => {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    desktop_exec::ExecOutcome::Failed(err) => {
+                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                    }
+                    _ => {}
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.pop_char();
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.move_selection(-1);
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.move_selection(1);
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.push_text(text);
+                }
+            }
+            _ => {}
+        }
+        let _ = exec;
+        cx.notify();
+    }
+
     /// Desktop keyboard handling (DESK-02).
     ///
     /// Only attached when `desktop` is `Some` ([`Self::desktop`]), via
@@ -451,6 +653,9 @@ impl LauncherView {
             match action {
                 DesktopKeyAction::Escape | DesktopKeyAction::QuickAi => {
                     quick_ai.lock().expect("quick ai lock poisoned").exit();
+                    if let Some(desktop) = &mut self.desktop {
+                        desktop.sub_view = desktop_shell::ActiveSubView::Root;
+                    }
                     cx.notify();
                 }
                 DesktopKeyAction::Backspace => {
@@ -472,14 +677,30 @@ impl LauncherView {
             }
             return;
         }
+        // DESK-04B: Clipboard History / File Search sub-views own keys
+        // while active. Esc returns to root search; typing filters;
+        // Up/Down select; Enter pastes (clipboard) or opens (files)
+        // and hides the launcher.
+        if self.active_sub_view() == desktop_shell::ActiveSubView::ClipboardHistory {
+            self.handle_clipboard_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
+        if self.active_sub_view() == desktop_shell::ActiveSubView::FileSearch {
+            self.handle_file_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
         match action {
             DesktopKeyAction::QuickAi => {
                 quick_ai
                     .lock()
                     .expect("quick ai lock poisoned")
                     .enter(&snapshot.query);
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.sub_view = desktop_shell::ActiveSubView::QuickAi;
+                }
                 cx.notify();
             }
+
             DesktopKeyAction::Ignore => {}
             DesktopKeyAction::Escape => {
                 if snapshot.actions_open {
@@ -540,6 +761,14 @@ impl LauncherView {
                                 view.state().select_page(page);
                             }
                         }
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::OpenClipboardHistory => {
+                        self.open_clipboard_history();
+                        cx.notify();
+                    }
+                    desktop_exec::ExecOutcome::OpenFileSearch => {
+                        self.open_file_search(&snapshot.query);
                         cx.notify();
                     }
                     desktop_exec::ExecOutcome::Quit => {
@@ -698,6 +927,25 @@ impl Render for LauncherView {
                 }
                 drop(qa);
                 return root.child(quick_ai_shell(Arc::clone(&desktop.quick_ai)));
+            }
+        }
+        // DESK-04B: Clipboard History / File Search replace the shell
+        // while active (desktop-only, like Quick AI above).
+        if let Some(desktop) = &self.desktop {
+            match desktop.sub_view {
+                desktop_shell::ActiveSubView::ClipboardHistory => {
+                    let rows = clipboard_rows_for(&desktop.exec, &desktop.clipboard.query);
+                    let query = desktop.clipboard.query.clone();
+                    let selection = desktop.clipboard.selection;
+                    return root.child(clipboard_shell(rows, &query, selection));
+                }
+                desktop_shell::ActiveSubView::FileSearch => {
+                    let hits = desktop.files.hits.clone();
+                    let query = desktop.files.query.clone();
+                    let selection = desktop.files.selection;
+                    return root.child(file_shell(hits, &query, selection));
+                }
+                desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
             }
         }
         if self.settings_open {
@@ -1485,6 +1733,234 @@ fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement {
                 .child(kbd_chip("Ctrl"))
                 .child(kbd_chip("K")),
         )
+}
+
+/// Clipboard rows for the live store behind `exec` (empty when no
+/// store is open — lab/standalone — so the sub-view renders an
+/// empty list instead of panicking).
+fn clipboard_rows_for(
+    exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+    query: &str,
+) -> Vec<desktop_shell::ClipboardRow> {
+    let store = {
+        let guard = exec.lock().expect("desktop exec lock poisoned");
+        guard.desktop_hooks.as_ref().and_then(|hooks| {
+            hooks
+                .lock()
+                .expect("desktop hooks lock poisoned")
+                .clipboard_store()
+        })
+    };
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let store_guard = store.lock().expect("clipboard store lock poisoned");
+    desktop_shell::clipboard_rows(&store_guard, query)
+}
+
+/// Shared inline sub-view shell (DESK-04B): `<- Title` header,
+/// search bar with placeholder, rows and an action footer. All
+/// token colours/sizes. `rows` are `(title, subtitle, tag)`.
+fn subview_shell(
+    title: &str,
+    placeholder: &str,
+    query: &str,
+    rows: &[(String, String, String)],
+    selection: usize,
+    action_label: &str,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let input = &tokens.type_.search_input;
+    let (text, color) = if query.is_empty() {
+        (placeholder.to_owned(), tokens.color.text_tertiary)
+    } else {
+        (query.to_owned(), tokens.color.text_primary)
+    };
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_hidden();
+    if rows.is_empty() {
+        list = list.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(layout.row_height))
+                .child(
+                    div()
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child("No results"),
+                ),
+        );
+    }
+    for (index, (row_title, row_subtitle, row_tag)) in rows.iter().enumerate() {
+        let mut row_div = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(layout.spacing[1]))
+            .h(px(layout.row_height))
+            .px(px(layout.spacing[2]))
+            .mx(px(layout.spacing[1]))
+            .rounded(px(layout.row_radius))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(title_style.size))
+                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(row_title.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .truncate()
+                    .child(row_subtitle.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(tag_style.size))
+                    .font_weight(FontWeight(tag_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .child(row_tag.clone()),
+            );
+        if index == selection {
+            row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+        }
+        list = list.child(row_div);
+    }
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .h(px(layout.search_bar_height))
+                .px(px(layout.spacing[3]))
+                .child(
+                    div()
+                        .text_size(px(title_style.size))
+                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child(format!("<- {title}")),
+                ),
+        )
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .h(px(layout.search_bar_height))
+                .px(px(layout.spacing[3]))
+                .child(zug_glyph(layout.logo_size))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(input.size))
+                        .font_weight(FontWeight(input.weight as f32))
+                        .text_color(gpui_color(color))
+                        .truncate()
+                        .child(text),
+                ),
+        )
+        .child(divider())
+        .child(list)
+        .child(divider())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .h(px(layout.footer_height))
+                .px(px(layout.spacing[3]))
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child(action_label.to_owned())
+                .child(kbd_chip("Enter"))
+                .child("|")
+                .child("Back")
+                .child(kbd_chip("Esc")),
+        )
+}
+
+/// Clipboard History shell (DESK-04B, CLIP-04): `Search clipboard
+/// history...`, preview + kind + source app per row. `Enter` pastes
+/// the selected item, `Esc` returns to root search.
+fn clipboard_shell(
+    rows: Vec<desktop_shell::ClipboardRow>,
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let display: Vec<(String, String, String)> = rows
+        .into_iter()
+        .map(|row| {
+            let kind = row
+                .subtitle
+                .rsplit(" | ")
+                .next()
+                .unwrap_or("Text")
+                .to_owned();
+            (row.title, row.subtitle, kind)
+        })
+        .collect();
+    subview_shell(
+        "Clipboard History",
+        "Search clipboard history...",
+        query,
+        &display,
+        selection,
+        "Paste",
+    )
+}
+
+/// File Search shell (DESK-04B, FILE-01..10): `Search files (or
+/// ext:rs, kind:doc)...`, file name + parent dir per row. `Enter`
+/// opens the selected file, `Esc` returns to root search.
+fn file_shell(
+    hits: Vec<zug_index::entry::FileEntry>,
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let display: Vec<(String, String, String)> = hits
+        .into_iter()
+        .map(|entry| {
+            let tag = if entry.is_dir() { "Folder" } else { "File" }.to_owned();
+            (entry.file_name(), entry.parent_dir(), tag)
+        })
+        .collect();
+    subview_shell(
+        "Search Files",
+        "Search files (or ext:rs, kind:doc)...",
+        query,
+        &display,
+        selection,
+        "Open",
+    )
 }
 
 /// Crisp inline Quick AI shell (DESK-03): Tab-entered view.
