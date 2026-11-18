@@ -12,14 +12,14 @@
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{px, size, App, AppContext, Application, AsyncApp};
 use zug_app::{
     assets::ZugAssets,
     desktop_catalog::DesktopCatalog,
     desktop_exec::DesktopExecContext,
-    desktop_hooks::DesktopHooks,
+    desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
@@ -27,7 +27,37 @@ use zug_app::{
     restore_focus::PreviousFocusTracker,
     taskbar, tray, update, window_lifecycle, LauncherView,
 };
+use zug_config::ConfigStore;
 use zug_lab::LabAppState;
+
+/// How often the poll loop re-reads `config.toml` for per-command
+/// hotkey bindings (SRCH-07). `set_command_hotkeys` ignores an unchanged
+/// set, so this costs one small config re-read per tick until the user
+/// edits the file.
+const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
+
+/// What woke the launcher on this poll tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LauncherEvent {
+    /// Alt+Space (CORE-01) or a bare Win tap (CORE-02): toggle.
+    Toggle,
+    /// Win+V (CLIP-12): show and open Clipboard History.
+    OpenClipboardHistory,
+    /// Per-command hotkey (SRCH-07): show and run that command id.
+    RunCommand(String),
+}
+
+/// Applies the per-command hotkeys (SRCH-07) for `snapshot`.
+///
+/// `DesktopHooks::set_command_hotkeys` closes the previous handles first
+/// and is a no-op for an unchanged set, so this is safe to call from the
+/// startup path and from the poll loop's config re-read.
+fn apply_command_hotkeys(hooks: &Arc<Mutex<DesktopHooks>>, snapshot: &zug_config::ConfigSnapshot) {
+    let bindings = desktop_hooks::command_hotkeys_from_config(snapshot);
+    if let Ok(mut guard) = hooks.lock() {
+        guard.set_command_hotkeys(bindings);
+    }
+}
 
 /// Places the pre-warmed popup on the cursor screen at token size.
 ///
@@ -43,6 +73,28 @@ fn place_and_resize(hwnd: isize, handle: &gpui::WindowHandle<LauncherView>, cx: 
     let _ = handle.update(cx, |_, window, _| {
         window.resize(target);
     });
+}
+
+/// Hides a visible launcher: close the view state, hide the warm window,
+/// restore the previous focus and put the taskbar back. This is the one
+/// hide path the Toggle trigger and a hold-to-show release both use.
+fn hide_visible_launcher(
+    desktop_state: &LabAppState,
+    warm: &mut window_lifecycle::PreWarmWindow,
+    previous_focus: &mut PreviousFocusTracker,
+    taskbar_controller: &mut taskbar::TaskbarController,
+) {
+    desktop_state.close();
+    let _ = warm.toggle();
+    let _ = previous_focus.restore_on_hide();
+    let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Whether a poll tick's hold-to-show release hides the launcher: only a
+/// release of a launcher that is currently visible does anything, and a
+/// release never dispatches a command.
+fn hold_release_hides(released: bool, visible: bool) -> bool {
+    released && visible
 }
 
 fn main() -> ExitCode {
@@ -131,10 +183,17 @@ fn main() -> ExitCode {
                 .expect("failed to open the pre-warmed Zug launcher window");
             let hwnd = window_lifecycle::discover_main_hwnd().unwrap_or(0);
             // DESK-04B: register the launcher window for clipboard
-            // updates (CLIP-01) once the HWND is known.
-            if let Ok(hooks) = desktop_hooks.lock() {
+            // updates (CLIP-01) once the HWND is known, register our own
+            // window so a window command can never move the launcher
+            // itself, and install the per-command hotkeys (SRCH-07).
+            if let Ok(mut hooks) = desktop_hooks.lock() {
                 hooks.set_clipboard_window(hwnd);
             }
+            if let Ok(mut guard) = exec_ctx.lock() {
+                guard.own_hwnd = Some(hwnd);
+            }
+            let hotkey_config = ConfigStore::from_env();
+            apply_command_hotkeys(&desktop_hooks, &hotkey_config.snapshot());
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
             place_and_resize(hwnd, &handle, cx);
             let hotkey = AppHotkey::try_install();
@@ -199,6 +258,9 @@ fn main() -> ExitCode {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
                 let mut cx = cx.clone();
+                // SRCH-07: when the per-command hotkeys were last re-read
+                // from `hotkey_config` (see the loop below).
+                let mut last_hotkey_refresh = Instant::now();
                 async move {
                     loop {
                         cx.background_executor()
@@ -209,6 +271,16 @@ fn main() -> ExitCode {
                         }
                         if quit_requested.swap(false, Ordering::Relaxed) {
                             let _ = tray::hide_tray_icon(hwnd, tray::TRAY_UID);
+                            // Let an in-flight paste finish its clipboard restore,
+                            // within a bounded wait.
+                            if let Ok(guard) = exec_ctx.lock() {
+                                let detached = guard.shutdown_pastes();
+                                if detached > 0 {
+                                    eprintln!(
+                                        "zug: {detached} paste worker(s) still running at quit"
+                                    );
+                                }
+                            }
                             let _ = cx.update(|cx| cx.quit());
                             break;
                         }
@@ -227,147 +299,122 @@ fn main() -> ExitCode {
                             .lock()
                             .map(|guard| guard.game_mode_paused)
                             .unwrap_or(false);
+                        // One trigger per tick, in priority order: the
+                        // launcher hotkey (CORE-01), a bare Win tap
+                        // (CORE-02), Win+V (CLIP-12), then a
+                        // per-command hotkey (SRCH-07). All of them are
+                        // no-ops unless the matching hook is live (never
+                        // in lab: lab returned before this branch).
+                        let mut event: Option<LauncherEvent> = None;
+                        // SRCH-07 hold-to-show: a hold's release arrives as
+                        // `Hide` from the same ordered queue as its `Show`,
+                        // so it is only ever taken after that show.
+                        let mut hold_released = false;
                         if hotkey.try_recv().is_some()
                             && !manual_paused
                             && !game_monitor.should_pause_hotkey(true)
                         {
-                            if !warm.state().is_visible() {
-                                previous_focus.capture_before_show();
-                                if let Ok(mut guard) = exec_ctx.lock() {
-                                    guard.target_hwnd = previous_focus.previous();
+                            event = Some(LauncherEvent::Toggle);
+                        }
+                        if event.is_none() {
+                            if let Ok(hooks) = desktop_hooks.lock() {
+                                if hooks.poll_start_menu_tap() {
+                                    event = Some(LauncherEvent::Toggle);
+                                } else if hooks.poll_winv() {
+                                    event = Some(LauncherEvent::OpenClipboardHistory);
+                                } else {
+                                    match hooks.poll_command_hotkey() {
+                                        Some(CommandHotkeyTrigger::Show(command_id)) => {
+                                            event = Some(LauncherEvent::RunCommand(command_id));
+                                        }
+                                        Some(CommandHotkeyTrigger::Hide(_)) => {
+                                            hold_released = true;
+                                        }
+                                        None => {}
+                                    }
                                 }
-                                desktop_state.open();
-                                // DESK-03: re-pin before every show (see note).
-                                let _ = placement::place_on_target(
-                                    hwnd,
-                                    zug_platform::monitor::MonitorTarget::Cursor,
+                            }
+                        }
+                        // SRCH-07: pick up a config edit (it may add or
+                        // disable per-command chords) every couple of
+                        // seconds. A parse error keeps the last good
+                        // snapshot; `set_command_hotkeys` ignores an
+                        // unchanged set, so no handles churn.
+                        if last_hotkey_refresh.elapsed() >= COMMAND_HOTKEY_REFRESH {
+                            last_hotkey_refresh = Instant::now();
+                            let _ = hotkey_config.reload();
+                            apply_command_hotkeys(&desktop_hooks, &hotkey_config.snapshot());
+                        }
+                        match event {
+                            // A toggle on a visible launcher hides it.
+                            Some(LauncherEvent::Toggle) if warm.state().is_visible() => {
+                                hide_visible_launcher(
+                                    &desktop_state,
+                                    &mut warm,
+                                    &mut previous_focus,
+                                    &mut taskbar_controller,
                                 );
-                                let layout = &zug_ui::Tokens::get().layout;
-                                let target =
-                                    size(px(layout.window_width), px(layout.window_height));
-                                let _ = handle.update(&mut cx, |_, window, _| {
-                                    window.resize(target);
-                                });
-                                let _ = warm.toggle();
-                                let _ = taskbar_controller.on_launcher_open();
-                                let _ = handle.update(&mut cx, |view, window, cx| {
-                                    view.focus_desktop(window);
+                            }
+                            Some(event) => {
+                                if !warm.state().is_visible() {
+                                    previous_focus.capture_before_show();
+                                    if let Ok(mut guard) = exec_ctx.lock() {
+                                        guard.target_hwnd = previous_focus.previous();
+                                    }
+                                    desktop_state.open();
+                                    // DESK-03: re-pin before every show
+                                    // (see `place_and_resize`).
+                                    let _ = placement::place_on_target(
+                                        hwnd,
+                                        zug_platform::monitor::MonitorTarget::Cursor,
+                                    );
+                                    let layout = &zug_ui::Tokens::get().layout;
+                                    let target =
+                                        size(px(layout.window_width), px(layout.window_height));
+                                    let _ = handle.update(&mut cx, |_, window, _| {
+                                        window.resize(target);
+                                    });
+                                    let _ = warm.toggle();
+                                    let _ = taskbar_controller.on_launcher_open();
+                                }
+                                // The view owns the routing: a Toggle
+                                // always lands on root search, Win+V on
+                                // Clipboard History, and a command id
+                                // through `dispatch_command_hotkey`
+                                // (sub-views, Settings, Quick AI, apps,
+                                // system commands, quit).
+                                let _ = handle.update(&mut cx, move |view, window, cx| {
+                                    let keep_visible = match event {
+                                        LauncherEvent::Toggle => {
+                                            view.enter_root();
+                                            true
+                                        }
+                                        LauncherEvent::OpenClipboardHistory => {
+                                            view.open_clipboard_history();
+                                            true
+                                        }
+                                        LauncherEvent::RunCommand(command_id) => {
+                                            view.dispatch_command_hotkey(&command_id, cx)
+                                        }
+                                    };
+                                    if keep_visible {
+                                        view.focus_desktop(window);
+                                    }
                                     cx.notify();
                                 });
-                            } else {
-                                desktop_state.close();
-                                let _ = warm.toggle();
-                                let _ = previous_focus.restore_on_hide();
-                                let _ = taskbar_controller.on_launcher_close();
                             }
+                            None => {}
                         }
-                        // DESK-04B: desktop hook triggers. A bare-Win
-                        // tap toggles Zug (Start Menu replacement);
-                        // Win+V opens Zug directly to Clipboard
-                        // History; a per-command hotkey opens Zug on
-                        // its command's sub-view when it has one.
-                        // All three are no-ops unless the matching
-                        // hook is live (never in lab: lab returned
-                        // before this branch).
-                        let start_menu_tap = desktop_hooks
-                            .lock()
-                            .map(|hooks| hooks.poll_start_menu_tap())
-                            .unwrap_or(false);
-                        if start_menu_tap {
-                            if warm.state().is_visible() {
-                                desktop_state.close();
-                                let _ = warm.toggle();
-                                let _ = previous_focus.restore_on_hide();
-                                let _ = taskbar_controller.on_launcher_close();
-                            } else {
-                                previous_focus.capture_before_show();
-                                if let Ok(mut guard) = exec_ctx.lock() {
-                                    guard.target_hwnd = previous_focus.previous();
-                                }
-                                desktop_state.open();
-                                let _ = placement::place_on_target(
-                                    hwnd,
-                                    zug_platform::monitor::MonitorTarget::Cursor,
-                                );
-                                let layout = &zug_ui::Tokens::get().layout;
-                                let target =
-                                    size(px(layout.window_width), px(layout.window_height));
-                                let _ = handle.update(&mut cx, |_, window, _| {
-                                    window.resize(target);
-                                });
-                                let _ = warm.toggle();
-                                let _ = taskbar_controller.on_launcher_open();
-                                let _ = handle.update(&mut cx, |view, window, cx| {
-                                    view.enter_root();
-                                    view.focus_desktop(window);
-                                    cx.notify();
-                                });
-                            }
-                        }
-                        let winv_triggered = desktop_hooks
-                            .lock()
-                            .map(|hooks| hooks.poll_winv())
-                            .unwrap_or(false);
-                        if winv_triggered {
-                            if !warm.state().is_visible() {
-                                previous_focus.capture_before_show();
-                                if let Ok(mut guard) = exec_ctx.lock() {
-                                    guard.target_hwnd = previous_focus.previous();
-                                }
-                                desktop_state.open();
-                                let _ = placement::place_on_target(
-                                    hwnd,
-                                    zug_platform::monitor::MonitorTarget::Cursor,
-                                );
-                                let layout = &zug_ui::Tokens::get().layout;
-                                let target =
-                                    size(px(layout.window_width), px(layout.window_height));
-                                let _ = handle.update(&mut cx, |_, window, _| {
-                                    window.resize(target);
-                                });
-                                let _ = warm.toggle();
-                                let _ = taskbar_controller.on_launcher_open();
-                            }
-                            let _ = handle.update(&mut cx, |view, window, cx| {
-                                view.open_clipboard_history();
-                                view.focus_desktop(window);
-                                cx.notify();
-                            });
-                        }
-                        let command_hotkey = desktop_hooks
-                            .lock()
-                            .map(|hooks| hooks.poll_command_hotkey())
-                            .ok()
-                            .flatten();
-                        if let Some(command_id) = command_hotkey {
-                            if !warm.state().is_visible() {
-                                previous_focus.capture_before_show();
-                                if let Ok(mut guard) = exec_ctx.lock() {
-                                    guard.target_hwnd = previous_focus.previous();
-                                }
-                                desktop_state.open();
-                                let _ = placement::place_on_target(
-                                    hwnd,
-                                    zug_platform::monitor::MonitorTarget::Cursor,
-                                );
-                                let layout = &zug_ui::Tokens::get().layout;
-                                let target =
-                                    size(px(layout.window_width), px(layout.window_height));
-                                let _ = handle.update(&mut cx, |_, window, _| {
-                                    window.resize(target);
-                                });
-                                let _ = warm.toggle();
-                                let _ = taskbar_controller.on_launcher_open();
-                            }
-                            let _ = handle.update(&mut cx, |view, window, cx| {
-                                match command_id.as_str() {
-                                    "clipboard-history" => view.open_clipboard_history(),
-                                    "search-files" => view.open_file_search(""),
-                                    _ => view.enter_root(),
-                                }
-                                view.focus_desktop(window);
-                                cx.notify();
-                            });
+                        // SRCH-07 hold-to-show: the release of a held chord
+                        // hides a visible launcher. It never dispatches a
+                        // command.
+                        if hold_release_hides(hold_released, warm.state().is_visible()) {
+                            hide_visible_launcher(
+                                &desktop_state,
+                                &mut warm,
+                                &mut previous_focus,
+                                &mut taskbar_controller,
+                            );
                         }
                     }
                 }
@@ -379,4 +426,20 @@ fn main() -> ExitCode {
         lab.finish();
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hold_release_hides_only_a_visible_launcher() {
+        // A release of a visible launcher hides it.
+        assert!(hold_release_hides(true, true));
+        // A release while hidden (already closed by Esc, say) does nothing.
+        assert!(!hold_release_hides(true, false));
+        // No release, no hide, visible or not.
+        assert!(!hold_release_hides(false, true));
+        assert!(!hold_release_hides(false, false));
+    }
 }
