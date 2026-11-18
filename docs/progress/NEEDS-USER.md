@@ -2,6 +2,55 @@
 
 Items that require human intervention (admin/UAC, real-Windows checks conflicting with Raycast, accounts/keys, or 3x repeated failures).
 
+## Option A desktop acceptance checklist (2026-11-18)
+
+These are user-run checks, not automated test results. Leave the affected feature boxes and statuses unchanged until the checks succeed. Keep the deferred visual polish pass separate.
+
+### Elevated PowerShell: FILE-01 indexer
+
+Run from an **Administrator PowerShell** after the debug binaries have been rebuilt:
+
+```powershell
+Set-Location 'C:\Users\Thepr\orca\Zug-Launcher'
+Remove-Item Env:ZUG_LAB, Env:ZUG_DRY_RUN -ErrorAction SilentlyContinue
+# Real MFT scan, without --allow-fallback: require source=MFT and elapsed_ms < 3000.
+& .\target\debug\zug-indexer.exe --scan-once --volume C: --db "$env:TEMP\zug-user-mft-check.db"
+# Inspect before installing; if the service already exists, keep its configuration.
+sc.exe query zug-indexer
+sc.exe qc zug-indexer
+# ONLY if query returned error 1060 (service does not exist):
+sc.exe create zug-indexer binPath= '"C:\Users\Thepr\orca\Zug-Launcher\target\debug\zug-indexer.exe" --service --volume C:' start= auto obj= LocalSystem
+sc.exe start zug-indexer
+sc.exe query zug-indexer
+```
+
+Require `RUNNING`. In standard-user Zug, search for a file outside Desktop/Documents/Downloads (for example a known file under `C:\Windows\System32`) to prove the named-pipe service path rather than the fallback walker. Create, rename, and delete a disposable file and verify Search Files tracks each change. Stop/start the service with `sc.exe stop zug-indexer` / `sc.exe start zug-indexer`; require a prompt transition to `STOPPED`, then `RUNNING`, including when no pipe client is connected. Reboot at a convenient time, verify the auto-start service and repeat a search/change check. Record MFT timing and USN/reboot results before marking FILE-01 and its dependents done. If an existing service uses a different binary, inspect its path and deliberately update that configuration before claiming these rebuilt binaries were tested.
+
+### Elevated editor: WINT-11 hosts block
+
+Start a focus session with test domains, inspect the staged file (`$env:ZUG_FOCUS_HOSTS`, or `$env:TEMP\zug-focus-hosts` when unset), and back up `%SystemRoot%\System32\drivers\etc\hosts`. In an elevated editor, merge **only** the generated `# >>> ZUG-FOCUS-BEGIN` through `# <<< ZUG-FOCUS-END` section into the real hosts file, preserving all unrelated entries. Run `ipconfig /flushdns`, verify the chosen test domains are blocked, then remove only that marker section and flush DNS again to verify restoration. Zug deliberately refuses to write the live hosts file; this remains a manual user step. Do not overwrite the real hosts file with the staging file.
+
+### Standard-user PowerShell: Raycast closed
+
+Close Raycast and any older Zug instance yourself before starting the rebuilt launcher; use a **non-elevated** PowerShell so clipboard paste is tested at the usual integrity level:
+
+```powershell
+Set-Location 'C:\Users\Thepr\orca\Zug-Launcher'
+Remove-Item Env:ZUG_LAB, Env:ZUG_DRY_RUN -ErrorAction SilentlyContinue
+& .\target\debug\zug.exe
+```
+
+1. **Clipboard capture / paste:** copy distinct plain text from two apps; open Clipboard History and verify a single entry per copy with correct source attribution. Paste an older entry into a disposable Notepad document; require the selected text, restored previous clipboard after the paste delay, and no new history entry for Zug's own write/restore. Repeat two pastes promptly. Move focus during a paste and confirm no text is injected into the wrong window; a failed/UIPI-blocked paste must report an error and attempt clipboard restoration. Do not use real secrets for privacy checks.
+2. **CLIP-12:** enable Replace Win+V; press Win+V and require Zug Clipboard History with OS history suppressed. Disable it and require ordinary Windows behavior.
+3. **CORE-02:** enable Replace Start Menu; tap left/right Win and the Copilot key if present. Require one Zug activation and no duplicate Start menu; Win chords must still work. Disable afterward.
+4. **SRCH-07:** verify default Ctrl+Alt+Shift+C/F/A/S routes to Clipboard History / Search Files / Quick AI / Settings. Test a configured hold-to-show binding (show after threshold, hide on release, including release before the UI catches up), a modifier double-tap binding, conflicting chords, and a config edit reload. Keep Alt+Space available to the launcher.
+5. **WINT-04:** enable Hyper Key; quick-tap CapsLock and hold CapsLock plus another key. Check tap behavior, Ctrl+Alt+Shift+Win chord behavior, release cleanup, and absence of unintended Office shortcuts. Disable afterward.
+6. **SNIP-01:** enable snippets and type a disposable configured keyword in Notepad; require physical expansion. Repeat in a password field and require suppression. Disable afterward.
+7. **CORE-15:** enable Game Mode, foreground a game/fullscreen window and require launcher hotkeys paused; leave it and require hotkeys resume.
+8. **File search / window commands:** type rapidly in Search Files; require responsive input, newest-query results, and no stale row opening while pending. Verify Move Window Left/Right, Restore, and Switch Windows target the previous app, never Zug or an unrelated window.
+
+The remaining WIN/SYS groups below also need their documented real-hardware checks. No elevated check, hook installation, or live desktop acceptance is implied by the automated lab gate.
+
 - **UI Visual Polish Pass (Deferred — User Request)**: User verified live desktop functionality (`Alt+Space`, Quick AI `Tab`, basic search/WM/SYS) on 2026-11-17 and noted `"we def have to do another ui pass another time"` to tighten visual parity with `docs/reference/raycast-*.png`. Keep `CORE-01` done and schedule a focused UI pass separately.
 
 - **SRCH-07 (Per-command hotkeys — hold-to-show & double-tap)**: Code + conflict detection + 7 state-machine/dry-run unit tests merged on `main` (`crates/zug-search/src/hotkeys.rs`). Needs one real-Windows verification with **Raycast closed** (once per-command hotkeys are bound on desktop, then tick `one real run on Windows works with Raycast closed` in `docs/spec/features/SRCH-07.md` and run `cargo xtask spec status SRCH-07 done`).
