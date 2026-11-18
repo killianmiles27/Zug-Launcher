@@ -1927,9 +1927,7 @@ impl CaptureSession {
             self.tracker.observe(sequence);
             return;
         }
-        let owner = clipboard_owner_app_name();
-        let foreground = capture::foreground_app_name();
-        let source = attribute_clipboard_source(owner.as_deref(), foreground.as_deref());
+        let source = capture_source_app();
         let _ = capture_sequence(
             &mut self.tracker,
             sequence,
@@ -2213,10 +2211,11 @@ unsafe extern "system" fn clipboard_update_wndproc(
 /// per clipboard change.
 ///
 /// Only used when the message-only window cannot be created (and on
-/// non-Windows builds). The foreground app is read in the same iteration
-/// the sequence advanced, and the sequence gate means a poll that finds
-/// the same sequence reads neither the clipboard nor the foreground
-/// window.
+/// non-Windows builds). Attribution resolves through
+/// [`capture_source_app`] (clipboard owner first, foreground only as
+/// a fallback) in the same iteration the sequence advanced, and the
+/// sequence gate means a poll that finds the same sequence reads
+/// neither the clipboard nor the owner/foreground windows.
 fn polling_capture_loop(
     store: Arc<Mutex<ClipboardStore>>,
     shutdown: Arc<AtomicBool>,
@@ -2245,7 +2244,7 @@ fn polling_capture_loop(
         if tracker.last() == Some(sequence) {
             continue;
         }
-        let source = capture::foreground_app_name().unwrap_or_else(|| "Zug".to_owned());
+        let source = capture_source_app();
         let _ = capture_sequence(
             &mut tracker,
             sequence,
@@ -2256,6 +2255,21 @@ fn polling_capture_loop(
             &store,
         );
     }
+}
+
+/// Resolves the source app for one capture — the single attribution
+/// rule both capture paths share, so the live message path and the
+/// polling fallback cannot drift.
+///
+/// The clipboard owner wins (see [`attribute_clipboard_source`]);
+/// the foreground app is only a fallback when Windows names no
+/// owner. Dry-run safe: both lookups record and skip (see
+/// [`clipboard_owner_app_name`]), so this resolves to `"Zug"`
+/// without touching the host.
+fn capture_source_app() -> String {
+    let owner = clipboard_owner_app_name();
+    let foreground = capture::foreground_app_name();
+    attribute_clipboard_source(owner.as_deref(), foreground.as_deref())
 }
 
 /// Source app for a copy, from the clipboard owner and the foreground app.
@@ -2908,6 +2922,62 @@ mod tests {
         // copy.
         assert!(tracker.observe(1));
         assert_eq!(tracker.last(), Some(1));
+    }
+
+    #[test]
+    fn owner_wins_over_foreground_so_a_denied_copy_is_still_filtered() {
+        // Regression for the polling fallback: when the clipboard owner
+        // is a denylisted password manager but the foreground window
+        // already moved to an allowed app, attribution must keep the
+        // owner, so the privacy filter still drops the copy. Both
+        // capture paths share this rule via `capture_source_app`.
+        assert_eq!(
+            attribute_clipboard_source(
+                Some(r"C:\Program Files\1Password\1Password.exe"),
+                Some("Notepad")
+            ),
+            "1Password"
+        );
+        // No owner named: the foreground app is the fallback.
+        assert_eq!(attribute_clipboard_source(None, Some("Notepad")), "Notepad");
+        assert_eq!(attribute_clipboard_source(None, None), "Zug");
+
+        // End to end: the owner-resolved source is filtered, while the
+        // old foreground-only source would have laundered the same copy.
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+        let filter = PrivacyFilter::with_defaults().expect("filter");
+        let owner_source = attribute_clipboard_source(Some("1Password"), Some("Notepad"));
+        let store = Mutex::new(ClipboardStore::in_memory().expect("store"));
+        let mut tracker = SequenceTracker::default();
+        let filtered = capture_sequence(
+            &mut tracker,
+            100,
+            &owner_source,
+            Some(&filter),
+            &SelfWriteGuard::new(),
+            || Ok(vec![text_blob("hunter2")]),
+            &store,
+        );
+        assert_eq!(filtered, Some(CaptureOutcome::Filtered));
+        assert_eq!(store.lock().expect("store").count().expect("count"), 0);
+        // Sanity: the same bytes under the foreground-only attribution
+        // really would have been stored, proving the owner matters.
+        let mut tracker = SequenceTracker::default();
+        let foreground_only = attribute_clipboard_source(None, Some("Notepad"));
+        let captured = capture_sequence(
+            &mut tracker,
+            101,
+            &foreground_only,
+            Some(&filter),
+            &SelfWriteGuard::new(),
+            || Ok(vec![text_blob("hunter2")]),
+            &store,
+        );
+        assert_eq!(captured, Some(CaptureOutcome::Captured));
+        // Dry-run resolver never touches the host.
+        assert_eq!(capture_source_app(), "Zug");
+        restore_dry_run(prior_flag);
     }
 
     #[test]
