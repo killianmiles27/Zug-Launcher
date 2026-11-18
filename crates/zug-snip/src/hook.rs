@@ -1107,6 +1107,9 @@ mod tests {
 
     #[test]
     fn helpers_are_inert_off_windows_and_never_panic() {
+        // `drain_expansions()` touches the shared expansion queue; serialise with
+        // the other queue tests so a parallel run cannot steal their expansion.
+        let _guard = LAB_SWITCH.lock().expect("lab switch lock");
         let _ = translate_key(0x41);
         let _ = is_password_field();
         let _ = foreground_exe_name();
