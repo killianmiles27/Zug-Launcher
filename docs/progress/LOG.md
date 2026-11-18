@@ -95,3 +95,10 @@
 - Verified `cargo test --workspace --no-fail-fast` (`0` failed across all 19 workspace test binaries) and diagnosed the `zug-snip` parallel flake (`crates/zug-snip/src/hook.rs:1108-1114` missing `LAB_SWITCH` mutex around `drain_expansions()`).
 - Completed `DESK-04B-AUDIT3` on `killianmiles27/fix-app-audit` (`efcdbb6`, `cargo xtask check` green via Codex Terra + Pi DeepSeek + Claude Haiku High) covering `WM_CLIPBOARDUPDATE` + `GetClipboardOwner()`, bounded shutdown, `[command_hotkeys]` + `HoldToShow`/`DoubleTapModifier`, pre-`SendInput` focus re-check + async paste errors, pending file-search guard, and 5 new tests.
 - Documented exact pickup plan and lessons learned in `docs/progress/HANDOFF.md` for the next coordinator to run Wonder Max Oracle on `fix-app-audit`, merge it, fix the 1-line `zug-snip` `LAB_SWITCH` guard, re-run `cargo xtask check`, and rebuild `zug.exe` / `zug-indexer.exe`.
+
+## 2026-11-18 - Option A integrated and verified
+- Reviewed all seven app diff files with Muse Ember Max (user waived Oracle), fixed polling clipboard owner attribution (`31c74c5`), merged via `cd1c6ca`, and removed the child worktree/branch and terminals.
+- Merged snippet guard `43f14fd` via `b2f10c0`; 20 consecutive `cargo test -p zug-snip -- --test-threads=16` runs passed all 73 tests each (zero failures).
+- On main, serialized `cargo xtask check` and default-parallel `cargo test --workspace` exited 0: 1,731 passed / 0 failed / 1 ignored doc test each; gate also passed 180-feature spec validation, 170 lab self-checks and UI lint. Initial sandbox-only DACL access failures remain in evidence.
+- Rebuilt zug.exe and zug-indexer.exe (both exit 0), passed srch-07 and clip-12 scenarios, reviewed both contact sheets, and recorded smoke perf deltas and debug warnings in OPTION-A-VERIFICATION.md.
+- Updated STATE/DECISIONS/NEEDS-USER, archived HANDOFF.md, preserved 113 done / 59 in-review / 8 blocked, and left elevated/Raycast-closed acceptance plus deferred visual polish to the user.

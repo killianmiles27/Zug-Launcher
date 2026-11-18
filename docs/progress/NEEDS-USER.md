@@ -13,13 +13,18 @@ Run from an **Administrator PowerShell** after the debug binaries have been rebu
 ```powershell
 Set-Location 'C:\Users\Thepr\orca\Zug-Launcher'
 Remove-Item Env:ZUG_LAB, Env:ZUG_DRY_RUN -ErrorAction SilentlyContinue
-# Real MFT scan, without --allow-fallback: require source=MFT and elapsed_ms < 3000.
+# Real MFT scan, without --allow-fallback: require source=mft and elapsed_ms < 3000.
 & .\target\debug\zug-indexer.exe --scan-once --volume C: --db "$env:TEMP\zug-user-mft-check.db"
 # Inspect before installing; if the service already exists, keep its configuration.
 sc.exe query zug-indexer
+$serviceQueryExit = $LASTEXITCODE
+if ($serviceQueryExit -eq 1060) {
+    sc.exe create zug-indexer binPath= '"C:\Users\Thepr\orca\Zug-Launcher\target\debug\zug-indexer.exe" --service --volume C:' start= auto obj= LocalSystem
+    if ($LASTEXITCODE -ne 0) { throw 'Service creation failed' }
+} elseif ($serviceQueryExit -ne 0) {
+    throw "Service query failed: $serviceQueryExit"
+}
 sc.exe qc zug-indexer
-# ONLY if query returned error 1060 (service does not exist):
-sc.exe create zug-indexer binPath= '"C:\Users\Thepr\orca\Zug-Launcher\target\debug\zug-indexer.exe" --service --volume C:' start= auto obj= LocalSystem
 sc.exe start zug-indexer
 sc.exe query zug-indexer
 ```

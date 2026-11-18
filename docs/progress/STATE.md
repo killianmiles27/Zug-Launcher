@@ -1,20 +1,18 @@
 # Current Progress State
 
-- **Updated:** 2026-11-17 14:01
-- **Current Phase:** Post-build Live Desktop Wiring & Oracle Hardening (Option A — see `docs/progress/HANDOFF.md` for full pickup instructions)
-- **Feature Totals (180 / 180):** `done: 113` · `in-review: 59` · `blocked: 8` · `in-progress: 0` · `not started: 0` · `ready now: 0`
-- **Merged & Oracle-Approved on `main` (`109c458`):**
-  - `CORE-01` verified live by user (`Alt+Space` toggle, `750x474` borderless popup, `Tab` Quick AI, search/WM/SYS) and marked `done` (`6b6ebec`). Deferred dedicated UI visual polish pass requested by user.
-  - `DESK-01..03`, `DESK-04B` (hooks + hyper release hardening, oracle-approved), `DESK-04A` (`zug-indexer` SCM service binary).
-  - `fix-indexer-stop` (`109c458`, Wonder Max Oracle `APPROVE`): race-free `OverlappedPipe` + manual-reset `STOP_EVENT` cancellation in `zug-indexer.rs` + `PIPE_CLIENT_ACCESS_MASK = 0x0012_018B` in `protocol.rs` (fixes non-elevated `ERROR_ACCESS_DENIED (5)` against AU DACL). Verified on `main` (`zug-index` 111 lib + 22 bin passed, `clippy -D warnings` clean).
-- **In Flight (Ready for Final Oracle Audit & Merge):**
-  - `killianmiles27/fix-app-audit` @ `efcdbb6` (`C:/Users/Thepr/orca/workspaces/Zug-Launcher/fix-app-audit`, clean working tree, `cargo xtask check` exit `0` — awaiting final **Wonder Max** / `zug-oracle` audit before merge).
-- **Known Test Issue to Fix After `fix-app-audit` Merge:**
-  - `crates/zug-snip/src/hook.rs:1108-1114` (`helpers_are_inert_off_windows_and_never_panic`) calls `drain_expansions()` without `LAB_SWITCH` mutex, racing with `shared_expansions_drain_from_calling_thread` under parallel `cargo test`. (`cargo test --workspace --no-fail-fast` passed `0 failed` across all 19 workspace binaries.)
-- **Blocked (8 — merged on `main`, awaiting human real-Windows w/ Raycast closed or elevated admin run; see `docs/progress/NEEDS-USER.md`):**
-  - `CORE-02`, `CORE-15`, `SRCH-07`, `WINT-04`, `CLIP-12`, `SNIP-01` (safe real-Windows hook/hotkey checks with Raycast closed)
-  - `WINT-11` (user elevated `hosts` merge), `FILE-01` (user elevated `zug-indexer` SCM install + live C: MFT/USN timing check)
-- **Next Plan:**
-  1. Audit `killianmiles27/fix-app-audit` (`main...HEAD`) with Wonder Max Oracle (or `zug-oracle` after Codex quota resets at 4:00 PM) until `APPROVE`.
-  2. Merge `fix-app-audit` onto `main`, remove child worktree, fix `zug-snip` `LAB_SWITCH` guard in `crates/zug-snip/src/hook.rs`.
-  3. Run `RUST_TEST_THREADS=1 cargo xtask check` + `cargo test --workspace`, rebuild `zug.exe` + `zug-indexer.exe`, and hand final real-Windows/admin checks back to user.
+- **Updated:** 2026-11-18
+- **Current phase:** Option A code integration and automated verification complete; real-Windows acceptance remains with the user.
+- **Feature totals (180 / 180):** `done: 113`, `in-review: 59`, `blocked: 8`, `in-progress: 0`, `not started: 0`, `ready now: 0`. No feature was promoted based on automated tests alone.
+- **Merged on main:** app merge `cd1c6ca` through `31c74c5` (prior audit fixes plus Ember's owner-first clipboard polling fix); snippet merge `b2f10c0` from `43f14fd` (LAB_SWITCH guard). The app child worktree, its branch, temporary audit files and terminals were removed.
+- **Review:** coordinator and Muse Ember Max reviewed the full seven-file app diff with no remaining blocking finding. The user explicitly waived the separate Oracle requirement on 2026-11-18; no Oracle APPROVE is claimed.
+- **Verified on main:**
+  - Snippet suite: 20 consecutive `cargo test -p zug-snip -- --test-threads=16` runs, 73 passed each, zero failures (1,460 executions).
+  - `RUST_TEST_THREADS=1 cargo xtask check`: exit 0; fmt, workspace clippy, 1,731 tests, 180-feature spec validation, perf smoke, 170 lab self-checks and UI lint passed. One doc test intentionally ignored.
+  - Default-parallel `cargo test --workspace`: exit 0; 1,731 passed, zero failed, one ignored doc test, 23 nonempty unit/integration binaries.
+  - `cargo build -p zug-app` and `cargo build -p zug-index --bin zug-indexer`: exit 0; rebuilt `target/debug/zug.exe` and `target/debug/zug-indexer.exe` without starting live desktop mode or SCM.
+  - `srch-07` and `clip-12` scenarios passed and both contact sheets were visually reviewed. Desktop hook/clipboard behavior still needs user acceptance.
+- **Evidence and limits:** [OPTION-A-VERIFICATION.md](OPTION-A-VERIFICATION.md), raw logs in `target/option-a-20261118/`. The initial sandbox gate failed two production pipe-DACL tests with access denied; the full gate passed outside that sandbox. Debug perf smoke still warns about RAM and cold start; release performance is not certified.
+- **Blocked features unchanged:** `CORE-02`, `CORE-15`, `SRCH-07`, `WINT-04`, `CLIP-12`, `SNIP-01` need Raycast-closed checks; `WINT-11` and `FILE-01` need admin steps. [NEEDS-USER.md](NEEDS-USER.md) contains exact commands and checklists, including the other WIN/SYS groups still in review.
+- **In flight:** none.
+- **Next:** user desktop/admin acceptance, then tick only verified feature boxes/statuses. A separate Raycast-parity visual polish pass remains deferred at the user's request.
+- **Historical handoff:** [archive/2026-11-17-HANDOFF.md](archive/2026-11-17-HANDOFF.md); pickup instructions there are superseded.
