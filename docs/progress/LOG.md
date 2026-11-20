@@ -110,3 +110,10 @@
 - Verified full `RUST_TEST_THREADS=1 cargo xtask check` green on `main` (fmt, clippy `-D warnings`, workspace tests, 180-feature spec check, perf smoke, 170 lab self-checks, `ui-lint` clean) and rebuilt `target/debug/zug.exe`.
 - Visually reviewed integrated contact sheets (`srch-01`, `srch-10`, `srch-calc-01`, `core-22`) against `docs/reference/raycast-*.png`: 22 vector SVGs, luminous glass-bordered selection, 1px vertical footer divider, two-pane split Calculator card, bottom-right bordered Action Panel with split keycaps, unified sub-view top bar + two-pane Clipboard History, and Raycast-parity Settings window with grouped sidebar, real toggle switches, and card dividers.
 - Feature counts preserved (`113` done, `59` in-review, `8` blocked); next options are user real-Windows acceptance checks (`docs/progress/NEEDS-USER.md`) or release build & strict `cargo xtask perf` certification.
+
+
+## 2026-11-20 — Deep Raycast Visual Overhaul, Icons/App Filter, Settings Parity & Codex Performance Hillclimb
+- Dispatched 4 parallel isolated agents: **Codex (`gpt-6.2-sol` medium)** for `perf-hillclimb` (`5632fd9`) + 3 **Pi (`muse-ember-1.0:max`)** workers for `ui-overhaul-root` (`3200d4e`), `icons-and-apps` (`0589139`), and `settings-parity` (`60aeadd`).
+- Merged all 4 slices cleanly with zero conflicts, fixed cross-slice lints/ranking/theme sync (`ecb40d4`, `ddf6c78`, `fb34860`, `9e550da`), and closed/removed all 4 worker terminals and worktrees.
+- Verified full `RUST_TEST_THREADS=1 cargo xtask check` green on `main` (fmt, clippy `-D warnings`, all workspace tests, 180-feature spec check, perf smoke, 170 lab self-checks, `ui-lint` clean) and built optimized **`target/release/zug.exe`** (28.5 MiB, `opt-level=3`, `lto="thin"`, `strip="symbols"`).
+- Visually reviewed all 4 integrated contact sheets (`run-26224`, `run-11172`, `run-15024`, `run-20796`) against the user's 13 Raycast screenshots: flush caret, calm obsidian glass, flat borderless selection, clean footer, solid squircle icons + clean monochrome settings glyphs, and full Raycast Settings parity.
