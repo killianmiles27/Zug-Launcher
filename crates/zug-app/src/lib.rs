@@ -618,6 +618,7 @@ impl LauncherView {
     /// Search routes, quits and plain `execute_desktop_row`
     /// outcomes. Shared by the `Activate` arm and the Action
     /// Panel's primary action.
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
     fn activate_selected_row(
         &mut self,
         snapshot: &StateSnapshot,
@@ -696,6 +697,7 @@ impl LauncherView {
     /// toggles the favorite; `copy-*` copies to the clipboard
     /// (dry-run safe / test sink) with a toast; anything else
     /// reports a clear toast instead of doing nothing.
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
     fn execute_selected_action(
         &mut self,
         snapshot: &StateSnapshot,
@@ -756,7 +758,13 @@ impl LauncherView {
             }
             _ if action.is_primary() || action.id == "run" => {
                 self.activate_selected_row(
-                    snapshot, state, exec, hide_requested, quit_requested, quick_ai, cx,
+                    snapshot,
+                    state,
+                    exec,
+                    hide_requested,
+                    quit_requested,
+                    quick_ai,
+                    cx,
                 );
             }
             _ => {
@@ -1105,12 +1113,24 @@ impl LauncherView {
                 }
                 if snapshot.actions_open {
                     self.execute_selected_action(
-                        &snapshot, &state, &exec, &hide_requested, &quit_requested, &quick_ai, cx,
+                        &snapshot,
+                        &state,
+                        &exec,
+                        &hide_requested,
+                        &quit_requested,
+                        &quick_ai,
+                        cx,
                     );
                     return;
                 }
                 self.activate_selected_row(
-                    &snapshot, &state, &exec, &hide_requested, &quit_requested, &quick_ai, cx,
+                    &snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
                 );
             }
             DesktopKeyAction::Backspace => {
