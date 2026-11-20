@@ -807,9 +807,9 @@ name = "Zug Night"
 [color]
 window_tint = "#060A16B8"
 window_tint_compact = "#060A16CC"
-glass_border = "#7896DC29"
-glass_rim_top = "#AAC8FF38"
-glass_sheen = "#5A8CFF1A"
+glass_border = "#FFFFFF1A"
+glass_rim_top = "#FFFFFF14"
+glass_sheen = "#4C8DFF0A"
 accent = "#4C8DFF"
 accent_strong = "#2F6BFF"
 accent_soft = "#4C8DFF2E"
@@ -827,7 +827,7 @@ success = "#3DDC97"
 warning = "#FFB547"
 
 [glass]
-rim_fade_fraction = 0.40
+rim_fade_fraction = 0.18
 sheen_angle_deg = 135
 noise_opacity = 0.02
 shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
