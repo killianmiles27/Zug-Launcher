@@ -158,8 +158,9 @@ pub fn caret() -> impl IntoElement {
 
 /// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 4 px radius).
 ///
-/// Tight Raycast keycap (UI-OVERHAUL): 20 px tall, `px(6) py(2)`,
-/// 11 px label, centered so `Tab` / `Ctrl` / `K` read as one unit.
+/// Tight tactile keycap: 20 px tall, 20 px min-width so single symbols
+/// (`↵`, `K`) read as square caps while wider labels (`Ctrl`, `Tab`, `Esc`)
+/// expand naturally with balanced horizontal padding.
 pub fn kbd_chip(label: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     div()
@@ -168,6 +169,7 @@ pub fn kbd_chip(label: &str) -> impl IntoElement {
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .min_w(px(20.0))
         .h(px(20.0))
         .px(px(6.0))
         .rounded(px(4.0))
@@ -175,7 +177,7 @@ pub fn kbd_chip(label: &str) -> impl IntoElement {
         .border(px(glass::hairline_thickness()))
         .border_color(gpui_color(tokens.color.kbd_border))
         .text_size(px(11.0))
-        .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
+        .font_weight(FontWeight(500.0))
         .text_color(gpui_color(tokens.color.text_secondary))
         .child(label.to_owned())
 }
@@ -368,16 +370,17 @@ pub fn result_list(
     list
 }
 
-/// `section_header` type token as a header line.
+/// `section_header` type token as a header line, aligned on the exact
+/// `x = 20` rail (`list px(8) + header px(12)`) with row icons below.
 pub fn section_header(title: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     let style = &tokens.type_.section_header;
     div()
-        .px(px(tokens.layout.spacing[3]))
+        .px(px(tokens.layout.spacing[2]))
         .pt(px(tokens.layout.spacing[1]))
         .pb(px(tokens.layout.spacing[0]))
         .text_size(px(style.size))
-        .font_weight(FontWeight(style.weight as f32))
+        .font_weight(FontWeight(500.0))
         .text_color(gpui_color(tokens.color.text_tertiary))
         .child(title.to_owned())
 }
@@ -425,6 +428,9 @@ fn list_row(
 
 /// One 40 px result row: single horizontal line (DESK-03, Raycast
 /// parity) — icon, `Title` + inline `Subtitle`, unboxed type label.
+///
+/// Aligned on the `x = 20` rail (`list px(8) + row px(12)`) with the
+/// section header above, while the selection pill spans `8..742`.
 fn result_row(row: &Row, selected: bool, query: &str) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -436,14 +442,12 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .gap(px(layout.spacing[2]))
         .h(px(layout.row_height))
         .px(px(layout.spacing[2]))
-        .mx(px(layout.spacing[1]))
         .rounded(px(layout.row_radius));
     if selected {
         // Calm Raycast highlight: neutral translucent white
-        // (`text_primary` at 8% ≈ `#FFFFFF14`), flat with NO outer
-        // border — never a neon-blue outline (UI-OVERHAUL).
+        // (`text_primary` at 10%), flat with NO outer border.
         let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-        row_div = row_div.bg(hl.opacity(0.08));
+        row_div = row_div.bg(hl.opacity(0.10));
     } else {
         row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
     }
@@ -490,6 +494,7 @@ fn result_middle(row: &Row, selected: bool, query: &str) -> Div {
     let title_style = &tokens.type_.row_title;
     let subtitle_style = &tokens.type_.row_subtitle;
     let tag_style = &tokens.type_.type_tag;
+    let title_weight = if selected { 600.0 } else { 500.0 };
     let mut line = div()
         .flex()
         .flex_row()
@@ -500,7 +505,7 @@ fn result_middle(row: &Row, selected: bool, query: &str) -> Div {
         .child(
             div()
                 .text_size(px(title_style.size))
-                .font_weight(FontWeight(title_style.weight as f32))
+                .font_weight(FontWeight(title_weight))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .truncate()
                 .child(row.title.clone()),
@@ -569,7 +574,11 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
     let style = &tokens.type_.row_subtitle;
     let tag = &tokens.type_.type_tag;
     let label = primary_action_label(selected_row);
-    let is_noise = toast_text.is_empty() || matches!(toast_text, "Ready" | "Zug opened");
+    let is_noise = toast_text.is_empty()
+        || matches!(
+            toast_text,
+            "Ready" | "Zug opened" | "Actions open" | "Actions closed"
+        );
     let mut left = div()
         .flex()
         .flex_row()
@@ -605,12 +614,12 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .child(
                     div()
                         .text_size(px(tag.size))
-                        .font_weight(FontWeight(600.0))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(label),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(v_divider(12.0))
+                .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
                 .child(
                     div()
                         .text_size(px(tag.size))

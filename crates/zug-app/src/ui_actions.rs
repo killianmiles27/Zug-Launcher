@@ -1,6 +1,6 @@
 //! Action Panel (`Ctrl+K`) overlay (SRCH-10, UI-POLISH).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use gpui::{div, px, Div, FontWeight, InteractiveElement, ParentElement, Styled};
 use zug_lab::state::{Row, StateSnapshot};
@@ -20,6 +20,19 @@ use crate::{gpui_color, search};
 /// highlights that row. Lab / standalone callers never set it, so it
 /// stays at the historical `0` (primary first).
 static CURRENT_ACTION_SELECTION: AtomicUsize = AtomicUsize::new(0);
+
+/// Pop-in progress (`0.0..=1.0`, stored as `f32::to_bits`) for the Action Panel.
+/// Lab/standalone keep `1.0` (fully settled); desktop animates smoothly over 90 ms.
+static CURRENT_OPEN_PROGRESS: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0_f32
+
+/// Publishes the desktop Action Panel pop-in progress (`0.0..=1.0`).
+pub fn set_open_progress(progress: f32) {
+    CURRENT_OPEN_PROGRESS.store(progress.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+fn current_open_progress() -> f32 {
+    f32::from_bits(CURRENT_OPEN_PROGRESS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+}
 
 /// Publishes the desktop view's Action Panel selection for the next
 /// render ([`action_panel`] reads it). Called from
@@ -139,11 +152,14 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
     let actions = zug_search::actions::actions_for_item(&item);
     let ranked = zug_search::rank_actions(&actions, "");
     let highlighted = clamp_action_selection(selected_index, ranked.len());
+    let progress = current_open_progress();
+    let glide_offset = (1.0 - progress) * 6.0;
     let mut panel = div()
         .absolute()
-        .bottom(px(layout.footer_height + layout.spacing[1]))
+        .bottom(px(layout.footer_height + layout.spacing[1] - glide_offset))
         .right(px(layout.spacing[2]))
-        .w(px(layout.window_width * 0.46))
+        .w(px(320.0))
+        .opacity(progress)
         .flex()
         .flex_col()
         .rounded(px(layout.window_radius))
@@ -153,8 +169,7 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         .shadow(vec![glass::outer_shadow()])
         .overflow_hidden();
     // Second tint layer, filling the card under the content: 80% over
-    // 80% ≈ 96% opacity, so list text stops bleeding through. There is
-    // no solid card token, so this is the token-pure near-solid card.
+    // 80% ≈ 96% opacity, so list text stops bleeding through.
     panel = panel.child(
         div()
             .absolute()
@@ -174,9 +189,9 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_primary))
+                    .text_size(px(tokens.type_.row_subtitle.size))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(tokens.color.text_secondary))
                     .truncate()
                     .child(row.title.clone()),
             )
@@ -184,7 +199,7 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
                 div()
                     .flex_shrink_0()
                     .text_size(px(header_style.size))
-                    .font_weight(FontWeight(header_style.weight as f32))
+                    .font_weight(FontWeight(500.0))
                     .text_color(gpui_color(tokens.color.text_tertiary))
                     .child("Actions"),
             ),
@@ -194,8 +209,8 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         .flex()
         .flex_col()
         .gap(px(0.0))
-        .px(px(layout.spacing[2]))
-        .py(px(layout.spacing[1]))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
         .overflow_hidden();
     for (index, ranked_action) in ranked.iter().take(12).enumerate() {
         let action = &ranked_action.action;
@@ -213,51 +228,36 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         for part in action.shortcut_label().split('+') {
             chips = chips.child(kbd_chip(part));
         }
+        let weight = if index == highlighted { 600.0 } else { 500.0 };
         let mut entry = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(layout.spacing[1]))
-            .h(px(layout.row_height - 4.0))
+            .h(px(32.0))
             .px(px(layout.spacing[1]))
-            .rounded(px(layout.row_radius))
+            .rounded(px(6.0))
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight(weight))
                     .text_color(gpui_color(tokens.color.text_primary))
                     .truncate()
                     .child(title),
             )
             .child(chips);
         if index == highlighted {
-            // The highlighted action is the `Enter` target. Calm
-            // Raycast highlight: neutral translucent white, NO blue
-            // border.
             let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-            entry = entry.bg(hl.opacity(0.08));
+            entry = entry.bg(hl.opacity(0.10));
         } else {
             entry = entry.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
         }
         list = list.child(entry);
     }
-    panel = panel.child(list);
-    panel = panel.child(divider());
-    panel.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .px(px(layout.spacing[2]))
-            .py(px(layout.spacing[1]))
-            .text_size(px(header_style.size))
-            .font_weight(FontWeight(header_style.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .truncate()
-            .child("Search for actions…"),
-    )
+    let _ = title_style;
+    panel.child(list)
 }
 
 #[cfg(test)]

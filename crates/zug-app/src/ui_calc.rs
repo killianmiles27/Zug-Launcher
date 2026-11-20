@@ -57,15 +57,12 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height * 2.5))
-        .mx(px(layout.spacing[1]))
+        .gap(px(layout.spacing[3]))
+        .h(px(96.0))
         .px(px(layout.spacing[3]))
         .rounded(px(layout.row_radius))
         .border(px(glass::hairline_thickness()));
     if selected {
-        // Calm Raycast highlight: neutral translucent white
-        // (`text_primary` at 8%), NO neon-blue border (UI-OVERHAUL).
         let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
         card = card
             .bg(hl.opacity(0.08))
@@ -95,7 +92,7 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
             .child(
                 div()
                     .text_size(px(header.size))
-                    .font_weight(FontWeight(header.weight as f32))
+                    .font_weight(FontWeight(500.0))
                     .text_color(gpui_color(tokens.color.text_tertiary))
                     .text_center()
                     .child("Expression"),
@@ -104,19 +101,39 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
     .child(
         div()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .size(px(28.0))
-            .rounded_full()
-            .bg(gpui_color(tokens.color.kbd_bg))
-            .border(px(glass::hairline_thickness()))
-            .border_color(gpui_color(tokens.color.kbd_border))
-            .text_size(px(header.size))
-            .font_weight(FontWeight(header.weight as f32))
-            .text_color(gpui_color(tokens.color.text_secondary))
-            .text_center()
-            .child("\u{2192}"),
+            .gap(px(layout.spacing[0]))
+            .child(
+                div()
+                    .w(px(glass::hairline_thickness()))
+                    .h(px(16.0))
+                    .bg(gpui_color(tokens.color.divider)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded_full()
+                    .bg(gpui_color(tokens.color.kbd_bg))
+                    .border(px(glass::hairline_thickness()))
+                    .border_color(gpui_color(tokens.color.kbd_border))
+                    .text_size(px(header.size))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .text_center()
+                    .child("\u{2192}"),
+            )
+            .child(
+                div()
+                    .w(px(glass::hairline_thickness()))
+                    .h(px(16.0))
+                    .bg(gpui_color(tokens.color.divider)),
+            ),
     )
     .child(
         div()
@@ -129,7 +146,7 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
             .child(
                 div()
                     .text_size(px(24.0))
-                    .font_weight(FontWeight(700.0))
+                    .font_weight(FontWeight(600.0))
                     .text_color(gpui_color(tokens.color.text_primary))
                     .text_center()
                     .truncate()
@@ -137,17 +154,9 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .px(px(layout.spacing[1]))
-                    .py(px(layout.spacing[0]))
-                    .rounded(px(6.0))
-                    .bg(gpui_color(tokens.color.tag_bg))
                     .text_size(px(header.size))
-                    .font_weight(FontWeight(header.weight as f32))
-                    .text_color(gpui_color(tokens.color.tag_text))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
                     .text_center()
                     .child(calc_card.tag.clone()),
             ),

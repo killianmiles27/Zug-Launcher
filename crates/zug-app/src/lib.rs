@@ -59,7 +59,7 @@ use std::time::Instant;
 
 use gpui::{
     px, size, App, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    Render, Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use zug_config::ConfigStore;
 use zug_config::SettingsPage;
@@ -162,6 +162,13 @@ pub struct LauncherView {
     /// and lab windows, so lab layout dumps never track focus or
     /// handle keys.
     desktop: Option<desktop_shell::DesktopShell>,
+    /// Live animation clocks (desktop only; lab always renders settled at 1.0).
+    opened_at: Option<Instant>,
+    view_transition_at: Option<Instant>,
+    actions_opened_at: Option<Instant>,
+    last_visible: bool,
+    last_actions_open: bool,
+    last_view_tag: u8,
 }
 
 impl Default for LauncherView {
@@ -182,6 +189,12 @@ impl Default for LauncherView {
             started: Instant::now(),
             window_mode: Self::configured_window_mode(),
             desktop: None,
+            opened_at: None,
+            view_transition_at: None,
+            actions_opened_at: None,
+            last_visible: false,
+            last_actions_open: false,
+            last_view_tag: 0,
         }
     }
 }
@@ -1031,6 +1044,20 @@ impl LauncherView {
             return;
         };
         let snapshot = state.snapshot();
+        // Alt+Space closes the launcher immediately from ANY view
+        // (Quick AI, Clipboard History, File Search, Settings, Action Panel, or Root).
+        if matches!(action, DesktopKeyAction::CloseLauncher) {
+            if let Some(desktop) = &mut self.desktop {
+                exit_quick_ai(desktop);
+                desktop.sub_view = desktop_shell::ActiveSubView::Root;
+            }
+            self.settings_open = false;
+            self.action_selection = 0;
+            state.close();
+            hide_requested.store(true, Ordering::Relaxed);
+            cx.notify();
+            return;
+        }
         // DESK-03: inline Quick AI owns keys while active. Typing edits
         // the prompt, Backspace deletes, Enter dispatches async, and
         // Esc/Tab returns to root search. Root-search keys are untouched.
@@ -1086,7 +1113,7 @@ impl LauncherView {
                 cx.notify();
             }
 
-            DesktopKeyAction::Ignore => {}
+            DesktopKeyAction::CloseLauncher | DesktopKeyAction::Ignore => {}
             DesktopKeyAction::Escape => {
                 if self.settings_open {
                     // Layered Esc: clear the Settings search first,
@@ -1311,14 +1338,102 @@ impl Render for LauncherView {
             root
         };
         let snapshot = self.snapshot_for_render();
+        let animate = self.desktop.is_some() && !animations::is_reduced_motion(false, true);
         if !snapshot.visible {
             // Closed launcher: the bare window (the dump does the same).
             // Closing also exits the Settings route, so the next open
             // always starts on the root shell.
             self.settings_open = false;
+            self.last_visible = false;
+            self.last_actions_open = false;
+            self.opened_at = None;
+            self.view_transition_at = None;
+            self.actions_opened_at = None;
+            ui_actions::set_open_progress(1.0);
             return root;
         }
+        if animate && !self.last_visible {
+            self.opened_at = Some(Instant::now());
+        }
+        self.last_visible = true;
         self.sync_shell_state(&snapshot, window);
+        let current_view_tag: u8 = if let Some(desktop) = &self.desktop {
+            if desktop
+                .quick_ai
+                .lock()
+                .expect("quick ai lock poisoned")
+                .is_active()
+            {
+                1
+            } else {
+                match desktop.sub_view {
+                    desktop_shell::ActiveSubView::ClipboardHistory => 2,
+                    desktop_shell::ActiveSubView::FileSearch => 3,
+                    _ if self.settings_open => 4,
+                    _ => 0,
+                }
+            }
+        } else if self.settings_open {
+            4
+        } else {
+            0
+        };
+        if animate && current_view_tag != self.last_view_tag {
+            self.view_transition_at = Some(Instant::now());
+        }
+        self.last_view_tag = current_view_tag;
+
+        // Compute smooth cubic ease-out open & view transition progress (0% idle GPU once settled).
+        let open_ms = Tokens::get().motion.open_ms.max(1) as f32;
+        let open_eased = if animate {
+            if let Some(started) = self.opened_at {
+                let t = (started.elapsed().as_secs_f32() * 1000.0 / open_ms).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    window.request_animation_frame();
+                } else {
+                    self.opened_at = None;
+                }
+                1.0 - (1.0 - t).powi(3)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let view_eased = if animate {
+            if let Some(started) = self.view_transition_at {
+                let t = (started.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    window.request_animation_frame();
+                } else {
+                    self.view_transition_at = None;
+                }
+                1.0 - (1.0 - t).powi(3)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let root = if animate && open_eased < 1.0 {
+            root.opacity(open_eased)
+        } else {
+            root
+        };
+        let wrap_content = |child: gpui::AnyElement| -> gpui::AnyElement {
+            if animate && (open_eased < 1.0 || view_eased < 1.0) {
+                let alpha = (0.45 + 0.55 * view_eased).min(1.0);
+                let glide = (1.0 - open_eased) * 4.0;
+                gpui::div()
+                    .size_full()
+                    .opacity(alpha)
+                    .mt(px(glide))
+                    .child(child)
+                    .into_any_element()
+            } else {
+                child
+            }
+        };
         // DESK-03: inline Quick AI replaces the shell while active.
         // Checked before Settings so Esc/Tab there still returns cleanly.
         if let Some(desktop) = &self.desktop {
@@ -1328,7 +1443,9 @@ impl Render for LauncherView {
                     window.request_animation_frame();
                 }
                 drop(qa);
-                return root.child(quick_ai_shell(Arc::clone(&desktop.quick_ai)));
+                return root.child(wrap_content(
+                    quick_ai_shell(Arc::clone(&desktop.quick_ai)).into_any_element(),
+                ));
             }
         }
         // DESK-04B: Clipboard History / File Search replace the shell
@@ -1339,7 +1456,9 @@ impl Render for LauncherView {
                     let rows = clipboard_rows_for(&desktop.exec, &desktop.clipboard.query);
                     let query = desktop.clipboard.query.clone();
                     let selection = desktop.clipboard.selection;
-                    return root.child(clipboard_shell(rows, &query, selection));
+                    return root.child(wrap_content(
+                        clipboard_shell(rows, &query, selection).into_any_element(),
+                    ));
                 }
                 desktop_shell::ActiveSubView::FileSearch => {
                     // FILE-01..10: the hits arrive from a background
@@ -1355,14 +1474,18 @@ impl Render for LauncherView {
                     let query = desktop.files.query.clone();
                     let selection = desktop.files.selection;
                     let pending = desktop.files.pending();
-                    return root.child(file_shell(hits, &query, selection, pending));
+                    return root.child(wrap_content(
+                        file_shell(hits, &query, selection, pending).into_any_element(),
+                    ));
                 }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
             }
         }
         if self.settings_open {
             if let Some(view) = &self.settings {
-                return root.child(settings::settings_shell(view.state()));
+                return root.child(wrap_content(
+                    settings::settings_shell(view.state()).into_any_element(),
+                ));
             }
         }
         if snapshot
@@ -1376,7 +1499,7 @@ impl Render for LauncherView {
         if window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
             == window_mode::WindowMode::Compact
         {
-            return root.child(compact_shell(&snapshot));
+            return root.child(wrap_content(compact_shell(&snapshot).into_any_element()));
         }
         let toast_text = {
             self.toast_manager.tick(self.toast_now_ms());
@@ -1395,12 +1518,36 @@ impl Render for LauncherView {
         // the one Up/Down moved (lab/standalone keep the default 0
         // because they never reach the desktop key handler).
         if snapshot.actions_open {
+            if animate && !self.last_actions_open {
+                self.actions_opened_at = Some(Instant::now());
+            }
             let count = ui_actions::actions_for_snapshot(&snapshot).len();
             self.action_selection =
                 ui_actions::clamp_action_selection(self.action_selection, count);
+        } else {
+            self.actions_opened_at = None;
         }
+        self.last_actions_open = snapshot.actions_open;
+        let action_progress = if animate && snapshot.actions_open {
+            if let Some(started) = self.actions_opened_at {
+                let t = (started.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
+                if t < 1.0 {
+                    window.request_animation_frame();
+                } else {
+                    self.actions_opened_at = None;
+                }
+                1.0 - (1.0 - t).powi(3)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
-        root.child(root_shell(snapshot, &toast_text, desktop_state))
+        root.child(wrap_content(
+            root_shell(snapshot, &toast_text, desktop_state).into_any_element(),
+        ))
     }
 }
 

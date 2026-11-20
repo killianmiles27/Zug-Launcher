@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use gpui::{div, px, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled};
+use gpui::{
+    div, px, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
+};
 use zug_ui::Tokens;
 
 use crate::icons::UiIcon;
@@ -124,7 +127,6 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let subtitle = &tokens.type_.row_subtitle;
-    let title_style = &tokens.type_.row_title;
     div()
         .flex()
         .flex_row()
@@ -158,16 +160,16 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
                 .gap(px(layout.spacing[1]))
                 .child(
                     div()
-                        .text_size(px(title_style.size))
-                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(primary_label.to_owned()),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(v_divider(12.0))
+                .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
                 .child(
                     div()
-                        .text_size(px(subtitle.size))
+                        .text_size(px(tokens.type_.type_tag.size))
                         .font_weight(FontWeight(subtitle.weight as f32))
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .child("Back"),
@@ -243,6 +245,7 @@ pub fn clipboard_shell(
             .child(empty_state("No results"))
     } else {
         let mut left_pane = div()
+            .id("clipboard-left-pane")
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -250,8 +253,9 @@ pub fn clipboard_shell(
             .gap(px(0.0))
             .px(px(layout.spacing[1]))
             .py(px(layout.spacing[1]))
-            .overflow_hidden();
+            .overflow_y_scroll();
         for (index, row) in rows.iter().enumerate() {
+            let selected_row = index == clamped;
             let middle = div()
                 .flex()
                 .flex_row()
@@ -262,7 +266,7 @@ pub fn clipboard_shell(
                 .child(
                     div()
                         .text_size(px(title_style.size))
-                        .font_weight(FontWeight(title_style.weight as f32))
+                        .font_weight(FontWeight(if selected_row { 600.0 } else { 500.0 }))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .truncate()
                         .child(row.title.clone()),
@@ -279,17 +283,15 @@ pub fn clipboard_shell(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(layout.spacing[1]))
+                .gap(px(layout.spacing[2]))
                 .h(px(layout.row_height))
-                .px(px(layout.spacing[1]))
+                .px(px(layout.spacing[2]))
                 .rounded(px(layout.row_radius))
                 .child(icons::ui_icon(UiIcon::Clipboard, 16.0))
                 .child(middle);
-            if index == clamped {
-                // Calm Raycast highlight: neutral translucent white,
-                // NO blue border (UI-OVERHAUL).
+            if selected_row {
                 let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-                row_div = row_div.bg(hl.opacity(0.08));
+                row_div = row_div.bg(hl.opacity(0.10));
             } else {
                 row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
             }
@@ -413,13 +415,14 @@ pub fn file_shell(
     let left_text = format!("Search Files · {count} items");
     let footer = subview_footer(UiIcon::Folder, left_text, "Open");
     let mut list = div()
+        .id("file-search-list")
         .flex()
         .flex_col()
         .flex_1()
         .gap(px(0.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
-        .overflow_hidden();
+        .overflow_y_scroll();
     if hits.is_empty() {
         list = list.child(
             div()
@@ -437,6 +440,7 @@ pub fn file_shell(
             UiIcon::File
         };
         let kind_label = if entry.is_dir() { "Folder" } else { "File" };
+        let selected_row = index == selection;
         let middle = div()
             .flex()
             .flex_row()
@@ -447,7 +451,7 @@ pub fn file_shell(
             .child(
                 div()
                     .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
+                    .font_weight(FontWeight(if selected_row { 600.0 } else { 500.0 }))
                     .text_color(gpui_color(tokens.color.text_primary))
                     .truncate()
                     .child(entry.file_name()),
@@ -464,7 +468,7 @@ pub fn file_shell(
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(layout.spacing[1]))
+            .gap(px(layout.spacing[2]))
             .h(px(layout.row_height))
             .px(px(layout.spacing[2]))
             .rounded(px(layout.row_radius))
@@ -478,11 +482,9 @@ pub fn file_shell(
                     .text_color(gpui_color(tokens.color.text_tertiary))
                     .child(kind_label),
             );
-        if index == selection {
-            // Calm Raycast highlight: neutral translucent white,
-            // NO blue border (UI-OVERHAUL).
+        if selected_row {
             let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-            row_div = row_div.bg(hl.opacity(0.08));
+            row_div = row_div.bg(hl.opacity(0.10));
         } else {
             row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
         }
@@ -509,21 +511,26 @@ pub fn file_shell(
 pub fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let (prompt, status, model_label) = {
+    let (prompt, status, model_label, connected) = {
         let guard = shared.lock().expect("quick ai lock poisoned");
+        let connected = guard.session.model().is_set();
         let status = if guard.status.is_empty() {
-            "Add your AI key in Settings, then press Enter to ask.".to_owned()
+            if connected {
+                "Type a question and press Enter to ask.".to_owned()
+            } else {
+                "No API key is connected yet. Open Settings (Ctrl+,) \u{2192} AI to add your own key (OpenAI, Anthropic, Gemini, or local Ollama).".to_owned()
+            }
         } else {
             guard.status.clone()
         };
-        (guard.prompt.clone(), status, guard.model_label())
+        (guard.prompt.clone(), status, guard.model_label(), connected)
     };
     let top_bar = subview_top_bar("Ask AI...", &prompt, &model_label, Some(UiIcon::Sparkles));
     let footer = subview_footer(UiIcon::Sparkles, "Quick AI".to_owned(), "Ask AI");
     let title_style = &tokens.type_.row_title;
     let subtitle_style = &tokens.type_.row_subtitle;
     let tag_style = &tokens.type_.type_tag;
-    let header = div()
+    let mut header = div()
         .flex()
         .flex_row()
         .items_center()
@@ -533,19 +540,25 @@ pub fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl I
             div()
                 .flex_shrink_0()
                 .text_size(px(title_style.size))
-                .font_weight(FontWeight(title_style.weight as f32))
+                .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
-                .child("Zug AI"),
-        )
-        .child(
+                .child(if connected {
+                    "Zug AI"
+                } else {
+                    "Connect an AI Provider"
+                }),
+        );
+    if connected {
+        header = header.child(
             div()
                 .flex_1()
                 .text_size(px(tag_style.size))
                 .font_weight(FontWeight(tag_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_color(gpui_color(tokens.color.text_tertiary))
                 .truncate()
-                .child(model_label.clone()),
+                .child(model_label),
         );
+    }
     let card = div()
         .flex()
         .flex_col()
@@ -555,24 +568,28 @@ pub fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl I
         .rounded(px(layout.row_radius))
         .bg(gpui_color(tokens.color.kbd_bg))
         .border(px(glass::hairline_thickness()))
-        .border_color(gpui_color(tokens.color.glass_border))
+        .border_color(gpui_color(tokens.color.divider))
         .child(header)
         .child(
             div()
                 .text_size(px(subtitle_style.size))
                 .font_weight(FontWeight(subtitle_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .truncate()
+                .text_color(gpui_color(if connected {
+                    tokens.color.text_primary
+                } else {
+                    tokens.color.text_secondary
+                }))
                 .child(status),
         );
     let body = div()
+        .id("quick-ai-body")
         .flex()
         .flex_1()
         .flex_col()
         .gap(px(layout.spacing[1]))
         .px(px(layout.spacing[3]))
         .py(px(layout.spacing[2]))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .child(card);
     div()
         .relative()

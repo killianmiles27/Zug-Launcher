@@ -50,6 +50,11 @@ const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// against activation racing the hide (Raycast-style focus-loss).
 const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(250);
 
+/// Debounce after hiding the launcher so a simultaneous in-window
+/// `Alt+Space` keydown and global `RegisterHotKey` trigger never
+/// double-toggle the window back open.
+const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(180);
+
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
     config
         .read_document(ConfigFile::Config)
@@ -287,6 +292,8 @@ fn main() -> ExitCode {
             let mut tray_host = Some(TrayHost::start(initial_show_tray));
             // Grace clock for the Raycast-style focus-loss hide below.
             let mut last_shown_at = Instant::now();
+            // Debounce clock so in-window Alt+Space close + global hotkey never re-open.
+            let mut last_hide_at: Option<Instant> = None;
             // Hotkey status: Conflict/Failed must not strand the user
             // without a window, so they force an immediate show below.
             let hotkey_conflict: Option<String> = match hotkey.status() {
@@ -374,6 +381,7 @@ fn main() -> ExitCode {
                             let _ = warm.toggle();
                             let _ = previous_focus.restore_on_hide();
                             let _ = taskbar_controller.on_launcher_close();
+                            last_hide_at = Some(Instant::now());
                         }
                         // Tray (Hidden Icons host): one action per tick.
                         // Show-type actions win the tick so the hotkey
@@ -421,7 +429,11 @@ fn main() -> ExitCode {
                             && !manual_paused
                             && !game_monitor.should_pause_hotkey(true)
                         {
-                            event = Some(LauncherEvent::Toggle);
+                            let debounced_reopen = !warm.state().is_visible()
+                                && last_hide_at.is_some_and(|t| t.elapsed() < HIDE_TOGGLE_DEBOUNCE);
+                            if !debounced_reopen {
+                                event = Some(LauncherEvent::Toggle);
+                            }
                         }
                         if event.is_none() {
                             if let Ok(hooks) = desktop_hooks.lock() {
@@ -473,6 +485,7 @@ fn main() -> ExitCode {
                                     &mut previous_focus,
                                     &mut taskbar_controller,
                                 );
+                                last_hide_at = Some(Instant::now());
                             }
                             Some(event) => {
                                 if !warm.state().is_visible() {

@@ -45,21 +45,47 @@ pub struct QuickAiState {
     pub pending: bool,
 }
 
-fn quick_ai_default_model() -> ModelRef {
-    ModelRef::new("openai", "gpt-4o-mini")
+/// Detects a real configured AI provider/model from `ai.toml` + Windows
+/// Credential Manager. Returns `None` when no API key (or keyless local
+/// provider such as Ollama) is connected — never fakes a model name.
+pub fn detect_configured_model() -> Option<ModelRef> {
+    if zug_platform::dry_run_enabled() {
+        return None;
+    }
+    let dir = zug_config::ConfigPaths::from_env().dir;
+    let registry = zug_ai::load_registry(&dir).ok()?;
+    let store = zug_ai::CredentialManagerStore::new();
+    for (provider_id, model_id) in registry.all_models() {
+        let Some(entry) = registry.find_provider(&provider_id) else {
+            continue;
+        };
+        let keyless = entry.auth_style() == zug_ai::AuthStyle::None;
+        let has_key = keyless
+            || zug_ai::SecretStore::get(&store, &provider_id)
+                .ok()
+                .flatten()
+                .is_some();
+        if has_key {
+            return Some(ModelRef::new(provider_id, model_id));
+        }
+    }
+    None
 }
 
 fn quick_ai_initial_status(session: &QuickAiSession) -> String {
     if let Some(answer) = session.last_answer() {
         answer.to_owned()
+    } else if session.model().is_set() {
+        "Type a question and press Enter to ask.".to_owned()
     } else {
-        "Add your AI key in Settings, then press Enter to ask.".to_owned()
+        "No API key is connected yet. Open Settings (Ctrl+,) \u{2192} AI to add your own key (OpenAI, Anthropic, Gemini, or local Ollama).".to_owned()
     }
 }
 
 impl QuickAiState {
     pub fn new() -> Self {
-        let session = QuickAiSession::new(quick_ai_default_model());
+        let model = detect_configured_model().unwrap_or_default();
+        let session = QuickAiSession::new(model);
         let status = quick_ai_initial_status(&session);
         Self {
             active: false,
@@ -72,6 +98,11 @@ impl QuickAiState {
     pub fn enter(&mut self, prefill: &str) {
         self.active = true;
         self.prompt = prefill.to_owned();
+        if !self.session.model().is_set() {
+            if let Some(model) = detect_configured_model() {
+                self.session = QuickAiSession::new(model);
+            }
+        }
         self.status = quick_ai_initial_status(&self.session);
         self.session.touch();
     }
@@ -98,7 +129,7 @@ impl QuickAiState {
         if model.is_set() {
             format!("{} / {}", model.provider, model.model)
         } else {
-            "No model configured".to_owned()
+            "Not connected".to_owned()
         }
     }
 }
@@ -120,11 +151,13 @@ pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, St
     let model = session.model().clone();
     let (provider_id, model_id) = if model.is_set() {
         (model.provider.clone(), model.model.clone())
+    } else if let Some(detected) = detect_configured_model() {
+        (detected.provider, detected.model)
     } else {
-        match registry.all_models().first() {
-            Some((provider, model)) => (provider.clone(), model.clone()),
-            None => ("openai".to_owned(), "gpt-4o-mini".to_owned()),
-        }
+        return Err(
+            "No API key connected \u{2014} add one in Settings (Ctrl+,) \u{2192} AI (BYOK)."
+                .to_owned(),
+        );
     };
     let (kind, auth, base_url) = match registry.find_provider(&provider_id) {
         Some(entry) => (
@@ -878,6 +911,8 @@ impl std::fmt::Debug for DesktopShell {
 /// every variant is unit-testable headlessly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopKeyAction {
+    /// Alt+Space: close/hide the launcher from any view.
+    CloseLauncher,
     /// Escape: close actions, close Settings, or hide the launcher.
     Escape,
     /// Enter / Return: dispatch the selected row.
@@ -943,6 +978,9 @@ pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
             }
             _ => DesktopKeyAction::Ignore,
         };
+    }
+    if modifiers.alt && !modifiers.control && !modifiers.platform && key == "space" {
+        return DesktopKeyAction::CloseLauncher;
     }
     if modifiers.alt || modifiers.platform {
         return DesktopKeyAction::Ignore;
@@ -1069,9 +1107,13 @@ mod tests {
 
     #[test]
     fn quick_ai_state_toggles_prefills_and_edits() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
         let mut state = QuickAiState::new();
         assert!(!state.is_active());
-        assert!(state.model_label().contains("gpt-4o-mini"));
+        assert_eq!(state.model_label(), "Not connected");
         state.enter("hello");
         assert!(state.is_active());
         assert_eq!(state.prompt, "hello");
@@ -1081,6 +1123,7 @@ mod tests {
         assert_eq!(state.prompt, "hello worl");
         state.exit();
         assert!(!state.is_active());
+        zug_platform::set_lab_mode(prior_flag);
     }
 
     #[test]
@@ -1366,5 +1409,12 @@ mod tests {
         assert_eq!(map_key_down(&plain("enter")), DesktopKeyAction::Activate);
         zug_platform::log().clear();
         zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn alt_space_maps_to_close_launcher() {
+        let mut ks = plain("space");
+        ks.modifiers.alt = true;
+        assert_eq!(map_key_down(&ks), DesktopKeyAction::CloseLauncher);
     }
 }

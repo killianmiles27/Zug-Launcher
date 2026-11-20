@@ -201,6 +201,7 @@ fn top_rim_line() -> Div {
 }
 
 /// The rim fade strip: `rim_fade_fraction` of the window height.
+#[allow(dead_code)] // Retained for token/gradient tests; glass_root uses the crisp 1 px top rim.
 fn rim_fade_layer() -> Div {
     let height = rim_fade_height(Tokens::get().layout.window_height);
     div()
@@ -253,13 +254,13 @@ pub fn glass_root() -> Div {
     let root = div()
         .relative()
         .size_full()
+        .font_family(tokens.type_.family.clone())
         .bg(gpui_color(tokens.color.window_tint))
         .border(px(hairline_thickness()))
         .border_color(gpui_color(tokens.color.glass_border))
         .rounded(px(tokens.layout.window_radius))
         .overflow_hidden()
         .shadow(vec![outer_shadow()])
-        .child(rim_fade_layer())
         .child(sheen_layer())
         .child(top_rim_line())
         .child(noise_layer());

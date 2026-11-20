@@ -552,7 +552,8 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
-    let show_enable = model.feature.is_some() || model.page == SettingsPage::Applications;
+    let can_back = state.history_can_back();
+    let can_forward = state.history_can_forward();
     let back_state = state.clone();
     let back_arrow = div()
         .id("settings-history-back")
@@ -562,11 +563,16 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
         .justify_center()
         .w(px(28.0))
         .h(px(28.0))
-        .rounded(px(layout.row_radius))
+        .rounded(px(6.0))
         .text_size(px(tokens.type_.row_title.size))
-        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-        .text_color(gpui_color(tokens.color.text_tertiary))
-        .child("<")
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(if can_back {
+            tokens.color.text_secondary
+        } else {
+            tokens.color.text_tertiary
+        }))
+        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+        .child("\u{2039}")
         .on_click(move |_, window, _| {
             let _ = back_state.history_back();
             window.refresh();
@@ -580,38 +586,25 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
         .justify_center()
         .w(px(28.0))
         .h(px(28.0))
-        .rounded(px(layout.row_radius))
+        .rounded(px(6.0))
         .text_size(px(tokens.type_.row_title.size))
-        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-        .text_color(gpui_color(tokens.color.text_tertiary))
-        .child(">")
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(if can_forward {
+            tokens.color.text_secondary
+        } else {
+            tokens.color.text_tertiary
+        }))
+        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+        .child("\u{203A}")
         .on_click(move |_, window, _| {
             let _ = forward_state.history_forward();
             window.refresh();
         });
-    let mark = |label: &'static str| {
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(28.0))
-            .h(px(28.0))
-            .text_size(px(tokens.type_.row_title.size))
-            .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .child(label)
+    let page_label = if let Some(feature) = model.feature {
+        feature.title()
+    } else {
+        model.page.title()
     };
-    let mut right = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_shrink_0()
-        .gap(px(layout.spacing[0]));
-    if show_enable {
-        right = right.child(mark("\u{24D8}")).child(enable_toggle_visual());
-    }
-    right = right.child(mark("\u{2014}")).child(mark("\u{00D7}"));
     div()
         .flex()
         .flex_row()
@@ -630,10 +623,17 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
                 .child(back_arrow)
                 .child(forward_arrow),
         )
-        .child(right)
+        .child(
+            div()
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(tokens.color.text_tertiary))
+                .child(page_label),
+        )
 }
 
 /// Decorative 36x20 enable toggle in the ON position (accent track).
+#[allow(dead_code)] // Retained for future per-feature toggle wiring.
 fn enable_toggle_visual() -> impl IntoElement {
     let tokens = Tokens::get();
     div()
@@ -687,16 +687,27 @@ fn feature_icon_path(feature: FeaturePage) -> &'static str {
     }
 }
 
-/// Sidebar tile for a built-in feature page: the feature SVG at
-/// 14 px, accent-on-`tag_bg` when selected, secondary-on-`kbd_bg`
-/// otherwise (the same treatment as [`crate::icons::settings_page_icon`]).
-fn feature_page_icon(feature: FeaturePage, selected: bool) -> gpui::Div {
+/// Sidebar tile for a built-in feature page: cohesive category-tinted
+/// squircle matching [`crate::icons::settings_page_icon`].
+fn feature_page_icon(feature: FeaturePage, _selected: bool) -> gpui::Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let (fg, bg) = if selected {
-        (tokens.color.accent, tokens.color.tag_bg)
-    } else {
-        (tokens.color.text_secondary, tokens.color.kbd_bg)
+    let colors = &tokens.color;
+    let bg = match feature {
+        FeaturePage::Calculator | FeaturePage::ClipboardHistory | FeaturePage::Emoji => {
+            colors.warning
+        }
+        FeaturePage::Developer | FeaturePage::Mcp | FeaturePage::Quicklinks => colors.accent_strong,
+        FeaturePage::Dictation | FeaturePage::Focus | FeaturePage::Games => colors.success,
+        FeaturePage::Notes | FeaturePage::Run => colors.danger,
+        FeaturePage::FileSearch
+        | FeaturePage::Navigation
+        | FeaturePage::Screenshots
+        | FeaturePage::ScriptCommands
+        | FeaturePage::Snippets
+        | FeaturePage::Translator
+        | FeaturePage::WindowManagement => colors.accent,
+        FeaturePage::SystemActions | FeaturePage::WindowsSettings => colors.text_secondary,
     };
     div()
         .flex()
@@ -710,7 +721,7 @@ fn feature_page_icon(feature: FeaturePage, selected: bool) -> gpui::Div {
             svg()
                 .path(feature_icon_path(feature))
                 .size(px(14.0))
-                .text_color(gpui_color(fg)),
+                .text_color(gpui_color(colors.text_primary)),
         )
 }
 
@@ -766,8 +777,8 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight(if selected { 600.0 } else { 500.0 }))
                     .text_color(gpui_color(if selected {
                         tokens.color.text_primary
                     } else {
@@ -777,7 +788,8 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
                     .child(page.title().to_string()),
             );
         if selected {
-            item = item.bg(gpui_color(tokens.color.accent_soft));
+            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+            item = item.bg(hl.opacity(0.10));
         } else {
             item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
         }
@@ -823,8 +835,8 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight(if selected { 600.0 } else { 500.0 }))
                     .text_color(gpui_color(if selected {
                         tokens.color.text_primary
                     } else {
@@ -834,10 +846,12 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
                     .child(feature.title().to_string()),
             );
         if selected {
-            item = item.bg(gpui_color(tokens.color.accent_soft));
+            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+            item = item.bg(hl.opacity(0.10));
         } else {
             item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
         }
+        let _ = title_style;
         let _ = tag_style;
         item = item.on_click(move |_, window, _| {
             click_state.select_feature(click_feature);
@@ -1349,17 +1363,17 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
         .items_center()
         .gap(px(layout.spacing[2]))
         .h(px(layout.row_height + layout.spacing[1]))
-        .pl(px(layout.spacing[2]))
-        .pr(px(layout.spacing[3]))
+        .px(px(layout.spacing[2]))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .overflow_hidden()
                 .child(
                     div()
                         .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .truncate()
                         .child("Zug Hotkey"),
@@ -1370,7 +1384,7 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
                         .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .truncate()
-                        .child("Global hotkey that opens Zug (e.g. Alt+Space)"),
+                        .child("Global hotkey to open Zug"),
                 ),
         )
         .child(
@@ -1379,16 +1393,26 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
                 .flex()
                 .flex_row()
                 .items_center()
+                .justify_center()
                 .flex_shrink_0()
+                .h(px(28.0))
                 .gap(px(layout.spacing[0]))
                 .px(px(10.0))
-                .py(px(layout.spacing[0]))
                 .rounded(px(6.0))
                 .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .border_color(gpui_color(if on {
+                    tokens.color.accent
+                } else {
+                    tokens.color.kbd_border
+                }))
+                .bg(gpui_color(if on {
+                    tokens.color.accent_soft
+                } else {
+                    tokens.color.kbd_bg
+                }))
+                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
                 .text_size(px(tag_style.size))
-                .font_weight(FontWeight(tag_style.weight as f32))
+                .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .child("Replace Start Menu")
                 .on_click(move |_, window, _| {
@@ -1397,19 +1421,6 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
                 }),
         )
         .child(crate::ui_root::kbd_combo(&model.config.hotkey))
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(28.0))
-                .h(px(28.0))
-                .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .child("\u{21BA}"),
-        )
 }
 
 /// Interface-size row (Appearance): `Aa` segmented control for
@@ -1618,22 +1629,27 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
             div()
                 .flex_1()
                 .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .truncate()
                 .child("Open at Login"),
         )
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
+                .h(px(28.0))
                 .px(px(10.0))
-                .py(px(tokens.layout.spacing[0]))
                 .rounded(px(6.0))
                 .border(px(hairline(tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
+                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
                 .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
+                .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .child(label),
         )
@@ -1700,6 +1716,34 @@ fn diagnostics_panel() -> impl IntoElement {
     panel
 }
 
+/// Next choice value when clicking a cycleable Settings dropdown pill.
+fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
+    let cycle_text = |choices: &[&str]| {
+        let pos = choices
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(current))
+            .unwrap_or(0);
+        SettingValue::Text(choices[(pos + 1) % choices.len()].to_owned())
+    };
+    match entry_id {
+        "dark-theme" => Some(cycle_text(&["Zug Dark", "Zug Night", "Obsidian"])),
+        "light-theme" => Some(cycle_text(&["Zug Light", "Glacier Light"])),
+        "show-on-screen" => Some(cycle_text(&["Cursor", "Primary", "Active"])),
+        "root-search-sensitivity" => Some(cycle_text(&["Low", "Medium", "High"])),
+        "app-hotkey-action" => Some(cycle_text(&["Toggle Visibility", "Focus Window"])),
+        "pop-to-root" => {
+            let next_secs = match current {
+                "Immediately" => 60,
+                "After 60 seconds" => 300,
+                "After 300 seconds" => u32::MAX,
+                _ => 0,
+            };
+            Some(SettingValue::Seconds(next_secs))
+        }
+        _ => None,
+    }
+}
+
 /// One setting row: title + help on the left, the bound control on
 /// the right — a toggle switch for boolean values, a pill for the
 /// rest. The raw TOML snake_case key never renders; the row reads as
@@ -1717,10 +1761,11 @@ fn setting_row(
         .flex()
         .flex_col()
         .flex_1()
+        .overflow_hidden()
         .child(
             div()
                 .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .truncate()
                 .child(entry.title.to_string()),
@@ -1745,38 +1790,49 @@ fn setting_row(
         let on = matches!(model.value_text(entry).as_str(), "On");
         row.child(bool_toggle(entry, on, state, index))
     } else {
-        // Dropdown-style pill with a trailing chevron (Raycast parity
-        // for enum-like text/percent/pixel/second/list bindings).
-        row.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(layout.spacing[0]))
-                .px(px(10.0))
-                .py(px(layout.spacing[0]))
-                .rounded(px(6.0))
-                .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .bg(gpui_color(tokens.color.kbd_bg))
-                .child(
-                    div()
-                        .text_size(px(tag_style.size))
-                        .font_weight(FontWeight(tag_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child(model.value_text(entry)),
-                )
+        let current = model.value_text(entry);
+        let next_value = next_choice_value(entry.id, &current);
+        let mut pill = div()
+            .id(("setting-choice", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(28.0))
+            .gap(px(layout.spacing[0]))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .border(px(hairline(tokens)))
+            .border_color(gpui_color(tokens.color.kbd_border))
+            .bg(gpui_color(tokens.color.kbd_bg))
+            .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+            .child(
+                div()
+                    .text_size(px(tag_style.size))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(current),
+            );
+        if let Some(next_val) = next_value {
+            let entry_id = entry.id;
+            let click_state = state.clone();
+            pill = pill
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(tag_style.size))
-                        .font_weight(FontWeight(tag_style.weight as f32))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child("\u{2304}"),
-                ),
-        )
+                        .child("\u{25BE}"),
+                )
+                .on_click(move |_, window, _| {
+                    let _ = click_state.apply(entry_id, next_val.clone());
+                    window.refresh();
+                });
+        }
+        row.child(pill)
     };
     row
 }
@@ -1837,9 +1893,12 @@ fn settings_footer(state: &SettingsState) -> impl IntoElement {
     let (status, color) = if let Some(err) = state.last_error() {
         (err, tokens.color.danger)
     } else if state.last_saved() {
-        ("Saved to config.toml".to_string(), tokens.color.success)
+        ("Changes saved".to_string(), tokens.color.success)
     } else {
-        ("Live reload".to_string(), tokens.color.text_secondary)
+        (
+            "Changes save automatically".to_string(),
+            tokens.color.text_tertiary,
+        )
     };
     let dot_color = if state.last_error().is_some() {
         tokens.color.danger
@@ -1877,8 +1936,7 @@ fn settings_footer(state: &SettingsState) -> impl IntoElement {
                         .text_color(gpui_color(color))
                         .truncate()
                         .child(status),
-                )
-                .child(crate::ui_root::kbd_chip("config.toml")),
+                ),
         )
         .child(
             div()
