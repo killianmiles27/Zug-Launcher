@@ -139,6 +139,12 @@ pub struct LauncherView {
     settings: Option<settings::SettingsView>,
     /// Latched while the Settings window covers the root shell.
     settings_open: bool,
+    /// Highlighted row in the `Ctrl+K` Action Panel (desktop only).
+    /// Reset to `0` whenever the panel opens/closes or the root
+    /// selection changes, so the panel always starts on the
+    /// primary action. Published to `ui_actions` before rendering
+    /// (see `ui_actions::set_selected_index`).
+    action_selection: usize,
     /// Lab events already reacted to (settings route, `Ctrl+F` toggle).
     events_seen: usize,
     /// Snapshot toasts already mirrored into `toast_manager`.
@@ -167,6 +173,7 @@ impl Default for LauncherView {
             viewed_snapshot: None,
             settings: None,
             settings_open: false,
+            action_selection: 0,
             events_seen: 0,
             toasts_mirrored: 0,
             last_toast_text: "Ready".to_owned(),
@@ -561,6 +568,250 @@ impl LauncherView {
         }
     }
 
+    /// The current Settings search text (`""` when Settings was
+    /// never created). While `settings_open` this — not the hidden
+    /// root query — owns typing.
+    fn settings_query(&self) -> String {
+        self.settings
+            .as_ref()
+            .map(|view| view.state().model_snapshot().query)
+            .unwrap_or_default()
+    }
+
+    /// Appends `text` to the Settings search box.
+    fn push_settings_text(&mut self, text: &str) {
+        if let Some(view) = &self.settings {
+            let mut query = view.state().model_snapshot().query;
+            query.push_str(text);
+            view.state().set_query(query);
+        }
+    }
+
+    /// Pops one character from the Settings search box.
+    fn pop_settings_char(&mut self) {
+        if let Some(view) = &self.settings {
+            let mut query = view.state().model_snapshot().query;
+            query.pop();
+            view.state().set_query(query);
+        }
+    }
+
+    /// Clears the Settings search box (first `Esc` while it is
+    /// non-empty; a second `Esc` closes Settings).
+    fn clear_settings_query(&mut self) {
+        if let Some(view) = &self.settings {
+            view.state().set_query(String::new());
+        }
+    }
+
+    /// Closes the Action Panel if it is open and resets the
+    /// highlight to the primary action.
+    fn close_action_panel(&mut self, snapshot: &StateSnapshot, state: &Arc<LabAppState>) {
+        if snapshot.actions_open {
+            let _ = state.press_key("ctrl+k");
+        }
+        self.action_selection = 0;
+    }
+
+    /// Dispatches the selected root row exactly like `Enter`
+    /// (DESK-02): Quick AI, Settings / Clipboard History / File
+    /// Search routes, quits and plain `execute_desktop_row`
+    /// outcomes. Shared by the `Activate` arm and the Action
+    /// Panel's primary action.
+    fn activate_selected_row(
+        &mut self,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        quick_ai: &Arc<Mutex<desktop_shell::QuickAiState>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = snapshot.rows.get(snapshot.selection).cloned() else {
+            cx.notify();
+            return;
+        };
+        // Quick AI row also opens the inline Quick AI shell
+        // (Tab does the same from anywhere in root search).
+        if row.id == "quick-ai" {
+            quick_ai
+                .lock()
+                .expect("quick ai lock poisoned")
+                .enter(&snapshot.query);
+            cx.notify();
+            return;
+        }
+        let outcome = {
+            let mut guard = exec.lock().expect("desktop exec lock poisoned");
+            desktop_exec::execute_desktop_row(&row.id, &snapshot.query, &mut guard)
+        };
+        match outcome {
+            desktop_exec::ExecOutcome::Executed {
+                toast,
+                hide_launcher,
+            } => {
+                self.show_desktop_toast(toast, hud::ToastKind::Success);
+                if hide_launcher {
+                    state.close();
+                    hide_requested.store(true, Ordering::Relaxed);
+                }
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::NeedsConfirm { toast } => {
+                self.show_desktop_toast(toast, hud::ToastKind::Info);
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenSettings(page) => {
+                self.open_settings_route();
+                if let Some(page) = page {
+                    if let Some(view) = &self.settings {
+                        view.state().select_page(page);
+                    }
+                }
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenClipboardHistory => {
+                self.open_clipboard_history();
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenFileSearch => {
+                self.open_file_search(&snapshot.query);
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::Quit => {
+                quit_requested.store(true, Ordering::Relaxed);
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::Failed(err) => {
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Executes the highlighted Action Panel row on `Enter` and
+    /// closes the panel cleanly. Primary / `run` actions dispatch
+    /// the selected row like a plain `Enter`; `toggle-favorite`
+    /// toggles the favorite; `copy-*` copies to the clipboard
+    /// (dry-run safe / test sink) with a toast; anything else
+    /// reports a clear toast instead of doing nothing.
+    fn execute_selected_action(
+        &mut self,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        quick_ai: &Arc<Mutex<desktop_shell::QuickAiState>>,
+        cx: &mut Context<Self>,
+    ) {
+        let actions = ui_actions::actions_for_snapshot(snapshot);
+        if actions.is_empty() {
+            self.close_action_panel(snapshot, state);
+            cx.notify();
+            return;
+        }
+        let index = ui_actions::clamp_action_selection(self.action_selection, actions.len());
+        let action = actions[index].clone();
+        // Close first so the dispatch outcome paints without the
+        // panel still overlaying the root list.
+        self.close_action_panel(snapshot, state);
+        match action.id.as_str() {
+            "toggle-favorite" => {
+                if let Some(row) = snapshot.rows.get(snapshot.selection) {
+                    let pinned = search::toggle_favorite(&row.id);
+                    if state.has_search_evaluator() {
+                        let catalog = exec
+                            .lock()
+                            .expect("desktop exec lock poisoned")
+                            .catalog
+                            .clone();
+                        state.set_search_evaluator(desktop_catalog::DesktopCatalog::evaluator(
+                            catalog,
+                        ));
+                        let _ = state.snapshot();
+                    }
+                    self.show_desktop_toast(
+                        if pinned {
+                            "Added to Favorites".to_owned()
+                        } else {
+                            "Removed from Favorites".to_owned()
+                        },
+                        hud::ToastKind::Success,
+                    );
+                }
+                cx.notify();
+            }
+            id if id.starts_with("copy-") => {
+                let text = ui_actions::copy_text_for_action(snapshot, &action.id)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| action.subtitle.clone());
+                if text.is_empty() {
+                    self.show_desktop_toast("Nothing to copy".to_owned(), hud::ToastKind::Info);
+                } else {
+                    self.copy_action_text(&text, exec);
+                }
+                cx.notify();
+            }
+            _ if action.is_primary() || action.id == "run" => {
+                self.activate_selected_row(
+                    snapshot, state, exec, hide_requested, quit_requested, quick_ai, cx,
+                );
+            }
+            _ => {
+                self.show_desktop_toast(
+                    format!("Action '{}' isn't available here yet", action.title),
+                    hud::ToastKind::Info,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Copies `text` for a `copy-*` Action Panel action: into the
+    /// test sink when one is installed, otherwise through the
+    /// dry-run gate first (the intent is always recorded, the host
+    /// clipboard is only touched live on Windows) and toasts the
+    /// outcome.
+    fn copy_action_text(
+        &mut self,
+        text: &str,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+    ) {
+        let sink = exec
+            .lock()
+            .expect("desktop exec lock poisoned")
+            .clipboard_sink
+            .clone();
+        let is_dry_run = zug_platform::skip_if_dry_run(
+            "clipboard-write",
+            format!("text={text:?} chars={}", text.len()),
+        );
+        let copied = if let Some(sink) = sink {
+            sink.lock()
+                .expect("clipboard sink lock poisoned")
+                .push(text.to_owned());
+            true
+        } else if is_dry_run {
+            true
+        } else {
+            #[cfg(windows)]
+            let live_copied = clipboard_win::set_clipboard_string(text).is_ok();
+            #[cfg(not(windows))]
+            let live_copied = false;
+            live_copied
+        };
+        if copied {
+            self.show_desktop_toast(format!("Copied: {text}"), hud::ToastKind::Success);
+        } else {
+            self.show_desktop_toast(
+                "Copy failed: clipboard is unavailable".to_owned(),
+                hud::ToastKind::Failure,
+            );
+        }
+    }
+
     /// Clipboard History sub-view keys (DESK-04B, CLIP-04/05).
     ///
     /// Desktop-only: only reached when `sub_view` is
@@ -828,13 +1079,20 @@ impl LauncherView {
 
             DesktopKeyAction::Ignore => {}
             DesktopKeyAction::Escape => {
-                if snapshot.actions_open {
-                    let _ = state.press_key("ctrl+k");
+                if self.settings_open {
+                    // Layered Esc: clear the Settings search first,
+                    // only close Settings once it is already empty.
+                    if self.settings_query().is_empty() {
+                        self.settings_open = false;
+                    } else {
+                        self.clear_settings_query();
+                    }
                     cx.notify();
-                } else if self.settings_open {
-                    self.settings_open = false;
+                } else if snapshot.actions_open {
+                    self.close_action_panel(&snapshot, &state);
                     cx.notify();
                 } else {
+                    self.action_selection = 0;
                     state.close();
                     hide_requested.store(true, Ordering::Relaxed);
                     cx.notify();
@@ -845,69 +1103,25 @@ impl LauncherView {
                     cx.notify();
                     return;
                 }
-                let Some(row) = snapshot.rows.get(snapshot.selection).cloned() else {
-                    cx.notify();
-                    return;
-                };
-                // Quick AI row also opens the inline Quick AI shell
-                // (Tab does the same from anywhere in root search).
-                if row.id == "quick-ai" {
-                    quick_ai
-                        .lock()
-                        .expect("quick ai lock poisoned")
-                        .enter(&snapshot.query);
-                    cx.notify();
+                if snapshot.actions_open {
+                    self.execute_selected_action(
+                        &snapshot, &state, &exec, &hide_requested, &quit_requested, &quick_ai, cx,
+                    );
                     return;
                 }
-                let outcome = {
-                    let mut guard = exec.lock().expect("desktop exec lock poisoned");
-                    desktop_exec::execute_desktop_row(&row.id, &snapshot.query, &mut guard)
-                };
-                match outcome {
-                    desktop_exec::ExecOutcome::Executed {
-                        toast,
-                        hide_launcher,
-                    } => {
-                        self.show_desktop_toast(toast, hud::ToastKind::Success);
-                        if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
-                        }
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::NeedsConfirm { toast } => {
-                        self.show_desktop_toast(toast, hud::ToastKind::Info);
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::OpenSettings(page) => {
-                        self.open_settings_route();
-                        if let Some(page) = page {
-                            if let Some(view) = &self.settings {
-                                view.state().select_page(page);
-                            }
-                        }
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::OpenClipboardHistory => {
-                        self.open_clipboard_history();
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::OpenFileSearch => {
-                        self.open_file_search(&snapshot.query);
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::Quit => {
-                        quit_requested.store(true, Ordering::Relaxed);
-                        cx.notify();
-                    }
-                    desktop_exec::ExecOutcome::Failed(err) => {
-                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
-                        cx.notify();
-                    }
-                }
+                self.activate_selected_row(
+                    &snapshot, &state, &exec, &hide_requested, &quit_requested, &quick_ai, cx,
+                );
             }
             DesktopKeyAction::Backspace => {
-                let _ = state.press_key("backspace");
+                if self.settings_open {
+                    // Settings owns typing: pop its search box, never
+                    // the hidden root query behind it.
+                    self.pop_settings_char();
+                } else {
+                    let _ = state.press_key("backspace");
+                    self.action_selection = 0;
+                }
                 cx.notify();
             }
             DesktopKeyAction::Up | DesktopKeyAction::Down | DesktopKeyAction::ShiftTab => {
@@ -922,6 +1136,17 @@ impl LauncherView {
                         _ => {}
                     }
                     cx.notify();
+                } else if snapshot.actions_open {
+                    // The Action Panel owns navigation while open:
+                    // Up/Down move its highlight, never the root list.
+                    let delta = match action {
+                        DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => -1,
+                        _ => 1,
+                    };
+                    let count = ui_actions::actions_for_snapshot(&snapshot).len();
+                    self.action_selection =
+                        ui_actions::move_action_selection(self.action_selection, delta, count);
+                    cx.notify();
                 } else {
                     let chord = match action {
                         DesktopKeyAction::Up => "up",
@@ -930,11 +1155,17 @@ impl LauncherView {
                         _ => "up",
                     };
                     let _ = state.press_key(chord);
+                    // The root selection moved: the next panel opens
+                    // on its primary action again.
+                    self.action_selection = 0;
                     cx.notify();
                 }
             }
             DesktopKeyAction::ToggleActions => {
                 let _ = state.press_key("ctrl+k");
+                // Opening or closing the panel always restarts the
+                // highlight on the primary action.
+                self.action_selection = 0;
                 cx.notify();
             }
             DesktopKeyAction::OpenSettings => {
@@ -960,10 +1191,18 @@ impl LauncherView {
             }
             DesktopKeyAction::JumpTo(digit) => {
                 let _ = state.press_key(&format!("ctrl+{digit}"));
+                self.action_selection = 0;
                 cx.notify();
             }
             DesktopKeyAction::Type(text) => {
-                let _ = state.type_text(&text);
+                if self.settings_open {
+                    // Settings owns typing: append to its search
+                    // box, never the hidden root query behind it.
+                    self.push_settings_text(&text);
+                } else {
+                    let _ = state.type_text(&text);
+                    self.action_selection = 0;
+                }
                 cx.notify();
             }
         }
@@ -1129,6 +1368,17 @@ impl Render for LauncherView {
             .desktop
             .as_ref()
             .map(|desktop| Arc::clone(&desktop.state));
+        // `ui_root::root_shell` paints the Action Panel via
+        // `ui_actions::action_panel`, which cannot see this view's
+        // `action_selection`: publish it so the highlighted row is
+        // the one Up/Down moved (lab/standalone keep the default 0
+        // because they never reach the desktop key handler).
+        if snapshot.actions_open {
+            let count = ui_actions::actions_for_snapshot(&snapshot).len();
+            self.action_selection =
+                ui_actions::clamp_action_selection(self.action_selection, count);
+        }
+        ui_actions::set_selected_index(self.action_selection);
         root.child(root_shell(snapshot, &toast_text, desktop_state))
     }
 }
