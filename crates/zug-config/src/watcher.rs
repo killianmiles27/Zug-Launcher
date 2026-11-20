@@ -22,6 +22,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// One watcher outcome. The watcher keeps the last valid snapshot, so an
 /// [`ReloadEvent::Error`] never replaces good state with bad state.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Updated is the common path; boxing would churn downstream match arms.
 pub enum ReloadEvent {
     /// A file changed and the new snapshot loaded cleanly.
     Updated(ConfigSnapshot),

@@ -619,7 +619,10 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         let click_page = page;
         let click_state = state.clone();
         let mut item = div()
-            .id(("settings-page", page.id()))
+            .id(gpui::SharedString::from(format!(
+                "settings-page-{}",
+                page.id()
+            )))
             .flex()
             .flex_row()
             .items_center()
@@ -677,7 +680,10 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         let click_feature = feature;
         let click_state = state.clone();
         let mut item = div()
-            .id(("settings-feature", feature.id()))
+            .id(gpui::SharedString::from(format!(
+                "settings-feature-{}",
+                feature.id()
+            )))
             .flex()
             .flex_row()
             .items_center()
