@@ -45,14 +45,14 @@ Timing gates passed. Debug RAM and cold start remain **over budget** (warnings i
 ## Successful gate: last 15 lines
 
 ```text
-artifacts: C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244
-  single-instance: 30 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\single)
-  concurrent-instances: 15 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\concurrent)
-  lab-02-zugctl: 45 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\zugctl)
-  lab-08-perf: 22 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\perf)
-  lab-04-layout: 19 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\layout)
-  lab-03-shot: 21 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\shot)
-  lab-05-runner: 18 checks (C:\Users\Thepr\orca\Zug-Launcher\target\lab-selftest\run-15244\runner)
+artifacts: <repo>\target\lab-selftest\run-15244
+  single-instance: 30 checks (<repo>\target\lab-selftest\run-15244\single)
+  concurrent-instances: 15 checks (<repo>\target\lab-selftest\run-15244\concurrent)
+  lab-02-zugctl: 45 checks (<repo>\target\lab-selftest\run-15244\zugctl)
+  lab-08-perf: 22 checks (<repo>\target\lab-selftest\run-15244\perf)
+  lab-04-layout: 19 checks (<repo>\target\lab-selftest\run-15244\layout)
+  lab-03-shot: 21 checks (<repo>\target\lab-selftest\run-15244\shot)
+  lab-05-runner: 18 checks (<repo>\target\lab-selftest\run-15244\runner)
 -- lab-selftest ok (7.5s)
 
 == ui-lint ==
