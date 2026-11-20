@@ -89,14 +89,13 @@ fn extract_for_app(key: &str, is_lab: bool) -> Option<Vec<u8>> {
     }
     if key.starts_with("shell:AppsFolder") || key.contains("AppsFolder") {
         // UWP/MSIX shell namespace: the parsing name itself extracts.
-        return zug_apps::icons::extract_shell(std::path::Path::new(key))
-            .or_else(|| {
-                if key.contains('!') {
-                    zug_apps::icons::extract_package(key)
-                } else {
-                    None
-                }
-            });
+        return zug_apps::icons::extract_shell(std::path::Path::new(key)).or_else(|| {
+            if key.contains('!') {
+                zug_apps::icons::extract_package(key)
+            } else {
+                None
+            }
+        });
     }
     if key.contains('!') {
         // Store/MSIX AUMID: manifest logo first, then shell namespace.
@@ -129,7 +128,9 @@ pub fn get(id: &str) -> (Option<Arc<RenderImage>>, bool) {
         let key = id.to_owned();
         let is_lab = zug_platform::dry_run_enabled();
         let key2 = key.clone();
-        images.cache.request(key, move || extract_for_app(&key2, is_lab));
+        images
+            .cache
+            .request(key, move || extract_for_app(&key2, is_lab));
     }
     (None, images.cache.is_pending(id))
 }
@@ -149,8 +150,8 @@ fn lab_file_placeholder(is_dir: bool) -> Vec<u8> {
             let px = &mut icon[i..i + 4];
             if is_dir {
                 // Windows folder yellow.
-                let in_folder = (x >= 10 && x < 54 && y >= 18 && y < 48)
-                    || (x >= 10 && x < 30 && y >= 12 && y < 18);
+                let in_folder = ((10..54).contains(&x) && (18..48).contains(&y))
+                    || ((10..30).contains(&x) && (12..18).contains(&y));
                 if in_folder {
                     px.copy_from_slice(&[237, 195, 65, 255]);
                 } else {
@@ -158,7 +159,7 @@ fn lab_file_placeholder(is_dir: bool) -> Vec<u8> {
                 }
             } else {
                 // White document.
-                let in_doc = x >= 12 && x < 52 && y >= 10 && y < 54;
+                let in_doc = (12..52).contains(&x) && (10..54).contains(&y);
                 if in_doc {
                     px.copy_from_slice(&[233, 238, 248, 255]);
                 } else {

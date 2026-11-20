@@ -232,7 +232,6 @@ pub fn filter_junk_apps(apps: Vec<App>) -> Vec<App> {
     apps.into_iter().filter(|a| !is_junk_app(a)).collect()
 }
 
-
 /// Deduplicate records if either their app identity or executable target matches.
 /// Input order determines which record is retained.
 pub fn deduplicate(apps: impl IntoIterator<Item = App>) -> Vec<App> {
@@ -317,7 +316,7 @@ impl App {
 /// Dry-run returns the supplied fixtures without reading the host environment.
 pub fn discover(fixtures: &[App], include_path: bool) -> Vec<App> {
     if zug_platform::skip_if_dry_run("app discovery", "enumerate installed applications") {
-        return deduplicate(filter_junk_apps(fixtures.iter().cloned().collect()));
+        return deduplicate(filter_junk_apps(fixtures.to_vec()));
     }
     let mut apps = filter_junk_apps(crate::windows_enum::apps_folder());
     for (var, suffix) in [
@@ -572,12 +571,16 @@ mod tests {
             launch_args: Vec::new(),
         };
         assert!(!is_junk_app(&terminal));
-        let filtered = filter_junk_apps(vec![broker_aumid, terminal.clone(), App {
-            title: "Settings".into(),
-            target: None,
-            aumid: None,
-            launch_args: Vec::new(),
-        }]);
+        let filtered = filter_junk_apps(vec![
+            broker_aumid,
+            terminal.clone(),
+            App {
+                title: "Settings".into(),
+                target: None,
+                aumid: None,
+                launch_args: Vec::new(),
+            },
+        ]);
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().any(|a| a.title == "Windows Terminal"));
         assert!(filtered.iter().any(|a| a.title == "Settings"));

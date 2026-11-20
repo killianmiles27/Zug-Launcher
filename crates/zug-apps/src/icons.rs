@@ -142,7 +142,10 @@ pub fn file_icon_cache_key(path_or_ext: &str, is_dir: bool) -> String {
     if is_dir {
         return "file_icon:__folder__".to_owned();
     }
-    let stem = path_or_ext.rsplit(['\\', '/']).next().unwrap_or(path_or_ext);
+    let stem = path_or_ext
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path_or_ext);
     let ext = if let Some((_, e)) = stem.rsplit_once('.') {
         e.to_ascii_lowercase()
     } else if !stem.is_empty()
@@ -185,7 +188,10 @@ fn display_name_for_file(path_or_ext: &str, is_dir: bool) -> String {
     if is_dir {
         return "folder".to_owned();
     }
-    let name = path_or_ext.rsplit(['\\', '/']).next().unwrap_or(path_or_ext);
+    let name = path_or_ext
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path_or_ext);
     if name.is_empty() {
         return "file".to_owned();
     }
@@ -211,19 +217,18 @@ fn extract_file_icon_native(path_or_ext: &str, is_dir: bool) -> Option<Vec<u8>> 
     use windows::{
         core::HSTRING,
         Win32::{
-            Foundation::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+            Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
             UI::Shell::{
-                SHGetFileInfoW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
-                SHFILEINFOW,
+                SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
             },
         },
     };
     unsafe {
         let display = display_name_for_file(path_or_ext, is_dir);
         let attr = if is_dir {
-            FILE_ATTRIBUTE_DIRECTORY.0
+            FILE_ATTRIBUTE_DIRECTORY
         } else {
-            FILE_ATTRIBUTE_NORMAL.0
+            FILE_ATTRIBUTE_NORMAL
         };
         let flags = SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES;
         let mut psfi = SHFILEINFOW::default();
@@ -231,9 +236,9 @@ fn extract_file_icon_native(path_or_ext: &str, is_dir: bool) -> Option<Vec<u8>> 
         let ret = SHGetFileInfoW(
             &HSTRING::from(display),
             attr,
-            &mut psfi as *mut SHFILEINFOW,
+            Some(&mut psfi as *mut SHFILEINFOW),
             sz,
-            flags.0,
+            flags,
         );
         if ret == 0 || psfi.hIcon.is_invalid() {
             return None;
@@ -246,11 +251,11 @@ fn extract_file_icon_native(path_or_ext: &str, is_dir: bool) -> Option<Vec<u8>> 
 }
 
 #[cfg(windows)]
-fn hicon_to_bytes(hicon: windows::Win32::Foundation::HICON) -> Option<Vec<u8>> {
+fn hicon_to_bytes(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Vec<u8>> {
     use windows::Win32::{
         Graphics::Gdi::{
-            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
         },
         UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL},
     };
@@ -259,7 +264,7 @@ fn hicon_to_bytes(hicon: windows::Win32::Foundation::HICON) -> Option<Vec<u8>> {
         if dc.is_invalid() {
             return None;
         }
-        let mut bmi = BITMAPINFO {
+        let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: 64,
@@ -272,12 +277,16 @@ fn hicon_to_bytes(hicon: windows::Win32::Foundation::HICON) -> Option<Vec<u8>> {
             ..Default::default()
         };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &mut bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
         if bmp.is_invalid() || bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
             let _ = DeleteDC(dc);
             return None;
         }
-        let old = SelectObject(dc, bmp);
+        let old = SelectObject(dc, HGDIOBJ(bmp.0));
         // Zero-initialised DIB is transparent; DrawIconEx scales the
         // 32 px icon up to 64 px and blends over it.
         if DrawIconEx(dc, 0, 0, hicon, 64, 64, 0, None, DI_NORMAL).is_err() {
@@ -339,7 +348,10 @@ fn extract_native(path: &std::path::Path) -> Option<Vec<u8>> {
         let result = (|| {
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-            let bitmap = match factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) {
+            let bitmap = match factory.GetImage(
+                SIZE { cx: 64, cy: 64 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            ) {
                 Ok(b) => b,
                 Err(_) => return extract_file_icon_native(&path.to_string_lossy(), false),
             };

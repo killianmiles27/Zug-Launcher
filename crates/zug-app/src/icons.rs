@@ -115,13 +115,17 @@ pub fn row_icon(row: &Row) -> RowIcon {
             fg,
             bg: colors.danger,
         }
-    } else if id.contains("hyper") || id.contains("keyboard") || tag.eq_ignore_ascii_case("keyboard") {
+    } else if id.contains("hyper")
+        || id.contains("keyboard")
+        || tag.eq_ignore_ascii_case("keyboard")
+    {
         RowIcon {
             path: "icons/keyboard.svg",
             fg,
             bg: colors.accent_strong,
         }
-    } else if id == "toggle-do-not-disturb" || id.contains("do-not-disturb") || id.contains("focus") {
+    } else if id == "toggle-do-not-disturb" || id.contains("do-not-disturb") || id.contains("focus")
+    {
         RowIcon {
             path: "icons/target.svg",
             fg,
@@ -162,7 +166,10 @@ pub fn row_icon(row: &Row) -> RowIcon {
             fg,
             bg: colors.accent_strong,
         }
-    } else if id.contains("developer") || tag.eq_ignore_ascii_case("developer") || id.contains("code") {
+    } else if id.contains("developer")
+        || tag.eq_ignore_ascii_case("developer")
+        || id.contains("code")
+    {
         RowIcon {
             path: "icons/code.svg",
             fg,
