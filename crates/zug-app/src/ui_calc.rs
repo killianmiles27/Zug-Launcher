@@ -4,15 +4,16 @@ use gpui::{div, px, Div, FontWeight, ParentElement, Styled};
 use zug_lab::state::Row;
 use zug_ui::Tokens;
 
-use crate::gpui_color;
+use crate::{glass, gpui_color};
 
-/// The live calculator card (CALC-01..04): the query on top, the
-/// answer large, and `Enter to copy` / `Ctrl+Enter to paste` hints plus
-/// the `Calculator` tag at the right. Re-derived from the query on
-/// every frame via `CalResult::to_card`, so the snapshot's routing row
-/// and this card can never disagree. If the engine refuses the query
-/// (the routing row exists but nothing evaluates), the routing text
-/// renders in the card shape instead of a broken answer.
+/// The live calculator card (CALC-01..04): Raycast's signature split
+/// card — the expression on the left, a `→` badge in the centre, the
+/// large answer with its `Calculator` pill on the right. Re-derived
+/// from the query on every frame via `CalResult::to_card`, so the
+/// snapshot's routing row and this card can never disagree. If the
+/// engine refuses the query (the routing row exists but nothing
+/// evaluates), the routing text renders in the card shape instead of
+/// a broken answer.
 pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
     let calc_card = match zug_calc::Calculator::new().evaluate(query) {
         Ok(result) => result.to_card(),
@@ -29,67 +30,101 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let input = &tokens.type_.search_input;
-    let subtitle_style = &tokens.type_.row_subtitle;
-    let tag_style = &tokens.type_.type_tag;
+    let header = &tokens.type_.section_header;
     let mut card = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height * 2.0))
-        .px(px(layout.spacing[1]))
-        .rounded(px(layout.row_radius));
+        .h(px(layout.row_height * 2.5))
+        .mx(px(layout.spacing[1]))
+        .px(px(layout.spacing[3]))
+        .rounded(px(layout.row_radius))
+        .border(px(glass::hairline_thickness()));
     if selected {
-        card = card.bg(gpui_color(tokens.color.accent_soft));
+        card = card
+            .bg(gpui_color(tokens.color.accent_soft))
+            .border_color(gpui_color(tokens.color.glass_border));
+    } else {
+        card = card
+            .bg(gpui_color(tokens.color.kbd_bg))
+            .border_color(gpui_color(tokens.color.divider));
     }
     card.child(
         div()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
             .flex_1()
+            .gap(px(layout.spacing[0]))
             .child(
                 div()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .text_size(px(input.size))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .text_center()
                     .truncate()
                     .child(calc_card.query.clone()),
             )
             .child(
                 div()
-                    .text_size(px(input.size))
-                    .font_weight(FontWeight(input.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_primary))
-                    .truncate()
-                    .child(calc_card.result.clone()),
+                    .text_size(px(header.size))
+                    .font_weight(FontWeight(header.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .text_center()
+                    .child("Expression"),
             ),
     )
     .child(
         div()
             .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(layout.spacing[0]))
-            .child(
-                div()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_secondary))
-                    .child(calc_card.enter_hint.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_secondary))
-                    .child(calc_card.ctrl_enter_hint.clone()),
-            ),
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(28.0))
+            .rounded_full()
+            .bg(gpui_color(tokens.color.kbd_bg))
+            .border(px(glass::hairline_thickness()))
+            .border_color(gpui_color(tokens.color.kbd_border))
+            .text_size(px(header.size))
+            .font_weight(FontWeight(header.weight as f32))
+            .text_color(gpui_color(tokens.color.text_secondary))
+            .text_center()
+            .child("\u{2192}"),
     )
     .child(
         div()
-            .text_size(px(tag_style.size))
-            .font_weight(FontWeight(tag_style.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .child(calc_card.tag.clone()),
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .flex_1()
+            .gap(px(layout.spacing[0]))
+            .child(
+                div()
+                    .text_size(px(24.0))
+                    .font_weight(FontWeight(700.0))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .text_center()
+                    .truncate()
+                    .child(calc_card.result.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .px(px(layout.spacing[1]))
+                    .py(px(layout.spacing[0]))
+                    .rounded(px(6.0))
+                    .bg(gpui_color(tokens.color.tag_bg))
+                    .text_size(px(header.size))
+                    .font_weight(FontWeight(header.weight as f32))
+                    .text_color(gpui_color(tokens.color.tag_text))
+                    .text_center()
+                    .child(calc_card.tag.clone()),
+            ),
     )
 }
