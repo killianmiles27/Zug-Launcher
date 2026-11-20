@@ -26,6 +26,31 @@ fn default_quick_ai_hotkey() -> String {
 fn default_actions_hotkey() -> String {
     "Ctrl+K".to_string()
 }
+fn default_dark_theme() -> String {
+    "Zug Dark".to_string()
+}
+fn default_light_theme() -> String {
+    "Zug Light".to_string()
+}
+fn default_show_on_screen() -> String {
+    "Screen containing mouse".to_string()
+}
+fn default_pop_to_root_secs() -> u32 {
+    90
+}
+fn default_root_search_sensitivity() -> String {
+    "High".to_string()
+}
+fn default_app_hotkey_action() -> String {
+    "Toggle Visibility".to_string()
+}
+fn default_app_search_scopes() -> Vec<String> {
+    vec![
+        r"~\AppData\Roaming\Microsoft\Windows\Start Menu".to_string(),
+        r"~\Desktop".to_string(),
+        r"C:\ProgramData\Microsoft\Windows\Start Menu".to_string(),
+    ]
+}
 
 /// `config.toml` — main settings (CORE-22 Settings UI is a view over this).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +97,54 @@ pub struct AppConfig {
     /// Full keyboard navigation of the result list.
     #[serde(default = "default_true")]
     pub keyboard_navigation: bool,
+    /// Show the Zug icon in the Windows system tray.
+    #[serde(default = "default_true")]
+    pub show_in_system_tray: bool,
+    /// Automatically show the Windows taskbar while Zug is open.
+    #[serde(default)]
+    pub auto_show_taskbar: bool,
+    /// Replace the Windows Start menu with Zug on the hotkey.
+    #[serde(default)]
+    pub replace_start_menu: bool,
+    /// Follow the system dark/light appearance.
+    #[serde(default = "default_true")]
+    pub follow_system_appearance: bool,
+    /// Dark theme name (`"Zug Dark"` by default).
+    #[serde(default = "default_dark_theme")]
+    pub dark_theme: String,
+    /// Light theme name (`"Zug Light"` by default).
+    #[serde(default = "default_light_theme")]
+    pub light_theme: String,
+    /// Which screen Zug opens on (`"Screen containing mouse"`,
+    /// `"Primary screen"`, or `"Active window screen"`).
+    #[serde(default = "default_show_on_screen")]
+    pub show_on_screen: String,
+    /// Seconds before the root search pops back to root (`0` = immediately,
+    /// `u32::MAX` = never).
+    #[serde(default = "default_pop_to_root_secs")]
+    pub pop_to_root_secs: u32,
+    /// Root-search sensitivity (`"High"`, `"Medium"`, or `"Low"`).
+    #[serde(default = "default_root_search_sensitivity")]
+    pub root_search_sensitivity: String,
+    /// Include files in root search.
+    #[serde(default = "default_true")]
+    pub include_files_in_root: bool,
+    /// Include file-content results in root search.
+    #[serde(default)]
+    pub include_file_content_in_root: bool,
+    /// Fallback commands run when root search has no match.
+    #[serde(default)]
+    pub fallback_commands: Vec<String>,
+    /// Automatically quit apps shortly after use.
+    #[serde(default)]
+    pub auto_quit_apps: bool,
+    /// Behaviour when triggering an application hotkey (`"Toggle Visibility"`,
+    /// `"Focus"`, or `"Open New Window"`).
+    #[serde(default = "default_app_hotkey_action")]
+    pub app_hotkey_action: String,
+    /// Directories searched for applications.
+    #[serde(default = "default_app_search_scopes")]
+    pub app_search_scopes: Vec<String>,
 }
 
 impl AppConfig {
@@ -105,6 +178,21 @@ impl Default for AppConfig {
             quick_ai_hotkey: default_quick_ai_hotkey(),
             actions_hotkey: default_actions_hotkey(),
             keyboard_navigation: true,
+            show_in_system_tray: true,
+            auto_show_taskbar: false,
+            replace_start_menu: false,
+            follow_system_appearance: true,
+            dark_theme: default_dark_theme(),
+            light_theme: default_light_theme(),
+            show_on_screen: default_show_on_screen(),
+            pop_to_root_secs: default_pop_to_root_secs(),
+            root_search_sensitivity: default_root_search_sensitivity(),
+            include_files_in_root: true,
+            include_file_content_in_root: false,
+            fallback_commands: Vec::new(),
+            auto_quit_apps: false,
+            app_hotkey_action: default_app_hotkey_action(),
+            app_search_scopes: default_app_search_scopes(),
         }
     }
 }

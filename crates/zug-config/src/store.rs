@@ -200,6 +200,31 @@ impl ConfigStore {
             doc["quick_ai_hotkey"] = EditValue::from(cfg.quick_ai_hotkey.as_str()).into();
             doc["actions_hotkey"] = EditValue::from(cfg.actions_hotkey.as_str()).into();
             doc["keyboard_navigation"] = EditValue::from(cfg.keyboard_navigation).into();
+            doc["show_in_system_tray"] = EditValue::from(cfg.show_in_system_tray).into();
+            doc["auto_show_taskbar"] = EditValue::from(cfg.auto_show_taskbar).into();
+            doc["replace_start_menu"] = EditValue::from(cfg.replace_start_menu).into();
+            doc["follow_system_appearance"] = EditValue::from(cfg.follow_system_appearance).into();
+            doc["dark_theme"] = EditValue::from(cfg.dark_theme.as_str()).into();
+            doc["light_theme"] = EditValue::from(cfg.light_theme.as_str()).into();
+            doc["show_on_screen"] = EditValue::from(cfg.show_on_screen.as_str()).into();
+            doc["pop_to_root_secs"] = EditValue::from(i64::from(cfg.pop_to_root_secs)).into();
+            doc["root_search_sensitivity"] =
+                EditValue::from(cfg.root_search_sensitivity.as_str()).into();
+            doc["include_files_in_root"] = EditValue::from(cfg.include_files_in_root).into();
+            doc["include_file_content_in_root"] =
+                EditValue::from(cfg.include_file_content_in_root).into();
+            let mut fallback = toml_edit::Array::new();
+            for value in &cfg.fallback_commands {
+                fallback.push(EditValue::from(value.as_str()));
+            }
+            doc["fallback_commands"] = EditValue::Array(fallback).into();
+            doc["auto_quit_apps"] = EditValue::from(cfg.auto_quit_apps).into();
+            doc["app_hotkey_action"] = EditValue::from(cfg.app_hotkey_action.as_str()).into();
+            let mut scopes = toml_edit::Array::new();
+            for value in &cfg.app_search_scopes {
+                scopes.push(EditValue::from(value.as_str()));
+            }
+            doc["app_search_scopes"] = EditValue::Array(scopes).into();
         })
     }
 

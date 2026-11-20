@@ -111,6 +111,170 @@ impl SettingsPage {
     }
 }
 
+/// Built-in feature pages shown below the core sidebar pages.
+///
+/// These are the Raycast extension surfaces (Calculator, Clipboard
+/// History, …) as information-only Settings pages. They are kept as a
+/// separate enum instead of [`SettingsPage`] variants so the existing
+/// `SettingsPage::ALL` (11 core pages) and its exhaustive downstream
+/// icon match keep compiling — `SettingsPage` expansion is deferred
+/// until `icons.rs` can map the new pages (see SETTINGS-PARITY note
+/// in the Settings UI). The sidebar renders core pages first, then
+/// [`FeaturePage::ALL`] order, and the pane renders a feature hero
+/// header for the selected feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FeaturePage {
+    /// Calculator controls.
+    Calculator,
+    /// Clipboard history controls.
+    ClipboardHistory,
+    /// Developer tools controls.
+    Developer,
+    /// Dictation controls.
+    Dictation,
+    /// Emoji & symbols controls.
+    Emoji,
+    /// File search controls.
+    FileSearch,
+    /// Focus controls.
+    Focus,
+    /// Games controls.
+    Games,
+    /// MCP controls.
+    Mcp,
+    /// Navigation controls.
+    Navigation,
+    /// Notes controls.
+    Notes,
+    /// Quicklinks controls.
+    Quicklinks,
+    /// Run controls.
+    Run,
+    /// Screenshots controls.
+    Screenshots,
+    /// Script commands controls.
+    ScriptCommands,
+    /// Snippets controls.
+    Snippets,
+    /// System actions controls.
+    SystemActions,
+    /// Translator controls.
+    Translator,
+    /// Window-management controls.
+    WindowManagement,
+    /// Windows Settings controls.
+    WindowsSettings,
+}
+
+impl FeaturePage {
+    /// Every feature page, in sidebar order.
+    pub const ALL: [Self; 20] = [
+        Self::Calculator,
+        Self::ClipboardHistory,
+        Self::Developer,
+        Self::Dictation,
+        Self::Emoji,
+        Self::FileSearch,
+        Self::Focus,
+        Self::Games,
+        Self::Mcp,
+        Self::Navigation,
+        Self::Notes,
+        Self::Quicklinks,
+        Self::Run,
+        Self::Screenshots,
+        Self::ScriptCommands,
+        Self::Snippets,
+        Self::SystemActions,
+        Self::Translator,
+        Self::WindowManagement,
+        Self::WindowsSettings,
+    ];
+
+    /// Stable slug (`calculator`, `clipboard-history`, …).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Calculator => "calculator",
+            Self::ClipboardHistory => "clipboard-history",
+            Self::Developer => "developer",
+            Self::Dictation => "dictation",
+            Self::Emoji => "emoji",
+            Self::FileSearch => "file-search",
+            Self::Focus => "focus",
+            Self::Games => "games",
+            Self::Mcp => "mcp",
+            Self::Navigation => "navigation",
+            Self::Notes => "notes",
+            Self::Quicklinks => "quicklinks",
+            Self::Run => "run",
+            Self::Screenshots => "screenshots",
+            Self::ScriptCommands => "script-commands",
+            Self::Snippets => "snippets",
+            Self::SystemActions => "system-actions",
+            Self::Translator => "translator",
+            Self::WindowManagement => "window-management",
+            Self::WindowsSettings => "windows-settings",
+        }
+    }
+
+    /// Sidebar label.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Calculator => "Calculator",
+            Self::ClipboardHistory => "Clipboard History",
+            Self::Developer => "Developer",
+            Self::Dictation => "Dictation",
+            Self::Emoji => "Emoji & Symbols",
+            Self::FileSearch => "File Search",
+            Self::Focus => "Focus",
+            Self::Games => "Games",
+            Self::Mcp => "MCP",
+            Self::Navigation => "Navigation",
+            Self::Notes => "Notes",
+            Self::Quicklinks => "Quicklinks",
+            Self::Run => "Run",
+            Self::Screenshots => "Screenshots",
+            Self::ScriptCommands => "Script Commands",
+            Self::Snippets => "Snippets",
+            Self::SystemActions => "System Actions",
+            Self::Translator => "Translator",
+            Self::WindowManagement => "Window Management",
+            Self::WindowsSettings => "Windows Settings",
+        }
+    }
+
+    /// One-line description for the feature hero header.
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Calculator => "Quick calculations and conversions.",
+            Self::ClipboardHistory => "Search and reuse your clipboard.",
+            Self::Developer => "Developer tools for quick queries.",
+            Self::Dictation => "Voice dictation into your text.",
+            Self::Emoji => "Search and insert emoji and symbols.",
+            Self::FileSearch => "Find files anywhere on your PC.",
+            Self::Focus => "Stay in flow with focus sessions.",
+            Self::Games => "Play games without leaving Zug.",
+            Self::Mcp => "Connect MCP servers and tools.",
+            Self::Navigation => "Navigate folders and bookmarks quickly.",
+            Self::Notes => "Capture notes without leaving the keyboard.",
+            Self::Quicklinks => "Open bookmarks and queries instantly.",
+            Self::Run => "Run shell commands and scripts.",
+            Self::Screenshots => "Capture and annotate screenshots.",
+            Self::ScriptCommands => "Run your own scripts as commands.",
+            Self::Snippets => "Expand snippets as you type.",
+            Self::SystemActions => "Control your system from the keyboard.",
+            Self::Translator => "Translate text between languages.",
+            Self::WindowManagement => "Arrange windows with keyboard shortcuts.",
+            Self::WindowsSettings => "Jump into Windows Settings.",
+        }
+    }
+
+    /// Slug → feature page. Unknown slugs yield `None`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|page| page.id() == id)
+    }
+}
+
 /// One [`AppConfig`] field a setting entry binds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConfigKey {
@@ -142,6 +306,36 @@ pub enum ConfigKey {
     ActionsHotkey,
     /// `keyboard_navigation`
     KeyboardNavigation,
+    /// `show_in_system_tray`
+    ShowInSystemTray,
+    /// `auto_show_taskbar`
+    AutoShowTaskbar,
+    /// `replace_start_menu`
+    ReplaceStartMenu,
+    /// `follow_system_appearance`
+    FollowSystemAppearance,
+    /// `dark_theme`
+    DarkTheme,
+    /// `light_theme`
+    LightTheme,
+    /// `show_on_screen`
+    ShowOnScreen,
+    /// `pop_to_root_secs`
+    PopToRootSecs,
+    /// `root_search_sensitivity`
+    RootSearchSensitivity,
+    /// `include_files_in_root`
+    IncludeFilesInRoot,
+    /// `include_file_content_in_root`
+    IncludeFileContentInRoot,
+    /// `fallback_commands`
+    FallbackCommands,
+    /// `auto_quit_apps`
+    AutoQuitApps,
+    /// `app_hotkey_action`
+    AppHotkeyAction,
+    /// `app_search_scopes`
+    AppSearchScopes,
 }
 
 /// The shape of a setting's value, driving its control and validation.
@@ -155,6 +349,10 @@ pub enum SettingKind {
     Percent,
     /// Pixels (`0..=64`).
     Pixels,
+    /// Seconds until pop-to-root (`0`, `30`, `90`, or never as `u32::MAX`).
+    Seconds,
+    /// List of strings (fallback commands, app search scopes).
+    List,
 }
 
 impl ConfigKey {
@@ -175,6 +373,21 @@ impl ConfigKey {
             Self::QuickAiHotkey => "quick_ai_hotkey",
             Self::ActionsHotkey => "actions_hotkey",
             Self::KeyboardNavigation => "keyboard_navigation",
+            Self::ShowInSystemTray => "show_in_system_tray",
+            Self::AutoShowTaskbar => "auto_show_taskbar",
+            Self::ReplaceStartMenu => "replace_start_menu",
+            Self::FollowSystemAppearance => "follow_system_appearance",
+            Self::DarkTheme => "dark_theme",
+            Self::LightTheme => "light_theme",
+            Self::ShowOnScreen => "show_on_screen",
+            Self::PopToRootSecs => "pop_to_root_secs",
+            Self::RootSearchSensitivity => "root_search_sensitivity",
+            Self::IncludeFilesInRoot => "include_files_in_root",
+            Self::IncludeFileContentInRoot => "include_file_content_in_root",
+            Self::FallbackCommands => "fallback_commands",
+            Self::AutoQuitApps => "auto_quit_apps",
+            Self::AppHotkeyAction => "app_hotkey_action",
+            Self::AppSearchScopes => "app_search_scopes",
         }
     }
 
@@ -185,15 +398,29 @@ impl ConfigKey {
             | Self::Theme
             | Self::SyncFolder
             | Self::QuickAiHotkey
-            | Self::ActionsHotkey => SettingKind::Text,
+            | Self::ActionsHotkey
+            | Self::DarkTheme
+            | Self::LightTheme
+            | Self::ShowOnScreen
+            | Self::RootSearchSensitivity
+            | Self::AppHotkeyAction => SettingKind::Text,
             Self::ReduceMotion
             | Self::ShowQuickAiHint
             | Self::LaunchAtLogin
             | Self::CompactMode
             | Self::CloudSync
-            | Self::KeyboardNavigation => SettingKind::Bool,
+            | Self::KeyboardNavigation
+            | Self::ShowInSystemTray
+            | Self::AutoShowTaskbar
+            | Self::ReplaceStartMenu
+            | Self::FollowSystemAppearance
+            | Self::IncludeFilesInRoot
+            | Self::IncludeFileContentInRoot
+            | Self::AutoQuitApps => SettingKind::Bool,
             Self::SearchSensitivity | Self::InterfaceScale => SettingKind::Percent,
             Self::WindowGap => SettingKind::Pixels,
+            Self::PopToRootSecs => SettingKind::Seconds,
+            Self::FallbackCommands | Self::AppSearchScopes => SettingKind::List,
         }
     }
 
@@ -214,6 +441,21 @@ impl ConfigKey {
             Self::QuickAiHotkey => SettingValue::Text(cfg.quick_ai_hotkey.clone()),
             Self::ActionsHotkey => SettingValue::Text(cfg.actions_hotkey.clone()),
             Self::KeyboardNavigation => SettingValue::Bool(cfg.keyboard_navigation),
+            Self::ShowInSystemTray => SettingValue::Bool(cfg.show_in_system_tray),
+            Self::AutoShowTaskbar => SettingValue::Bool(cfg.auto_show_taskbar),
+            Self::ReplaceStartMenu => SettingValue::Bool(cfg.replace_start_menu),
+            Self::FollowSystemAppearance => SettingValue::Bool(cfg.follow_system_appearance),
+            Self::DarkTheme => SettingValue::Text(cfg.dark_theme.clone()),
+            Self::LightTheme => SettingValue::Text(cfg.light_theme.clone()),
+            Self::ShowOnScreen => SettingValue::Text(cfg.show_on_screen.clone()),
+            Self::PopToRootSecs => SettingValue::Seconds(cfg.pop_to_root_secs),
+            Self::RootSearchSensitivity => SettingValue::Text(cfg.root_search_sensitivity.clone()),
+            Self::IncludeFilesInRoot => SettingValue::Bool(cfg.include_files_in_root),
+            Self::IncludeFileContentInRoot => SettingValue::Bool(cfg.include_file_content_in_root),
+            Self::FallbackCommands => SettingValue::List(cfg.fallback_commands.clone()),
+            Self::AutoQuitApps => SettingValue::Bool(cfg.auto_quit_apps),
+            Self::AppHotkeyAction => SettingValue::Text(cfg.app_hotkey_action.clone()),
+            Self::AppSearchScopes => SettingValue::List(cfg.app_search_scopes.clone()),
         }
     }
 
@@ -237,6 +479,33 @@ impl ConfigKey {
                 cfg.search_sensitivity_pct = *pct
             }
             (Self::InterfaceScale, SettingValue::Percent(pct)) => cfg.interface_scale_pct = *pct,
+            (Self::ShowInSystemTray, SettingValue::Bool(on)) => cfg.show_in_system_tray = *on,
+            (Self::AutoShowTaskbar, SettingValue::Bool(on)) => cfg.auto_show_taskbar = *on,
+            (Self::ReplaceStartMenu, SettingValue::Bool(on)) => cfg.replace_start_menu = *on,
+            (Self::FollowSystemAppearance, SettingValue::Bool(on)) => {
+                cfg.follow_system_appearance = *on
+            }
+            (Self::DarkTheme, SettingValue::Text(text)) => cfg.dark_theme = text.clone(),
+            (Self::LightTheme, SettingValue::Text(text)) => cfg.light_theme = text.clone(),
+            (Self::ShowOnScreen, SettingValue::Text(text)) => cfg.show_on_screen = text.clone(),
+            (Self::PopToRootSecs, SettingValue::Seconds(secs)) => cfg.pop_to_root_secs = *secs,
+            (Self::RootSearchSensitivity, SettingValue::Text(text)) => {
+                cfg.root_search_sensitivity = text.clone()
+            }
+            (Self::IncludeFilesInRoot, SettingValue::Bool(on)) => cfg.include_files_in_root = *on,
+            (Self::IncludeFileContentInRoot, SettingValue::Bool(on)) => {
+                cfg.include_file_content_in_root = *on
+            }
+            (Self::FallbackCommands, SettingValue::List(list)) => {
+                cfg.fallback_commands = list.clone()
+            }
+            (Self::AutoQuitApps, SettingValue::Bool(on)) => cfg.auto_quit_apps = *on,
+            (Self::AppHotkeyAction, SettingValue::Text(text)) => {
+                cfg.app_hotkey_action = text.clone()
+            }
+            (Self::AppSearchScopes, SettingValue::List(list)) => {
+                cfg.app_search_scopes = list.clone()
+            }
             _ => return false,
         }
         true
@@ -254,6 +523,10 @@ pub enum SettingValue {
     Percent(u32),
     /// Pixels.
     Pixels(u32),
+    /// Seconds until pop-to-root.
+    Seconds(u32),
+    /// List of strings.
+    List(Vec<String>),
 }
 
 impl SettingValue {
@@ -268,6 +541,22 @@ impl SettingValue {
             Self::Bool(false) => "Off".to_string(),
             Self::Percent(pct) => format!("{pct}%"),
             Self::Pixels(px) => format!("{px} px"),
+            Self::Seconds(secs) => {
+                if secs == 0 {
+                    "Immediately".to_string()
+                } else if secs == u32::MAX {
+                    "Never".to_string()
+                } else {
+                    format!("After {secs} seconds")
+                }
+            }
+            Self::List(list) => {
+                if list.is_empty() {
+                    "None".to_string()
+                } else {
+                    format!("{} items", list.len())
+                }
+            }
         }
     }
 }
@@ -337,6 +626,59 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         keywords: &["compact mode", "compact", "bar only", "small"],
         key: ConfigKey::CompactMode,
     },
+    SettingEntry {
+        id: "show-in-system-tray",
+        page: SettingsPage::General,
+        title: "Show in System Tray",
+        description: "Keep a Zug icon in the Windows system tray",
+        keywords: &["system tray", "tray", "icon", "show in system tray"],
+        key: ConfigKey::ShowInSystemTray,
+    },
+    SettingEntry {
+        id: "auto-show-taskbar",
+        page: SettingsPage::General,
+        title: "Automatically Show the Taskbar",
+        description: "Show the Windows taskbar while Zug is open",
+        keywords: &["taskbar", "automatically show the taskbar", "show taskbar"],
+        key: ConfigKey::AutoShowTaskbar,
+    },
+    SettingEntry {
+        id: "replace-start-menu",
+        page: SettingsPage::General,
+        title: "Replace Start Menu",
+        description: "Replace the Windows Start menu with Zug",
+        keywords: &["replace start menu", "start menu", "replace"],
+        key: ConfigKey::ReplaceStartMenu,
+    },
+    SettingEntry {
+        id: "follow-system-appearance",
+        page: SettingsPage::General,
+        title: "Follow System Appearance",
+        description: "Match Zug to your system dark or light mode",
+        keywords: &[
+            "follow system appearance",
+            "appearance",
+            "dark mode",
+            "light mode",
+        ],
+        key: ConfigKey::FollowSystemAppearance,
+    },
+    SettingEntry {
+        id: "dark-theme",
+        page: SettingsPage::General,
+        title: "Dark Theme",
+        description: "Theme used in dark appearance",
+        keywords: &["dark theme", "dark mode", "appearance", "theme"],
+        key: ConfigKey::DarkTheme,
+    },
+    SettingEntry {
+        id: "light-theme",
+        page: SettingsPage::General,
+        title: "Light Theme",
+        description: "Theme used in light appearance",
+        keywords: &["light theme", "light mode", "appearance", "theme"],
+        key: ConfigKey::LightTheme,
+    },
     // Launcher
     SettingEntry {
         id: "hotkey",
@@ -387,6 +729,64 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
             "strict",
         ],
         key: ConfigKey::SearchSensitivity,
+    },
+    SettingEntry {
+        id: "show-on-screen",
+        page: SettingsPage::Launcher,
+        title: "Show Zug on",
+        description: "Which screen Zug opens on",
+        keywords: &["show on", "screen", "monitor", "display"],
+        key: ConfigKey::ShowOnScreen,
+    },
+    SettingEntry {
+        id: "pop-to-root",
+        page: SettingsPage::Launcher,
+        title: "Pop to Root Search",
+        description: "Timeout after which Zug resets to root search",
+        keywords: &["pop to root", "pop to root search", "timeout", "reset"],
+        key: ConfigKey::PopToRootSecs,
+    },
+    SettingEntry {
+        id: "root-search-sensitivity",
+        page: SettingsPage::Launcher,
+        title: "Root Search Sensitivity",
+        description: "How many matching results root search shows",
+        keywords: &[
+            "root search sensitivity",
+            "sensitivity",
+            "root search",
+            "matching results",
+        ],
+        key: ConfigKey::RootSearchSensitivity,
+    },
+    SettingEntry {
+        id: "include-files-in-root",
+        page: SettingsPage::Launcher,
+        title: "Include Files in Root Search",
+        description: "Show files in root search results",
+        keywords: &["include files", "files in root search", "file search"],
+        key: ConfigKey::IncludeFilesInRoot,
+    },
+    SettingEntry {
+        id: "include-file-content-in-root",
+        page: SettingsPage::Launcher,
+        title: "Include File Content search results in Root Search",
+        description: "Search inside file contents from root search",
+        keywords: &[
+            "file content",
+            "include file content",
+            "content search",
+            "inside files",
+        ],
+        key: ConfigKey::IncludeFileContentInRoot,
+    },
+    SettingEntry {
+        id: "fallback-commands",
+        page: SettingsPage::Launcher,
+        title: "Fallback Commands",
+        description: "Commands run when root search has no match",
+        keywords: &["fallback commands", "fallback", "add fallback command"],
+        key: ConfigKey::FallbackCommands,
     },
     // Shortcuts
     SettingEntry {
@@ -526,6 +926,36 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         keywords: &["quick ai", "ai", "shortcut", "tab", "ask ai"],
         key: ConfigKey::QuickAiHotkey,
     },
+    // Applications
+    SettingEntry {
+        id: "auto-quit",
+        page: SettingsPage::Applications,
+        title: "Auto Quit",
+        description: "Automatically quit apps shortly after you stop using them",
+        keywords: &["auto quit", "automatically quit", "quit apps"],
+        key: ConfigKey::AutoQuitApps,
+    },
+    SettingEntry {
+        id: "app-hotkey-action",
+        page: SettingsPage::Applications,
+        title: "Hotkey Action",
+        description: "Behaviour when triggering an application hotkey",
+        keywords: &["hotkey action", "toggle visibility", "app hotkey", "focus"],
+        key: ConfigKey::AppHotkeyAction,
+    },
+    SettingEntry {
+        id: "app-search-scopes",
+        page: SettingsPage::Applications,
+        title: "Search Scopes",
+        description: "Directories included when searching for applications",
+        keywords: &[
+            "search scopes",
+            "directories",
+            "search directories",
+            "app search",
+        ],
+        key: ConfigKey::AppSearchScopes,
+    },
 ];
 
 /// Entries on one page, in catalog order.
@@ -587,9 +1017,9 @@ pub fn search_entries(query: &str) -> Vec<&'static SettingEntry> {
 
 /// Pages with at least one entry matching `query`, in sidebar order.
 ///
-/// Empty query returns the pages that hold entries (the four info-only
-/// pages — About, Applications, Browser, Extensions — have no entries and
-/// never appear here; the sidebar always renders them separately).
+/// Empty query returns the pages that hold entries (the three info-only
+/// pages — About, Browser, Extensions — have no entries and never
+/// appear here; the sidebar always renders them separately).
 pub fn pages_with_matches(query: &str) -> Vec<SettingsPage> {
     SettingsPage::ALL
         .into_iter()
@@ -610,6 +1040,8 @@ pub struct SettingsModel {
     pub config: AppConfig,
     /// Selected sidebar page.
     pub page: SettingsPage,
+    /// Selected built-in feature page (`None` when a core page is selected).
+    pub feature: Option<FeaturePage>,
     /// Settings search field text.
     pub query: String,
 }
@@ -619,6 +1051,7 @@ impl Default for SettingsModel {
         Self {
             config: AppConfig::default(),
             page: SettingsPage::General,
+            feature: None,
             query: String::new(),
         }
     }
@@ -633,9 +1066,15 @@ impl SettingsModel {
         }
     }
 
-    /// Selects a sidebar page.
+    /// Selects a sidebar page (clears any feature selection).
     pub fn select_page(&mut self, page: SettingsPage) {
         self.page = page;
+        self.feature = None;
+    }
+
+    /// Selects a built-in feature page (info-only, no entries).
+    pub fn select_feature(&mut self, feature: FeaturePage) {
+        self.feature = Some(feature);
     }
 
     /// Sets the search field text (does not change the page).
@@ -644,10 +1083,15 @@ impl SettingsModel {
     }
 
     /// Rows the pane should show: the page's entries, or — when the query
-    /// is non-empty — every matching entry across pages.
+    /// is non-empty — every matching entry across pages. A selected
+    /// feature page is info-only and shows no entries.
     pub fn visible_entries(&self) -> Vec<&'static SettingEntry> {
         if self.query.trim().is_empty() {
-            entries_for_page(self.page)
+            if self.feature.is_some() {
+                Vec::new()
+            } else {
+                entries_for_page(self.page)
+            }
         } else {
             search_entries(&self.query)
         }
@@ -691,6 +1135,16 @@ impl SettingsModel {
     /// Shorthand for a pixel entry (clamped to `0..=64`).
     pub fn apply_pixels(&mut self, entry: &SettingEntry, px: u32) -> bool {
         self.apply(entry, SettingValue::Pixels(px))
+    }
+
+    /// Shorthand for a seconds entry (pop-to-root timeout).
+    pub fn apply_seconds(&mut self, entry: &SettingEntry, secs: u32) -> bool {
+        self.apply(entry, SettingValue::Seconds(secs))
+    }
+
+    /// Shorthand for a list entry (fallback commands, search scopes).
+    pub fn apply_list(&mut self, entry: &SettingEntry, list: Vec<String>) -> bool {
+        self.apply(entry, SettingValue::List(list))
     }
 
     /// Adopts a freshly reloaded config (the live-reload path): an
@@ -789,9 +1243,9 @@ mod tests {
         assert_eq!(search_entries("").len(), SETTING_ENTRIES.len());
         assert_eq!(search_entries("   ").len(), SETTING_ENTRIES.len());
         // Pages holding entries: General, Launcher, Shortcuts, Keyboard,
-        // Cloud Sync, Advanced, AI.
-        assert_eq!(pages_with_matches("").len(), 7);
-        assert_eq!(entries_for_page(SettingsPage::General).len(), 5);
+        // Cloud Sync, Advanced, AI, Applications.
+        assert_eq!(pages_with_matches("").len(), 8);
+        assert_eq!(entries_for_page(SettingsPage::General).len(), 11);
         assert_eq!(entries_for_page(SettingsPage::About).len(), 0);
         assert!(pages_with_matches("hotkey").contains(&SettingsPage::Launcher));
         assert!(search_entries("zzz-no-such-setting").is_empty());
@@ -801,7 +1255,7 @@ mod tests {
     fn model_shows_page_entries_until_a_query_spans_pages() {
         let mut model = SettingsModel::new(AppConfig::default());
         assert_eq!(model.page, SettingsPage::General);
-        assert_eq!(model.visible_entries().len(), 5);
+        assert_eq!(model.visible_entries().len(), 11);
         model.set_query("hotkey");
         assert!(model
             .visible_entries()
