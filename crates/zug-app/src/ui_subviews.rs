@@ -2,11 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use gpui::{div, px, FontWeight, IntoElement, ParentElement, Styled};
+use gpui::{div, px, FontWeight, InteractiveElement, IntoElement, ParentElement, Styled};
 use zug_ui::Tokens;
 
-use crate::ui_root::{caret, divider, kbd_chip, zug_glyph};
-use crate::{desktop_exec, desktop_shell, glass, gpui_color};
+use crate::icons::UiIcon;
+use crate::ui_root::{caret, divider, kbd_chip};
+use crate::{desktop_exec, desktop_shell, glass, gpui_color, icons};
 
 /// Clipboard rows for the live store behind `exec` (empty when no
 /// store is open — lab/standalone — so the sub-view renders an
@@ -31,31 +32,397 @@ pub fn clipboard_rows_for(
     desktop_shell::clipboard_rows(&store_guard, query)
 }
 
-/// Shared inline sub-view shell (DESK-04B): `<- Title` header,
-/// search bar with placeholder, rows and an action footer. All
-/// token colours/sizes. `rows` are `(title, subtitle, tag)`;
-/// `empty_label` is what the list shows when there are no rows (a
-/// pending background search says so instead of claiming no results).
-fn subview_shell(
-    title: &str,
+/// Compact rounded back chip (`24×24`, `rounded(6.0)`, `kbd_bg`,
+/// 1 px `kbd_border`, `ArrowLeft` at 14.0). Token colours via
+/// `gpui_color`; the hairline is token-derived.
+fn back_chip() -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(24.0))
+        .rounded(px(6.0))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.kbd_border))
+        .child(icons::ui_icon(UiIcon::ArrowLeft, 14.0))
+}
+
+/// Right-aligned context badge pill (`kbd_bg` + 1 px `kbd_border`).
+fn badge_pill(label: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.type_tag;
+    div()
+        .flex_shrink_0()
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
+        .rounded(px(6.0))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.kbd_border))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_secondary))
+        .child(label.to_owned())
+}
+
+/// ONE clean 56 px Raycast-style top bar: back chip, leading icon
+/// (optional), search input with caret, right badge pill.
+fn subview_top_bar(
     placeholder: &str,
     query: &str,
-    rows: &[(String, String, String)],
-    selection: usize,
-    action_label: &str,
-    empty_label: &str,
+    badge_label: &str,
+    leading_icon: Option<UiIcon>,
 ) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let title_style = &tokens.type_.row_title;
-    let subtitle_style = &tokens.type_.row_subtitle;
-    let tag_style = &tokens.type_.type_tag;
     let input = &tokens.type_.search_input;
     let (text, color) = if query.is_empty() {
         (placeholder.to_owned(), tokens.color.text_tertiary)
     } else {
         (query.to_owned(), tokens.color.text_primary)
     };
+    let mut bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.search_bar_height))
+        .px(px(layout.spacing[3]))
+        .child(back_chip());
+    if let Some(icon) = leading_icon {
+        bar = bar.child(icons::ui_icon(icon, 16.0));
+    }
+    let text_div = div()
+        .text_size(px(input.size))
+        .font_weight(FontWeight(input.weight as f32))
+        .text_color(gpui_color(color))
+        .truncate()
+        .child(text);
+    let mut input_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .overflow_hidden();
+    if query.is_empty() {
+        input_row = input_row.child(caret()).child(text_div);
+    } else {
+        input_row = input_row.child(text_div).child(caret());
+    }
+    bar.child(input_row).child(badge_pill(badge_label))
+}
+
+/// 40 px footer with `justify_between`: left sub-view icon + title
+/// & count, right primary action + `⏎` chip + 1 px×14 px divider
+/// bar + `Back` + `Esc` chip.
+fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let subtitle = &tokens.type_.row_subtitle;
+    let title_style = &tokens.type_.row_title;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.footer_height))
+        .px(px(layout.spacing[3]))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .child(icons::ui_icon(icon, 16.0))
+                .child(
+                    div()
+                        .text_size(px(subtitle.size))
+                        .font_weight(FontWeight(subtitle.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .truncate()
+                        .child(left_text),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
+                .child(
+                    div()
+                        .text_size(px(title_style.size))
+                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child(primary_label.to_owned()),
+                )
+                .child(kbd_chip("\u{21B5}"))
+                .child(
+                    div()
+                        .w(px(glass::hairline_thickness()))
+                        .h(px(14.0))
+                        .bg(gpui_color(tokens.color.divider)),
+                )
+                .child(
+                    div()
+                        .text_size(px(subtitle.size))
+                        .font_weight(FontWeight(subtitle.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .child("Back"),
+                )
+                .child(kbd_chip("Esc")),
+        )
+}
+
+/// One `Information` metadata row (label left, value right).
+fn metadata_row(label: &str, value: String) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let tag_style = &tokens.type_.type_tag;
+    let subtitle = &tokens.type_.row_subtitle;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(layout.spacing[1]))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_tertiary))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(subtitle.size))
+                .font_weight(FontWeight(subtitle.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .truncate()
+                .child(value),
+        )
+}
+
+/// Clipboard History shell (DESK-04B, CLIP-04): two-pane split.
+/// `Search clipboard history...`, preview + kind + source app per
+/// row. `Enter` pastes the selected item, `Esc` returns to root
+/// search.
+pub fn clipboard_shell(
+    rows: Vec<desktop_shell::ClipboardRow>,
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let header_style = &tokens.type_.section_header;
+    let count = rows.len();
+    let clamped = if rows.is_empty() {
+        0
+    } else {
+        selection.min(rows.len() - 1)
+    };
+    let top_bar = subview_top_bar("Search clipboard history...", query, "Clipboard", None);
+    let left_text = format!("Clipboard History · {count} items");
+    let footer = subview_footer(UiIcon::Clipboard, left_text, "Paste");
+    let body = if rows.is_empty() {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px(px(layout.spacing[3]))
+            .py(px(layout.spacing[2]))
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .child("No results"),
+            )
+    } else {
+        let mut left_pane = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(layout.window_width * 0.45))
+            .gap(px(layout.spacing[0]))
+            .px(px(layout.spacing[1]))
+            .py(px(layout.spacing[1]))
+            .overflow_hidden();
+        for (index, row) in rows.iter().enumerate() {
+            let middle = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(title_style.size))
+                        .font_weight(FontWeight(title_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .truncate()
+                        .child(row.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(subtitle_style.size))
+                        .font_weight(FontWeight(subtitle_style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .truncate()
+                        .child(row.subtitle.clone()),
+                );
+            let mut row_div = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .h(px(layout.row_height))
+                .px(px(layout.spacing[1]))
+                .rounded(px(layout.row_radius))
+                .child(icons::ui_icon(UiIcon::Clipboard, 16.0))
+                .child(middle);
+            if index == clamped {
+                row_div = row_div
+                    .bg(gpui_color(tokens.color.accent_soft))
+                    .border(px(glass::hairline_thickness()))
+                    .border_color(gpui_color(tokens.color.glass_border));
+            } else {
+                row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
+            }
+            left_pane = left_pane.child(row_div);
+        }
+        let selected = &rows[clamped];
+        let (source, kind) = match selected.subtitle.split_once(" | ") {
+            Some((source, kind)) => (source.to_owned(), kind.to_owned()),
+            None => (selected.subtitle.clone(), "Text".to_owned()),
+        };
+        let characters = selected.title.chars().count().to_string();
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(layout.spacing[1]))
+            .px(px(layout.spacing[2]))
+            .py(px(layout.spacing[2]))
+            .rounded(px(layout.row_radius))
+            .bg(gpui_color(tokens.color.kbd_bg))
+            .border(px(glass::hairline_thickness()))
+            .border_color(gpui_color(tokens.color.divider))
+            .child(
+                div()
+                    .text_size(px(title_style.size))
+                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(selected.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .truncate()
+                    .child(selected.subtitle.clone()),
+            );
+        let info = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(layout.spacing[1]))
+                    .py(px(layout.spacing[0]))
+                    .text_size(px(header_style.size))
+                    .font_weight(FontWeight(header_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .child("Information"),
+            )
+            .child(divider())
+            .child(metadata_row("Source", source))
+            .child(divider())
+            .child(metadata_row("Content Type", kind))
+            .child(divider())
+            .child(metadata_row("Characters", characters));
+        let right_pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap(px(layout.spacing[1]))
+            .px(px(layout.spacing[2]))
+            .py(px(layout.spacing[1]))
+            .overflow_hidden()
+            .child(card)
+            .child(info);
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .overflow_hidden()
+            .child(left_pane)
+            .child(
+                div()
+                    .w(px(glass::hairline_thickness()))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(gpui_color(tokens.color.divider)),
+            )
+            .child(right_pane)
+    };
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar)
+        .child(divider())
+        .child(body)
+        .child(divider())
+        .child(footer)
+}
+
+/// File Search shell (DESK-04B, FILE-01..10): `Search files (or
+/// ext:rs, kind:doc)...`, file name + parent dir per row. `Enter`
+/// opens the selected file, `Esc` returns to root search. `pending`
+/// says whether the background search for this query is still running,
+/// so an empty list reads `Searching…` instead of `No results`.
+pub fn file_shell(
+    hits: Vec<zug_index::entry::FileEntry>,
+    query: &str,
+    selection: usize,
+    pending: bool,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let count = hits.len();
+    let empty_label = if pending {
+        "Searching…"
+    } else {
+        "No results"
+    };
+    let top_bar = subview_top_bar(
+        "Search files (or ext:rs, kind:doc)...",
+        query,
+        "All Files",
+        None,
+    );
+    let left_text = format!("Search Files · {count} items");
+    let footer = subview_footer(UiIcon::Folder, left_text, "Open");
     let mut list = div()
         .flex()
         .flex_col()
@@ -64,23 +431,47 @@ fn subview_shell(
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
         .overflow_hidden();
-    if rows.is_empty() {
+    if hits.is_empty() {
         list = list.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(layout.row_height))
-                .child(
-                    div()
-                        .text_size(px(subtitle_style.size))
-                        .font_weight(FontWeight(subtitle_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child(empty_label.to_owned()),
-                ),
+            div().flex().flex_1().items_center().justify_center().child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .child(empty_label.to_owned()),
+            ),
         );
     }
-    for (index, (row_title, row_subtitle, row_tag)) in rows.iter().enumerate() {
+    for (index, entry) in hits.iter().enumerate() {
+        let icon = if entry.is_dir() {
+            UiIcon::Folder
+        } else {
+            UiIcon::File
+        };
+        let kind_label = if entry.is_dir() { "Folder" } else { "File" };
+        let middle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(layout.spacing[1]))
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(title_style.size))
+                    .font_weight(FontWeight(title_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_primary))
+                    .truncate()
+                    .child(entry.file_name()),
+            )
+            .child(
+                div()
+                    .text_size(px(subtitle_style.size))
+                    .font_weight(FontWeight(subtitle_style.weight as f32))
+                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .truncate()
+                    .child(entry.parent_dir()),
+            );
         let mut row_div = div()
             .flex()
             .flex_row()
@@ -88,36 +479,21 @@ fn subview_shell(
             .gap(px(layout.spacing[1]))
             .h(px(layout.row_height))
             .px(px(layout.spacing[2]))
-            .mx(px(layout.spacing[1]))
             .rounded(px(layout.row_radius))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(title_style.size))
-                    .font_weight(FontWeight(title_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_primary))
-                    .truncate()
-                    .child(row_title.clone()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
-                    .truncate()
-                    .child(row_subtitle.clone()),
-            )
+            .child(icons::ui_icon(icon, 16.0))
+            .child(middle)
             .child(
                 div()
                     .flex_shrink_0()
                     .text_size(px(tag_style.size))
                     .font_weight(FontWeight(tag_style.weight as f32))
                     .text_color(gpui_color(tokens.color.text_tertiary))
-                    .child(row_tag.clone()),
+                    .child(kind_label),
             );
         if index == selection {
             row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+        } else {
+            row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
         }
         list = list.child(row_div);
     }
@@ -126,134 +502,19 @@ fn subview_shell(
         .flex()
         .flex_col()
         .size_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[2]))
-                .h(px(layout.search_bar_height))
-                .px(px(layout.spacing[3]))
-                .child(
-                    div()
-                        .text_size(px(title_style.size))
-                        .font_weight(FontWeight(title_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child(format!("<- {title}")),
-                ),
-        )
-        .child(divider())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[2]))
-                .h(px(layout.search_bar_height))
-                .px(px(layout.spacing[3]))
-                .child(zug_glyph(layout.logo_size))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(input.size))
-                        .font_weight(FontWeight(input.weight as f32))
-                        .text_color(gpui_color(color))
-                        .truncate()
-                        .child(text),
-                ),
-        )
+        .child(top_bar)
         .child(divider())
         .child(list)
         .child(divider())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[1]))
-                .h(px(layout.footer_height))
-                .px(px(layout.spacing[3]))
-                .text_size(px(subtitle_style.size))
-                .font_weight(FontWeight(subtitle_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .child(action_label.to_owned())
-                .child(kbd_chip("Enter"))
-                .child("|")
-                .child("Back")
-                .child(kbd_chip("Esc")),
-        )
-}
-
-/// Clipboard History shell (DESK-04B, CLIP-04): `Search clipboard
-/// history...`, preview + kind + source app per row. `Enter` pastes
-/// the selected item, `Esc` returns to root search.
-pub fn clipboard_shell(
-    rows: Vec<desktop_shell::ClipboardRow>,
-    query: &str,
-    selection: usize,
-) -> impl IntoElement {
-    let display: Vec<(String, String, String)> = rows
-        .into_iter()
-        .map(|row| {
-            let kind = row
-                .subtitle
-                .rsplit(" | ")
-                .next()
-                .unwrap_or("Text")
-                .to_owned();
-            (row.title, row.subtitle, kind)
-        })
-        .collect();
-    subview_shell(
-        "Clipboard History",
-        "Search clipboard history...",
-        query,
-        &display,
-        selection,
-        "Paste",
-        "No results",
-    )
-}
-
-/// File Search shell (DESK-04B, FILE-01..10): `Search files (or
-/// ext:rs, kind:doc)...`, file name + parent dir per row. `Enter`
-/// opens the selected file, `Esc` returns to root search. `pending`
-/// says whether the background search for this query is still running,
-/// so an empty list reads `Searching...` instead of `No results`.
-pub fn file_shell(
-    hits: Vec<zug_index::entry::FileEntry>,
-    query: &str,
-    selection: usize,
-    pending: bool,
-) -> impl IntoElement {
-    let display: Vec<(String, String, String)> = hits
-        .into_iter()
-        .map(|entry| {
-            let tag = if entry.is_dir() { "Folder" } else { "File" }.to_owned();
-            (entry.file_name(), entry.parent_dir(), tag)
-        })
-        .collect();
-    let empty_label = if pending {
-        "Searching..."
-    } else {
-        "No results"
-    };
-    subview_shell(
-        "Search Files",
-        "Search files (or ext:rs, kind:doc)...",
-        query,
-        &display,
-        selection,
-        "Open",
-        empty_label,
-    )
+        .child(footer)
 }
 
 /// Crisp inline Quick AI shell (DESK-03): Tab-entered view.
 ///
-/// Header "<- Quick AI" + model badge, prompt bar with caret, a
-/// message/response card (or BYOK setup prompt), and the
-/// "Ask AI [Enter] | Back [Esc]" footer. All token colours/sizes.
+/// Unified 56 px top bar (back chip + Sparkles + prompt + model
+/// pill), a rounded response card (`kbd_bg`, `glass_border`, `p16`)
+/// with a `Zug AI` header, and the "Ask AI" / "Back" footer.
+/// All token colours/sizes.
 pub fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -266,117 +527,70 @@ pub fn quick_ai_shell(shared: Arc<Mutex<desktop_shell::QuickAiState>>) -> impl I
         };
         (guard.prompt.clone(), status, guard.model_label())
     };
-    let (prompt_text, prompt_color) = if prompt.is_empty() {
-        ("Ask AI...".to_owned(), tokens.color.text_tertiary)
-    } else {
-        (prompt.clone(), tokens.color.text_primary)
-    };
-    let input = &tokens.type_.search_input;
+    let top_bar = subview_top_bar("Ask AI...", &prompt, &model_label, Some(UiIcon::Sparkles));
+    let footer = subview_footer(UiIcon::Sparkles, "Quick AI".to_owned(), "Ask AI");
     let title_style = &tokens.type_.row_title;
     let subtitle_style = &tokens.type_.row_subtitle;
-    let mut prompt_row = div()
+    let tag_style = &tokens.type_.type_tag;
+    let header = div()
         .flex()
-        .flex_1()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[0]))
-        .overflow_hidden()
+        .gap(px(layout.spacing[1]))
+        .child(icons::ui_icon(UiIcon::Sparkles, 14.0))
         .child(
             div()
-                .text_size(px(input.size))
-                .font_weight(FontWeight(input.weight as f32))
-                .text_color(gpui_color(prompt_color))
+                .flex_shrink_0()
+                .text_size(px(title_style.size))
+                .font_weight(FontWeight(title_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .child("Zug AI"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
                 .truncate()
-                .child(prompt_text),
+                .child(model_label.clone()),
         );
-    if !prompt.is_empty() {
-        prompt_row = prompt_row.child(caret());
-    }
+    let card = div()
+        .flex()
+        .flex_col()
+        .gap(px(layout.spacing[1]))
+        .px(px(layout.spacing[3]))
+        .py(px(layout.spacing[3]))
+        .rounded(px(layout.row_radius))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.glass_border))
+        .child(header)
+        .child(
+            div()
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .truncate()
+                .child(status),
+        );
+    let body = div()
+        .flex()
+        .flex_1()
+        .flex_col()
+        .gap(px(layout.spacing[1]))
+        .px(px(layout.spacing[3]))
+        .py(px(layout.spacing[2]))
+        .overflow_hidden()
+        .child(card);
     div()
         .relative()
         .flex()
         .flex_col()
         .size_full()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(layout.spacing[2]))
-                .h(px(layout.search_bar_height))
-                .px(px(layout.spacing[3]))
-                .child(
-                    div()
-                        .text_size(px(title_style.size))
-                        .font_weight(FontWeight(title_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child("<- Quick AI"),
-                )
-                .child(
-                    div()
-                        .px(px(layout.spacing[1]))
-                        .py(px(layout.spacing[0]))
-                        .rounded(px(6.0))
-                        .bg(gpui_color(tokens.color.kbd_bg))
-                        .border(px(glass::hairline_thickness()))
-                        .border_color(gpui_color(tokens.color.kbd_border))
-                        .text_size(px(subtitle_style.size))
-                        .font_weight(FontWeight(subtitle_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child(model_label),
-                ),
-        )
+        .child(top_bar)
         .child(divider())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[2]))
-                .h(px(layout.search_bar_height))
-                .px(px(layout.spacing[3]))
-                .child(zug_glyph(layout.logo_size))
-                .child(prompt_row),
-        )
+        .child(body)
         .child(divider())
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .gap(px(layout.spacing[1]))
-                .px(px(layout.spacing[3]))
-                .py(px(layout.spacing[2]))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .px(px(layout.spacing[2]))
-                        .py(px(layout.spacing[2]))
-                        .rounded(px(layout.row_radius))
-                        .bg(gpui_color(tokens.color.accent_soft))
-                        .text_size(px(subtitle_style.size))
-                        .font_weight(FontWeight(subtitle_style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child(status),
-                ),
-        )
-        .child(divider())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[1]))
-                .h(px(layout.footer_height))
-                .px(px(layout.spacing[3]))
-                .text_size(px(subtitle_style.size))
-                .font_weight(FontWeight(subtitle_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .child("Ask AI")
-                .child(kbd_chip("Enter"))
-                .child("|")
-                .child("Back")
-                .child(kbd_chip("Esc")),
-        )
+        .child(footer)
 }
