@@ -6,7 +6,7 @@ use gpui::{div, px, FontWeight, InteractiveElement, IntoElement, ParentElement, 
 use zug_ui::Tokens;
 
 use crate::icons::UiIcon;
-use crate::ui_root::{caret, divider, kbd_chip};
+use crate::ui_root::{caret, divider, empty_state, kbd_chip, v_divider};
 use crate::{desktop_exec, desktop_shell, glass, gpui_color, icons};
 
 /// Clipboard rows for the live store behind `exec` (empty when no
@@ -164,12 +164,7 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
                         .child(primary_label.to_owned()),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(
-                    div()
-                        .w(px(glass::hairline_thickness()))
-                        .h(px(12.0))
-                        .bg(gpui_color(tokens.color.divider)),
-                )
+                .child(v_divider(12.0))
                 .child(
                     div()
                         .text_size(px(subtitle.size))
@@ -245,13 +240,7 @@ pub fn clipboard_shell(
             .justify_center()
             .px(px(layout.spacing[3]))
             .py(px(layout.spacing[2]))
-            .child(
-                div()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
-                    .child("No results"),
-            )
+            .child(empty_state("No results"))
     } else {
         let mut left_pane = div()
             .flex()
@@ -433,13 +422,12 @@ pub fn file_shell(
         .overflow_hidden();
     if hits.is_empty() {
         list = list.child(
-            div().flex().flex_1().items_center().justify_center().child(
-                div()
-                    .text_size(px(subtitle_style.size))
-                    .font_weight(FontWeight(subtitle_style.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
-                    .child(empty_label.to_owned()),
-            ),
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(empty_state(empty_label)),
         );
     }
     for (index, entry) in hits.iter().enumerate() {

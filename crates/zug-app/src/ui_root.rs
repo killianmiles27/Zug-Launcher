@@ -232,11 +232,62 @@ pub fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
         )
 }
 
-/// 1 px divider under the search bar and above the footer.
+/// 1 px horizontal divider under the search bar and above the footer.
 pub fn divider() -> impl IntoElement {
     div()
         .h(px(glass::hairline_thickness()))
         .bg(gpui_color(Tokens::get().color.divider))
+}
+
+/// 1 px vertical hairline of `height_px` (`glass::hairline_thickness`
+/// wide, `tokens.color.divider` fill) — the upright counterpart of
+/// [`divider`]. Shared by the launcher footer, the desktop sub-view
+/// footers, and the Settings pane so every view paints the same
+/// separator.
+pub fn v_divider(height_px: f32) -> impl IntoElement {
+    div()
+        .w(px(glass::hairline_thickness()))
+        .h(px(height_px))
+        .bg(gpui_color(Tokens::get().color.divider))
+}
+
+/// A `+`-separated shortcut (`"Ctrl+Shift+K"`) rendered as crisp
+/// individual [`kbd_chip`]s with the token `spacing[0]` gap — the
+/// same split the action panel already uses, exported so the
+/// footer and the Settings hotkey row cannot drift apart. A
+/// single key (`"Esc"`) renders one chip; blank parts are skipped.
+pub fn kbd_combo(shortcut: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let mut combo = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(tokens.layout.spacing[0]));
+    for part in shortcut.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        combo = combo.child(kbd_chip(part));
+    }
+    combo
+}
+
+/// Muted empty placeholder line (`"No results"`, `"Searching…"`,
+/// `No settings match …`) — `row_subtitle` size/weight in
+/// `text_tertiary`, truncated so long queries cannot overflow the
+/// pane. Callers keep their own centering container and drop this
+/// in as the text leaf, which is how the root list, the desktop
+/// sub-views, and the Settings pane stay visually identical.
+pub fn empty_state(message: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .text_size(px(tokens.type_.row_subtitle.size))
+        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .truncate()
+        .child(message.to_owned())
 }
 
 /// Sectioned result list: one header per group, 40 px rows.
@@ -266,13 +317,7 @@ pub fn result_list(
                 .items_center()
                 .justify_center()
                 .h(px(layout.row_height))
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child("No results"),
-                ),
+                .child(empty_state("No results")),
         );
     }
     let mut index = 0_usize;
@@ -565,13 +610,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                         .child(label),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(
-                    div()
-                        .w(px(glass::hairline_thickness()))
-                        .h(px(12.0))
-                        .mx(px(layout.spacing[0]))
-                        .bg(gpui_color(tokens.color.divider)),
-                )
+                .child(v_divider(12.0))
                 .child(
                     div()
                         .text_size(px(tag.size))
@@ -579,7 +618,6 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .child("Actions"),
                 )
-                .child(kbd_chip("Ctrl"))
-                .child(kbd_chip("K")),
+                .child(kbd_combo("Ctrl+K")),
         )
 }
