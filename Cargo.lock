@@ -8962,6 +8962,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zug-setup"
+version = "0.1.0"
+dependencies = [
+ "windows 0.61.3",
+ "zip",
+]
+
+[[package]]
 name = "zug-snip"
 version = "0.1.0"
 dependencies = [

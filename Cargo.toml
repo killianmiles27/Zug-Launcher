@@ -19,6 +19,7 @@ members = [
     "crates/zug-ext",
     "crates/zug-index",
     "crates/zug-snip",
+    "crates/zug-setup",
     "crates/zugctl",
 ]
 

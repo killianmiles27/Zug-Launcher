@@ -1,0 +1,27 @@
+[package]
+name = "zug-setup"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Zero-UAC Windows installer for Zug Launcher (zug-setup.exe)"
+
+[[bin]]
+name = "zug-setup"
+path = "src/main.rs"
+
+[dependencies]
+# Extracts the embedded release payload. Version matches Cargo.lock
+# (zip 8.6.0); `deflate` reads the payload zip built by Compress-Archive.
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+# Notes: `Win32_Security` is required because `RegCreateKeyExW` takes a
+# `SECURITY_ATTRIBUTES` parameter in windows 0.61.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
