@@ -167,9 +167,12 @@ struct InnerState {
     toasts: Vec<Toast>,
     events: Vec<LabEvent>,
     evaluator: Option<SearchEvaluator>,
-    evaluator_generation: u64,
-    evaluated_cache: Option<(String, u64, SearchResults)>,
+    evaluated_cache: Option<SearchResults>,
+    supplemental_results: Option<SearchResults>,
+    supplemental_row_limit: usize,
+    combined_cache: Option<SearchResults>,
     version: u64,
+    query_revision: u64,
 }
 
 impl std::fmt::Debug for InnerState {
@@ -200,9 +203,12 @@ impl LabAppState {
                 toasts: Vec::new(),
                 events: Vec::new(),
                 evaluator: None,
-                evaluator_generation: 0,
                 evaluated_cache: None,
+                supplemental_results: None,
+                supplemental_row_limit: 0,
+                combined_cache: None,
                 version: 0,
+                query_revision: 0,
             }),
         }
     }
@@ -217,8 +223,8 @@ impl LabAppState {
     pub fn set_search_evaluator(&self, evaluator: SearchEvaluator) {
         let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
         inner.evaluator = Some(evaluator);
-        inner.evaluator_generation += 1;
         inner.evaluated_cache = None;
+        inner.combined_cache = None;
         inner.version += 1;
     }
 
@@ -256,7 +262,7 @@ impl LabAppState {
         if !inner.visible {
             inner.visible = true;
             inner.query.clear();
-            inner.evaluated_cache = None;
+            inner.invalidate_query();
             inner.selection = 0;
             inner.actions_open = false;
             inner.toasts.push(Toast {
@@ -279,16 +285,73 @@ impl LabAppState {
     /// Appends `text` to the query (what typing into the search field does).
     pub fn type_text(&self, text: &str) -> Result<StateSnapshot, String> {
         let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
-        if !inner.visible {
-            return Err("launcher is not open".to_owned());
-        }
-        if text.is_empty() {
-            return Err("type text must not be empty".to_owned());
-        }
-        inner.query.push_str(text);
-        inner.selection = 0;
-        inner.version += 1;
+        inner.append_text(text)?;
         Ok(snapshot_of(&mut inner))
+    }
+
+    /// Edits the query without building a protocol snapshot. The desktop
+    /// view evaluates it when rendering or reading the current selection.
+    pub fn append_text(&self, text: &str) -> Result<(), String> {
+        self.inner
+            .lock()
+            .expect("lab app state mutex poisoned")
+            .append_text(text)
+    }
+
+    /// Identifies the visible query without copying its text or rows.
+    pub fn active_query_revision(&self) -> Option<u64> {
+        let inner = self.inner.lock().expect("lab app state mutex poisoned");
+        inner.visible.then_some(inner.query_revision)
+    }
+
+    /// Reads the visible query and its revision without evaluating rows.
+    pub fn active_query(&self) -> Option<(u64, String)> {
+        let inner = self.inner.lock().expect("lab app state mutex poisoned");
+        inner
+            .visible
+            .then(|| (inner.query_revision, inner.query.clone()))
+    }
+
+    /// Reads the active row without materializing a full snapshot.
+    pub fn selected_row(&self) -> Option<Row> {
+        let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
+        let selection = inner.selection;
+        evaluated_parts(&mut inner).rows.get(selection).cloned()
+    }
+
+    /// Replaces the asynchronously supplied section if the originating query
+    /// is still active. Query edits discard these rows immediately.
+    pub fn set_supplemental_results(
+        &self,
+        query_revision: u64,
+        results: Option<SearchResults>,
+        row_limit: usize,
+    ) -> bool {
+        let mut inner = self.inner.lock().expect("lab app state mutex poisoned");
+        if !inner.visible
+            || inner.query_revision != query_revision
+            || inner.supplemental_results == results
+        {
+            return false;
+        }
+        let selection = inner.selection;
+        let selected_id = evaluated_parts(&mut inner)
+            .rows
+            .get(selection)
+            .map(|row| row.id.clone());
+        inner.supplemental_results = results;
+        inner.supplemental_row_limit = row_limit;
+        inner.combined_cache = None;
+        inner.selection = selected_id
+            .and_then(|id| {
+                evaluated_parts(&mut inner)
+                    .rows
+                    .iter()
+                    .position(|row| row.id == id)
+            })
+            .unwrap_or(0);
+        inner.version += 1;
+        true
     }
 
     /// Handles one key chord (`ctrl+k`, `down`, `enter`, `esc`, …).
@@ -324,19 +387,21 @@ impl LabAppState {
                 inner.actions_open = false;
             }
             "enter" | "return" => {
-                let rows = evaluated_parts(&mut inner).1;
-                if let Some(row) = rows.get(inner.selection) {
+                let selection = inner.selection;
+                if let Some(row) = evaluated_parts(&mut inner).rows.get(selection) {
+                    let id = row.id.clone();
+                    let title = row.title.clone();
                     inner.events.push(LabEvent {
                         kind: "action".to_owned(),
-                        detail: row.id.clone(),
+                        detail: id,
                     });
                     inner.toasts.push(Toast {
-                        message: format!("Launched: {}", row.title),
+                        message: format!("Launched: {title}"),
                     });
                 }
             }
             "down" | "j" | "tab" => {
-                let count = evaluated_parts(&mut inner).1.len();
+                let count = evaluated_parts(&mut inner).rows.len();
                 if count > 0 {
                     inner.selection = (inner.selection + 1).min(count - 1);
                 }
@@ -356,7 +421,9 @@ impl LabAppState {
                 });
             }
             "backspace" => {
-                inner.query.pop();
+                if inner.query.pop().is_some() {
+                    inner.invalidate_query();
+                }
                 inner.selection = 0;
             }
             other => {
@@ -368,7 +435,7 @@ impl LabAppState {
                     }
                 }) {
                     if (1..=9).contains(&digit) {
-                        let count = evaluated_parts(&mut inner).1.len();
+                        let count = evaluated_parts(&mut inner).rows.len();
                         if digit - 1 < count {
                             inner.selection = digit - 1;
                         }
@@ -386,7 +453,7 @@ impl LabAppState {
         if !inner.visible {
             return Err("launcher is not open".to_owned());
         }
-        let count = evaluated_parts(&mut inner).1.len();
+        let count = evaluated_parts(&mut inner).rows.len();
         if index >= count {
             return Err(format!(
                 "selection index {index} is out of range ({count} rows)"
@@ -412,7 +479,7 @@ impl LabAppState {
             detail: id.to_owned(),
         });
         let title = evaluated_parts(&mut inner)
-            .1
+            .rows
             .iter()
             .find(|row| row.id == id)
             .map(|row| row.title.clone());
@@ -434,7 +501,7 @@ impl Default for LabAppState {
 }
 
 fn snapshot_of(inner: &mut InnerState) -> StateSnapshot {
-    let (sections, rows) = evaluated_parts(inner);
+    let SearchResults { sections, rows } = evaluated_parts(inner).clone();
     StateSnapshot {
         visible: inner.visible,
         query: inner.query.clone(),
@@ -458,15 +525,9 @@ fn snapshot_of(inner: &mut InnerState) -> StateSnapshot {
 ///
 /// The default branch is byte-identical to the pre-SRCH-01 behaviour:
 /// same section, same rows, same scores, same order.
-fn evaluated_parts(inner: &mut InnerState) -> (Vec<Section>, Vec<Row>) {
-    let valid = inner
-        .evaluated_cache
-        .as_ref()
-        .is_some_and(|(query, generation, _)| {
-            *query == inner.query && *generation == inner.evaluator_generation
-        });
-    if !valid {
-        let results = if let Some(evaluator) = &inner.evaluator {
+fn evaluated_parts(inner: &mut InnerState) -> &SearchResults {
+    let base = inner.evaluated_cache.get_or_insert_with(|| {
+        if let Some(evaluator) = &inner.evaluator {
             evaluator(&inner.query)
         } else {
             SearchResults {
@@ -476,11 +537,54 @@ fn evaluated_parts(inner: &mut InnerState) -> (Vec<Section>, Vec<Row>) {
                 }],
                 rows: compute_rows(&inner.query),
             }
-        };
-        inner.evaluated_cache = Some((inner.query.clone(), inner.evaluator_generation, results));
+        }
+    });
+    let Some(extra) = &inner.supplemental_results else {
+        return base;
+    };
+    inner.combined_cache.get_or_insert_with(|| {
+        let room = inner
+            .supplemental_row_limit
+            .saturating_sub(extra.rows.len());
+        SearchResults {
+            sections: base
+                .sections
+                .iter()
+                .chain(&extra.sections)
+                .cloned()
+                .collect(),
+            rows: base
+                .rows
+                .iter()
+                .take(room)
+                .chain(&extra.rows)
+                .cloned()
+                .collect(),
+        }
+    })
+}
+
+impl InnerState {
+    fn invalidate_query(&mut self) {
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.evaluated_cache = None;
+        self.supplemental_results = None;
+        self.combined_cache = None;
     }
-    let results = &inner.evaluated_cache.as_ref().expect("cache populated").2;
-    (results.sections.clone(), results.rows.clone())
+
+    fn append_text(&mut self, text: &str) -> Result<(), String> {
+        if !self.visible {
+            return Err("launcher is not open".to_owned());
+        }
+        if text.is_empty() {
+            return Err("type text must not be empty".to_owned());
+        }
+        self.query.push_str(text);
+        self.invalidate_query();
+        self.selection = 0;
+        self.version += 1;
+        Ok(())
+    }
 }
 
 /// Ranked rows for `query`: fixtures whose title contains every query
@@ -582,6 +686,31 @@ mod tests {
         }));
         state.snapshot();
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn supplemental_results_preserve_selection_and_reject_old_query_revisions() {
+        let state = open_state();
+        state.append_text("hdr").unwrap();
+        let first_revision = state.active_query().unwrap().0;
+        let base = state.snapshot();
+        let mut file = base.rows[0].clone();
+        file.id = "root-file:hdr.txt".to_owned();
+        file.tag = "File".to_owned();
+        let extra = SearchResults {
+            rows: vec![file.clone()],
+            sections: vec![Section {
+                id: "files".to_owned(),
+                title: "Files".to_owned(),
+            }],
+        };
+        assert!(state.set_supplemental_results(first_revision, Some(extra.clone()), 8));
+        assert_eq!(state.snapshot().rows.last(), Some(&file));
+        assert_eq!(state.selected_row(), base.rows.first().cloned());
+        state.press_key("backspace").unwrap();
+        state.append_text("r").unwrap();
+        assert_eq!(state.snapshot().rows, base.rows);
+        assert!(!state.set_supplemental_results(first_revision, Some(extra), 8));
     }
 
     #[test]

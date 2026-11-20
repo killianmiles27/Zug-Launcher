@@ -65,3 +65,9 @@ zug-ai = { path = "crates/zug-ai" }
 zug-ext = { path = "crates/zug-ext" }
 zug-index = { path = "crates/zug-index" }
 zug-snip = { path = "crates/zug-snip" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

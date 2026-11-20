@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use frizbee::{CaseMatching, Config as FrizbeeConfig, Matcher as FrizbeeMatcher};
+use frizbee::{CaseMatching, Config as FrizbeeConfig, Matcher as FrizbeeMatcher, SortStrategy};
 
 use crate::item::{ItemKind, SearchItem};
 use crate::matching::{
@@ -126,179 +126,268 @@ pub fn rank(query: &str, items: &[SearchItem]) -> Vec<ScoredItem> {
 /// blended total. DB errors degrade to empty signals: the store can never
 /// take search down.
 pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> Vec<ScoredItem> {
+    rank_catalog(query, items, None, config, usize::MAX)
+}
+
+/// Immutable catalog with normalized search fields prepared once.
+#[derive(Clone, Debug)]
+pub struct PreparedCatalog {
+    items: Vec<SearchItem>,
+    fields: CatalogFields,
+}
+
+impl PreparedCatalog {
+    pub fn new(items: Vec<SearchItem>) -> Self {
+        let fields = CatalogFields::new(&items);
+        Self { items, fields }
+    }
+
+    pub fn items(&self) -> &[SearchItem] {
+        &self.items
+    }
+
+    /// Ranks at most `limit` rows with default sensitivity.
+    pub fn rank(&self, query: &str, limit: usize) -> Vec<ScoredItem> {
+        rank_catalog(
+            query,
+            &self.items,
+            Some(&self.fields),
+            RankConfig::new(),
+            limit,
+        )
+    }
+}
+
+fn rank_catalog(
+    query: &str,
+    items: &[SearchItem],
+    prepared: Option<&CatalogFields>,
+    config: RankConfig<'_>,
+    limit: usize,
+) -> Vec<ScoredItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let sensitivity = config.sensitivity;
     let parsed = parse_query(query);
     let min_score = sensitivity.min_score();
-
-    // Calculator queries never search the catalog.
     if parsed.calculator {
         return vec![calculator_row(&parsed.raw, min_score)];
     }
 
-    // Learned signals (one scan each, only when a store is configured).
     let (frecency_map, query_map) = learned_maps(query, &parsed, &config);
-    // SRCH-16: disabled commands are excluded before scoring.
     let disabled = disabled_ids(&config);
 
-    // `%ENV%` path mode searches file-tree folders first.
     if let Some(term) = parsed.path_mode.as_deref() {
-        return rank_path_mode(term, items, min_score, &frecency_map);
+        let mut results = rank_path_mode(term, items, min_score, &frecency_map);
+        results.truncate(limit);
+        return results;
     }
-
-    // Empty query: recents, catalog only, by frecency + priors.
     if parsed.tokens.is_empty() && parsed.ext_filter.is_none() {
-        return rank_empty(items, min_score, &frecency_map, &disabled);
+        return rank_empty(items, min_score, &frecency_map, &disabled, limit);
     }
 
-    let short = parsed.is_short();
-
-    // Files are excluded from short (1-2 char) queries; `ext:` queries keep
-    // only files with the extension. Acronyms are built once per item.
-    let mut candidate_idx: Vec<usize> = Vec::new();
-    let mut acron: Vec<String> = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        acron.push(acronym(&item.title));
-        if short && item.kind.is_file_tree() {
-            continue;
+    let fields;
+    let catalog = match prepared {
+        Some(prepared) => prepared,
+        None => {
+            fields = CatalogFields::new(items);
+            &fields
         }
-        if disabled.contains(&item.id) {
-            continue;
-        }
-        if let Some(ext) = parsed.ext_filter.as_deref() {
-            if item.kind != ItemKind::File || item.extension != ext {
-                continue;
-            }
-        }
-        candidate_idx.push(index);
-    }
-
-    let fields = build_flat_fields(items, &candidate_idx, &acron);
-    let item_fields = group_fields_by_item(items.len(), &fields);
-
-    // One frizbee pass per token over all flattened fields (Pipeline 3):
-    // candidate generation only. The deterministic scorer below decides.
-    let gates: Vec<HashSet<usize>> = parsed
+    };
+    let tokens: Vec<_> = parsed
         .tokens
         .iter()
-        .map(|token| {
-            frizbee_gate(
-                &expand_token(token),
-                &fields,
-                max_typos_for_len(token.len(), sensitivity),
-            )
+        .zip(&parsed.raw_tokens)
+        .map(|(token, raw)| {
+            let alternatives = expand_token(token);
+            let max_typos = max_typos_for_len(token.len(), sensitivity);
+            let gate = frizbee_gate(&alternatives, &catalog.texts, max_typos);
+            ScoringToken {
+                raw,
+                alternatives,
+                max_typos,
+                gate,
+            }
         })
         .collect();
-
-    let mut results: Vec<ScoredItem> = Vec::new();
-    for &index in &candidate_idx {
-        let learned_frecency = frecency_map.get(&items[index].id).copied().unwrap_or(0.0);
-        let learned_query = query_map.get(&items[index].id).copied().unwrap_or(0.0);
+    let short = parsed.is_short();
+    let whole = normalize(&parsed.tokens.join(" "));
+    let mut results = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if (short && item.kind.is_file_tree())
+            || disabled.contains(&item.id)
+            || parsed
+                .ext_filter
+                .as_deref()
+                .is_some_and(|ext| item.kind != ItemKind::File || item.extension != ext)
+        {
+            continue;
+        }
+        let learned_frecency = frecency_map.get(&item.id).copied().unwrap_or(0.0);
+        let learned_query = query_map.get(&item.id).copied().unwrap_or(0.0);
         if let Some(breakdown) = score_item(
-            &items[index],
-            &item_fields[index],
-            &fields,
-            &gates,
-            &parsed,
+            item,
+            &catalog.items[index],
+            catalog,
+            &tokens,
+            &whole,
             short,
-            sensitivity,
             min_score,
             learned_frecency,
             learned_query,
         ) {
-            results.push(ScoredItem {
-                item: items[index].clone(),
-                breakdown,
-            });
+            results.push((index, breakdown));
         }
     }
-    sort_results(&mut results);
-    results
+    finish_ranking(results, items, limit)
 }
 
-/// One flattened field the deterministic scorer checks (the frizbee
-/// prefilter runs over `text`).
+#[derive(Clone, Debug)]
 struct FlatField {
-    item: usize,
     kind: FieldKind,
-    text: String, // normalized
+    text_index: usize,
     raw: String,
-    acronym: bool,
 }
 
-fn build_flat_fields(
-    items: &[SearchItem],
-    candidate_idx: &[usize],
-    acron: &[String],
-) -> Vec<FlatField> {
-    let mut fields = Vec::new();
-    for &index in candidate_idx {
-        let item = &items[index];
-        let push = |kind: FieldKind, raw: &str, acronym: bool, fields: &mut Vec<FlatField>| {
-            if raw.is_empty() {
-                return;
-            }
-            fields.push(FlatField {
-                item: index,
-                kind,
-                text: normalize(raw),
-                raw: raw.to_owned(),
-                acronym,
-            });
-        };
-        push(FieldKind::Title, &item.title, false, &mut fields);
-        // Alias entries that merely restate the exe stem are skipped: they
-        // are covered by the Exe field (weight 0.60) and must not outvote
-        // the title via the alias weight (1.00).
-        let exe_stem = item
-            .exe
-            .as_deref()
-            .map(|exe| normalize(exe.strip_suffix(".exe").unwrap_or(exe)));
-        for alias in &item.aliases {
-            let norm = normalize(alias);
-            if exe_stem.as_deref() == Some(norm.as_str()) {
-                continue;
-            }
-            fields.push(FlatField {
-                item: index,
-                kind: FieldKind::Alias,
-                text: norm,
-                raw: alias.clone(),
-                acronym: false,
-            });
-        }
-        if !acron[index].is_empty() {
-            fields.push(FlatField {
-                item: index,
-                kind: FieldKind::Acronym,
-                text: acron[index].clone(),
-                raw: acron[index].clone(),
-                acronym: true,
-            });
-        }
-        for keyword in &item.keywords {
-            push(FieldKind::Keyword, keyword, false, &mut fields);
-        }
-        if let Some(exe) = &item.exe {
-            push(FieldKind::Exe, exe, false, &mut fields);
-        }
-        push(FieldKind::Subtitle, &item.subtitle, false, &mut fields);
-        if let Some(path) = &item.path {
-            push(FieldKind::Path, path, false, &mut fields);
-        }
-    }
-    fields
+#[derive(Clone, Debug)]
+struct ItemFields {
+    range: std::ops::Range<usize>,
+    title: String,
+    exe_stem: Option<String>,
+    aliases: Vec<String>,
+    vendor: bool,
 }
 
-/// Positions of each item's flattened fields (avoids rescanning every
-/// field for every item when there are tens of thousands of files).
-fn group_fields_by_item(item_count: usize, fields: &[FlatField]) -> Vec<Vec<usize>> {
-    let mut grouped: Vec<Vec<usize>> = vec![Vec::new(); item_count];
-    for (pos, field) in fields.iter().enumerate() {
-        if let Some(slot) = grouped.get_mut(field.item) {
-            slot.push(pos);
+#[derive(Clone, Debug)]
+struct CatalogFields {
+    texts: Vec<FieldText>,
+    fields: Vec<FlatField>,
+    items: Vec<ItemFields>,
+}
+
+impl CatalogFields {
+    fn new(items: &[SearchItem]) -> Self {
+        let mut fields = Vec::new();
+        let mut text_positions = HashMap::new();
+        let mut texts = Vec::new();
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in items {
+            let start = fields.len();
+            let mut push = |kind, raw: &str, text: String| {
+                if !raw.is_empty() {
+                    let text_index = *text_positions.entry(text.clone()).or_insert_with(|| {
+                        let index = texts.len();
+                        texts.push(FieldText::new(text));
+                        index
+                    });
+                    fields.push(FlatField {
+                        kind,
+                        text_index,
+                        raw: raw.to_owned(),
+                    });
+                }
+            };
+            let title = normalize(&item.title);
+            push(FieldKind::Title, &item.title, title.clone());
+            // Exe-stem aliases have the Exe field's weight, but still count
+            // as aliases when assigning an exact-match tier.
+            let exe_stem = item
+                .exe
+                .as_deref()
+                .map(|exe| normalize(exe.strip_suffix(".exe").unwrap_or(exe)));
+            let aliases: Vec<_> = item
+                .aliases
+                .iter()
+                .map(|alias| {
+                    let normalized = normalize(alias);
+                    if exe_stem.as_deref() != Some(normalized.as_str()) {
+                        push(FieldKind::Alias, alias, normalized.clone());
+                    }
+                    normalized
+                })
+                .collect();
+            let acron = acronym(&item.title);
+            push(FieldKind::Acronym, &acron, acron.clone());
+            for keyword in &item.keywords {
+                push(FieldKind::Keyword, keyword, normalize(keyword));
+            }
+            if let Some(exe) = &item.exe {
+                push(FieldKind::Exe, exe, normalize(exe));
+            }
+            push(
+                FieldKind::Subtitle,
+                &item.subtitle,
+                normalize(&item.subtitle),
+            );
+            if let Some(path) = &item.path {
+                push(FieldKind::Path, path, normalize(path));
+            }
+            prepared.push(ItemFields {
+                range: start..fields.len(),
+                title,
+                exe_stem,
+                aliases,
+                vendor: item.is_under_vendor_dir(),
+            });
+        }
+        Self {
+            texts,
+            fields,
+            items: prepared,
         }
     }
-    grouped
+}
+
+#[derive(Clone, Debug)]
+struct FieldText {
+    normalized: String,
+    // ASCII words only. Unicode fields always go through the full gate.
+    words: Option<Vec<WordFingerprint>>,
+}
+
+impl FieldText {
+    fn new(normalized: String) -> Self {
+        let words = normalized.is_ascii().then(|| {
+            normalized
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|word| word.len() >= 3)
+                .map(WordFingerprint::new)
+                .collect()
+        });
+        Self { normalized, words }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WordFingerprint {
+    len: usize,
+    letters: u128,
+}
+
+impl WordFingerprint {
+    fn new(word: &str) -> Self {
+        debug_assert!(word.is_ascii());
+        Self {
+            len: word.len(),
+            letters: word
+                .bytes()
+                .fold(0, |letters, byte| letters | (1u128 << byte)),
+        }
+    }
+
+    fn within(self, token: Self, typos: usize) -> bool {
+        self.len.abs_diff(token.len) <= typos
+            && (self.letters & !token.letters).count_ones() as usize <= typos
+            && (token.letters & !self.letters).count_ones() as usize <= typos
+    }
+}
+
+struct ScoringToken<'a> {
+    raw: &'a str,
+    alternatives: Vec<String>,
+    max_typos: u16,
+    gate: Vec<bool>,
 }
 
 /// Reads the SRCH-16 disabled-command set, or an empty set without a
@@ -337,15 +426,15 @@ fn learned_maps(
 
 /// Scores one item against the query, or returns `None` when any token has
 /// no match (multi-token AND, Pipeline 5).
+// Ranking blends distinct item, query, and learned signals.
 #[allow(clippy::too_many_arguments)]
 fn score_item(
     item: &SearchItem,
-    field_positions: &[usize],
-    fields: &[FlatField],
-    gates: &[HashSet<usize>],
-    query: &ParsedQuery,
+    prepared: &ItemFields,
+    catalog: &CatalogFields,
+    tokens: &[ScoringToken<'_>],
+    whole: &str,
     short: bool,
-    sensitivity: Sensitivity,
     min_score: f64,
     learned_frecency: f64,
     learned_query: f64,
@@ -358,28 +447,24 @@ fn score_item(
     let mut best_field = FieldKind::Title;
     let mut best_field_weight = 0.0f64;
 
-    let token_count = query.tokens.len() as f64;
-    for (token_pos, token) in query.tokens.iter().enumerate() {
-        let alternatives = expand_token(token);
-        let max_typos = max_typos_for_len(token.len(), sensitivity);
-        let gate = &gates[token_pos];
-
+    for token in tokens {
         let mut token_best: Option<(FieldKind, crate::matching::TokenMatch, f64)> = None;
-        for &field_pos in field_positions {
-            let field = &fields[field_pos];
-            if !gate.contains(&field_pos) {
+        for field_pos in prepared.range.clone() {
+            let field = &catalog.fields[field_pos];
+            if !token.gate[field.text_index] {
                 continue;
             }
-            for alt in &alternatives {
-                let matched = if field.acronym {
-                    match_acronym(&field.text, alt)
+            let text = &catalog.texts[field.text_index].normalized;
+            for alt in &token.alternatives {
+                let matched = if field.kind == FieldKind::Acronym {
+                    match_acronym(text, alt)
                 } else {
                     match_token_against_field(
-                        &field.text,
+                        text,
                         alt,
                         &field.raw,
-                        &query.raw_tokens[token_pos],
-                        max_typos,
+                        token.raw,
+                        token.max_typos,
                         short,
                         field.kind == FieldKind::Title,
                     )
@@ -406,23 +491,19 @@ fn score_item(
         }
     }
 
-    let n = token_count.max(1.0);
+    let n = (tokens.len() as f64).max(1.0);
     let match_score = total_match / n;
     let position_bonus = total_pos / n;
     let typo_penalty = total_typo / n;
     let gap_penalty = total_gap / n;
     let length_penalty = total_len / n;
 
-    let tier = tier_of(item, query);
+    let tier = tier_of(prepared, whole);
     let base_frecency = (item.frecency as f64 * 0.35).min(0.35);
     let frecency_contrib = base_frecency + learned_frecency;
     let type_prior = item.kind.type_prior();
     let popularity = item.popularity_prior as f64;
-    let vendor_penalty = if item.is_under_vendor_dir() {
-        -0.20
-    } else {
-        0.0
-    };
+    let vendor_penalty = if prepared.vendor { -0.20 } else { 0.0 };
     let total = match_score
         + position_bonus
         + typo_penalty
@@ -459,32 +540,65 @@ fn score_item(
 }
 
 /// Tier assignment: `0` exact alias, `1` exact title, `2` blended.
-fn tier_of(item: &SearchItem, query: &ParsedQuery) -> u8 {
-    let whole = normalize(&query.tokens.join(" "));
-    let aliases_norm: Vec<String> = item.aliases.iter().map(|alias| normalize(alias)).collect();
-    if aliases_norm.contains(&whole) {
-        return 0;
+fn tier_of(item: &ItemFields, whole: &str) -> u8 {
+    if item.aliases.iter().any(|alias| alias == whole) || item.exe_stem.as_deref() == Some(whole) {
+        0
+    } else if item.title == whole {
+        1
+    } else {
+        2
     }
-    // Exe stems also count as aliases for exactness (catalog aliases already
-    // include them, but a hand-built item may only set `exe`).
-    if let Some(exe) = &item.exe {
-        let stem = exe.strip_suffix(".exe").unwrap_or(exe);
-        if normalize(stem) == whole {
-            return 0;
-        }
-    }
-    if normalize(&item.title) == whole {
-        return 1;
-    }
-    2
 }
 
-/// Frizbee candidate gate for one token: global indices (into `fields`) the
-/// SIMD matcher finds for any synonym alternative.
-fn frizbee_gate(alternatives: &[String], fields: &[FlatField], max_typos: u16) -> HashSet<usize> {
-    let texts: Vec<&str> = fields.iter().map(|field| field.text.as_str()).collect();
-    let mut out = HashSet::new();
-    if texts.is_empty() {
+/// Frizbee candidate gate for one token: flattened field positions matched
+/// by any synonym alternative.
+fn frizbee_gate(alternatives: &[String], texts: &[FieldText], max_typos: u16) -> Vec<bool> {
+    let mut out = vec![false; texts.len()];
+    let ascii_query = alternatives.iter().all(|token| token.is_ascii());
+    if max_typos == 0 && alternatives.len() == 1 {
+        let token = &alternatives[0];
+        if matches!(token.len(), 1..=2)
+            && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && texts.iter().all(|text| text.words.is_some())
+        {
+            // Short ASCII scoring needs a contiguous match. The zero-typo
+            // SIMD matcher accepts every such substring.
+            return texts
+                .iter()
+                .map(|text| text.normalized.contains(token))
+                .collect();
+        }
+    }
+
+    let needles: Vec<_> = alternatives
+        .iter()
+        .filter(|token| ascii_query && max_typos > 0 && token.len() >= 3)
+        .map(|token| WordFingerprint::new(token))
+        .collect();
+    let mut candidates = Vec::new();
+    let mut positions = Vec::new();
+    for (index, text) in texts.iter().enumerate() {
+        // The scorer only accepts contiguous matches or edits within a
+        // single word. Each edit changes length and each side's set of
+        // distinct characters by at most one. Keep the union of candidates
+        // across alternatives because the SIMD gate itself is also a union.
+        let eligible = !ascii_query
+            || text.words.as_ref().is_none_or(|words| {
+                alternatives
+                    .iter()
+                    .any(|token| text.normalized.contains(token))
+                    || needles.iter().any(|&token| {
+                        words
+                            .iter()
+                            .any(|&word| word.within(token, usize::from(max_typos)))
+                    })
+            });
+        if eligible {
+            candidates.push(text.normalized.as_str());
+            positions.push(index);
+        }
+    }
+    if candidates.is_empty() {
         return out;
     }
     for alt in alternatives {
@@ -495,10 +609,11 @@ fn frizbee_gate(alternatives: &[String], fields: &[FlatField], max_typos: u16) -
             alt.as_str(),
             &FrizbeeConfig::default()
                 .max_typos(Some(max_typos))
-                .casing(CaseMatching::Ignore),
+                .casing(CaseMatching::Ignore)
+                .sort(SortStrategy::IndexAsc),
         );
-        for hit in matcher.match_list(&texts) {
-            out.insert(hit.index as usize);
+        for hit in matcher.match_list(&candidates) {
+            out[positions[hit.index as usize]] = true;
         }
     }
     out
@@ -507,26 +622,23 @@ fn frizbee_gate(alternatives: &[String], fields: &[FlatField], max_typos: u16) -
 /// Whether a query is an arithmetic/currency expression that should surface
 /// the calculator instead of fuzzy noise.
 pub fn is_calculator_query(query: &str) -> bool {
+    if !query.bytes().any(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
     let lower = normalize(query);
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
-    if tokens.is_empty() {
-        return false;
-    }
-    let has_digit = lower.chars().any(|ch| ch.is_ascii_digit());
-    if !has_digit {
-        return false;
-    }
     let currencies = [
         "usd", "eur", "gbp", "chf", "cad", "aud", "nzd", "jpy", "cny", "inr", "krw",
     ];
-    let has_currency = tokens.iter().any(|token| currencies.contains(token));
+    let has_currency = lower
+        .split_whitespace()
+        .any(|token| currencies.contains(&token));
     let has_operator = lower.chars().any(|ch| "+*/^%()=<>|".contains(ch));
-    let has_conversion_word = tokens
-        .iter()
-        .any(|token| *token == "in" || *token == "to" || *token == "from");
-    let all_digit_tokens = tokens
-        .iter()
-        .any(|token| token.chars().all(|ch| ch.is_ascii_digit()));
+    let has_conversion_word = lower
+        .split_whitespace()
+        .any(|token| matches!(token, "in" | "to" | "from"));
+    let all_digit_tokens = lower
+        .split_whitespace()
+        .any(|token| token.bytes().all(|byte| byte.is_ascii_digit()));
     has_currency || has_operator || (has_conversion_word && all_digit_tokens)
 }
 
@@ -631,9 +743,10 @@ fn rank_empty(
     min_score: f64,
     frecency_map: &HashMap<String, f64>,
     disabled: &HashSet<String>,
+    limit: usize,
 ) -> Vec<ScoredItem> {
-    let mut out: Vec<ScoredItem> = Vec::new();
-    for item in items {
+    let mut out = Vec::new();
+    for (index, item) in items.iter().enumerate() {
         if item.kind.is_file_tree() {
             continue;
         }
@@ -643,9 +756,9 @@ fn rank_empty(
         let base = (item.frecency as f64 * 0.35).min(0.35);
         let frecency_contrib = base + frecency_map.get(&item.id).copied().unwrap_or(0.0);
         let total = frecency_contrib + item.kind.type_prior() + item.popularity_prior as f64;
-        out.push(ScoredItem {
-            item: item.clone(),
-            breakdown: ScoreBreakdown {
+        out.push((
+            index,
+            ScoreBreakdown {
                 total,
                 tier: 2,
                 match_score: 0.0,
@@ -662,23 +775,50 @@ fn rank_empty(
                 vendor_penalty: 0.0,
                 sensitivity_min: min_score,
             },
-        });
+        ));
     }
-    sort_results(&mut out);
-    out
+    finish_ranking(out, items, limit)
+}
+
+fn finish_ranking(
+    mut scores: Vec<(usize, ScoreBreakdown)>,
+    items: &[SearchItem],
+    limit: usize,
+) -> Vec<ScoredItem> {
+    let compare = |a: &(usize, ScoreBreakdown), b: &(usize, ScoreBreakdown)| {
+        compare_scores(&items[a.0], &a.1, &items[b.0], &b.1).then_with(|| a.0.cmp(&b.0))
+    };
+    if limit < scores.len() {
+        scores.select_nth_unstable_by(limit, compare);
+        scores.truncate(limit);
+    }
+    scores.sort_unstable_by(compare);
+    scores
+        .into_iter()
+        .map(|(index, breakdown)| ScoredItem {
+            item: items[index].clone(),
+            breakdown,
+        })
+        .collect()
 }
 
 /// Sorts best-first: tier asc, total desc, then match score, then title/id.
 fn sort_results(results: &mut [ScoredItem]) {
-    results.sort_by(|a, b| {
-        a.breakdown
-            .tier
-            .cmp(&b.breakdown.tier)
-            .then_with(|| b.breakdown.total.total_cmp(&a.breakdown.total))
-            .then_with(|| b.breakdown.match_score.total_cmp(&a.breakdown.match_score))
-            .then_with(|| a.item.title.cmp(&b.item.title))
-            .then_with(|| a.item.id.cmp(&b.item.id))
-    });
+    results.sort_by(|a, b| compare_scores(&a.item, &a.breakdown, &b.item, &b.breakdown));
+}
+
+fn compare_scores(
+    a_item: &SearchItem,
+    a: &ScoreBreakdown,
+    b_item: &SearchItem,
+    b: &ScoreBreakdown,
+) -> std::cmp::Ordering {
+    a.tier
+        .cmp(&b.tier)
+        .then_with(|| b.total.total_cmp(&a.total))
+        .then_with(|| b.match_score.total_cmp(&a.match_score))
+        .then_with(|| a_item.title.cmp(&b_item.title))
+        .then_with(|| a_item.id.cmp(&b_item.id))
 }
 
 /// Parsed query: calculator flag, path mode, `ext:` filter, search tokens
@@ -758,6 +898,37 @@ fn expand_env(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::item::SearchItem;
+
+    #[test]
+    fn prepared_ranking_preserves_top_rows_and_tie_order() {
+        let mut catalog = items();
+        catalog.extend([
+            SearchItem::new("same", "Stra?e", ItemKind::App).subtitle("first"),
+            SearchItem::new("same", "Stra?e", ItemKind::App).subtitle("second"),
+        ]);
+        let prepared = PreparedCatalog::new(catalog.clone());
+        for query in [
+            "",
+            "a",
+            "ar",
+            "hdr",
+            "vsc",
+            "shutdown",
+            "strasse",
+            "ext:pdf",
+            "%appdata%",
+            "2+2",
+        ] {
+            let all = rank(query, &catalog);
+            for limit in [0, 1, 2, 8, usize::MAX] {
+                assert_eq!(
+                    prepared.rank(query, limit),
+                    all.iter().take(limit).cloned().collect::<Vec<_>>(),
+                    "{query:?}, limit {limit}"
+                );
+            }
+        }
+    }
 
     fn items() -> Vec<SearchItem> {
         vec![
