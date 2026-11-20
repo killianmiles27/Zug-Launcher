@@ -10,10 +10,16 @@
     - **Visual Overhaul (Pi `muse-ember-1.0:max`)**: `3200d4e`, `9e550da` — calm obsidian-navy glass (`#FFFFFF1A` hairline, subtle rim/sheen), flush 1.5px caret (`gap=0`), flat borderless selected row, tight 0px-gap row rhythm, sleek compact bar, clean footer.
     - **Raycast Icons & Clean App Index (Pi `muse-ember-1.0:max`)**: `0589139`, `ddf6c78` — filtered junk internal System32 broker/host EXEs, upgraded `IShellItemImageFactory` + `SHGetFileInfoW` for apps/MSIX/files/folders, replaced crude wireframes with solid filled Raycast-style squircle icons and clean monochrome settings glyphs.
     - **Raycast Settings Parity (Pi `muse-ember-1.0:max`)**: `60aeadd`, `ecb40d4`, `fb34860` — full General / Launcher / Applications / built-in feature pages, sidebar search, hero headers, segmented `Aa` size, scopes, and `< > / — ×` chrome.
+    - **Always-On-Top, Foreground Keyboard Lock, Perf & UX Refactor (`f362bd2`..`c6e8f04`)**:
+      - `HWND_TOPMOST` + RAII `AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` + `SetActiveWindow` + `SetFocus` + `SwitchToThisWindow` fallback + GPUI `window.activate_window()`/`focus_desktop` so `Alt+Space` always puts Zug on top and locks keyboard input without clicking.
+      - Working-set RAM trim on hide (`SetProcessWorkingSetSize`), `OnceLock<Mutex<CalcCache>>` in `ui_calc.rs`, mtime-gated `config.toml` reload (0 idle disk reads), 12ms hidden hotkey poll.
+      - Desktop Settings search typing + layered `Esc`, interactive Action Panel (`Ctrl+K`) `Up`/`Down`/`Enter` navigation (`ea5d1e7`, `0e79f30`), deduplicated UI chrome helpers (`v_divider`, `kbd_combo`, `empty_state`), and Settings `< >` history nav + `Zug Hotkey` row polish (`d20cc78`, `c6e8f04`).
 - **Verified on main (2026-11-20):**
   - `RUST_TEST_THREADS=1 cargo xtask check`: exit 0 (`fmt`, `clippy -D warnings`, all workspace unit/integration tests, 180-feature spec check, perf smoke, 170 lab self-checks, and `ui-lint` 9 rules clean).
-  - `cargo build --release -p zug-app`: exit 0 (`target/release/zug.exe`, 29,933,568 bytes / 28.5 MiB).
-  - Integrated contact sheets visually verified against the user's 13 Raycast screenshots: `srch-01` (`target/lab/run-26224/contact-sheet.png`), `srch-10` (`target/lab/run-11172/contact-sheet.png`), `srch-calc-01` (`target/lab/run-15024/contact-sheet.png`), and `core-22` (`target/lab/run-20796/contact-sheet.png`).
+  - Default-parallel `cargo test --workspace`: exit 0 (0 failed).
+  - Broad lab scenario sweep (`srch-*`, `calc-*`, `core-*`, 100+ scenarios): exit 0, all `ui-lint: clean`.
+  - `cargo build --release -p zug-app`: exit 0 (`target/release/zug.exe`, 29,958,144 bytes / 28.6 MiB).
+  - Visually verified `core-22` (`target/lab/run-27116/contact-sheet.png`), `srch-01`, `srch-10`, `srch-calc-01`.
 - **Blocked features unchanged:** `CORE-02`, `CORE-15`, `SRCH-07`, `WINT-04`, `CLIP-12`, `SNIP-01` need Raycast-closed checks; `WINT-11` and `FILE-01` need admin steps. [NEEDS-USER.md](NEEDS-USER.md) contains exact commands and checklists, including the other WIN/SYS groups still in review.
 - **In flight:** none.
 - **Next:** user desktop/admin acceptance checks from [NEEDS-USER.md](NEEDS-USER.md), or release build & strict `cargo xtask perf` certification.
