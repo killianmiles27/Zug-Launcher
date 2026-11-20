@@ -41,6 +41,40 @@ use zug_ui::{Rgba, Tokens};
 
 use crate::gpui_color;
 
+/// One Settings navigation destination for the `<` / `>` history
+/// stack: either a core sidebar page or a built-in feature page.
+///
+/// The underlying [`SettingsModel`] carries both `page` and
+/// `feature`, but the pane renders the feature hero whenever
+/// `feature` is `Some`, so replaying a `Feature` through
+/// [`SettingsModel::select_feature`] restores exactly what the
+/// user saw when they first visited it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsDestination {
+    Page(SettingsPage),
+    Feature(FeaturePage),
+}
+
+impl SettingsDestination {
+    fn apply_to(self, model: &mut SettingsModel) {
+        match self {
+            Self::Page(page) => model.select_page(page),
+            Self::Feature(feature) => model.select_feature(feature),
+        }
+    }
+}
+
+/// Cap on the back/forward history so the stack stays "small"
+/// per the Settings parity spec — old entries are dropped first.
+const SETTINGS_HISTORY_MAX: usize = 50;
+
+/// Browser-style history cursor over visited destinations.
+#[derive(Clone, Debug)]
+struct SettingsHistory {
+    entries: Vec<SettingsDestination>,
+    index: usize,
+}
+
 /// Live state behind the Settings window: the store, the view-model, and
 /// the last-save outcome the footer reports.
 ///
@@ -53,13 +87,20 @@ pub struct SettingsState {
     saved: Arc<Mutex<bool>>,
     error: Arc<Mutex<Option<String>>>,
     autostart_mode: Arc<Mutex<crate::autostart::AutostartMode>>,
+    history: Arc<Mutex<SettingsHistory>>,
 }
 
 impl SettingsState {
     /// State over `store`'s current snapshot, registered for live reload:
     /// any later external edit or programmatic save syncs the model.
     pub fn new(store: Arc<ConfigStore>) -> Self {
-        let model = Arc::new(RwLock::new(SettingsModel::new(store.snapshot().app)));
+        let model_inner = SettingsModel::new(store.snapshot().app);
+        let initial = if let Some(feature) = model_inner.feature {
+            SettingsDestination::Feature(feature)
+        } else {
+            SettingsDestination::Page(model_inner.page)
+        };
+        let model = Arc::new(RwLock::new(model_inner));
         SettingsModel::attach_to_store(&store, Arc::clone(&model));
         let mode = if zug_platform::autostart::highest_task_enabled().unwrap_or(false) {
             crate::autostart::AutostartMode::HighestPrivilegesTask
@@ -74,6 +115,10 @@ impl SettingsState {
             saved: Arc::new(Mutex::new(false)),
             error: Arc::new(Mutex::new(None)),
             autostart_mode: Arc::new(Mutex::new(mode)),
+            history: Arc::new(Mutex::new(SettingsHistory {
+                entries: vec![initial],
+                index: 0,
+            })),
         }
     }
 
@@ -87,20 +132,90 @@ impl SettingsState {
         self.store.file_path(zug_config::ConfigFile::Config)
     }
 
-    /// Selects a sidebar page.
+    /// Selects a sidebar page (recorded for `<` / `>` history).
     pub fn select_page(&self, page: SettingsPage) {
         self.model
             .write()
             .expect("settings model lock")
             .select_page(page);
+        self.record_navigation(SettingsDestination::Page(page));
     }
 
-    /// Selects a built-in feature page (info-only).
+    /// Selects a built-in feature page (info-only, recorded for
+    /// `<` / `>` history).
     pub fn select_feature(&self, feature: FeaturePage) {
         self.model
             .write()
             .expect("settings model lock")
             .select_feature(feature);
+        self.record_navigation(SettingsDestination::Feature(feature));
+    }
+
+    /// Whether `<` can go back (the history cursor is not at the
+    /// oldest entry).
+    pub fn history_can_back(&self) -> bool {
+        self.history.lock().expect("settings history lock").index > 0
+    }
+
+    /// Whether `>` can go forward (the history cursor is not at the
+    /// newest entry).
+    pub fn history_can_forward(&self) -> bool {
+        let history = self.history.lock().expect("settings history lock");
+        history.index + 1 < history.entries.len()
+    }
+
+    /// Goes back one destination, restoring it in the model
+    /// without recording a new entry. Returns `false` (and changes
+    /// nothing) when there is nowhere to go back to.
+    pub fn history_back(&self) -> bool {
+        let destination = {
+            let mut history = self.history.lock().expect("settings history lock");
+            if history.index == 0 {
+                return false;
+            }
+            history.index -= 1;
+            history.entries[history.index]
+        };
+        destination.apply_to(
+            &mut self.model.write().expect("settings model lock"),
+        );
+        true
+    }
+
+    /// Goes forward one destination, restoring it in the model
+    /// without recording a new entry. Returns `false` (and changes
+    /// nothing) when there is nowhere to go forward to.
+    pub fn history_forward(&self) -> bool {
+        let destination = {
+            let mut history = self.history.lock().expect("settings history lock");
+            if history.index + 1 >= history.entries.len() {
+                return false;
+            }
+            history.index += 1;
+            history.entries[history.index]
+        };
+        destination.apply_to(
+            &mut self.model.write().expect("settings model lock"),
+        );
+        true
+    }
+
+    /// Records a fresh navigation, truncating any forward entries
+    /// left behind by `<`. Re-selecting the current destination is
+    /// a no-op so forward history survives re-clicks, and the stack
+    /// is capped at [`SETTINGS_HISTORY_MAX`] (oldest dropped).
+    fn record_navigation(&self, destination: SettingsDestination) {
+        let mut history = self.history.lock().expect("settings history lock");
+        if history.entries.get(history.index) == Some(&destination) {
+            return;
+        }
+        history.entries.truncate(history.index + 1);
+        history.entries.push(destination);
+        history.index = history.entries.len() - 1;
+        while history.entries.len() > SETTINGS_HISTORY_MAX {
+            history.entries.remove(0);
+            history.index -= 1;
+        }
     }
 
     /// Sets the search field text.
@@ -340,7 +455,7 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
                 )
                 .child(pane_column(state)),
         )
-        .child(divider_bar(tokens))
+        .child(crate::ui_root::divider())
         .child(settings_footer(state))
 }
 
@@ -357,14 +472,13 @@ fn sidebar_column(state: &SettingsState) -> impl IntoElement {
         .h_full()
         .flex_shrink_0()
         .child(sidebar_header(state))
-        .child(divider_bar(tokens))
+        .child(crate::ui_root::divider())
         .child(settings_sidebar(state))
 }
 
 /// Right column: pane top bar (history arrows + window controls)
 /// over the scrolling pane.
 fn pane_column(state: &SettingsState) -> impl IntoElement {
-    let tokens = Tokens::get();
     div()
         .flex()
         .flex_col()
@@ -372,15 +486,8 @@ fn pane_column(state: &SettingsState) -> impl IntoElement {
         .min_w(px(0.0))
         .h_full()
         .child(pane_top_bar(state))
-        .child(divider_bar(tokens))
+        .child(crate::ui_root::divider())
         .child(settings_pane(state))
-}
-
-/// One 1 px horizontal divider used between the Settings window regions.
-fn divider_bar(tokens: &Tokens) -> impl IntoElement {
-    div()
-        .h(px(hairline(tokens)))
-        .bg(gpui_color(tokens.color.divider))
 }
 
 /// Sidebar header: `Settings` title plus the rounded search box.
@@ -438,25 +545,53 @@ fn sidebar_header(state: &SettingsState) -> impl IntoElement {
 /// controls on the right. Feature pages and Applications also carry
 /// an enable toggle and info mark, matching the Raycast Applications
 /// chrome.
+///
+/// Both arrows are 28×28 `StatefulInteractiveElement`s: `<` calls
+/// [`SettingsState::history_back`] and `>` calls
+/// [`SettingsState::history_forward`], then refreshes the window.
+/// They are no-ops at the ends of the stack, so their look is
+/// identical whether or not navigation is possible.
 fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
     let show_enable = model.feature.is_some() || model.page == SettingsPage::Applications;
-    let arrow = |label: &'static str| {
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(28.0))
-            .h(px(28.0))
-            .rounded(px(layout.row_radius))
-            .text_size(px(tokens.type_.row_title.size))
-            .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .child(label)
-    };
+    let back_state = state.clone();
+    let back_arrow = div()
+        .id("settings-history-back")
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(layout.row_radius))
+        .text_size(px(tokens.type_.row_title.size))
+        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .child("<")
+        .on_click(move |_, window, _| {
+            let _ = back_state.history_back();
+            window.refresh();
+        });
+    let forward_state = state.clone();
+    let forward_arrow = div()
+        .id("settings-history-forward")
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(layout.row_radius))
+        .text_size(px(tokens.type_.row_title.size))
+        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .child(">")
+        .on_click(move |_, window, _| {
+            let _ = forward_state.history_forward();
+            window.refresh();
+        });
     let mark = |label: &'static str| {
         div()
             .flex_shrink_0()
@@ -495,8 +630,8 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
                 .items_center()
                 .flex_shrink_0()
                 .gap(px(layout.spacing[0]))
-                .child(arrow("<"))
-                .child(arrow(">")),
+                .child(back_arrow)
+                .child(forward_arrow),
         )
         .child(right)
 }
@@ -668,11 +803,7 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         });
         sidebar = sidebar.child(item);
         if page == SettingsPage::About {
-            sidebar = sidebar.child(
-                div()
-                    .h(px(hairline(tokens)))
-                    .bg(gpui_color(tokens.color.divider)),
-            );
+            sidebar = sidebar.child(crate::ui_root::divider());
         }
     }
     for feature in FeaturePage::ALL {
@@ -825,15 +956,11 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                     .text_color(gpui_color(tokens.color.text_primary))
                     .child("Search results"),
             )
-            .child(divider_bar(tokens));
+            .child(crate::ui_root::divider());
         if visible.is_empty() {
             return pane.child(
                 div().flex().items_center().justify_center().flex_1().child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child(format!("No settings match {:?}", model.query)),
+                    crate::ui_root::empty_state(&format!("No settings match {:?}", model.query)),
                 ),
             );
         }
@@ -867,11 +994,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         ));
         return pane.child(
             div().flex().items_center().justify_center().flex_1().child(
-                div()
-                    .text_size(px(tokens.type_.row_subtitle.size))
-                    .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_secondary))
-                    .child(format!("{} is managed inside Zug", feature.title())),
+                crate::ui_root::empty_state(&format!("{} is managed inside Zug", feature.title())),
             ),
         );
     }
@@ -888,7 +1011,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child("About"),
                 )
-                .child(divider_bar(tokens));
+                .child(crate::ui_root::divider());
             if let Some(info) = page_info(SettingsPage::About) {
                 pane = pane.child(pane_note(info));
             }
@@ -903,18 +1026,14 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(page.title().to_string()),
                 )
-                .child(divider_bar(tokens));
+                .child(crate::ui_root::divider());
             if let Some(info) = page_info(page) {
                 pane = pane.child(pane_note(info));
             }
             if visible.is_empty() {
                 return pane.child(
                     div().flex().items_center().justify_center().flex_1().child(
-                        div()
-                            .text_size(px(tokens.type_.row_subtitle.size))
-                            .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                            .text_color(gpui_color(tokens.color.text_secondary))
-                            .child("No editable settings on this page"),
+                        crate::ui_root::empty_state("No editable settings on this page"),
                     ),
                 );
             }
@@ -1222,22 +1341,25 @@ fn applications_pane(
 }
 
 /// Zug hotkey row (General Card 1): `Replace Start Menu` pill
-/// (toggles `replace_start_menu`), the hotkey keycap, and a reset
-/// mark on the right.
+/// (toggles `replace_start_menu`), the hotkey `kbd_combo`, and a
+/// reset mark on the right. The row keeps the left text aligned at
+/// `spacing[2]` like every other card row, but the right edge gets
+/// `spacing[3]` so the `↺` reset sits with breathing room inside
+/// the card border instead of crowding it.
 fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let tag_style = &tokens.type_.type_tag;
     let on = model.config.replace_start_menu;
     let click_state = state.clone();
-    let hotkey = model.config.hotkey.replace('+', " ");
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[2]))
         .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
+        .pl(px(layout.spacing[2]))
+        .pr(px(layout.spacing[3]))
         .child(
             div()
                 .flex()
@@ -1283,7 +1405,7 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
                     window.refresh();
                 }),
         )
-        .child(crate::ui_root::kbd_chip(&hotkey))
+        .child(crate::ui_root::kbd_combo(&model.config.hotkey))
         .child(
             div()
                 .flex_shrink_0()
@@ -1466,19 +1588,14 @@ fn fallback_add_row() -> impl IntoElement {
         )
 }
 
-/// Appends `row` to the grouped card, inserting a 1 px divider before
-/// every row but the first.
+/// Appends `row` to the grouped card, inserting a 1 px divider
+/// ([`crate::ui_root::divider`]) before every row but the first.
 fn card_push(card: gpui::Div, first: &mut bool, row: impl IntoElement) -> gpui::Div {
-    let tokens = Tokens::get();
     let card = if *first {
         *first = false;
         card
     } else {
-        card.child(
-            div()
-                .h(px(hairline(tokens)))
-                .bg(gpui_color(tokens.color.divider)),
-        )
+        card.child(crate::ui_root::divider())
     };
     card.child(row)
 }
@@ -1997,6 +2114,115 @@ mod tests {
         }
         state.set_query("zzz-no-such-setting");
         let _ = settings_shell(&state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_back_and_forward_track_pages() {
+        let (state, dir) = state_in("history-pages");
+        // Fresh state sits on General with nowhere to go.
+        assert_eq!(state.model_snapshot().page, SettingsPage::General);
+        assert!(!state.history_can_back());
+        assert!(!state.history_can_forward());
+        assert!(!state.history_back());
+        assert!(!state.history_forward());
+
+        state.select_page(SettingsPage::Launcher);
+        state.select_page(SettingsPage::About);
+        assert!(state.history_can_back());
+        assert!(!state.history_can_forward());
+
+        assert!(state.history_back());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
+        assert!(state.history_can_back());
+        assert!(state.history_can_forward());
+
+        assert!(state.history_back());
+        assert_eq!(state.model_snapshot().page, SettingsPage::General);
+        assert!(!state.history_can_back());
+        assert!(state.history_can_forward());
+
+        assert!(state.history_forward());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
+        assert!(state.history_forward());
+        assert_eq!(state.model_snapshot().page, SettingsPage::About);
+        assert!(state.history_can_back());
+        assert!(!state.history_can_forward());
+        assert!(!state.history_forward());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_covers_feature_pages_and_truncates_forward_on_new_nav() {
+        let (state, dir) = state_in("history-feature");
+        state.select_page(SettingsPage::Launcher);
+        state.select_feature(FeaturePage::Calculator);
+        assert_eq!(state.model_snapshot().feature, Some(FeaturePage::Calculator));
+
+        assert!(state.history_back());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
+        assert_eq!(state.model_snapshot().feature, None);
+
+        assert!(state.history_forward());
+        assert_eq!(state.model_snapshot().feature, Some(FeaturePage::Calculator));
+
+        // Back, then a fresh navigation, drops the forward entry.
+        assert!(state.history_back());
+        state.select_page(SettingsPage::Ai);
+        assert_eq!(state.model_snapshot().page, SettingsPage::Ai);
+        assert!(!state.history_can_forward());
+        assert!(!state.history_forward());
+        assert!(state.history_back());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
+        assert!(state.history_forward());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Ai);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_reselecting_current_destination_is_a_no_op() {
+        let (state, dir) = state_in("history-dedup");
+        state.select_page(SettingsPage::Launcher);
+        state.select_page(SettingsPage::About);
+        assert!(state.history_back());
+        assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
+        // Re-clicking the page we are on must not truncate forward:
+        // `>` still reaches About.
+        state.select_page(SettingsPage::Launcher);
+        assert!(state.history_can_forward());
+        assert!(state.history_forward());
+        assert_eq!(state.model_snapshot().page, SettingsPage::About);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_stack_is_capped_and_stays_navigable() {
+        let (state, dir) = state_in("history-cap");
+        for index in 0..(SETTINGS_HISTORY_MAX * 2) {
+            let page = SettingsPage::ALL[index % SettingsPage::ALL.len()];
+            state.select_page(page);
+        }
+        // The stack never grows past the cap, and back/forward still work.
+        let length = state
+            .history
+            .lock()
+            .expect("settings history lock")
+            .entries
+            .len();
+        assert!(length <= SETTINGS_HISTORY_MAX, "history len {length}");
+        assert!(state.history_can_back());
+        assert!(state.history_back());
+        assert!(state.history_can_forward());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_top_bar_renders_with_clickable_arrows() {
+        let (state, dir) = state_in("history-topbar");
+        state.select_page(SettingsPage::Launcher);
+        let _ = pane_top_bar(&state);
+        assert!(state.history_back());
+        let _ = pane_top_bar(&state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
