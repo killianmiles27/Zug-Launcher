@@ -42,9 +42,12 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
         .rounded(px(layout.row_radius))
         .border(px(glass::hairline_thickness()));
     if selected {
+        // Calm Raycast highlight: neutral translucent white
+        // (`text_primary` at 8%), NO neon-blue border (UI-OVERHAUL).
+        let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
         card = card
-            .bg(gpui_color(tokens.color.accent_soft))
-            .border_color(gpui_color(tokens.color.glass_border));
+            .bg(hl.opacity(0.08))
+            .border_color(gpui_color(tokens.color.divider));
     } else {
         card = card
             .bg(gpui_color(tokens.color.kbd_bg))

@@ -42,19 +42,36 @@ pub fn root_shell(
 }
 
 /// The compact bar ([`window_mode::WindowMode::Compact`] on an empty
-/// query, CORE-22 `compact_mode`): the search bar plus the favorites
-/// strip when compact carries one. The window stays 750×474, so the
-/// bar paints at the top over the glass; typing switches back to the
-/// full [`root_shell`].
+/// query, CORE-22 `compact_mode`): the sleek 56 px bar plus the
+/// favorites strip when compact carries one, as a rounded floating
+/// card (`window_tint_compact`, hairline `glass_border`, outer shadow)
+/// — not a giant 474 px empty box. The OS container stays 750×474;
+/// the card paints at the top and typing switches back to the full
+/// [`root_shell`].
 pub fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let strip = favorites_strip_element();
+    let height = if strip.is_some() {
+        layout.search_bar_height + glass::hairline_thickness() + layout.favorites_strip
+    } else {
+        layout.search_bar_height + glass::hairline_thickness()
+    };
     let mut shell = div()
         .relative()
         .flex()
         .flex_col()
-        .size_full()
+        .w_full()
+        .h(px(height))
+        .rounded(px(layout.window_radius))
+        .bg(gpui_color(tokens.color.window_tint_compact))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.glass_border))
+        .shadow(vec![glass::outer_shadow()])
+        .overflow_hidden()
         .child(search_bar(snapshot))
         .child(divider());
-    if let Some(strip) = favorites_strip_element() {
+    if let Some(strip) = strip {
         shell = shell.child(strip);
     }
     shell
@@ -127,38 +144,38 @@ pub fn zug_glyph(size_px: f32) -> impl IntoElement {
         .text_color(gpui_color(Tokens::get().color.accent))
 }
 
-/// Glacier-blue cursor caret: 2×20 px `accent` bar (DESK-03).
+/// Crisp cursor caret: 1.5×20 px `text_primary` bar (DESK-03,
+/// UI-OVERHAUL). Flush against the last glyph (`sett|`, `zug|`),
+/// never a fat neon-blue pillar.
 pub fn caret() -> impl IntoElement {
     let tokens = Tokens::get();
     div()
-        .w(px(tokens.layout.spacing[0] / 2.0))
+        .w(px(glass::hairline_thickness() * 1.5))
         .h(px(tokens.layout.logo_size))
         .rounded(px(glass::hairline_thickness()))
-        .bg(gpui_color(tokens.color.accent))
+        .bg(gpui_color(tokens.color.text_primary))
 }
 
-/// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 6 px radius).
+/// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 4 px radius).
 ///
-/// Compact Raycast keycap: 22 px tall, `spacing[1]` side padding,
-/// centered label so `Tab` / `Ctrl` / `K` read as one unit.
+/// Tight Raycast keycap (UI-OVERHAUL): 20 px tall, `px(6) py(2)`,
+/// 11 px label, centered so `Tab` / `Ctrl` / `K` read as one unit.
 pub fn kbd_chip(label: &str) -> impl IntoElement {
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let style = &tokens.type_.type_tag;
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .h(px(22.0))
-        .px(px(layout.spacing[1]))
-        .rounded(px(6.0))
+        .h(px(20.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
         .bg(gpui_color(tokens.color.kbd_bg))
         .border(px(glass::hairline_thickness()))
         .border_color(gpui_color(tokens.color.kbd_border))
-        .text_size(px(style.size))
-        .font_weight(FontWeight(style.weight as f32))
+        .text_size(px(11.0))
+        .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
         .text_color(gpui_color(tokens.color.text_secondary))
         .child(label.to_owned())
 }
@@ -184,7 +201,7 @@ pub fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
         .flex_row()
         .items_center()
         .flex_1()
-        .gap(px(layout.spacing[0]))
+        .gap(px(0.0))
         .overflow_hidden();
     if snapshot.query.is_empty() {
         input_row = input_row.child(caret()).child(text_div);
@@ -207,9 +224,9 @@ pub fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
                 .items_center()
                 .flex_shrink_0()
                 .gap(px(layout.spacing[1]))
-                .text_size(px(tokens.type_.row_subtitle.size))
-                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
+                .text_color(gpui_color(tokens.color.text_tertiary))
                 .child("Quick AI")
                 .child(kbd_chip("Tab")),
         )
@@ -233,7 +250,7 @@ pub fn result_list(
         .flex()
         .flex_col()
         .flex_1()
-        .gap(px(layout.spacing[0]))
+        .gap(px(0.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
         .overflow_hidden();
@@ -377,10 +394,11 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .mx(px(layout.spacing[1]))
         .rounded(px(layout.row_radius));
     if selected {
-        row_div = row_div
-            .bg(gpui_color(tokens.color.accent_soft))
-            .border(px(glass::hairline_thickness()))
-            .border_color(gpui_color(tokens.color.glass_border));
+        // Calm Raycast highlight: neutral translucent white
+        // (`text_primary` at 8% ≈ `#FFFFFF14`), flat with NO outer
+        // border — never a neon-blue outline (UI-OVERHAUL).
+        let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+        row_div = row_div.bg(hl.opacity(0.08));
     } else {
         row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
     }
@@ -492,12 +510,37 @@ pub fn primary_action_label(row: Option<&Row>) -> &'static str {
     }
 }
 
-/// The 40 px footer: toast/context left, actions right.
+/// The 40 px footer: clean left, actions right (UI-OVERHAUL).
+///
+/// Left shows only the muted 16 px glyph when idle; `"Zug opened"`
+/// and `"Ready"` are noise, never rendered. An actual action toast
+/// (`"Launched: …"`, `"Actions open"`, `show_desktop_toast`) still
+/// shows after the glyph. Right is crisp: primary label
+/// (`text_primary`, weight 600, 12.5 px) + `[\u{21B5}]` + 1×12
+/// divider + `Actions` (`text_secondary`) + `[Ctrl]` `[K]`.
 pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
+    let tag = &tokens.type_.type_tag;
     let label = primary_action_label(selected_row);
+    let is_noise = toast_text.is_empty() || matches!(toast_text, "Ready" | "Zug opened");
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .child(zug_glyph(16.0));
+    if !is_noise {
+        left = left.child(
+            div()
+                .text_size(px(style.size))
+                .font_weight(FontWeight(style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .truncate()
+                .child(toast_text.to_owned()),
+        );
+    }
     div()
         .flex()
         .flex_row()
@@ -506,22 +549,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
         .gap(px(layout.spacing[2]))
         .h(px(layout.footer_height))
         .px(px(layout.spacing[3]))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[1]))
-                .child(zug_glyph(16.0))
-                .child(
-                    div()
-                        .text_size(px(style.size))
-                        .font_weight(FontWeight(style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .truncate()
-                        .child(toast_text.to_owned()),
-                ),
-        )
+        .child(left)
         .child(
             div()
                 .flex()
@@ -531,7 +559,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .gap(px(layout.spacing[1]))
                 .child(
                     div()
-                        .text_size(px(style.size))
+                        .text_size(px(tag.size))
                         .font_weight(FontWeight(600.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(label),
@@ -540,14 +568,14 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .child(
                     div()
                         .w(px(glass::hairline_thickness()))
-                        .h(px(14.0))
+                        .h(px(12.0))
                         .mx(px(layout.spacing[0]))
                         .bg(gpui_color(tokens.color.divider)),
                 )
                 .child(
                     div()
-                        .text_size(px(style.size))
-                        .font_weight(FontWeight(style.weight as f32))
+                        .text_size(px(tag.size))
+                        .font_weight(FontWeight(tag.weight as f32))
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .child("Actions"),
                 )

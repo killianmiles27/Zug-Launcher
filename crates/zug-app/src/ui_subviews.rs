@@ -107,7 +107,7 @@ fn subview_top_bar(
         .flex_row()
         .items_center()
         .flex_1()
-        .gap(px(layout.spacing[0]))
+        .gap(px(0.0))
         .overflow_hidden();
     if query.is_empty() {
         input_row = input_row.child(caret()).child(text_div);
@@ -118,7 +118,7 @@ fn subview_top_bar(
 }
 
 /// 40 px footer with `justify_between`: left sub-view icon + title
-/// & count, right primary action + `⏎` chip + 1 px×14 px divider
+/// & count, right primary action + `⏎` chip + 1 px×12 px divider
 /// bar + `Back` + `Esc` chip.
 fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl IntoElement {
     let tokens = Tokens::get();
@@ -167,7 +167,7 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
                 .child(
                     div()
                         .w(px(glass::hairline_thickness()))
-                        .h(px(14.0))
+                        .h(px(12.0))
                         .bg(gpui_color(tokens.color.divider)),
                 )
                 .child(
@@ -258,7 +258,7 @@ pub fn clipboard_shell(
             .flex_col()
             .flex_shrink_0()
             .w(px(layout.window_width * 0.45))
-            .gap(px(layout.spacing[0]))
+            .gap(px(0.0))
             .px(px(layout.spacing[1]))
             .py(px(layout.spacing[1]))
             .overflow_hidden();
@@ -297,10 +297,10 @@ pub fn clipboard_shell(
                 .child(icons::ui_icon(UiIcon::Clipboard, 16.0))
                 .child(middle);
             if index == clamped {
-                row_div = row_div
-                    .bg(gpui_color(tokens.color.accent_soft))
-                    .border(px(glass::hairline_thickness()))
-                    .border_color(gpui_color(tokens.color.glass_border));
+                // Calm Raycast highlight: neutral translucent white,
+                // NO blue border (UI-OVERHAUL).
+                let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+                row_div = row_div.bg(hl.opacity(0.08));
             } else {
                 row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
             }
@@ -427,7 +427,7 @@ pub fn file_shell(
         .flex()
         .flex_col()
         .flex_1()
-        .gap(px(layout.spacing[0]))
+        .gap(px(0.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
         .overflow_hidden();
@@ -491,7 +491,10 @@ pub fn file_shell(
                     .child(kind_label),
             );
         if index == selection {
-            row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+            // Calm Raycast highlight: neutral translucent white,
+            // NO blue border (UI-OVERHAUL).
+            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+            row_div = row_div.bg(hl.opacity(0.08));
         } else {
             row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
         }

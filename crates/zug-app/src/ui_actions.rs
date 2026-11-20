@@ -86,7 +86,7 @@ pub fn action_panel(snapshot: &StateSnapshot) -> Div {
     let mut list = div()
         .flex()
         .flex_col()
-        .gap(px(layout.spacing[0]))
+        .gap(px(0.0))
         .px(px(layout.spacing[2]))
         .py(px(layout.spacing[1]))
         .overflow_hidden();
@@ -126,11 +126,10 @@ pub fn action_panel(snapshot: &StateSnapshot) -> Div {
             )
             .child(chips);
         if index == 0 {
-            // The primary action is the `Enter` target.
-            entry = entry
-                .bg(gpui_color(tokens.color.accent_soft))
-                .border(px(glass::hairline_thickness()))
-                .border_color(gpui_color(tokens.color.glass_border));
+            // The primary action is the `Enter` target. Calm Raycast
+            // highlight: neutral translucent white, NO blue border.
+            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
+            entry = entry.bg(hl.opacity(0.08));
         } else {
             entry = entry.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
         }
