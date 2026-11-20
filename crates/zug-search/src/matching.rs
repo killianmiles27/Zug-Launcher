@@ -11,53 +11,47 @@ use crate::score::Sensitivity;
 /// (fixture catalog is ASCII). ASCII text round-trips unchanged apart from
 /// case.
 pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        for folded in fold_char(ch) {
-            for lower in folded.to_lowercase() {
-                out.push(lower);
-            }
+        if let Some(folded) = fold_char(ch) {
+            out.push_str(folded);
+        } else {
+            out.extend(ch.to_lowercase());
         }
     }
     out
 }
 
-fn fold_char(ch: char) -> Vec<char> {
+fn fold_char(ch: char) -> Option<&'static str> {
     match ch {
-        'ß' => vec!['s', 's'],
-        'Æ' => vec!['a', 'e'],
-        'æ' => vec!['a', 'e'],
-        'Œ' => vec!['o', 'e'],
-        'œ' => vec!['o', 'e'],
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => vec!['a'],
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => vec!['c'],
-        'ď' | 'đ' | 'ð' => vec!['d'],
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => vec!['e'],
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => vec!['g'],
-        'ĥ' | 'ħ' => vec!['h'],
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => vec!['i'],
-        'ĵ' => vec!['j'],
-        'ķ' => vec!['k'],
-        'ł' => vec!['l'],
-        'ñ' | 'ń' | 'ņ' | 'ň' => vec!['n'],
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => vec!['o'],
-        'ŕ' | 'ř' => vec!['r'],
-        'ś' | 'ŝ' | 'ş' | 'š' => vec!['s'],
-        'ţ' | 'ť' => vec!['t'],
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => vec!['u'],
-        'ý' | 'ÿ' | 'ŷ' => vec!['y'],
-        'ź' | 'ż' | 'ž' => vec!['z'],
-        _ => vec![ch],
+        'ß' => Some("ss"),
+        'Æ' => Some("ae"),
+        'æ' => Some("ae"),
+        'Œ' => Some("oe"),
+        'œ' => Some("oe"),
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => Some("a"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => Some("c"),
+        'ď' | 'đ' | 'ð' => Some("d"),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => Some("e"),
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => Some("g"),
+        'ĥ' | 'ħ' => Some("h"),
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => Some("i"),
+        'ĵ' => Some("j"),
+        'ķ' => Some("k"),
+        'ł' => Some("l"),
+        'ñ' | 'ń' | 'ņ' | 'ň' => Some("n"),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => Some("o"),
+        'ŕ' | 'ř' => Some("r"),
+        'ś' | 'ŝ' | 'ş' | 'š' => Some("s"),
+        'ţ' | 'ť' => Some("t"),
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => Some("u"),
+        'ý' | 'ÿ' | 'ŷ' => Some("y"),
+        'ź' | 'ż' | 'ž' => Some("z"),
+        _ => None,
     }
-}
-
-/// Word boundaries for a normalized field: splits on anything that is not
-/// alphanumeric, so `wi-fi` yields `wi` and `fi`.
-pub fn words(normalized: &str) -> Vec<&str> {
-    normalized
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect()
 }
 
 /// Acronym of a title: first letter of each word plus CamelCase humps
@@ -243,53 +237,47 @@ pub fn match_token_against_field(
         return None;
     }
     let length_penalty = -0.002 * (field_norm.len().saturating_sub(token.len()) as f64);
-    let case_bonus = if !token_raw.is_empty() && field_raw.contains(token_raw) {
-        0.02
-    } else {
-        0.0
-    };
-    let finish = |quality: f64, at: usize, typo: f64| TokenMatch {
-        quality,
-        position_bonus: (if position_bonuses {
-            position_bonus(field_norm, at)
+    let finish = |quality: f64, at: usize, typo: f64| {
+        let case_bonus = if !token_raw.is_empty() && field_raw.contains(token_raw) {
+            0.02
         } else {
-            0.05 // contiguous run only (non-title fields)
-        }) + case_bonus,
-        typo_penalty: typo,
-        gap_penalty: 0.0,
-        length_penalty,
+            0.0
+        };
+        TokenMatch {
+            quality,
+            position_bonus: (if position_bonuses {
+                position_bonus(field_norm, at)
+            } else {
+                0.05 // contiguous run only (non-title fields)
+            }) + case_bonus,
+            typo_penalty: typo,
+            gap_penalty: 0.0,
+            length_penalty,
+        }
     };
 
     // Exact field.
     if field_norm == token {
         return Some(finish(1.0, 0, 0.0));
     }
-    // Word-exact, then word-prefix, remembering the best typo candidate.
-    let mut word_prefix_at: Option<usize> = None;
-    let mut typo_best: Option<(usize, usize)> = None; // (byte offset, edits)
-    {
-        let mut offset = 0usize;
-        for word in words(field_norm) {
-            let byte_at = field_norm[offset..]
-                .find(word)
-                .map(|rel| offset + rel)
-                .unwrap_or(offset);
-            if word == token {
-                return Some(finish(1.0, byte_at, 0.0));
-            }
-            if word.starts_with(token) && word_prefix_at.is_none() {
-                word_prefix_at = Some(byte_at);
-            }
-            if !short && max_typos > 0 && token.len() >= 3 && word.len() >= 3 {
-                let edits = edit_distance(word, token);
-                if edits > 0 && (edits as u16) <= max_typos {
-                    let is_better = typo_best.is_none_or(|(_, best)| edits < best);
-                    if is_better {
-                        typo_best = Some((byte_at, edits));
-                    }
-                }
-            }
-            offset = byte_at + word.len();
+    let substring_at = field_norm.find(token);
+    if substring_at.is_none() && (short || max_typos == 0) {
+        return None;
+    }
+    // Word-exact outranks a prefix, even when the prefix appears first.
+    let words = || {
+        field_norm
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(|word| (word.as_ptr() as usize - field_norm.as_ptr() as usize, word))
+    };
+    let mut word_prefix_at = None;
+    for (at, word) in words() {
+        if word == token {
+            return Some(finish(1.0, at, 0.0));
+        }
+        if word_prefix_at.is_none() && word.starts_with(token) {
+            word_prefix_at = Some(at);
         }
     }
     if let Some(at) = word_prefix_at {
@@ -303,16 +291,60 @@ pub fn match_token_against_field(
         return None;
     }
     // Contiguous substring (no gaps by construction).
-    if let Some(at) = field_norm.find(token) {
+    if let Some(at) = substring_at {
         return Some(finish(0.85, at, 0.0));
     }
-    // Typo word match.
-    if let Some((at, edits)) = typo_best {
-        let penalty = -0.20 * (edits as f64);
-        let quality = (1.0 + penalty).max(0.0);
-        return Some(finish(quality, at, penalty));
+    // Edit distance is only needed after cheaper contiguous checks fail.
+    if max_typos > 0 && token.len() >= 3 {
+        let mut best = None;
+        let token_chars = token.chars().count();
+        for (at, word) in words().filter(|(_, word)| word.len() >= 3) {
+            if word.chars().count().abs_diff(token_chars) > usize::from(max_typos) {
+                continue;
+            }
+            let edits = if max_typos == 1 {
+                if !one_edit_apart(word, token) {
+                    continue;
+                }
+                1
+            } else {
+                edit_distance(word, token)
+            };
+            if edits > 0
+                && edits <= usize::from(max_typos)
+                && best.is_none_or(|(_, previous)| edits < previous)
+            {
+                best = Some((at, edits));
+                if edits == 1 {
+                    break;
+                }
+            }
+        }
+        if let Some((at, edits)) = best {
+            let penalty = -0.20 * (edits as f64);
+            return Some(finish((1.0 + penalty).max(0.0), at, penalty));
+        }
     }
     None
+}
+
+/// Checks a single insertion, deletion or substitution without allocating.
+fn one_edit_apart(a: &str, b: &str) -> bool {
+    let mut a = a.chars();
+    let mut b = b.chars();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(left), Some(right)) if left == right => {}
+            (Some(left), Some(right)) => {
+                return a.clone().eq(b.clone())
+                    || std::iter::once(left).chain(a.clone()).eq(b.clone())
+                    || a.eq(std::iter::once(right).chain(b));
+            }
+            (Some(_), None) => return a.next().is_none(),
+            (None, Some(_)) => return b.next().is_none(),
+            (None, None) => return false,
+        }
+    }
 }
 
 /// Matches a token against an acronym string (exact or prefix).

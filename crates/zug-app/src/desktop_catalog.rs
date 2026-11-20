@@ -36,7 +36,7 @@ use zug_lab::state::{
 };
 use zug_links::{preset_quicklinks, ExtendedQuicklink};
 use zug_search::{
-    flatten_sections, group_into_sections, rank, split_favorites, ItemKind, ScoredItem, SearchItem,
+    group_into_sections, rank, split_favorites, ItemKind, PreparedCatalog, ScoredItem, SearchItem,
 };
 use zug_sys::catalog::{catalog as sys_catalog, search_item as sys_search_item, SystemCommand};
 use zug_wm::{all_wm_commands, WmCommand};
@@ -49,7 +49,7 @@ pub const DESKTOP_DISPLAY_ROWS: usize = 8;
 /// Unified live row list plus the launch maps the executor needs.
 #[derive(Clone, Debug)]
 pub struct DesktopCatalog {
-    items: Vec<SearchItem>,
+    search: PreparedCatalog,
     apps: HashMap<String, App>,
     system_commands: HashMap<String, SystemCommand>,
     wm_commands: HashMap<String, WmCommand>,
@@ -93,7 +93,7 @@ impl DesktopCatalog {
 
     /// The unified rankable items, in catalog order.
     pub fn items(&self) -> &[SearchItem] {
-        &self.items
+        self.search.items()
     }
 
     /// Evaluator for [`zug_lab::state::SearchEvaluator`] consumers.
@@ -105,7 +105,7 @@ impl DesktopCatalog {
     /// (6) so the 474 px window fills. This never mutates
     /// [`crate::search`]'s process-wide catalog.
     pub fn evaluator(catalog: Arc<Self>) -> zug_lab::state::SearchEvaluator {
-        Arc::new(move |query: &str| desktop_evaluate(&catalog.items, query))
+        Arc::new(move |query: &str| desktop_evaluate(&catalog.search, query))
     }
 
     /// The discovered app behind a `SearchItem` id, if any.
@@ -224,7 +224,7 @@ impl DesktopCatalog {
             }
         }
         Self {
-            items,
+            search: PreparedCatalog::new(items),
             apps: apps_map,
             system_commands: system_map,
             wm_commands: wm_map,
@@ -282,48 +282,44 @@ fn is_volume_or_media(command: SystemCommand) -> bool {
 /// Calculator queries delegate (single row, budget-independent).
 /// Otherwise the shared favorites inject + split runs exactly as in
 /// `search::evaluate_for`, with `room = 8 - favorites`.
-fn desktop_evaluate(catalog: &[SearchItem], query: &str) -> SearchResults {
+fn desktop_evaluate(catalog: &PreparedCatalog, query: &str) -> SearchResults {
     if crate::search::is_calculator_query(query) {
-        // The engine gates inside `evaluate_for`; delegating keeps the
-        // calculator row identical to the lab.
-        return crate::search::evaluate_for(catalog, query);
+        return crate::search::evaluate_for(catalog.items(), query);
     }
-    let ranked = rank(query, catalog);
-    let sections = {
-        let favorites = crate::search::favorites();
-        let guard = favorites.lock().expect("favorites lock poisoned");
-        if guard.is_empty() {
-            group_into_sections(ranked.into_iter().take(DESKTOP_DISPLAY_ROWS).collect())
-        } else {
-            let ranked = desktop_favorites_injected(ranked, catalog, query, guard.ids());
-            let (favorite_rows, rest) = split_favorites(ranked, guard.ids());
-            let room = DESKTOP_DISPLAY_ROWS.saturating_sub(favorite_rows.len());
-            let mut sections = Vec::new();
-            if !favorite_rows.is_empty() {
-                sections.push(zug_search::SearchSection {
-                    id: "favorites".to_owned(),
-                    title: "Favorites".to_owned(),
-                    rows: favorite_rows,
-                });
-            }
-            sections.extend(group_into_sections(rest.into_iter().take(room).collect()));
-            sections
-        }
+    // Snapshot the short favorites list before ranking so input never holds
+    // the shared favorites lock across matching and sorting.
+    let favorites = crate::search::favorite_ids();
+    let ranked = catalog.rank(query, DESKTOP_DISPLAY_ROWS + favorites.len());
+    let mut sections = Vec::new();
+    let (favorite_rows, rest) = if favorites.is_empty() {
+        (Vec::new(), ranked)
+    } else {
+        let ranked = desktop_favorites_injected(ranked, catalog.items(), query, &favorites);
+        split_favorites(ranked, &favorites)
     };
-    let rows = flatten_sections(&sections)
-        .iter()
-        .map(desktop_stored_row)
-        .collect::<Vec<_>>();
-    SearchResults {
-        sections: sections
-            .iter()
-            .map(|section| LabSection {
-                id: section.id.clone(),
-                title: section.title.clone(),
-            })
-            .collect(),
-        rows,
+    let room = DESKTOP_DISPLAY_ROWS.saturating_sub(favorite_rows.len());
+    if !favorite_rows.is_empty() {
+        sections.push(zug_search::SearchSection {
+            id: "favorites".to_owned(),
+            title: "Favorites".to_owned(),
+            rows: favorite_rows,
+        });
     }
+    sections.extend(group_into_sections(rest.into_iter().take(room).collect()));
+    let mut results = SearchResults {
+        sections: Vec::with_capacity(sections.len()),
+        rows: Vec::with_capacity(DESKTOP_DISPLAY_ROWS),
+    };
+    for section in sections {
+        results.sections.push(LabSection {
+            id: section.id,
+            title: section.title,
+        });
+        results
+            .rows
+            .extend(section.rows.into_iter().map(desktop_stored_row));
+    }
+    results
 }
 
 /// Mirrors `search::with_favorites_injected` (crate-private there): a
@@ -348,12 +344,12 @@ fn desktop_favorites_injected(
     ranked
 }
 
-fn desktop_stored_row(scored: &ScoredItem) -> LabRow {
-    let item = &scored.item;
+fn desktop_stored_row(scored: ScoredItem) -> LabRow {
+    let item = scored.item;
     LabRow {
-        id: item.id.clone(),
-        title: item.title.clone(),
-        subtitle: item.subtitle.clone(),
+        id: item.id,
+        title: item.title,
+        subtitle: item.subtitle,
         tag: item.kind.type_tag().to_owned(),
         score: LabScore {
             total: scored.breakdown.total.clamp(0.0, 1.0),

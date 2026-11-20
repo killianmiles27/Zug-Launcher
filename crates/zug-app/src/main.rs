@@ -20,6 +20,7 @@ use zug_app::{
     desktop_catalog::DesktopCatalog,
     desktop_exec::DesktopExecContext,
     desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
+    desktop_shell::RootFileSearch,
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
@@ -27,7 +28,7 @@ use zug_app::{
     restore_focus::PreviousFocusTracker,
     taskbar, tray, update, window_lifecycle, LauncherView,
 };
-use zug_config::ConfigStore;
+use zug_config::{ConfigFile, ConfigStore};
 use zug_lab::LabAppState;
 
 /// How often the poll loop re-reads `config.toml` for per-command
@@ -35,6 +36,21 @@ use zug_lab::LabAppState;
 /// set, so this costs one small config re-read per tick until the user
 /// edits the file.
 const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
+
+// Hook receivers are nonblocking. The parked window can poll less often
+// while visible dismissals and file results keep a short cadence.
+const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
+    config
+        .read_document(ConfigFile::Config)
+        .map_or(previous, |doc| {
+            doc.get("include_files_in_root")
+                .and_then(|entry| entry.as_bool())
+                .unwrap_or(true)
+        })
+}
 
 /// What woke the launcher on this poll tick.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +197,20 @@ fn main() -> ExitCode {
                     }
                 })
                 .expect("failed to open the pre-warmed Zug launcher window");
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() != handle.into() {
+                    return;
+                }
+                if let Some(view) = window.root::<LauncherView>().flatten() {
+                    let handled = view.update(cx, |view, cx| {
+                        view.handle_root_keystroke(&event.keystroke, cx)
+                    });
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .detach();
             let hwnd = window_lifecycle::discover_main_hwnd().unwrap_or(0);
             // DESK-04B: register the launcher window for clipboard
             // updates (CLIP-01) once the HWND is known, register our own
@@ -194,6 +224,7 @@ fn main() -> ExitCode {
             }
             let hotkey_config = ConfigStore::from_env();
             apply_command_hotkeys(&desktop_hooks, &hotkey_config.snapshot());
+            let mut include_root_files = root_files_enabled(&hotkey_config, true);
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
             place_and_resize(hwnd, &handle, cx);
             let hotkey = AppHotkey::try_install();
@@ -262,10 +293,14 @@ fn main() -> ExitCode {
                 // from `hotkey_config` (see the loop below).
                 let mut last_hotkey_refresh = Instant::now();
                 async move {
+                    let mut root_files = RootFileSearch::default();
                     loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(5))
-                            .await;
+                        let interval = if warm.state().is_visible() {
+                            VISIBLE_POLL_INTERVAL
+                        } else {
+                            HIDDEN_POLL_INTERVAL
+                        };
+                        cx.background_executor().timer(interval).await;
                         if game_monitor.take_foreground_event() {
                             game_monitor.poll();
                         }
@@ -342,8 +377,11 @@ fn main() -> ExitCode {
                         // unchanged set, so no handles churn.
                         if last_hotkey_refresh.elapsed() >= COMMAND_HOTKEY_REFRESH {
                             last_hotkey_refresh = Instant::now();
-                            let _ = hotkey_config.reload();
-                            apply_command_hotkeys(&desktop_hooks, &hotkey_config.snapshot());
+                            if let Ok(snapshot) = hotkey_config.reload() {
+                                apply_command_hotkeys(&desktop_hooks, &snapshot);
+                                include_root_files =
+                                    root_files_enabled(&hotkey_config, include_root_files);
+                            }
                         }
                         match event {
                             // A toggle on a visible launcher hides it.
@@ -415,6 +453,13 @@ fn main() -> ExitCode {
                                 &mut previous_focus,
                                 &mut taskbar_controller,
                             );
+                        }
+                        if warm.state().is_visible() {
+                            let _ = handle.update(&mut cx, |view, _, cx| {
+                                root_files.poll(view, include_root_files, cx);
+                            });
+                        } else {
+                            root_files.cancel();
                         }
                     }
                 }

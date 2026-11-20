@@ -125,7 +125,7 @@ pub use hotkeys::{
     DEFAULT_DOUBLE_TAP_WINDOW_MS, DEFAULT_HOLD_THRESHOLD_MS,
 };
 pub use item::{ItemKind, SearchItem};
-pub use rank::{is_calculator_query, rank, rank_with, RankConfig, ScoredItem};
+pub use rank::{is_calculator_query, rank, rank_with, PreparedCatalog, RankConfig, ScoredItem};
 pub use score::{FieldKind, ScoreBreakdown, Sensitivity};
 pub use sections::{flatten_sections, group_into_sections, SearchSection, MAX_DISPLAY_ROWS};
 pub use store::{

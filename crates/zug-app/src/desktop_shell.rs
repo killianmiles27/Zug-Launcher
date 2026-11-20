@@ -331,6 +331,172 @@ pub struct FileSearchState {
     snapshot: Arc<Mutex<SnapshotCache>>,
 }
 
+/// Background file matches for the root search result list.
+#[derive(Default)]
+pub struct RootFileSearch {
+    revision: Option<u64>,
+    worker: FileSearchState,
+}
+
+const ROOT_FILE_ID_PREFIX: &str = "root-file:";
+const ROOT_FILE_LIMIT: usize = 2;
+
+impl RootFileSearch {
+    pub fn poll(
+        &mut self,
+        view: &mut crate::LauncherView,
+        enabled: bool,
+        cx: &mut gpui::Context<crate::LauncherView>,
+    ) {
+        let Some(desktop) = &view.desktop else { return };
+        let state = &desktop.state;
+        let visible = state.active_query_revision();
+        let active = visible.filter(|_| enabled && view.root_accepts_input());
+        if self.revision != active {
+            self.cancel();
+            self.revision = active;
+            if active.is_some() {
+                if let Some((revision, query)) =
+                    state.active_query().filter(|(rev, _)| Some(*rev) == active)
+                {
+                    if query.trim().chars().nth(1).is_some()
+                        && !crate::search::is_calculator_query(&query)
+                    {
+                        self.worker.snapshot = Arc::clone(&desktop.files.snapshot);
+                        self.worker.enter_with_limit(&query, ROOT_FILE_LIMIT);
+                    } else {
+                        publish_root_files(state, revision, &[], cx);
+                    }
+                }
+            } else if let Some(revision) = visible {
+                publish_root_files(state, revision, &[], cx);
+            }
+        }
+        if self.worker.pending() && self.worker.poll() {
+            if let Some(revision) = active {
+                publish_root_files(state, revision, &self.worker.hits, cx);
+            }
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.revision = None;
+        self.worker.cancel();
+    }
+}
+
+fn publish_root_files(
+    state: &LabAppState,
+    revision: u64,
+    hits: &[zug_index::entry::FileEntry],
+    cx: &mut gpui::Context<crate::LauncherView>,
+) {
+    use zug_lab::state::{Row, ScoreBreakdown, SearchResults, Section};
+    let rows: Vec<_> = hits
+        .iter()
+        .take(ROOT_FILE_LIMIT)
+        .map(|hit| {
+            let path = hit.path_string();
+            Row {
+                id: format!("{ROOT_FILE_ID_PREFIX}{path}"),
+                title: hit.file_name(),
+                subtitle: path,
+                tag: "File".to_owned(),
+                score: ScoreBreakdown {
+                    total: 0.0,
+                    match_score: 0.0,
+                    frecency: 0.0,
+                },
+            }
+        })
+        .collect();
+    let results = (!rows.is_empty()).then(|| SearchResults {
+        sections: vec![Section {
+            id: "files".to_owned(),
+            title: "Files".to_owned(),
+        }],
+        rows,
+    });
+    if state.set_supplemental_results(
+        revision,
+        results,
+        crate::desktop_catalog::DESKTOP_DISPLAY_ROWS,
+    ) {
+        cx.notify();
+    }
+}
+
+impl crate::LauncherView {
+    fn root_accepts_input(&self) -> bool {
+        !self.settings_open
+            && self.desktop.as_ref().is_some_and(|desktop| {
+                desktop.sub_view == ActiveSubView::Root
+                    && !desktop
+                        .quick_ai
+                        .lock()
+                        .expect("quick ai lock poisoned")
+                        .is_active()
+            })
+    }
+
+    /// Handles root text without copying the previous snapshot. File hits
+    /// use the same open action as the dedicated file search view.
+    pub fn handle_root_keystroke(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        use crate::desktop_exec::ExecOutcome;
+        use crate::hud::ToastKind;
+
+        let Some(desktop) = &self.desktop else {
+            return false;
+        };
+        let action = map_key_down(keystroke);
+        if !matches!(
+            action,
+            DesktopKeyAction::Type(_) | DesktopKeyAction::Activate
+        ) || !self.root_accepts_input()
+        {
+            return false;
+        }
+        if let DesktopKeyAction::Type(text) = action {
+            if desktop.state.append_text(&text).is_err() {
+                return false;
+            }
+            cx.notify();
+            return true;
+        }
+        let Some(row) = desktop.state.selected_row() else {
+            return false;
+        };
+        let Some(path) = row.id.strip_prefix(ROOT_FILE_ID_PREFIX) else {
+            return false;
+        };
+        let entry = zug_index::entry::FileEntry::new(
+            std::path::Path::new(path),
+            zug_index::entry::EntryKind::File,
+            0,
+        );
+        match crate::desktop_exec::open_file(&entry) {
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher,
+            } => {
+                if hide_launcher {
+                    desktop.state.close();
+                    desktop.hide_requested.store(true, Ordering::Relaxed);
+                }
+                self.show_desktop_toast(toast, ToastKind::Success);
+            }
+            ExecOutcome::Failed(err) => self.show_desktop_toast(err, ToastKind::Failure),
+            _ => unreachable!("open_file returns Executed or Failed"),
+        }
+        cx.notify();
+        true
+    }
+}
+
 /// One background search's result.
 #[derive(Clone, Debug)]
 struct SearchHits {
@@ -402,10 +568,21 @@ impl FileSearchState {
     /// Enters the sub-view, pre-filling `prefill` (the root query) and
     /// starting its first background search.
     pub fn enter(&mut self, prefill: &str) {
+        self.enter_with_limit(prefill, 50);
+    }
+
+    fn enter_with_limit(&mut self, prefill: &str, limit: usize) {
         self.query = prefill.to_owned();
-        self.selection = 0;
+        self.refresh_with_limit(limit);
+    }
+
+    fn cancel(&mut self) {
+        if self.pending {
+            self.generation = self.generation.wrapping_add(1);
+            self.latest.store(self.generation, Ordering::Relaxed);
+        }
+        self.pending = false;
         self.hits.clear();
-        self.refresh();
     }
 
     /// Starts a background search for the current query.
@@ -414,6 +591,10 @@ impl FileSearchState {
     /// stays `true` until its generation is delivered, and the render
     /// loop repaints on arrival (see `LauncherView::render`).
     pub fn refresh(&mut self) {
+        self.refresh_with_limit(50);
+    }
+
+    fn refresh_with_limit(&mut self, limit: usize) {
         self.generation = self.generation.wrapping_add(1);
         self.hits.clear();
         self.selection = 0;
@@ -426,7 +607,7 @@ impl FileSearchState {
         let snapshot = Arc::clone(&self.snapshot);
         let spawned = std::thread::Builder::new()
             .name("zug-file-search".to_owned())
-            .spawn(move || run_file_search(query, generation, &latest, &results, &snapshot));
+            .spawn(move || run_file_search(query, generation, &latest, &results, &snapshot, limit));
         if let Err(err) = spawned {
             // No worker thread available: deliver "no hits" for this
             // generation so the view settles instead of spinning on a
@@ -529,6 +710,7 @@ fn run_file_search(
     latest: &AtomicU64,
     results: &Mutex<Option<SearchHits>>,
     snapshot: &Mutex<SnapshotCache>,
+    limit: usize,
 ) {
     std::thread::sleep(FILE_SEARCH_DEBOUNCE);
     if latest.load(Ordering::Relaxed) != generation {
@@ -537,7 +719,7 @@ fn run_file_search(
     // A panic (bad query, broken pipe) must still resolve the pending
     // generation, otherwise the render loop would repaint forever.
     let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_file_hits_cached(&query, snapshot)
+        query_file_hits_cached(&query, snapshot, limit)
     }))
     .unwrap_or_default();
     let mut slot = results.lock().unwrap_or_else(|mode| mode.into_inner());
@@ -562,16 +744,17 @@ fn run_file_search(
 /// [`FileSearchState::refresh`], which runs this on a worker thread.
 pub fn query_file_hits(query: &str) -> Vec<zug_index::entry::FileEntry> {
     let cache = Mutex::new(SnapshotCache::new());
-    query_file_hits_cached(query, &cache)
+    query_file_hits_cached(query, &cache, 50)
 }
 
 /// [`query_file_hits`] over a shared, TTL-cached fallback snapshot.
 fn query_file_hits_cached(
     query: &str,
     cache: &Mutex<SnapshotCache>,
+    limit: usize,
 ) -> Vec<zug_index::entry::FileEntry> {
     if !zug_platform::dry_run_enabled() {
-        let request = zug_index::protocol::IndexRequest::new(query, 50);
+        let request = zug_index::protocol::IndexRequest::new(query, limit);
         if let Ok(response) =
             zug_index::protocol::pipe_client_query(zug_index::protocol::PIPE_NAME, &request)
         {
@@ -599,7 +782,7 @@ fn query_file_hits_cached(
         .unwrap_or_else(|mode| mode.into_inner())
         .get_or_build();
     let options = zug_index::search::SearchFilesOptions {
-        limit: 50,
+        limit,
         ..Default::default()
     };
     let now = std::time::SystemTime::now()
@@ -1100,6 +1283,59 @@ mod tests {
         assert!(!state.pending());
         assert!(!state.hits.is_empty());
         zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn root_input_publishes_files_for_the_current_query_and_respects_the_toggle() {
+        use gpui::{AppContext, TestAppContext};
+        use zug_index::entry::{EntryKind, FileEntry};
+
+        let mut cx = TestAppContext::single();
+        let state = Arc::new(LabAppState::new());
+        state.open();
+        let catalog = Arc::new(crate::desktop_catalog::DesktopCatalog::empty_catalog_for_test());
+        let exec = Arc::new(Mutex::new(DesktopExecContext::new(catalog)));
+        let handle = cx.update(|cx| {
+            let options = crate::window_options(cx);
+            cx.open_window(options, |_, cx| {
+                cx.new(|cx| {
+                    crate::LauncherView::desktop(
+                        Arc::clone(&state),
+                        exec,
+                        Arc::default(),
+                        Arc::default(),
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+
+        handle
+            .update(&mut cx, |view, _, cx| {
+                for key in ["i", "n", "v"] {
+                    assert!(view.handle_root_keystroke(&plain(key), cx));
+                }
+                let revision = state.active_query_revision().unwrap();
+                let mut files = RootFileSearch {
+                    revision: Some(revision),
+                    ..Default::default()
+                };
+                // Deliver a fixture hit without starting an indexer or walking disk.
+                files.worker.pending = true;
+                files.worker.deliver_for_test(
+                    0,
+                    vec![FileEntry::new(r"C:\Lab\invoice.pdf", EntryKind::File, 0)],
+                );
+                files.poll(view, true, cx);
+                let results = state.snapshot();
+                assert_eq!(results.query, "inv");
+                assert_eq!(results.sections.last().unwrap().title, "Files");
+                assert_eq!(results.rows.last().unwrap().title, "invoice.pdf");
+                files.poll(view, false, cx);
+                assert!(state.snapshot().rows.iter().all(|row| row.tag != "File"));
+            })
+            .unwrap();
     }
 
     #[test]
