@@ -52,7 +52,8 @@ pub fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
         .flex()
         .flex_col()
         .size_full()
-        .child(search_bar(snapshot));
+        .child(search_bar(snapshot))
+        .child(divider());
     if let Some(strip) = favorites_strip_element() {
         shell = shell.child(strip);
     }
@@ -94,7 +95,12 @@ pub fn favorites_strip_element() -> Option<impl IntoElement> {
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_shrink_0()
                 .gap(px(layout.spacing[0]))
+                .px(px(layout.spacing[1]))
+                .py(px(layout.spacing[0]))
+                .rounded(px(layout.row_radius))
+                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
                 .child(
                     div()
                         .text_size(px(style.size))
@@ -103,13 +109,7 @@ pub fn favorites_strip_element() -> Option<impl IntoElement> {
                         .truncate()
                         .child(favorite.title.clone()),
                 )
-                .child(
-                    div()
-                        .text_size(px(style.size))
-                        .font_weight(FontWeight(style.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child(format!("Ctrl+{digit}")),
-                ),
+                .child(kbd_chip(&format!("Ctrl+{digit}"))),
         );
     }
     Some(element)
@@ -138,13 +138,21 @@ pub fn caret() -> impl IntoElement {
 }
 
 /// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 6 px radius).
+///
+/// Compact Raycast keycap: 22 px tall, `spacing[1]` side padding,
+/// centered label so `Tab` / `Ctrl` / `K` read as one unit.
 pub fn kbd_chip(label: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.type_tag;
     div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(22.0))
         .px(px(layout.spacing[1]))
-        .py(px(layout.spacing[0]))
         .rounded(px(6.0))
         .bg(gpui_color(tokens.color.kbd_bg))
         .border(px(glass::hairline_thickness()))
@@ -303,8 +311,9 @@ pub fn section_header(title: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     let style = &tokens.type_.section_header;
     div()
-        .px(px(tokens.layout.spacing[2]))
-        .py(px(tokens.layout.spacing[0]))
+        .px(px(tokens.layout.spacing[3]))
+        .pt(px(tokens.layout.spacing[1]))
+        .pb(px(tokens.layout.spacing[0]))
         .text_size(px(style.size))
         .font_weight(FontWeight(style.weight as f32))
         .text_color(gpui_color(tokens.color.text_tertiary))
@@ -362,14 +371,24 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[1]))
+        .gap(px(layout.spacing[2]))
         .h(px(layout.row_height))
         .px(px(layout.spacing[2]))
         .mx(px(layout.spacing[1]))
         .rounded(px(layout.row_radius));
     if selected {
-        row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+        row_div = row_div
+            .bg(gpui_color(tokens.color.accent_soft))
+            .border(px(glass::hairline_thickness()))
+            .border_color(gpui_color(tokens.color.glass_border));
+    } else {
+        row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
     }
+    let tag_color = if selected {
+        tokens.color.text_secondary
+    } else {
+        tokens.color.text_tertiary
+    };
     let icon = if row.tag == "Application" {
         if let Some(image) = app_icons::get(&row.id).0 {
             div()
@@ -386,20 +405,23 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
     } else {
         icons::row_icon_tile(row)
     };
-    row_div.child(icon).child(result_middle(row, query)).child(
-        div()
-            .flex_shrink_0()
-            .text_size(px(tag_style.size))
-            .font_weight(FontWeight(tag_style.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .child(row.tag.clone()),
-    )
+    row_div
+        .child(icon)
+        .child(result_middle(row, selected, query))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tag_color))
+                .child(row.tag.clone()),
+        )
 }
 
 /// The result-row middle (DESK-03): `Title` + inline `Subtitle` on
 /// ONE line, plus the alias badge when the whole query is an exact
 /// alias of this row (SRCH-06).
-fn result_middle(row: &Row, query: &str) -> Div {
+fn result_middle(row: &Row, selected: bool, query: &str) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let title_style = &tokens.type_.row_title;
@@ -422,11 +444,16 @@ fn result_middle(row: &Row, query: &str) -> Div {
         );
     let redundant_app = row.tag == "Application" && row.subtitle == "Application";
     if !redundant_app {
+        let subtitle_color = if selected {
+            tokens.color.text_secondary
+        } else {
+            tokens.color.text_tertiary
+        };
         line = line.child(
             div()
                 .text_size(px(subtitle_style.size))
                 .font_weight(FontWeight(subtitle_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
+                .text_color(gpui_color(subtitle_color))
                 .truncate()
                 .child(row.subtitle.clone()),
         );
@@ -485,7 +512,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .flex_row()
                 .items_center()
                 .gap(px(layout.spacing[1]))
-                .child(zug_glyph(layout.logo_size))
+                .child(zug_glyph(16.0))
                 .child(
                     div()
                         .text_size(px(style.size))
@@ -502,13 +529,28 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .items_center()
                 .flex_shrink_0()
                 .gap(px(layout.spacing[1]))
-                .text_size(px(style.size))
-                .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .child(label)
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child(label),
+                )
                 .child(kbd_chip("\u{21B5}"))
-                .child("|")
-                .child("Actions")
+                .child(
+                    div()
+                        .w(px(glass::hairline_thickness()))
+                        .h(px(14.0))
+                        .mx(px(layout.spacing[0]))
+                        .bg(gpui_color(tokens.color.divider)),
+                )
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .child("Actions"),
+                )
                 .child(kbd_chip("Ctrl"))
                 .child(kbd_chip("K")),
         )
