@@ -102,3 +102,11 @@
 - On main, serialized `cargo xtask check` and default-parallel `cargo test --workspace` exited 0: 1,731 passed / 0 failed / 1 ignored doc test each; gate also passed 180-feature spec validation, 170 lab self-checks and UI lint. Initial sandbox-only DACL access failures remain in evidence.
 - Rebuilt zug.exe and zug-indexer.exe (both exit 0), passed srch-07 and clip-12 scenarios, reviewed both contact sheets, and recorded smoke perf deltas and debug warnings in OPTION-A-VERIFICATION.md.
 - Updated STATE/DECISIONS/NEEDS-USER, archived HANDOFF.md, preserved 113 done / 59 in-review / 8 blocked, and left elevated/Raycast-closed acceptance plus deferred visual polish to the user.
+
+
+## 2026-11-20 — Raycast-Parity UI Visual Polish Pass (4 Parallel Muse Ember Max Workers)
+- Extracted disjoint UI modules (`icons.rs`, `ui_root.rs`, `ui_calc.rs`, `ui_actions.rs`, `ui_subviews.rs`) on `main` (`61a3ec3`) and dispatched 4 parallel Pi `muse-ember-1.0:max` workers in isolated Orca worktrees (`run_0567359da004`).
+- Merged all 4 slices cleanly with zero conflicts (`70882b0`, `20cc691`, `2d84997`, `8607329`), fixed `settings.rs` fmt/clippy lints (`52b89b6`), and removed all 4 worker terminals and worktrees.
+- Verified full `RUST_TEST_THREADS=1 cargo xtask check` green on `main` (fmt, clippy `-D warnings`, workspace tests, 180-feature spec check, perf smoke, 170 lab self-checks, `ui-lint` clean) and rebuilt `target/debug/zug.exe`.
+- Visually reviewed integrated contact sheets (`srch-01`, `srch-10`, `srch-calc-01`, `core-22`) against `docs/reference/raycast-*.png`: 22 vector SVGs, luminous glass-bordered selection, 1px vertical footer divider, two-pane split Calculator card, bottom-right bordered Action Panel with split keycaps, unified sub-view top bar + two-pane Clipboard History, and Raycast-parity Settings window with grouped sidebar, real toggle switches, and card dividers.
+- Feature counts preserved (`113` done, `59` in-review, `8` blocked); next options are user real-Windows acceptance checks (`docs/progress/NEEDS-USER.md`) or release build & strict `cargo xtask perf` certification.
