@@ -567,18 +567,11 @@ impl LauncherView {
         self.last_toast_text = message;
     }
 
-    /// Cycles the Settings sidebar one page (DESK-02 desktop keys).
+    /// Steps the Settings sidebar one item (traverses all core + feature
+    /// pages and scrolls the sidebar to keep the selection visible).
     fn cycle_settings_page(&mut self, forward: bool) {
         if let Some(view) = &self.settings {
-            let current = view.state().model_snapshot().page;
-            let pages = SettingsPage::ALL;
-            let pos = pages.iter().position(|page| *page == current).unwrap_or(0);
-            let next = if forward {
-                (pos + 1) % pages.len()
-            } else {
-                (pos + pages.len() - 1) % pages.len()
-            };
-            view.state().select_page(pages[next]);
+            view.state().step_sidebar(if forward { 1 } else { -1 });
         }
     }
 

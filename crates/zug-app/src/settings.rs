@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use gpui::{
-    div, px, svg, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window,
+    div, point, px, svg, App, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window,
 };
 use zug_config::{
     entries_for_page, entry_by_id, ConfigStore, FeaturePage, SettingKind, SettingValue,
@@ -88,6 +88,8 @@ pub struct SettingsState {
     error: Arc<Mutex<Option<String>>>,
     autostart_mode: Arc<Mutex<crate::autostart::AutostartMode>>,
     history: Arc<Mutex<SettingsHistory>>,
+    sidebar_scroll: ScrollHandle,
+    pane_scroll: ScrollHandle,
 }
 
 impl SettingsState {
@@ -119,6 +121,8 @@ impl SettingsState {
                 entries: vec![initial],
                 index: 0,
             })),
+            sidebar_scroll: ScrollHandle::new(),
+            pane_scroll: ScrollHandle::new(),
         }
     }
 
@@ -138,6 +142,7 @@ impl SettingsState {
             .write()
             .expect("settings model lock")
             .select_page(page);
+        self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Page(page));
     }
 
@@ -148,7 +153,45 @@ impl SettingsState {
             .write()
             .expect("settings model lock")
             .select_feature(feature);
+        self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Feature(feature));
+    }
+
+    /// Steps the sidebar selection by `delta` (`+1` Down, `-1` Up) across
+    /// all core pages and built-in feature pages, and scrolls the sidebar
+    /// viewport so the newly selected row is always visible.
+    pub fn step_sidebar(&self, delta: isize) {
+        let mut all: Vec<SettingsDestination> = SettingsPage::ALL
+            .iter()
+            .copied()
+            .map(SettingsDestination::Page)
+            .collect();
+        all.extend(
+            FeaturePage::ALL
+                .iter()
+                .copied()
+                .map(SettingsDestination::Feature),
+        );
+        let model = self.model_snapshot();
+        let current = match model.feature {
+            Some(feature) => SettingsDestination::Feature(feature),
+            None => SettingsDestination::Page(model.page),
+        };
+        let pos = all.iter().position(|d| *d == current).unwrap_or(0) as isize;
+        let next_pos = (pos + delta).clamp(0, all.len().saturating_sub(1) as isize) as usize;
+        match all[next_pos] {
+            SettingsDestination::Page(page) => self.select_page(page),
+            SettingsDestination::Feature(feature) => self.select_feature(feature),
+        }
+        // Account for the 2 section headers in the sidebar child list:
+        // child 0 = "Settings" label, children 1..=7 = General..About,
+        // child 8 = "Extensions" label, children 9.. = AI..Windows Settings.
+        let child_index = if next_pos < 7 {
+            next_pos + 1
+        } else {
+            next_pos + 2
+        };
+        self.sidebar_scroll.scroll_to_item(child_index);
     }
 
     /// Whether `<` can go back (the history cursor is not at the
@@ -428,6 +471,9 @@ fn hairline(tokens: &Tokens) -> f32 {
 /// paints the window tint, rim, sheen, radius, and outer border;
 /// this shell adds no second background or border of its own, so the
 /// glass backdrop shines cleanly through the whole window.
+/// Sidebar column width (`200 px`, clean multiple of 4 px grid).
+const SIDEBAR_WIDTH: f32 = 200.0;
+
 pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -436,6 +482,8 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
         .flex_col()
         .size_full()
         .rounded(px(layout.window_radius))
+        .child(settings_top_bar(state))
+        .child(crate::ui_root::divider())
         .child(
             div()
                 .flex()
@@ -456,99 +504,9 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
         .child(settings_footer(state))
 }
 
-/// Left column: sidebar header (title + search) over the scrolling
-/// sidebar list. Width comes from the spacing grid so the column
-/// never drifts off-grid.
-fn sidebar_column(state: &SettingsState) -> impl IntoElement {
-    let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    div()
-        .flex()
-        .flex_col()
-        .w(px(layout.spacing[4] * 8.0))
-        .h_full()
-        .flex_shrink_0()
-        .child(sidebar_header(state))
-        .child(crate::ui_root::divider())
-        .child(settings_sidebar(state))
-}
-
-/// Right column: pane top bar (history arrows + window controls)
-/// over the scrolling pane.
-fn pane_column(state: &SettingsState) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .child(pane_top_bar(state))
-        .child(crate::ui_root::divider())
-        .child(settings_pane(state))
-}
-
-/// Sidebar header: `Settings` title plus the rounded search box.
-///
-/// The search box sits inside the sidebar column (Raycast chrome),
-/// not on a full-width header, and shows the same query the pane
-/// filters on.
-fn sidebar_header(state: &SettingsState) -> impl IntoElement {
-    let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let input = &tokens.type_.row_subtitle;
-    let model = state.model_snapshot();
-    let (text, color) = if model.query.is_empty() {
-        ("Search settings…".to_string(), tokens.color.text_tertiary)
-    } else {
-        (model.query.clone(), tokens.color.text_primary)
-    };
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .gap(px(layout.spacing[1]))
-        .px(px(layout.spacing[2]))
-        .py(px(layout.spacing[2]))
-        .child(
-            div()
-                .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child("Settings"),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .h(px(32.0))
-                .px(px(layout.spacing[2]))
-                .rounded(px(layout.row_radius))
-                .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .bg(gpui_color(tokens.color.kbd_bg))
-                .child(
-                    div()
-                        .text_size(px(input.size))
-                        .font_weight(FontWeight(input.weight as f32))
-                        .text_color(gpui_color(color))
-                        .truncate()
-                        .child(text),
-                ),
-        )
-}
-
-/// Right-pane top bar: `< >` history arrows on the left and window
-/// controls on the right. Feature pages and Applications also carry
-/// an enable toggle and info mark, matching the Raycast Applications
-/// chrome.
-///
-/// Both arrows are 28×28 `StatefulInteractiveElement`s: `<` calls
-/// [`SettingsState::history_back`] and `>` calls
-/// [`SettingsState::history_forward`], then refreshes the window.
-/// They are no-ops at the ends of the stack, so their look is
-/// identical whether or not navigation is possible.
-fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
+/// Unified 44 px top bar spanning the entire Settings window so the
+/// horizontal divider aligns seamlessly across sidebar and content pane.
+fn settings_top_bar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
@@ -564,10 +522,10 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
         .w(px(28.0))
         .h(px(28.0))
         .rounded(px(6.0))
-        .text_size(px(tokens.type_.row_title.size))
+        .text_size(px(15.0))
         .font_weight(FontWeight(500.0))
         .text_color(gpui_color(if can_back {
-            tokens.color.text_secondary
+            tokens.color.text_primary
         } else {
             tokens.color.text_tertiary
         }))
@@ -587,10 +545,10 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
         .w(px(28.0))
         .h(px(28.0))
         .rounded(px(6.0))
-        .text_size(px(tokens.type_.row_title.size))
+        .text_size(px(15.0))
         .font_weight(FontWeight(500.0))
         .text_color(gpui_color(if can_forward {
-            tokens.color.text_secondary
+            tokens.color.text_primary
         } else {
             tokens.color.text_tertiary
         }))
@@ -600,7 +558,9 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
             let _ = forward_state.history_forward();
             window.refresh();
         });
-    let page_label = if let Some(feature) = model.feature {
+    let page_label = if !model.query.trim().is_empty() {
+        "Search Results"
+    } else if let Some(feature) = model.feature {
         feature.title()
     } else {
         model.page.title()
@@ -609,26 +569,146 @@ fn pane_top_bar(state: &SettingsState) -> impl IntoElement {
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .flex_shrink_0()
-        .h(px(layout.footer_height))
-        .px(px(layout.spacing[3]))
+        .h(px(44.0))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .gap(px(layout.spacing[0]))
-                .child(back_arrow)
-                .child(forward_arrow),
+                .w(px(SIDEBAR_WIDTH))
+                .h_full()
+                .gap(px(layout.spacing[1]))
+                .px(px(layout.spacing[3]))
+                .child(crate::ui_root::zug_glyph(16.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child("Settings"),
+                ),
         )
         .child(
             div()
-                .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .child(page_label),
+                .w(px(hairline(tokens)))
+                .h_full()
+                .bg(gpui_color(tokens.color.divider)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_1()
+                .h_full()
+                .px(px(layout.spacing[3]))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(back_arrow)
+                        .child(forward_arrow),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .child(page_label),
+                ),
+        )
+}
+
+/// Left column: compact search input over the keyboard-scrollable sidebar.
+fn sidebar_column(state: &SettingsState) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .w(px(SIDEBAR_WIDTH))
+        .h_full()
+        .flex_shrink_0()
+        .child(sidebar_search_box(state))
+        .child(settings_sidebar(state))
+}
+
+/// Right column: scrolling content pane.
+fn pane_column(state: &SettingsState) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .child(settings_pane(state))
+}
+
+/// Compact search input inside the sidebar (with magnifying glass icon).
+fn sidebar_search_box(state: &SettingsState) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let model = state.model_snapshot();
+    let empty = model.query.is_empty();
+    let (text, color) = if empty {
+        (
+            "Search settings\u{2026}".to_string(),
+            tokens.color.text_tertiary,
+        )
+    } else {
+        (model.query.clone(), tokens.color.text_primary)
+    };
+    let mut query_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .overflow_hidden()
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight(400.0))
+                .text_color(gpui_color(color))
+                .truncate()
+                .child(text),
+        );
+    if !empty {
+        query_row = query_row.child(
+            div()
+                .w(px(1.5))
+                .h(px(14.0))
+                .ml(px(1.0))
+                .bg(gpui_color(tokens.color.text_primary)),
+        );
+    }
+    div()
+        .flex_shrink_0()
+        .px(px(layout.spacing[2]))
+        .pt(px(layout.spacing[2]))
+        .pb(px(layout.spacing[1]))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .h(px(30.0))
+                .px(px(layout.spacing[1]))
+                .rounded(px(6.0))
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(tokens.color.divider))
+                .bg(gpui_color(tokens.color.kbd_bg))
+                .child(
+                    svg()
+                        .path("icons/search.svg")
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(gpui_color(tokens.color.text_tertiary)),
+                )
+                .child(query_row),
         )
 }
 
@@ -687,58 +767,55 @@ fn feature_icon_path(feature: FeaturePage) -> &'static str {
     }
 }
 
-/// Sidebar tile for a built-in feature page: cohesive category-tinted
-/// squircle matching [`crate::icons::settings_page_icon`].
-fn feature_page_icon(feature: FeaturePage, _selected: bool) -> gpui::Div {
+/// Calm, cohesive monochrome/accent sidebar icon tile (`20×20`, `5 px` radius).
+fn sidebar_icon_tile(path: &'static str, selected: bool) -> gpui::Div {
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let colors = &tokens.color;
-    let bg = match feature {
-        FeaturePage::Calculator | FeaturePage::ClipboardHistory | FeaturePage::Emoji => {
-            colors.warning
-        }
-        FeaturePage::Developer | FeaturePage::Mcp | FeaturePage::Quicklinks => colors.accent_strong,
-        FeaturePage::Dictation | FeaturePage::Focus | FeaturePage::Games => colors.success,
-        FeaturePage::Notes | FeaturePage::Run => colors.danger,
-        FeaturePage::FileSearch
-        | FeaturePage::Navigation
-        | FeaturePage::Screenshots
-        | FeaturePage::ScriptCommands
-        | FeaturePage::Snippets
-        | FeaturePage::Translator
-        | FeaturePage::WindowManagement => colors.accent,
-        FeaturePage::SystemActions | FeaturePage::WindowsSettings => colors.text_secondary,
+    let (bg, fg): (gpui::Hsla, gpui::Hsla) = if selected {
+        (
+            gpui_color(tokens.color.accent).into(),
+            gpui_color(tokens.color.accent).into(),
+        )
+    } else {
+        (
+            gpui_color(tokens.color.text_primary).into(),
+            gpui_color(tokens.color.text_secondary).into(),
+        )
+    };
+    let bg = if selected {
+        bg.opacity(0.18)
+    } else {
+        bg.opacity(0.06)
     };
     div()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .size(px(layout.row_icon))
-        .rounded(px(6.0))
-        .bg(gpui_color(bg))
-        .child(
-            svg()
-                .path(feature_icon_path(feature))
-                .size(px(14.0))
-                .text_color(gpui_color(colors.text_primary)),
-        )
+        .size(px(20.0))
+        .rounded(px(5.0))
+        .bg(bg)
+        .child(svg().path(path).size(px(12.0)).text_color(fg))
 }
 
-/// The sidebar: the eleven core pages plus the twenty built-in
-/// feature pages, each with a glyph beside its title; the selected
-/// row uses `accent_soft`, unselected rows hover with `row_hover`,
-/// and while searching every core page with matches wears a count
-/// badge. A 1 px divider separates the core pages (`General`..
-/// `About`) from the feature group (`AI`..`Windows Settings`).
-/// Rows run 30 px tall with a 2 px gap, and the list scrolls: the
-/// full 31-row IA does not fit the 474 px window, so the viewport
-/// keeps a bounded height and overflows vertically.
+fn sidebar_section_header(label: &'static str, first: bool) -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .px(px(10.0))
+        .pt(px(if first { 4.0 } else { 12.0 }))
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .child(label)
+}
+
+/// The sidebar: cleanly grouped into `Settings` (core app settings) and
+/// `Extensions` (built-in tools & features), tracked by `state.sidebar_scroll`
+/// so Up/Down arrow navigation smoothly scrolls all the way to the bottom.
 pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
-    let title_style = &tokens.type_.row_title;
     let tag_style = &tokens.type_.type_tag;
     let searching = !model.query.trim().is_empty();
     let hits = if searching {
@@ -748,14 +825,16 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     };
     let mut sidebar = div()
         .id("settings-sidebar")
+        .track_scroll(&state.sidebar_scroll)
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
         .gap(px(2.0))
         .px(px(layout.spacing[1]))
-        .py(px(layout.spacing[1]))
+        .pb(px(layout.spacing[2]))
         .overflow_y_scroll();
+    sidebar = sidebar.child(sidebar_section_header("Settings", true));
     for page in SettingsPage::ALL {
         let selected = model.feature.is_none() && page == model.page;
         let count = hits.iter().filter(|entry| entry.page == page).count();
@@ -769,11 +848,15 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(layout.spacing[1]))
-            .h(px(30.0))
-            .px(px(layout.spacing[2]))
-            .rounded(px(layout.row_radius))
-            .child(crate::icons::settings_page_icon(page, selected))
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .child(sidebar_icon_tile(
+                crate::icons::settings_page_icon_path(page),
+                selected,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -796,12 +879,12 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         if searching && count > 0 {
             item = item.child(
                 div()
-                    .px(px(layout.spacing[1]))
-                    .py(px(layout.spacing[0]))
-                    .rounded(px(layout.row_radius))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
                     .bg(gpui_color(tokens.color.tag_bg))
                     .text_size(px(tag_style.size))
-                    .font_weight(FontWeight(tag_style.weight as f32))
+                    .font_weight(FontWeight(500.0))
                     .text_color(gpui_color(tokens.color.tag_text))
                     .child(count.to_string()),
             );
@@ -812,7 +895,7 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         });
         sidebar = sidebar.child(item);
         if page == SettingsPage::About {
-            sidebar = sidebar.child(crate::ui_root::divider());
+            sidebar = sidebar.child(sidebar_section_header("Extensions", false));
         }
     }
     for feature in FeaturePage::ALL {
@@ -827,11 +910,12 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(layout.spacing[1]))
-            .h(px(30.0))
-            .px(px(layout.spacing[2]))
-            .rounded(px(layout.row_radius))
-            .child(feature_page_icon(feature, selected))
+            .flex_shrink_0()
+            .gap(px(10.0))
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .child(sidebar_icon_tile(feature_icon_path(feature), selected))
             .child(
                 div()
                     .flex_1()
@@ -851,8 +935,6 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         } else {
             item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
         }
-        let _ = title_style;
-        let _ = tag_style;
         item = item.on_click(move |_, window, _| {
             click_state.select_feature(click_feature);
             window.refresh();
@@ -926,15 +1008,15 @@ fn hero_header(icon_path: &'static str, title: &str, subtitle: &str) -> impl Int
 /// One rounded grouped card container (rows appended via [`card_push`]).
 fn grouped_card() -> gpui::Div {
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
+    let surface: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
     div()
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .rounded(px(layout.row_radius))
+        .rounded(px(10.0))
         .border(px(hairline(tokens)))
         .border_color(gpui_color(tokens.color.divider))
-        .bg(gpui_color(tokens.color.kbd_bg))
+        .bg(surface.opacity(0.035))
         .overflow_hidden()
 }
 
@@ -950,13 +1032,14 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
     let searching = !model.query.trim().is_empty();
     let mut pane = div()
         .id("settings-pane")
+        .track_scroll(&state.pane_scroll)
         .flex()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .gap(px(layout.spacing[1]))
-        .px(px(layout.spacing[3]))
-        .py(px(layout.spacing[2]))
+        .gap(px(layout.spacing[2]))
+        .px(px(20.0))
+        .py(px(16.0))
         .overflow_y_scroll();
     if searching {
         pane = pane
@@ -1001,29 +1084,30 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             feature.title(),
             feature.subtitle(),
         ));
-        return pane.child(div().flex().items_center().justify_center().flex_1().child(
-            crate::ui_root::empty_state(&format!("{} is managed inside Zug", feature.title())),
-        ));
+        let mut card = grouped_card();
+        let mut first = true;
+        card = card_push(
+            card,
+            &mut first,
+            info_kv_row("Status", "Enabled", tokens.color.success),
+        );
+        card = card_push(
+            card,
+            &mut first,
+            info_kv_row(
+                "How to use",
+                "Search by name from Root Search (Alt+Space)",
+                tokens.color.text_secondary,
+            ),
+        );
+        return pane.child(card);
     }
     match model.page {
         SettingsPage::General => general_pane(state, &model, pane),
         SettingsPage::Launcher => launcher_pane(state, &model, pane),
         SettingsPage::Applications => applications_pane(state, &model, pane),
-        SettingsPage::About => {
-            let mut pane = pane
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.search_input.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child("About"),
-                )
-                .child(crate::ui_root::divider());
-            if let Some(info) = page_info(SettingsPage::About) {
-                pane = pane.child(pane_note(info));
-            }
-            pane.child(diagnostics_panel())
-        }
+        SettingsPage::Ai => ai_pane(state, &model, pane),
+        SettingsPage::About => about_pane(pane),
         page => {
             let mut pane = pane
                 .child(
@@ -1074,7 +1158,11 @@ fn general_pane(
         next += 1;
         card = card_push(card, &mut first, setting_row(entry, model, state, next));
     }
-    card = card_push(card, &mut first, hotkey_row(state, model));
+    card = card_push(card, &mut first, hotkey_row(model));
+    if let Some(entry) = entry_by_id("replace-start-menu") {
+        next += 1;
+        card = card_push(card, &mut first, setting_row(entry, model, state, next));
+    }
     let mut pane = pane.child(card);
     pane = pane.child(section_label("Appearance"));
     let mut appearance = grouped_card();
@@ -1108,6 +1196,8 @@ fn general_pane(
     let shown = [
         "show-in-system-tray",
         "auto-show-taskbar",
+        "replace-start-menu",
+        "hotkey",
         "follow-system-appearance",
         "dark-theme",
         "light-theme",
@@ -1345,34 +1435,144 @@ fn applications_pane(
     pane.child(scopes)
 }
 
-/// Zug hotkey row (General Card 1): `Replace Start Menu` pill
-/// (toggles `replace_start_menu`), the hotkey `kbd_combo`, and a
-/// reset mark on the right. The row keeps the left text aligned at
-/// `spacing[2]` like every other card row, but the right edge gets
-/// `spacing[3]` so the `↺` reset sits with breathing room inside
-/// the card border instead of crowding it.
-fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement {
+/// Clean key-value row for info/status cards (AI providers, About, Features).
+fn info_kv_row(label: &str, value: &str, value_color: Rgba) -> impl IntoElement {
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let tag_style = &tokens.type_.type_tag;
-    let on = model.config.replace_start_menu;
-    let click_state = state.clone();
     div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(13.0))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight(400.0))
+                .text_color(gpui_color(value_color))
+                .truncate()
+                .child(value.to_owned()),
+        )
+}
+
+/// AI (BYOK) page: Quick AI controls plus live provider connection status.
+fn ai_pane(
+    state: &SettingsState,
+    model: &SettingsModel,
+    pane: gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    let tokens = Tokens::get();
+    let mut pane = pane.child(hero_header(
+        crate::icons::settings_page_icon_path(SettingsPage::Ai),
+        "AI (Bring Your Own Key)",
+        "Connect your own API keys or local Ollama models for Quick AI.",
+    ));
+    let mut card = grouped_card();
+    let mut first = true;
+    for (index, entry) in entries_for_page(SettingsPage::Ai).into_iter().enumerate() {
+        card = card_push(card, &mut first, setting_row(entry, model, state, index));
+    }
+    pane = pane.child(card);
+    pane = pane.child(section_label("Providers"));
+    let detected = crate::desktop_shell::detect_configured_model();
+    let mut providers = grouped_card();
+    let mut first = true;
+    for (id, name) in [
+        ("openai", "OpenAI"),
+        ("anthropic", "Anthropic"),
+        ("google", "Google Gemini"),
+        ("ollama", "Ollama (Local)"),
+    ] {
+        let connected = detected
+            .as_ref()
+            .is_some_and(|m| m.provider.eq_ignore_ascii_case(id));
+        let (status, color) = if connected {
+            ("Connected", tokens.color.success)
+        } else {
+            ("Not configured", tokens.color.text_tertiary)
+        };
+        providers = card_push(providers, &mut first, info_kv_row(name, status, color));
+    }
+    pane.child(providers).child(pane_note(
+        "Configure providers in ai.toml and store API keys in Windows Credential Manager.",
+    ))
+}
+
+/// About page: Zug hero + clean grouped Diagnostics card.
+fn about_pane(pane: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    let tokens = Tokens::get();
+    let hero = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(6.0))
+        .py(px(12.0))
+        .child(crate::ui_root::zug_glyph(36.0))
+        .child(
+            div()
+                .text_size(px(16.0))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .child("Zug Launcher"),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight(400.0))
+                .text_color(gpui_color(tokens.color.text_tertiary))
+                .child(format!(
+                    "Version {} \u{00B7} Native Windows 11 launcher",
+                    env!("CARGO_PKG_VERSION")
+                )),
+        );
+    let mut diag = grouped_card();
+    let mut first = true;
+    for line in crate::diagnostics::about_lines() {
+        let (k, v) = line
+            .split_once(':')
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .unwrap_or(("Info", line.as_str()));
+        diag = card_push(
+            diag,
+            &mut first,
+            info_kv_row(k, v, tokens.color.text_secondary),
+        );
+    }
+    pane.child(hero)
+        .child(section_label("Diagnostics"))
+        .child(diag)
+}
+
+/// Zug hotkey row (General Card 1): clean `[Alt] [Space]` display.
+fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .gap(px(2.0))
                 .overflow_hidden()
                 .child(
                     div()
-                        .text_size(px(tokens.type_.row_title.size))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .truncate()
@@ -1380,45 +1580,12 @@ fn hotkey_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement 
                 )
                 .child(
                     div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight(400.0))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
                         .truncate()
-                        .child("Global hotkey to open Zug"),
+                        .child("Global shortcut to open and close Zug"),
                 ),
-        )
-        .child(
-            div()
-                .id("replace-start-menu-pill")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .h(px(28.0))
-                .gap(px(layout.spacing[0]))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .border(px(hairline(tokens)))
-                .border_color(gpui_color(if on {
-                    tokens.color.accent
-                } else {
-                    tokens.color.kbd_border
-                }))
-                .bg(gpui_color(if on {
-                    tokens.color.accent_soft
-                } else {
-                    tokens.color.kbd_bg
-                }))
-                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-                .text_size(px(tag_style.size))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child("Replace Start Menu")
-                .on_click(move |_, window, _| {
-                    let _ = click_state.apply("replace-start-menu", SettingValue::Bool(!on));
-                    window.refresh();
-                }),
         )
         .child(crate::ui_root::kbd_combo(&model.config.hotkey))
 }
@@ -1622,17 +1789,32 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(tokens.layout.spacing[2]))
-        .h(px(tokens.layout.row_height + tokens.layout.spacing[1]))
-        .px(px(tokens.layout.spacing[2]))
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
         .child(
             div()
+                .flex()
+                .flex_col()
                 .flex_1()
-                .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .truncate()
-                .child("Open at Login"),
+                .gap(px(2.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .truncate()
+                        .child("Open at Login"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight(400.0))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .truncate()
+                        .child("Start Zug automatically when you sign in to Windows"),
+                ),
         )
         .child(
             div()
@@ -1642,16 +1824,26 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
                 .justify_center()
                 .flex_shrink_0()
                 .h(px(28.0))
+                .gap(px(4.0))
                 .px(px(10.0))
                 .rounded(px(6.0))
                 .border(px(hairline(tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
                 .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-                .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child(label),
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child("\u{25BE}"),
+                ),
         )
         .on_click(move |_, window, _| {
             let _ = state.set_autostart_mode(next);
@@ -1686,6 +1878,7 @@ fn pane_note(text: &str) -> impl IntoElement {
 /// `'Copy Debug Report'` byte count. One line per fact, token-pure
 /// styles; the secret-safe report text comes from
 /// [`crate::diagnostics`] (redacted by construction).
+#[allow(dead_code)] // Superseded by grouped Diagnostics card in about_pane.
 fn diagnostics_panel() -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -1761,10 +1954,11 @@ fn setting_row(
         .flex()
         .flex_col()
         .flex_1()
+        .gap(px(2.0))
         .overflow_hidden()
         .child(
             div()
-                .text_size(px(tokens.type_.row_title.size))
+                .text_size(px(13.0))
                 .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(tokens.color.text_primary))
                 .truncate()
@@ -1772,9 +1966,9 @@ fn setting_row(
         )
         .child(
             div()
-                .text_size(px(tokens.type_.row_subtitle.size))
-                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_size(px(12.0))
+                .font_weight(FontWeight(400.0))
+                .text_color(gpui_color(tokens.color.text_tertiary))
                 .truncate()
                 .child(entry.description.to_string()),
         );
@@ -1782,9 +1976,9 @@ fn setting_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
         .child(left);
     let row = if entry.key.kind() == SettingKind::Bool {
         let on = matches!(model.value_text(entry).as_str(), "On");
@@ -2251,6 +2445,26 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_step_reaches_every_core_and_feature_page() {
+        let (state, dir) = state_in("step-sidebar");
+        let total = SettingsPage::ALL.len() + FeaturePage::ALL.len();
+        for _ in 0..total {
+            state.step_sidebar(1);
+        }
+        assert_eq!(
+            state.model_snapshot().feature,
+            FeaturePage::ALL.last().copied(),
+            "Arrow Down must reach the very last feature page"
+        );
+        for _ in 0..total {
+            state.step_sidebar(-1);
+        }
+        assert_eq!(state.model_snapshot().feature, None);
+        assert_eq!(state.model_snapshot().page, SettingsPage::General);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn history_stack_is_capped_and_stays_navigable() {
         let (state, dir) = state_in("history-cap");
         for index in 0..(SETTINGS_HISTORY_MAX * 2) {
@@ -2275,9 +2489,9 @@ mod tests {
     fn history_top_bar_renders_with_clickable_arrows() {
         let (state, dir) = state_in("history-topbar");
         state.select_page(SettingsPage::Launcher);
-        let _ = pane_top_bar(&state);
+        let _ = settings_top_bar(&state);
         assert!(state.history_back());
-        let _ = pane_top_bar(&state);
+        let _ = settings_top_bar(&state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
