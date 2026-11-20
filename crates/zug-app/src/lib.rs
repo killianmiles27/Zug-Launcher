@@ -43,6 +43,7 @@ pub mod settings;
 pub mod start_menu;
 pub mod taskbar;
 pub mod tray;
+pub mod tray_host;
 pub mod ui_actions;
 pub mod ui_calc;
 pub mod ui_root;

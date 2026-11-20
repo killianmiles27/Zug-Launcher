@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! `zug.exe` — the Zug Launcher binary.
 //!
 //! Two launch modes:
@@ -26,7 +27,9 @@ use zug_app::{
     lab::LabRuntime,
     placement,
     restore_focus::PreviousFocusTracker,
-    taskbar, tray, update, window_lifecycle, LauncherView,
+    taskbar,
+    tray_host::{TrayAction, TrayHost},
+    update, window_lifecycle, LauncherView,
 };
 use zug_config::{ConfigFile, ConfigStore};
 use zug_lab::LabAppState;
@@ -42,6 +45,10 @@ const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 // while visible dismissals and file results stay snappy at 8 ms.
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(12);
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+/// Grace after a show before clicking outside hides the launcher. Guards
+/// against activation racing the hide (Raycast-style focus-loss).
+const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(250);
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
     config
@@ -62,6 +69,12 @@ enum LauncherEvent {
     OpenClipboardHistory,
     /// Per-command hotkey (SRCH-07): show and run that command id.
     RunCommand(String),
+    /// Tray left-click (Open Zug): show and open root search.
+    TrayOpen,
+    /// Tray Quick AI: show and open Quick AI directly.
+    TrayAiChat,
+    /// Tray Settings: show and open Settings directly.
+    TraySettings,
 }
 
 /// Applies the per-command hotkeys (SRCH-07) for `snapshot`.
@@ -113,6 +126,25 @@ fn hide_visible_launcher(
 /// release never dispatches a command.
 fn hold_release_hides(released: bool, visible: bool) -> bool {
     released && visible
+}
+
+/// Whether clicking outside should hide a visible launcher: only after the
+/// grace period (so activation never races the hide), only with a real
+/// foreground window different from ours. `None` (no foreground, e.g. a
+/// lock/sleep transition) never hides.
+fn should_hide_on_focus_loss(
+    visible: bool,
+    elapsed_since_show: Duration,
+    foreground_hwnd: Option<isize>,
+    own_hwnd: isize,
+) -> bool {
+    if !visible || own_hwnd == 0 {
+        return false;
+    }
+    if elapsed_since_show < FOCUS_LOSS_GRACE {
+        return false;
+    }
+    matches!(foreground_hwnd, Some(foreground) if foreground != own_hwnd)
 }
 
 fn main() -> ExitCode {
@@ -248,9 +280,13 @@ fn main() -> ExitCode {
             // is warm before the window is parked hidden.
             warm.mark_painted();
             let _ = warm.warm_up();
-            // Tray icon (CORE-13): dry-run safe — lab never reaches this
-            // branch and live runs use the platform wrapper.
-            let _ = tray::show_tray_icon(hwnd, 0);
+            // Real Windows tray (Hidden Icons host): dry-run/lab safe —
+            // lab never reaches this branch, and the host itself stubs in
+            // dry-run so no OS call is ever made while testing.
+            let initial_show_tray = hotkey_config.snapshot().app.show_in_system_tray;
+            let mut tray_host = Some(TrayHost::start(initial_show_tray));
+            // Grace clock for the Raycast-style focus-loss hide below.
+            let mut last_shown_at = Instant::now();
             // Hotkey status: Conflict/Failed must not strand the user
             // without a window, so they force an immediate show below.
             let hotkey_conflict: Option<String> = match hotkey.status() {
@@ -312,7 +348,9 @@ fn main() -> ExitCode {
                             game_monitor.poll();
                         }
                         if quit_requested.swap(false, Ordering::Relaxed) {
-                            let _ = tray::hide_tray_icon(hwnd, tray::TRAY_UID);
+                            // Drop the tray host so NIM_DELETE removes the
+                            // icon and no ghost lingers in the tray.
+                            drop(tray_host.take());
                             // Let an in-flight paste finish its clipboard restore,
                             // within a bounded wait.
                             if let Ok(guard) = exec_ctx.lock() {
@@ -337,6 +375,34 @@ fn main() -> ExitCode {
                             let _ = previous_focus.restore_on_hide();
                             let _ = taskbar_controller.on_launcher_close();
                         }
+                        // Tray (Hidden Icons host): one action per tick.
+                        // Show-type actions win the tick so the hotkey
+                        // below never hides a launcher the tray just
+                        // showed.
+                        let tray_action = tray_host.as_ref().and_then(|host| host.try_recv());
+                        let mut event: Option<LauncherEvent> = None;
+                        match tray_action {
+                            Some(TrayAction::Quit) => {
+                                quit_requested.store(true, Ordering::Relaxed);
+                            }
+                            Some(TrayAction::PauseHotkeys) => {
+                                let paused = exec_ctx.lock().map(|mut guard| {
+                                    guard.game_mode_paused = !guard.game_mode_paused;
+                                    guard.game_mode_paused
+                                });
+                                if let (Some(host), Ok(paused)) = (tray_host.as_ref(), paused) {
+                                    host.set_paused(paused);
+                                }
+                            }
+                            Some(TrayAction::Open) => event = Some(LauncherEvent::TrayOpen),
+                            Some(TrayAction::AiChat) => {
+                                event = Some(LauncherEvent::TrayAiChat);
+                            }
+                            Some(TrayAction::Settings) => {
+                                event = Some(LauncherEvent::TraySettings);
+                            }
+                            None => {}
+                        }
                         let manual_paused = exec_ctx
                             .lock()
                             .map(|guard| guard.game_mode_paused)
@@ -347,7 +413,6 @@ fn main() -> ExitCode {
                         // per-command hotkey (SRCH-07). All of them are
                         // no-ops unless the matching hook is live (never
                         // in lab: lab returned before this branch).
-                        let mut event: Option<LauncherEvent> = None;
                         // SRCH-07 hold-to-show: a hold's release arrives as
                         // `Hide` from the same ordered queue as its `Show`,
                         // so it is only ever taken after that show.
@@ -393,6 +458,9 @@ fn main() -> ExitCode {
                                     apply_command_hotkeys(&desktop_hooks, &snapshot);
                                     include_root_files =
                                         root_files_enabled(&hotkey_config, include_root_files);
+                                    if let Some(host) = tray_host.as_ref() {
+                                        host.set_visible(snapshot.app.show_in_system_tray);
+                                    }
                                 }
                             }
                         }
@@ -426,18 +494,35 @@ fn main() -> ExitCode {
                                         window.resize(target);
                                     });
                                     let _ = warm.toggle();
+                                    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
                                     let _ = taskbar_controller.on_launcher_open();
+                                    last_shown_at = Instant::now();
                                 }
+                                let is_tray_show = matches!(
+                                    &event,
+                                    LauncherEvent::TrayOpen
+                                        | LauncherEvent::TrayAiChat
+                                        | LauncherEvent::TraySettings
+                                );
                                 // The view owns the routing: a Toggle
                                 // always lands on root search, Win+V on
                                 // Clipboard History, and a command id
                                 // through `dispatch_command_hotkey`
                                 // (sub-views, Settings, Quick AI, apps,
-                                // system commands, quit).
+                                // system commands, quit). Tray shows land
+                                // directly on their surface.
                                 let _ = handle.update(&mut cx, move |view, window, cx| {
                                     let keep_visible = match event {
-                                        LauncherEvent::Toggle => {
+                                        LauncherEvent::Toggle | LauncherEvent::TrayOpen => {
                                             view.enter_root();
+                                            true
+                                        }
+                                        LauncherEvent::TrayAiChat => {
+                                            view.enter_quick_ai("");
+                                            true
+                                        }
+                                        LauncherEvent::TraySettings => {
+                                            view.open_settings();
                                             true
                                         }
                                         LauncherEvent::OpenClipboardHistory => {
@@ -454,6 +539,10 @@ fn main() -> ExitCode {
                                     }
                                     cx.notify();
                                 });
+                                if is_tray_show {
+                                    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                    last_shown_at = Instant::now();
+                                }
                             }
                             None => {}
                         }
@@ -461,6 +550,30 @@ fn main() -> ExitCode {
                         // hides a visible launcher. It never dispatches a
                         // command.
                         if hold_release_hides(hold_released, warm.state().is_visible()) {
+                            hide_visible_launcher(
+                                &desktop_state,
+                                &mut warm,
+                                &mut previous_focus,
+                                &mut taskbar_controller,
+                            );
+                        }
+                        // Focus-loss jank fix (Raycast parity): clicking
+                        // outside hides a visible launcher. The foreground
+                        // query only yields a window on Windows, so other
+                        // platforms never hide here; lab never reaches
+                        // this loop, and the lab guard makes that explicit.
+                        #[cfg(windows)]
+                        let foreground = zug_platform::foreground_window();
+                        #[cfg(not(windows))]
+                        let foreground = None;
+                        if !zug_platform::lab_mode()
+                            && should_hide_on_focus_loss(
+                                warm.state().is_visible(),
+                                last_shown_at.elapsed(),
+                                foreground,
+                                hwnd,
+                            )
+                        {
                             hide_visible_launcher(
                                 &desktop_state,
                                 &mut warm,
@@ -500,5 +613,56 @@ mod tests {
         // No release, no hide, visible or not.
         assert!(!hold_release_hides(false, true));
         assert!(!hold_release_hides(false, false));
+    }
+
+    #[test]
+    fn focus_loss_hides_only_outside_after_grace() {
+        // Visible + outside + past grace hides (the Raycast path).
+        assert!(should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(251),
+            Some(0x222),
+            0x111
+        ));
+        // Still foreground (Settings / Quick AI stay open) never hides.
+        assert!(!should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(5_000),
+            Some(0x111),
+            0x111
+        ));
+        // Inside the 250 ms grace, activation never races the hide.
+        assert!(!should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(249),
+            Some(0x222),
+            0x111
+        ));
+        assert!(!should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(0),
+            Some(0x222),
+            0x111
+        ));
+        // Hidden, null hwnd, or no foreground never hides.
+        assert!(!should_hide_on_focus_loss(
+            false,
+            Duration::from_millis(5_000),
+            Some(0x222),
+            0x111
+        ));
+        assert!(!should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(5_000),
+            Some(0x222),
+            0
+        ));
+        assert!(!should_hide_on_focus_loss(
+            true,
+            Duration::from_millis(5_000),
+            None,
+            0x111
+        ));
+        assert_eq!(FOCUS_LOSS_GRACE, Duration::from_millis(250));
     }
 }
