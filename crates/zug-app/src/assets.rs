@@ -109,6 +109,34 @@ pub const ICONS: &[(&str, &[u8])] = &[
         "icons/info.svg",
         include_bytes!("../../../assets/icons/info.svg"),
     ),
+    (
+        "icons/moon.svg",
+        include_bytes!("../../../assets/icons/moon.svg"),
+    ),
+    (
+        "icons/power.svg",
+        include_bytes!("../../../assets/icons/power.svg"),
+    ),
+    (
+        "icons/refresh.svg",
+        include_bytes!("../../../assets/icons/refresh.svg"),
+    ),
+    (
+        "icons/gamepad.svg",
+        include_bytes!("../../../assets/icons/gamepad.svg"),
+    ),
+    (
+        "icons/code.svg",
+        include_bytes!("../../../assets/icons/code.svg"),
+    ),
+    (
+        "icons/target.svg",
+        include_bytes!("../../../assets/icons/target.svg"),
+    ),
+    (
+        "icons/shield.svg",
+        include_bytes!("../../../assets/icons/shield.svg"),
+    ),
 ];
 
 /// GPUI asset source serving the embedded Zug glyph and icon set.
@@ -201,6 +229,6 @@ mod tests {
                 "{path} must appear in list"
             );
         }
-        assert_eq!(ICONS.len(), 22, "the full icon set must ship");
+        assert_eq!(ICONS.len(), 29, "the full icon set must ship");
     }
 }
