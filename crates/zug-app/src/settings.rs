@@ -176,9 +176,7 @@ impl SettingsState {
             history.index -= 1;
             history.entries[history.index]
         };
-        destination.apply_to(
-            &mut self.model.write().expect("settings model lock"),
-        );
+        destination.apply_to(&mut self.model.write().expect("settings model lock"));
         true
     }
 
@@ -194,9 +192,7 @@ impl SettingsState {
             history.index += 1;
             history.entries[history.index]
         };
-        destination.apply_to(
-            &mut self.model.write().expect("settings model lock"),
-        );
+        destination.apply_to(&mut self.model.write().expect("settings model lock"));
         true
     }
 
@@ -209,7 +205,8 @@ impl SettingsState {
         if history.entries.get(history.index) == Some(&destination) {
             return;
         }
-        history.entries.truncate(history.index + 1);
+        let keep = history.index + 1;
+        history.entries.truncate(keep);
         history.entries.push(destination);
         history.index = history.entries.len() - 1;
         while history.entries.len() > SETTINGS_HISTORY_MAX {
@@ -958,11 +955,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             )
             .child(crate::ui_root::divider());
         if visible.is_empty() {
-            return pane.child(
-                div().flex().items_center().justify_center().flex_1().child(
-                    crate::ui_root::empty_state(&format!("No settings match {:?}", model.query)),
-                ),
-            );
+            return pane.child(div().flex().items_center().justify_center().flex_1().child(
+                crate::ui_root::empty_state(&format!("No settings match {:?}", model.query)),
+            ));
         }
         let mut card = grouped_card();
         let mut first = true;
@@ -992,11 +987,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             feature.title(),
             feature.subtitle(),
         ));
-        return pane.child(
-            div().flex().items_center().justify_center().flex_1().child(
-                crate::ui_root::empty_state(&format!("{} is managed inside Zug", feature.title())),
-            ),
-        );
+        return pane.child(div().flex().items_center().justify_center().flex_1().child(
+            crate::ui_root::empty_state(&format!("{} is managed inside Zug", feature.title())),
+        ));
     }
     match model.page {
         SettingsPage::General => general_pane(state, &model, pane),
@@ -1031,11 +1024,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                 pane = pane.child(pane_note(info));
             }
             if visible.is_empty() {
-                return pane.child(
-                    div().flex().items_center().justify_center().flex_1().child(
-                        crate::ui_root::empty_state("No editable settings on this page"),
-                    ),
-                );
+                return pane.child(div().flex().items_center().justify_center().flex_1().child(
+                    crate::ui_root::empty_state("No editable settings on this page"),
+                ));
             }
             let mut card = grouped_card();
             let mut first = true;
@@ -2157,14 +2148,20 @@ mod tests {
         let (state, dir) = state_in("history-feature");
         state.select_page(SettingsPage::Launcher);
         state.select_feature(FeaturePage::Calculator);
-        assert_eq!(state.model_snapshot().feature, Some(FeaturePage::Calculator));
+        assert_eq!(
+            state.model_snapshot().feature,
+            Some(FeaturePage::Calculator)
+        );
 
         assert!(state.history_back());
         assert_eq!(state.model_snapshot().page, SettingsPage::Launcher);
         assert_eq!(state.model_snapshot().feature, None);
 
         assert!(state.history_forward());
-        assert_eq!(state.model_snapshot().feature, Some(FeaturePage::Calculator));
+        assert_eq!(
+            state.model_snapshot().feature,
+            Some(FeaturePage::Calculator)
+        );
 
         // Back, then a fresh navigation, drops the forward entry.
         assert!(state.history_back());
