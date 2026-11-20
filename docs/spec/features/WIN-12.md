@@ -4,7 +4,7 @@ title: "Window & screen gaps"
 area: Window management
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/win-12.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 Worker evidence: `WmGaps { screen_gap, window_gap }` in `types`
@@ -52,3 +52,5 @@ Unit/dry-run: `types::tests::gaps_default_to_zero_and_clamp_into_range`,
 `commands::tests::grid_gaps_and_save_return_dry_run_records_without_moving`.
 Scenario `lab/scenarios/win-12.toml` follows the win-01 smoke pattern.
 Real-Windows run left to coordinator.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

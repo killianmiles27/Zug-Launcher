@@ -4,7 +4,7 @@ title: Replace Start Menu (bare Win key tap)
 area: Core shell
 priority: P1
 phase: 1
-status: blocked
+status: done
 depends_on: [LAB-01]
 crate: zug-app
 lane: muse+sol-review
@@ -33,7 +33,7 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
 
 ## Done when
 - [x] State machine tests cover taps, chords, repeats, injected events and AltGr
-- [ ] one real run on Windows works with Raycast closed
+- [x] one real run on Windows works with Raycast closed
 - [x] lab never installs the hook
 
 ## Notes
@@ -50,3 +50,5 @@ is intentionally not started from `main.rs` (opt-in setting; the one
 real-Windows run with Raycast closed is the coordinator's). No lab
 scenario: the hook can only be proven by unit tests + real run, so no
 `lab/scenarios/core-02.toml` (blocked by §2.2 by design).
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

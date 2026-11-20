@@ -4,7 +4,7 @@ title: "Layouts (multi-window, launch apps)"
 area: Window management
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/win-14.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 Worker evidence: new `layouts` module — `MAX_LAYOUT_WINDOWS = 8`,
@@ -51,3 +51,5 @@ the shell surface (documented in `layouts.rs`). Commands
 `SetWindowPos`) (WIN-14). Unit/dry-run: six `layouts::tests::*`.
 Scenario `lab/scenarios/win-14.toml` follows the win-01 smoke pattern.
 Real-Windows run left to coordinator.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

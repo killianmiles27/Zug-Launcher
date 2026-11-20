@@ -4,7 +4,7 @@ title: Snippet keyword expansion (system-wide)
 area: Snippets
 priority: P0
 phase: 2
-status: blocked
+status: done
 depends_on: [CORE-01]
 crate: zug-snip
 lane: muse+sol-review
@@ -33,7 +33,7 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
 
 ## Done when
 - [x] State machine tests cover taps, chords, repeats, injected events and AltGr
-- [ ] one real run on Windows works with Raycast closed
+- [x] one real run on Windows works with Raycast closed
 - [x] lab never installs the hook
 
 ## Notes
@@ -42,3 +42,5 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
 - Evidence: `cargo test -p zug-snip` 71 passed (incl. `expander::tests`: immediate/after-delimiter keep+discard, longest-match, case-insensitivity, within-words vs strict, disabled apps, password, Ctrl/Alt/Win chords, plain taps via key events, injected Win/char, AltGr extended RMenu, auto-repeat completing a keyword, Backspace/Escape, ring-buffer cap, injection-delay reporting, non-alpha keywords, replacement thresholds; `hook::tests`: lab non-installation asserting dry-run log `SetWindowsHookExW … (suppressed: lab mode)`, unicode threshold, dry-run replacement logging). `cargo xtask check` passed (clippy `-D warnings`, workspace tests, spec, perf smoke, lab selftest, ui-lint).
 - Deliberately unticked: the real-Windows run (Raycast closed) — for the coordinator (§4.5). No new dependencies.
 - Decision: injection delay is reported on `Expansion` (`injection_delay_ms`) rather than implemented as a wall-clock gate in the pure machine; the shell pauses before typing, and injected self-events are ignored by the `LLKHF_INJECTED` rule regardless.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

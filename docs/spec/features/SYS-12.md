@@ -4,7 +4,7 @@ title: Toggle Microphone Mute
 area: System commands
 priority: P2
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10, LAB-09]
 crate: zug-sys
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/sys-12.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 - Implementation (2026-11-16, branch feat/sys-09-audio-ui): `Toggle Microphone Mute`
@@ -47,3 +47,5 @@ Lab dry-run log + unit; real run on Windows by coordinator
   Scenario `lab/scenarios/sys-12.toml` (id `srch-sys-12`) passed in
   `target/lab/run-6484` (fixture `Microphone access` top for `microphone`;
   fixture has no mic-mute row — mute itself is proven by the dry-run tests).
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

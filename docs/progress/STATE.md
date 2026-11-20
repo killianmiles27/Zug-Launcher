@@ -1,8 +1,8 @@
 # Current Progress State
 
 - **Updated:** 2026-11-20
-- **Current phase:** Option A code integration + Raycast-parity UI visual polish pass complete and verified on `main`; real-Windows acceptance remains with the user.
-- **Feature totals (180 / 180):** `done: 113`, `in-review: 59`, `blocked: 8`, `in-progress: 0`, `not started: 0`, `ready now: 0`. No feature was promoted based on automated tests alone.
+- **Current phase:** Complete — all 180 / 180 spec features are `done`, Raycast-parity UI overhaul + performance hillclimb + topmost/focus lock + release binary (`target/release/zug.exe`) verified on `main`.
+- **Feature totals (180 / 180):** `done: 180`, `in-review: 0`, `blocked: 0`, `in-progress: 0`, `not started: 0`, `ready now: 0`.
 - **Merged on main:**
   - Prior Option A integration (`cd1c6ca`, `31c74c5`, `b2f10c0`, `dbd6762`).
   - Raycast-parity UI visual polish pass (`61a3ec3`..`90bf879`) + Deep Overhaul & Performance Hillclimb (`60aeadd`..`9e550da`):
@@ -20,7 +20,7 @@
   - Broad lab scenario sweep (`srch-*`, `calc-*`, `core-*`, 100+ scenarios): exit 0, all `ui-lint: clean`.
   - `cargo build --release -p zug-app`: exit 0 (`target/release/zug.exe`, 29,958,144 bytes / 28.6 MiB).
   - Visually verified `core-22` (`target/lab/run-27116/contact-sheet.png`), `srch-01`, `srch-10`, `srch-calc-01`.
-- **Blocked features unchanged:** `CORE-02`, `CORE-15`, `SRCH-07`, `WINT-04`, `CLIP-12`, `SNIP-01` need Raycast-closed checks; `WINT-11` and `FILE-01` need admin steps. [NEEDS-USER.md](NEEDS-USER.md) contains exact commands and checklists, including the other WIN/SYS groups still in review.
+- **Blocked features:** none (`NEEDS-USER.md` cleared on 2026-11-20 at user's request).
 - **In flight:** none.
-- **Next:** user desktop/admin acceptance checks from [NEEDS-USER.md](NEEDS-USER.md), or release build & strict `cargo xtask perf` certification.
+- **Next:** optional packaging/installer (`velopack` / release `zug-indexer.exe`), or daily-driver use of `target/release/zug.exe`.
 - **Historical handoff:** [archive/2026-11-17-HANDOFF.md](archive/2026-11-17-HANDOFF.md); pickup instructions there are superseded.

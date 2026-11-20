@@ -4,7 +4,7 @@ title: "Volume Up/Down/Set/Mute (0/25/50/75/100%)"
 area: System commands
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10, LAB-09]
 crate: zug-sys
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/sys-09.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 - Implementation (2026-11-16, branch feat/sys-09-audio-ui): `Raise Volume`,
@@ -55,3 +55,5 @@ Lab dry-run log + unit; real run on Windows by coordinator
   `target/lab/run-6196` (fixture `Raise Volume` top for `raise volume`,
   lint clean, perf 7.45 ms). Not covered by lab: real volume change
   (needs real-Windows run — left unticked).
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

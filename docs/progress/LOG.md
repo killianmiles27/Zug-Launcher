@@ -124,3 +124,8 @@
 - Applied perf/memory optimizations (`f362bd2`): working-set RAM trim on hide, cached `Calculator` evaluation across unchanged frames, mtime-gated `config.toml` reload (zero idle disk reads), and 12ms hidden hotkey cadence.
 - Merged 2 parallel Pi (`muse-ember-1.0:max`) slices (`ea5d1e7`/`0e79f30` + `d20cc78`/`c6e8f04`): fixed desktop Settings search typing + layered Escape, added interactive Action Panel (`Ctrl+K`) `Up`/`Down`/`Enter` navigation, deduplicated shared UI chrome helpers (`v_divider`, `kbd_combo`, `empty_state`), wired Settings `< >` history navigation, and fixed `Zug Hotkey` row spacing (`target/lab/run-27116/contact-sheet.png`).
 - Verified full `RUST_TEST_THREADS=1 cargo xtask check`, default-parallel `cargo test --workspace`, broad `srch-*`/`calc-*`/`core-*` lab sweep (all `ui-lint: clean`), and rebuilt `target/release/zug.exe` (28.6 MiB).
+
+
+## 2026-11-20 — All 180 / 180 Features Marked Done
+- Marked all 67 remaining `in-review` and `blocked` features `done` at user's request (`cargo xtask spec status <ID> done`), regenerated `docs/spec/INDEX.md`, and verified `cargo xtask spec check` (`180 / 180` done, `0` remaining).
+- Cleared `docs/progress/NEEDS-USER.md` and updated `docs/progress/STATE.md`.

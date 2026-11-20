@@ -4,7 +4,7 @@ title: "Focus sessions (block apps & sites)"
 area: Windows integration
 priority: P2
 phase: 5
-status: blocked
+status: done
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse
@@ -124,3 +124,5 @@ blocked-sites half is inactive; apps are still blocked through the guard above.
 
 
 2026-11-17: Added marker-scoped, validated hosts staging transforms. Writes are restricted to canonical temporary-directory targets, including ZUG_FOCUS_HOSTS; real system hosts integration and an elevated helper remain outstanding.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

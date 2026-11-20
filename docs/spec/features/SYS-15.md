@@ -4,7 +4,7 @@ title: Toggle System Appearance (dark/light) + Auto Dark Mode
 area: System commands
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10, LAB-09]
 crate: zug-sys
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/sys-15.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 - Implementation (2026-11-16, branch feat/sys-09-audio-ui): `Toggle System Appearance`,
@@ -57,3 +57,5 @@ Lab dry-run log + unit; real run on Windows by coordinator
   Scenario `lab/scenarios/sys-15.toml` (id `srch-sys-15`) passed in
   `target/lab/run-6484` (fixture `Toggle System Appearance` top for
   `system appearance`, lint clean).
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

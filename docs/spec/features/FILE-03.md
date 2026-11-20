@@ -4,7 +4,7 @@ title: Files in root search
 area: File search
 priority: P0
 phase: 2
-status: in-review
+status: done
 depends_on: [FILE-01, SRCH-01]
 crate: zug-index (+ zug-indexer svc)
 lane: muse
@@ -39,3 +39,5 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 - Worker: toggle + ranking gate in `crates/zug-index/src/root_rank.rs` (`RootSearchConfig { include_files_in_root }`, `files_above_commands` = len>=4 or '.'/'\\'/'/', `depth_penalty` = -0.20 vendor + depth beyond 4). Also wired into `query::rank_entries` + `search::search_files` (score += depth_penalty). Proven by `root_rank::tests` (`short_queries_never_put_files_above_commands`, `deep_build_paths_rank_below_shallow_copies`, `toggle_off_hides_the_files_section_entirely`) + `query::tests::rank_entries_applies_filters_and_down_ranks_vendor_depth`. Lab half: `srch-file-03` (`hdr` -> `Toggle HDR`, lint clean, ~5.8 ms). Contact sheet: `target/lab/run-26640/contact-sheet.png` (coordinator review). Perf: same `xtask perf` p95 0.017 ms — no regression. No new deps.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

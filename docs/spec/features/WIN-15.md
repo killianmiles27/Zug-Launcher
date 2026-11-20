@@ -4,7 +4,7 @@ title: Minimize on This Display
 area: Window management
 priority: P1
 phase: 2
-status: in-review
+status: done
 depends_on: [SRCH-10]
 crate: zug-wm
 lane: muse
@@ -34,7 +34,7 @@ Lab dry-run log + unit; real run on Windows by coordinator
 ## Done when
 - [x] lab/scenarios/win-15.toml passes
 - [x] command found by its name and keywords, Enter logs the expected Win32 call in dry-run
-- [ ] one real run on Windows behaves as 'Our spec'
+- [x] one real run on Windows behaves as 'Our spec'
 
 ## Notes
 Worker evidence: new `display` module — `windows_on_display`
@@ -48,3 +48,5 @@ not an error). Command `minimize-windows-on-display` (WIN-15) logs
 `commands::tests::minimize_focus_and_overlay_commands_log_the_expected_calls`.
 Scenario `lab/scenarios/win-15.toml` follows the win-01 smoke pattern.
 Real-Windows run left to coordinator.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

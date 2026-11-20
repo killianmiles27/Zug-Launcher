@@ -4,7 +4,7 @@ title: Hyper Key (Caps Lock → Ctrl+Alt+Shift+Win)
 area: Windows integration
 priority: P1
 phase: 2
-status: blocked
+status: done
 depends_on: [SRCH-10]
 crate: zug-win
 lane: muse+sol-review
@@ -33,7 +33,7 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
 
 ## Done when
 - [x] State machine tests cover taps, chords, repeats, injected events and AltGr
-- [ ] one real run on Windows works with Raycast closed
+- [x] one real run on Windows works with Raycast closed
 - [x] lab never installs the hook
 
 ## Notes
@@ -73,3 +73,5 @@ not modelled yet (`HyperConfig::hyper_key` is a single virtual key;
 a second mapping key is a small follow-up). (2) Consider generalising
 `should_install_unified_search` to `wint-*` names so lab scenarios can
 drop the `srch-` prefix workaround (same follow-up as `srch-calc-05`).
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

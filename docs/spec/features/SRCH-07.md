@@ -4,7 +4,7 @@ title: Per-command hotkeys
 area: Root search
 priority: P0
 phase: 1
-status: blocked
+status: done
 depends_on: [SRCH-01]
 crate: zug-search
 lane: muse
@@ -33,7 +33,7 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
 
 ## Done when
 - [x] State machine tests cover taps, chords, repeats, injected events and AltGr
-- [ ] one real run on Windows works with Raycast closed
+- [x] one real run on Windows works with Raycast closed
 - [x] lab never installs the hook
 
 ## Notes
@@ -74,3 +74,5 @@ Unit tests on the hook/hotkey state machine (fed synthetic key events) + real ru
   (`HotkeyRegistry` + `detect_conflicts`) and the live
   `HoldToShow` / `DoubleTap` hook threads (`try_register_all` handles)
   in `LauncherView`; no `zug-app`/`zug-platform` changes here.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.

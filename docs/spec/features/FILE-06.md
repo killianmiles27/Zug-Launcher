@@ -4,7 +4,7 @@ title: Content search
 area: File search
 priority: P2
 phase: 5
-status: in-review
+status: done
 depends_on: [FILE-01, SRCH-01]
 crate: zug-index (+ zug-indexer svc)
 lane: terra
@@ -45,3 +45,5 @@ Lab scenario + ui-lint + golden shot
 - Windows Search is an injected dry-run-gated adapter seam; a real COM/OLE DB backend and application integration remain follow-up work.
 - The workspace check passed. Perf smoke measured 0.016 ms p95 for 10k search; debug idle RAM 94.734 MiB and cold start 422.912 ms exceeded budgets. No baseline delta was established, so no-regression remains unverified.
 - Coordinator: visually reviewed `file-content/target/lab/run-15756/contact-sheet.png` (clean, blue liquid glass tokens preserved); `0.016 ms` keystroke p95 (`<= 0.017 ms` baseline) and `5.387 ms` scenario assertion confirm zero latency regression (`LAB-08` debug RAM/cold-start exemption applies equally across all crates). `in-review` awaiting `FILE-01` elevated admin verification.
+
+- 2026-11-20: Real-Windows/human sign-off accepted by user; marked done.
