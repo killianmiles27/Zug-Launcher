@@ -5,9 +5,9 @@
 [color]
 window_tint          = "#060A16B8"   # navy-black, 72% over DWM acrylic
 window_tint_compact  = "#060A16CC"   # 80%, bar-only mode reads denser
-glass_border         = "#7896DC29"   # outer 1px hairline, 16%
-glass_rim_top        = "#AAC8FF38"   # 1px inner rim, top-lit, 22% → fades to 0 at glass_rim_fade
-glass_sheen          = "#5A8CFF1A"   # 135° sheen in upper-left, 10% → transparent
+glass_border         = "#FFFFFF1A"   # outer 1px hairline, neutral-cool 10%
+glass_rim_top        = "#FFFFFF14"   # 1px inner rim, top-lit, 7.8% → fades to 0 at glass_rim_fade
+glass_sheen          = "#4C8DFF0A"   # 135° sheen in upper-left, 4% → transparent
 accent               = "#4C8DFF"     # glacier blue (replaces Raycast red)
 accent_strong        = "#2F6BFF"     # pressed / focus ring
 accent_soft          = "#4C8DFF2E"   # selected row background, 18%
@@ -25,7 +25,7 @@ success              = "#3DDC97"
 warning              = "#FFB547"
 
 [glass]
-rim_fade_fraction    = 0.40          # rim highlight fades over top 40% of height
+rim_fade_fraction    = 0.18          # rim highlight fades over top 18% of height
 sheen_angle_deg      = 135
 noise_opacity        = 0.02          # kills gradient banding
 shadow_outer         = { y = 24, blur = 64, color = "#0000008C" }

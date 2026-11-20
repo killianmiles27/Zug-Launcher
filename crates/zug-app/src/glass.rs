@@ -14,19 +14,19 @@
 //!   is NOT possible without screen capture (see the feature spec), so the
 //!   glass read comes from tint + rim + highlight, never from sampling
 //!   desktop pixels. Lab stays deterministic without a capture.
-//! * **Rim** — a 1 px line at the very top in `color.glass_rim_top`, plus
-//!   a fade overlay covering the top `glass.rim_fade_fraction` (40%) of
-//!   the window whose 180° (top → bottom) linear gradient runs from
-//!   `glass_rim_top` to transparent. The gradient bottom is the
-//!   `rim_bottom` end of the spec: transparent, i.e. no token, just the
-//!   fade.
+//! * **Rim** — a 1 px line at the very top in `color.glass_rim_top`
+//!   (`#FFFFFF14`, whisper-subtle neutral), plus a fade overlay covering
+//!   the top `glass.rim_fade_fraction` (18%) of the window whose 180°
+//!   (top → bottom) linear gradient runs from `glass_rim_top` to
+//!   transparent. The gradient bottom is the `rim_bottom` end of the
+//!   spec: transparent, i.e. no token, just the fade.
 //! * **Sheen** — a full-window 135° linear gradient (`glass.sheen_angle_deg`)
 //!   from `color.glass_sheen` to transparent, the upper-left light.
 //! * **Border / shadow** — the 1 px outer hairline in
-//!   `color.glass_border` and the soft outer shadow from
-//!   `glass.shadow_outer` (offset `y=24`, blur `64`). The inner shadow
-//!   (`glass.shadow_inner`) is exposed for the search rows to use; the
-//!   root window uses the outer shadow only.
+//!   `color.glass_border` (`#FFFFFF1A`, neutral-cool, not blue) and the
+//!   soft outer shadow from `glass.shadow_outer` (offset `y=24`, blur
+//!   `64`). The inner shadow (`glass.shadow_inner`) is exposed for the
+//!   search rows to use; the root window uses the outer shadow only.
 //! * **Noise** — `glass.noise_opacity` (2%) is applied to a neutral
 //!   `color.text_primary` veil over the whole window. True film grain
 //!   would need a texture; at 2% a neutral veil breaks D3D banding
@@ -350,8 +350,9 @@ mod tests {
         assert_eq!(sheen(), tokens.color.glass_sheen);
         assert_eq!(window_radius(), tokens.layout.window_radius);
         assert_eq!(gpui_color(window_tint()), gpui::rgba(0x060A_16B8));
-        assert_eq!(gpui_color(rim_top()), gpui::rgba(0xAAC8_FF38));
-        assert_eq!(gpui_color(glass_border()), gpui::rgba(0x7896_DC29));
+        assert_eq!(gpui_color(rim_top()), gpui::rgba(0xFFFF_FF14));
+        assert_eq!(gpui_color(glass_border()), gpui::rgba(0xFFFF_FF1A));
+        assert_eq!(gpui_color(sheen()), gpui::rgba(0x4C8D_FF0A));
     }
 
     #[test]
@@ -379,7 +380,7 @@ mod tests {
     fn rim_and_sheen_geometry_comes_from_the_tokens() {
         let tokens = Tokens::get();
         assert_eq!(rim_fade_fraction(), tokens.glass.rim_fade_fraction);
-        assert_eq!(rim_fade_fraction(), 0.40);
+        assert_eq!(rim_fade_fraction(), 0.18);
         assert_eq!(
             rim_fade_height(tokens.layout.window_height),
             tokens.layout.window_height * tokens.glass.rim_fade_fraction
@@ -442,13 +443,13 @@ mod tests {
     #[test]
     fn glass_config_converts_the_token_colours_to_win32() {
         let config = glass_config();
-        // glass_border #7896DC → COLORREF 0x00DC9678; window_tint
+        // glass_border #FFFFFF → COLORREF 0x00FFFFFF; window_tint
         // #060A16B8 → ABGR 0xB8160A06.
-        assert_eq!(config.border_color, 0x00DC_9678);
+        assert_eq!(config.border_color, 0x00FF_FFFF);
         assert_eq!(config.gradient_color, 0xB816_0A06);
         assert_eq!(
             config.border_color,
-            platform_glass::colorref_from_rgb(0x78, 0x96, 0xDC)
+            platform_glass::colorref_from_rgb(0xFF, 0xFF, 0xFF)
         );
         assert_eq!(
             config.gradient_color,
