@@ -37,9 +37,10 @@ use zug_lab::LabAppState;
 /// edits the file.
 const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 
-// Hook receivers are nonblocking. The parked window can poll less often
-// while visible dismissals and file results keep a short cadence.
-const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(50);
+// Hook receivers are nonblocking: 12 ms hidden keeps Alt+Space under the
+// 16 ms budget with near-zero idle CPU (just atomic/channel try_recv checks),
+// while visible dismissals and file results stay snappy at 8 ms.
+const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(12);
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
@@ -84,6 +85,7 @@ fn apply_command_hotkeys(hooks: &Arc<Mutex<DesktopHooks>>, snapshot: &zug_config
 /// right before every show pins the exact 750×474 floating popup.
 fn place_and_resize(hwnd: isize, handle: &gpui::WindowHandle<LauncherView>, cx: &mut App) {
     let _ = placement::place_on_target(hwnd, zug_platform::monitor::MonitorTarget::Cursor);
+    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
     let layout = &zug_ui::Tokens::get().layout;
     let target = size(px(layout.window_width), px(layout.window_height));
     let _ = handle.update(cx, |_, window, _| {
@@ -274,6 +276,7 @@ fn main() -> ExitCode {
                 let _ = warm.toggle();
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
+                    window.activate_window();
                     view.focus_desktop(window);
                     cx.notify();
                 });
@@ -289,9 +292,13 @@ fn main() -> ExitCode {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
                 let mut cx = cx.clone();
-                // SRCH-07: when the per-command hotkeys were last re-read
-                // from `hotkey_config` (see the loop below).
+                // SRCH-07: when the per-command hotkeys were last checked
+                // against `config.toml` (only re-parses when mtime changes).
                 let mut last_hotkey_refresh = Instant::now();
+                let config_path = hotkey_config.paths().file(ConfigFile::Config);
+                let mut last_config_mtime = std::fs::metadata(&config_path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
                 async move {
                     let mut root_files = RootFileSearch::default();
                     loop {
@@ -377,10 +384,16 @@ fn main() -> ExitCode {
                         // unchanged set, so no handles churn.
                         if last_hotkey_refresh.elapsed() >= COMMAND_HOTKEY_REFRESH {
                             last_hotkey_refresh = Instant::now();
-                            if let Ok(snapshot) = hotkey_config.reload() {
-                                apply_command_hotkeys(&desktop_hooks, &snapshot);
-                                include_root_files =
-                                    root_files_enabled(&hotkey_config, include_root_files);
+                            let mtime = std::fs::metadata(&config_path)
+                                .and_then(|meta| meta.modified())
+                                .ok();
+                            if mtime != last_config_mtime {
+                                last_config_mtime = mtime;
+                                if let Ok(snapshot) = hotkey_config.reload() {
+                                    apply_command_hotkeys(&desktop_hooks, &snapshot);
+                                    include_root_files =
+                                        root_files_enabled(&hotkey_config, include_root_files);
+                                }
                             }
                         }
                         match event {
@@ -436,6 +449,7 @@ fn main() -> ExitCode {
                                         }
                                     };
                                     if keep_visible {
+                                        window.activate_window();
                                         view.focus_desktop(window);
                                     }
                                     cx.notify();

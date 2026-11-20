@@ -137,8 +137,70 @@ pub fn show_window(hwnd: isize, cmd: ShowCommand) -> LifecycleCall {
 
 /// Parks `hwnd` with `ShowWindow(SW_HIDE)`: the window is hidden, not
 /// destroyed, so the next hotkey show is just a `ShowWindow` again.
+///
+/// Outside dry-run/lab on Windows, also asks the OS to trim idle working-set
+/// pages (`SetProcessWorkingSetSize(-1, -1)`) so the hidden launcher stays as
+/// light on resident RAM as possible.
 pub fn hide_window(hwnd: isize) -> LifecycleCall {
-    show_window(hwnd, ShowCommand::Hide)
+    let call = show_window(hwnd, ShowCommand::Hide);
+    #[cfg(windows)]
+    if matches!(call.mode, LifecycleMode::Applied) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        // SAFETY: Passing (usize::MAX, usize::MAX) is the documented Win32
+        // working-set trim hint on the current process pseudo-handle.
+        let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+    }
+    call
+}
+
+/// Pins `hwnd` to the topmost Z-order band (`HWND_TOPMOST`) without moving,
+/// resizing, or changing activation. Dry-run logs the intent without calling
+/// Win32.
+pub fn set_topmost(hwnd: isize) -> LifecycleCall {
+    let detail = format!("hwnd=0x{hwnd:X} topmost=true");
+    if skip_if_dry_run("SetWindowPos", detail.clone()) {
+        return LifecycleCall {
+            effect: SideEffect::new("SetWindowPos", detail),
+            mode: LifecycleMode::DryRun,
+            ok: true,
+        };
+    }
+    if hwnd == 0 {
+        return unsupported("SetWindowPos", "hwnd=0x0 (no window handle)".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            },
+        };
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: Win32 validates the supplied window handle.
+        let ok = unsafe {
+            SetWindowPos(
+                target,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .is_ok();
+        applied().record("SetWindowPos", detail.clone());
+        LifecycleCall {
+            effect: SideEffect::new("SetWindowPos", detail),
+            mode: LifecycleMode::Applied,
+            ok,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unsupported("SetWindowPos", detail)
+    }
 }
 
 /// Shows `hwnd` with `ShowWindow(SW_SHOW)` (the show half of the instant-show
@@ -147,11 +209,16 @@ pub fn show_activate(hwnd: isize) -> LifecycleCall {
     show_window(hwnd, ShowCommand::Show)
 }
 
-/// Brings `hwnd` to the foreground with `SetForegroundWindow`.
+/// Brings `hwnd` to the foreground, pins it `HWND_TOPMOST`, and locks Win32
+/// keyboard focus onto it across thread boundaries.
 ///
-/// The hotkey handler holds foreground rights when it runs (the process that
-/// received the hotkey may change the foreground), so this succeeds where a
-/// plain background call would often be refused by the foreground lock.
+/// On Windows 11, a bare `SetForegroundWindow` from a background/timer wakeup
+/// is often rejected by the foreground lock timeout, leaving the launcher
+/// visible while keystrokes still go to the previous app. Outside dry-run/lab,
+/// this attaches to the current foreground window's input queue via an RAII
+/// `AttachThreadInput` guard, pins `HWND_TOPMOST`, calls `BringWindowToTop` +
+/// `SetForegroundWindow` + `SetActiveWindow` + `SetFocus`, and falls back to
+/// `SwitchToThisWindow` if the foreground lock still held.
 pub fn set_foreground_window(hwnd: isize) -> LifecycleCall {
     let detail = format!("hwnd=0x{hwnd:X}");
     if skip_if_dry_run("SetForegroundWindow", detail.clone()) {
@@ -169,9 +236,99 @@ pub fn set_foreground_window(hwnd: isize) -> LifecycleCall {
     }
     #[cfg(windows)]
     {
-        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::SetForegroundWindow};
-        // SAFETY: Win32 validates the supplied window handle.
-        let ok = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) }.as_bool();
+        use windows::Win32::{
+            Foundation::HWND,
+            System::Threading::{AttachThreadInput, GetCurrentThreadId},
+            UI::{
+                Input::KeyboardAndMouse::{SetActiveWindow, SetFocus},
+                WindowsAndMessaging::{
+                    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+                    GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
+                    SwitchToThisWindow, ASFW_ANY, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+                    SWP_SHOWWINDOW,
+                },
+            },
+        };
+
+        struct ThreadAttachGuard {
+            pairs: [(u32, u32); 2],
+            len: usize,
+        }
+        impl ThreadAttachGuard {
+            fn new() -> Self {
+                Self {
+                    pairs: [(0, 0); 2],
+                    len: 0,
+                }
+            }
+            unsafe fn attach(&mut self, from: u32, to: u32) {
+                if from == 0 || to == 0 || from == to {
+                    return;
+                }
+                if self.pairs[..self.len]
+                    .iter()
+                    .any(|&(a, b)| a == from && b == to)
+                {
+                    return;
+                }
+                if self.len < self.pairs.len()
+                    && unsafe { AttachThreadInput(from, to, true) }.as_bool()
+                {
+                    self.pairs[self.len] = (from, to);
+                    self.len += 1;
+                }
+            }
+        }
+        impl Drop for ThreadAttachGuard {
+            fn drop(&mut self) {
+                for &(from, to) in self.pairs[..self.len].iter().rev() {
+                    let _ = unsafe { AttachThreadInput(from, to, false) };
+                }
+            }
+        }
+
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: All Win32 handles and thread IDs are validated before use;
+        // `ThreadAttachGuard` guarantees every `AttachThreadInput` is detached.
+        let ok = unsafe {
+            let _ = SetWindowPos(
+                target,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+            let our_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(target, None);
+
+            let mut guard = ThreadAttachGuard::new();
+            guard.attach(our_tid, fg_tid);
+            guard.attach(our_tid, target_tid);
+
+            let _ = BringWindowToTop(target);
+            let mut fg_ok = SetForegroundWindow(target).as_bool();
+            let _ = SetActiveWindow(target);
+            let _ = SetFocus(Some(target));
+
+            if !fg_ok || GetForegroundWindow() != target {
+                SwitchToThisWindow(target, true);
+                let _ = BringWindowToTop(target);
+                fg_ok = SetForegroundWindow(target).as_bool();
+                let _ = SetActiveWindow(target);
+                let _ = SetFocus(Some(target));
+            }
+            fg_ok || GetForegroundWindow() == target
+        };
         applied().record("SetForegroundWindow", detail.clone());
         LifecycleCall {
             effect: SideEffect::new("SetForegroundWindow", detail),

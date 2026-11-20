@@ -1,21 +1,32 @@
 //! Inline calculator card component (CALC-01..04, UI-POLISH).
 
+use std::sync::{Mutex, OnceLock};
+
 use gpui::{div, px, Div, FontWeight, ParentElement, Styled};
 use zug_lab::state::Row;
 use zug_ui::Tokens;
 
 use crate::{glass, gpui_color};
 
-/// The live calculator card (CALC-01..04): Raycast's signature split
-/// card — the expression on the left, a `→` badge in the centre, the
-/// large answer with its `Calculator` pill on the right. Re-derived
-/// from the query on every frame via `CalResult::to_card`, so the
-/// snapshot's routing row and this card can never disagree. If the
-/// engine refuses the query (the routing row exists but nothing
-/// evaluates), the routing text renders in the card shape instead of
-/// a broken answer.
-pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
-    let calc_card = match zug_calc::Calculator::new().evaluate(query) {
+fn cached_calc_card(row: &Row, query: &str) -> zug_calc::CalcCard {
+    struct CalcCache {
+        calc: zug_calc::Calculator,
+        last: Option<(String, zug_calc::CalcCard)>,
+    }
+    static CACHE: OnceLock<Mutex<CalcCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(CalcCache {
+            calc: zug_calc::Calculator::new(),
+            last: None,
+        })
+    });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_query, card)) = guard.last.as_ref() {
+        if cached_query == query {
+            return card.clone();
+        }
+    }
+    let card = match guard.calc.evaluate(query) {
         Ok(result) => result.to_card(),
         Err(_) => zug_calc::CalcCard {
             query: query.to_owned(),
@@ -27,6 +38,17 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
             tag: "Calculator".to_owned(),
         },
     };
+    guard.last = Some((query.to_owned(), card.clone()));
+    card
+}
+
+/// The live calculator card (CALC-01..04): Raycast's signature split
+/// card — the expression on the left, a `→` badge in the centre, the
+/// large answer with its `Calculator` pill on the right. Re-derived
+/// from the query on mutation (cached across unchanged frames), so the
+/// snapshot's routing row and this card can never disagree.
+pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
+    let calc_card = cached_calc_card(row, query);
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let input = &tokens.type_.search_input;
