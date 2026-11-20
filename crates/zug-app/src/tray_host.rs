@@ -105,7 +105,10 @@ impl TrayAction {
     /// Win32 menu item id back to an action. `None` for separators /
     /// cancelled menus.
     pub fn from_menu_id(id: u32) -> Option<Self> {
-        Self::ALL.iter().copied().find(|action| action.menu_id() == id)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|action| action.menu_id() == id)
     }
 }
 
@@ -168,7 +171,10 @@ pub fn parse_ico_images(data: &[u8]) -> Vec<IcoImage> {
 /// The 32x32 entry if present, otherwise the largest entry <= 48px.
 pub fn find_ico_image(data: &[u8]) -> Option<IcoImage> {
     let images = parse_ico_images(data);
-    if let Some(found) = images.iter().find(|image| image.width == 32 && image.height == 32) {
+    if let Some(found) = images
+        .iter()
+        .find(|image| image.width == 32 && image.height == 32)
+    {
         return Some(found.clone());
     }
     images
@@ -225,10 +231,7 @@ impl TrayHost {
 
     /// One queued tray action, if any. `None` for stubs and when empty.
     pub fn try_recv(&self) -> Option<TrayAction> {
-        self.receiver
-            .lock()
-            .ok()
-            .and_then(|rx| rx.try_recv().ok())
+        self.receiver.lock().ok().and_then(|rx| rx.try_recv().ok())
     }
 
     /// Adds/removes the icon on the tray thread via a posted message.
@@ -374,14 +377,15 @@ thread_local! {
 }
 
 #[cfg(windows)]
-fn tray_state_clone(
-) -> Option<(
+type TrayStateSnapshot = (
     mpsc::Sender<TrayAction>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     windows::Win32::UI::WindowsAndMessaging::HICON,
     u32,
-)> {
+);
+
+fn tray_state_clone() -> Option<TrayStateSnapshot> {
     TRAY_THREAD_STATE.with(|cell| {
         let guard = cell.try_borrow().ok()?;
         let state = guard.as_ref()?;
@@ -408,7 +412,7 @@ fn send_tray_action(action: TrayAction) {
 #[cfg(windows)]
 fn create_hicon_windows() -> windows::Win32::UI::WindowsAndMessaging::HICON {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, IDI_APPLICATION, LR_DEFAULTCOLOR, LoadIconW,
+        CreateIconFromResourceEx, LoadIconW, IDI_APPLICATION, LR_DEFAULTCOLOR,
     };
     if let Some(image) = find_ico_image(ZUG_ICO) {
         // SAFETY: `image.bytes` is a live valid ICO/PNG buffer for the
@@ -480,15 +484,17 @@ fn remove_tray_icon_windows(hwnd: windows::Win32::Foundation::HWND) -> bool {
         ..Default::default()
     };
     // SAFETY: `data` outlives the call; the handle is validated by Win32.
-    unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_DELETE, &data as *const _) }
-        .as_bool()
+    unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_DELETE, &data as *const _) }.as_bool()
 }
 
 #[cfg(windows)]
 fn is_left_click(code: u32) -> bool {
     use windows::Win32::UI::Shell::NIN_SELECT;
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONUP};
-    matches!(code, WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT)
+    matches!(
+        code,
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT
+    )
 }
 
 #[cfg(windows)]
@@ -501,15 +507,12 @@ fn is_right_click(code: u32) -> bool {
 /// Must be called without holding `TRAY_THREAD_STATE` (the popup pumps
 /// messages).
 #[cfg(windows)]
-fn show_tray_menu(
-    hwnd: windows::Win32::Foundation::HWND,
-    paused: bool,
-) -> Option<TrayAction> {
+fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, paused: bool) -> Option<TrayAction> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CheckMenuItem, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PostMessageW, SetForegroundWindow, TrackPopupMenu,
+        AppendMenuW, CheckMenuItem, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
+        SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
     };
     let menu = unsafe { CreatePopupMenu() }.ok()?;
@@ -692,8 +695,8 @@ fn tray_thread_main(
     use windows::core::w;
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-        RegisterClassW, RegisterWindowMessageW, TranslateMessage, UnregisterClassW,
+        CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, RegisterClassW,
+        RegisterWindowMessageW, TranslateMessage, UnregisterClassW, HWND_MESSAGE, MSG,
         WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
     };
     let instance = HINSTANCE(module_instance());
