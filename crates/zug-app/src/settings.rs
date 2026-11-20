@@ -313,7 +313,7 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
         .size_full()
         .rounded(px(layout.window_radius))
         .child(settings_search_header(state))
-        .child(divider_bar(&tokens))
+        .child(divider_bar(tokens))
         .child(
             div()
                 .flex()
@@ -329,7 +329,7 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
                 )
                 .child(settings_pane(state)),
         )
-        .child(divider_bar(&tokens))
+        .child(divider_bar(tokens))
         .child(settings_footer(state))
 }
 
@@ -370,7 +370,7 @@ fn settings_search_header(state: &SettingsState) -> impl IntoElement {
                 .h(px(32.0))
                 .px(px(layout.spacing[2]))
                 .rounded(px(layout.row_radius))
-                .border(px(hairline(&tokens)))
+                .border(px(hairline(tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
                 .child(
@@ -467,7 +467,7 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         if page == SettingsPage::About {
             sidebar = sidebar.child(
                 div()
-                    .h(px(hairline(&tokens)))
+                    .h(px(hairline(tokens)))
                     .bg(gpui_color(tokens.color.divider)),
             );
         }
@@ -503,9 +503,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         )
         .child(
             div()
-                .h(px(hairline(&tokens)))
+                .h(px(hairline(tokens)))
                 .bg(gpui_color(tokens.color.divider))
-                .my(px(layout.spacing[1])), 
+                .my(px(layout.spacing[1])),
         );
     if !searching {
         if let Some(info) = page_info(model.page) {
@@ -537,17 +537,16 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         .flex()
         .flex_col()
         .rounded(px(layout.row_radius))
-        .border(px(hairline(&tokens)))
+        .border(px(hairline(tokens)))
         .border_color(gpui_color(tokens.color.divider))
         .bg(gpui_color(tokens.color.kbd_bg))
         .overflow_hidden();
-    let mut index = 0_usize;
     let mut first = true;
     if !searching && model.page == SettingsPage::General {
         card = card_push(card, &mut first, autostart_row(state));
     }
     let mut current_page: Option<SettingsPage> = None;
-    for entry in &visible {
+    for (index, entry) in visible.iter().enumerate() {
         if searching && current_page != Some(entry.page) {
             card = card_push(
                 card,
@@ -563,18 +562,13 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             current_page = Some(entry.page);
         }
         card = card_push(card, &mut first, setting_row(entry, &model, state, index));
-        index += 1;
     }
     pane.child(card)
 }
 
 /// Appends `row` to the grouped card, inserting a 1 px divider before
 /// every row but the first.
-fn card_push(
-    card: gpui::Div,
-    first: &mut bool,
-    row: impl IntoElement,
-) -> gpui::Div {
+fn card_push(card: gpui::Div, first: &mut bool, row: impl IntoElement) -> gpui::Div {
     let tokens = Tokens::get();
     let card = if *first {
         *first = false;
@@ -582,7 +576,7 @@ fn card_push(
     } else {
         card.child(
             div()
-                .h(px(hairline(&tokens)))
+                .h(px(hairline(tokens)))
                 .bg(gpui_color(tokens.color.divider)),
         )
     };
@@ -627,7 +621,7 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
                 .px(px(10.0))
                 .py(px(tokens.layout.spacing[0]))
                 .rounded(px(6.0))
-                .border(px(hairline(&tokens)))
+                .border(px(hairline(tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
                 .text_size(px(tokens.type_.type_tag.size))
@@ -749,7 +743,7 @@ fn setting_row(
                 .px(px(10.0))
                 .py(px(layout.spacing[0]))
                 .rounded(px(6.0))
-                .border(px(hairline(&tokens)))
+                .border(px(hairline(tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
                 .text_size(px(tag_style.size))
@@ -794,14 +788,12 @@ fn bool_toggle(
                 .bg(gpui_color(tokens.color.text_primary)),
         );
     let track = if on {
-        track
-            .justify_end()
-            .bg(gpui_color(tokens.color.accent))
+        track.justify_end().bg(gpui_color(tokens.color.accent))
     } else {
         track
             .justify_start()
             .bg(gpui_color(tokens.color.kbd_bg))
-            .border(px(hairline(&tokens)))
+            .border(px(hairline(tokens)))
             .border_color(gpui_color(tokens.color.kbd_border))
     };
     track.on_click(move |_, window, _| {
