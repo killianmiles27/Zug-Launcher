@@ -1,0 +1,515 @@
+//! Root launcher shell, compact bar, search bar, result rows, and footer (SRCH-01, UI-POLISH).
+
+use std::sync::Arc;
+
+use gpui::{
+    div, img, px, svg, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled,
+};
+use zug_lab::state::{Row, StateSnapshot};
+use zug_lab::LabAppState;
+use zug_ui::Tokens;
+
+use crate::{app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, window_mode};
+
+/// The token root shell over the glass: search bar, divider, list,
+/// divider, footer. Full-size relative column so it paints above the
+/// absolute glass layers. When `Ctrl+K` opened the action panel
+/// (`snapshot.actions_open`), the panel overlays the list.
+///
+/// `desktop_state` is `Some` only in `LauncherView::desktop` mode:
+/// rows get their click handler from it (never in lab).
+pub fn root_shell(
+    snapshot: StateSnapshot,
+    toast_text: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> impl IntoElement {
+    let selected_row = snapshot.rows.get(snapshot.selection);
+    let mut shell = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(search_bar(&snapshot))
+        .child(divider())
+        .child(result_list(&snapshot, desktop_state))
+        .child(divider())
+        .child(footer(toast_text, selected_row));
+    if snapshot.actions_open {
+        shell = shell.child(ui_actions::action_panel(&snapshot));
+    }
+    shell
+}
+
+/// The compact bar ([`window_mode::WindowMode::Compact`] on an empty
+/// query, CORE-22 `compact_mode`): the search bar plus the favorites
+/// strip when compact carries one. The window stays 750×474, so the
+/// bar paints at the top over the glass; typing switches back to the
+/// full [`root_shell`].
+pub fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
+    let mut shell = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(search_bar(snapshot));
+    if let Some(strip) = favorites_strip_element() {
+        shell = shell.child(strip);
+    }
+    shell
+}
+
+/// The 44 px favorites strip for the compact bar (SRCH-04 §5.2):
+/// pinned rows in `FavoriteManager` order with `Ctrl+1..9` chips.
+/// `None` when nothing is pinned — an empty strip is never painted.
+pub fn favorites_strip_element() -> Option<impl IntoElement> {
+    let ids = search::favorite_ids();
+    if ids.is_empty() {
+        return None;
+    }
+    let strip = window_mode::FavoritesStrip::new(
+        ids.iter()
+            .map(|id| {
+                let title = search::catalog_item_by_id(id)
+                    .map(|item| item.title)
+                    .unwrap_or_else(|| id.clone());
+                window_mode::Favorite::new(id.clone(), title)
+            })
+            .collect(),
+    );
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.row_subtitle;
+    let mut element = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(window_mode::favorites_strip_height(true)))
+        .px(px(layout.spacing[3]));
+    for (index, favorite) in strip.favorites().iter().enumerate() {
+        let digit = window_mode::shortcut_digit(index).unwrap_or(0);
+        element = element.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[0]))
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_primary))
+                        .truncate()
+                        .child(favorite.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child(format!("Ctrl+{digit}")),
+                ),
+        );
+    }
+    Some(element)
+}
+
+/// Zugspitze glyph (DESK-03): the crisp embedded SVG, tinted accent.
+///
+/// The asset source (`assets::ZugAssets`) is registered in `main.rs`;
+/// headless unit tests paint a sized empty element instead — still no
+/// fallback letter box anywhere.
+pub fn zug_glyph(size_px: f32) -> impl IntoElement {
+    svg()
+        .path(crate::assets::GLYPH_PATH)
+        .size(px(size_px))
+        .text_color(gpui_color(Tokens::get().color.accent))
+}
+
+/// Glacier-blue cursor caret: 2×20 px `accent` bar (DESK-03).
+pub fn caret() -> impl IntoElement {
+    let tokens = Tokens::get();
+    div()
+        .w(px(tokens.layout.spacing[0] / 2.0))
+        .h(px(tokens.layout.logo_size))
+        .rounded(px(glass::hairline_thickness()))
+        .bg(gpui_color(tokens.color.accent))
+}
+
+/// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 6 px radius).
+pub fn kbd_chip(label: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.type_tag;
+    div()
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
+        .rounded(px(6.0))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(tokens.color.kbd_border))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_secondary))
+        .child(label.to_owned())
+}
+
+/// 56 px search bar: glyph, query with caret, Quick AI hint + Tab chip.
+pub fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let input = &tokens.type_.search_input;
+    let (text, color) = if snapshot.query.is_empty() {
+        (tokens.type_.placeholder.clone(), tokens.color.text_tertiary)
+    } else {
+        (snapshot.query.clone(), tokens.color.text_primary)
+    };
+    let text_div = div()
+        .text_size(px(input.size))
+        .font_weight(FontWeight(input.weight as f32))
+        .text_color(gpui_color(color))
+        .truncate()
+        .child(text);
+    let mut input_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .overflow_hidden();
+    if snapshot.query.is_empty() {
+        input_row = input_row.child(caret()).child(text_div);
+    } else {
+        input_row = input_row.child(text_div).child(caret());
+    }
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.search_bar_height))
+        .px(px(layout.spacing[3]))
+        .child(zug_glyph(layout.logo_size))
+        .child(input_row)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child("Quick AI")
+                .child(kbd_chip("Tab")),
+        )
+}
+
+/// 1 px divider under the search bar and above the footer.
+pub fn divider() -> impl IntoElement {
+    div()
+        .h(px(glass::hairline_thickness()))
+        .bg(gpui_color(Tokens::get().color.divider))
+}
+
+/// Sectioned result list: one header per group, 40 px rows.
+pub fn result_list(
+    snapshot: &StateSnapshot,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(layout.spacing[0]))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_hidden();
+    if snapshot.rows.is_empty() {
+        let title = snapshot
+            .sections
+            .first()
+            .map(|section| section.title.clone())
+            .unwrap_or_else(|| "Commands".to_owned());
+        return list.child(section_header(&title)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(layout.row_height))
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .child("No results"),
+                ),
+        );
+    }
+    let mut index = 0_usize;
+    if snapshot.sections.len() <= 1 {
+        let title = snapshot
+            .sections
+            .first()
+            .map(|section| section.title.clone())
+            .unwrap_or_else(|| "Commands".to_owned());
+        list = list.child(section_header(&title));
+        for row in &snapshot.rows {
+            list = list.child(list_row(
+                row,
+                index,
+                index == snapshot.selection,
+                &snapshot.query,
+                desktop_state.clone(),
+            ));
+            index += 1;
+        }
+        return list;
+    }
+    let favorite_ids = search::favorite_ids();
+    let favorites_section = snapshot
+        .sections
+        .iter()
+        .any(|section| section.id == "favorites");
+    let mut current: Option<String> = None;
+    for row in &snapshot.rows {
+        let title = if favorites_section && favorite_ids.contains(&row.id) {
+            "Favorites".to_owned()
+        } else {
+            search::section_for_tag(&row.tag).1
+        };
+        if current.as_deref() != Some(title.as_str()) {
+            list = list.child(section_header(&title));
+            current = Some(title);
+        }
+        list = list.child(list_row(
+            row,
+            index,
+            index == snapshot.selection,
+            &snapshot.query,
+            desktop_state.clone(),
+        ));
+        index += 1;
+    }
+    list
+}
+
+/// `section_header` type token as a header line.
+pub fn section_header(title: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let style = &tokens.type_.section_header;
+    div()
+        .px(px(tokens.layout.spacing[2]))
+        .py(px(tokens.layout.spacing[0]))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(tokens.color.text_tertiary))
+        .child(title.to_owned())
+}
+
+/// Desktop-only click: selects the row in the shared state.
+///
+/// `None` in lab/standalone (handler never attached), so lab layout
+/// dumps and ui-lint keep the rows non-interactive.
+fn with_desktop_click(
+    row_div: Div,
+    desktop_state: &Option<Arc<LabAppState>>,
+    index: usize,
+) -> gpui::Stateful<Div> {
+    if let Some(state) = desktop_state.as_ref() {
+        let state = Arc::clone(state);
+        row_div
+            .id(("zug-row", index))
+            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                let _ = state.select(index);
+            })
+    } else {
+        row_div.id(("zug-row", index))
+    }
+}
+
+/// One list row: the live calculator card for `Calculator` rows
+/// (CALC-01..04), a regular row otherwise.
+fn list_row(
+    row: &Row,
+    index: usize,
+    selected: bool,
+    query: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> gpui::Stateful<Div> {
+    if row.tag == "Calculator" {
+        with_desktop_click(
+            ui_calc::calculator_card(row, selected, query),
+            &desktop_state,
+            index,
+        )
+    } else {
+        with_desktop_click(result_row(row, selected, query), &desktop_state, index)
+    }
+}
+
+/// One 40 px result row: single horizontal line (DESK-03, Raycast
+/// parity) — icon, `Title` + inline `Subtitle`, unboxed type label.
+fn result_row(row: &Row, selected: bool, query: &str) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let tag_style = &tokens.type_.type_tag;
+    let mut row_div = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .h(px(layout.row_height))
+        .px(px(layout.spacing[2]))
+        .mx(px(layout.spacing[1]))
+        .rounded(px(layout.row_radius));
+    if selected {
+        row_div = row_div.bg(gpui_color(tokens.color.accent_soft));
+    }
+    let icon = if row.tag == "Application" {
+        if let Some(image) = app_icons::get(&row.id).0 {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(layout.row_icon))
+                .rounded(px(6.0))
+                .child(img(image).size(px(layout.row_icon)))
+        } else {
+            icons::row_icon_tile(row)
+        }
+    } else {
+        icons::row_icon_tile(row)
+    };
+    row_div.child(icon).child(result_middle(row, query)).child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(tag_style.size))
+            .font_weight(FontWeight(tag_style.weight as f32))
+            .text_color(gpui_color(tokens.color.text_tertiary))
+            .child(row.tag.clone()),
+    )
+}
+
+/// The result-row middle (DESK-03): `Title` + inline `Subtitle` on
+/// ONE line, plus the alias badge when the whole query is an exact
+/// alias of this row (SRCH-06).
+fn result_middle(row: &Row, query: &str) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let mut line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .flex_1()
+        .overflow_hidden()
+        .child(
+            div()
+                .text_size(px(title_style.size))
+                .font_weight(FontWeight(title_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .truncate()
+                .child(row.title.clone()),
+        );
+    let redundant_app = row.tag == "Application" && row.subtitle == "Application";
+    if !redundant_app {
+        line = line.child(
+            div()
+                .text_size(px(subtitle_style.size))
+                .font_weight(FontWeight(subtitle_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_tertiary))
+                .truncate()
+                .child(row.subtitle.clone()),
+        );
+    }
+    if let Some(alias) = search::alias_badge(&row.id, query) {
+        line = line.child(
+            div()
+                .flex_shrink_0()
+                .px(px(layout.spacing[0]))
+                .rounded(px(layout.row_radius))
+                .bg(gpui_color(tokens.color.tag_bg))
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.accent))
+                .child(alias),
+        );
+    }
+    line
+}
+
+/// Primary action label for the footer, from the selected row.
+///
+/// Pure so the label table is unit-testable headlessly.
+pub fn primary_action_label(row: Option<&Row>) -> &'static str {
+    match row {
+        Some(row) if row.tag == "Calculator" => "Copy Answer",
+        Some(row) if row.id.starts_with("settings:") || row.tag == "Windows Settings" => {
+            "Open Settings"
+        }
+        Some(row) if row.id == "quick-ai" => "Ask AI",
+        Some(row) if row.tag == "Application" => "Open Application",
+        Some(row) if row.id.starts_with("quicklink:") => "Open Quicklink",
+        Some(row) if row.id.starts_with("window-") => "Move Window",
+        Some(_) => "Open Command",
+        None => "Open",
+    }
+}
+
+/// The 40 px footer: toast/context left, actions right.
+pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let style = &tokens.type_.row_subtitle;
+    let label = primary_action_label(selected_row);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.footer_height))
+        .px(px(layout.spacing[3]))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
+                .child(zug_glyph(layout.logo_size))
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .truncate()
+                        .child(toast_text.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
+                .text_size(px(style.size))
+                .font_weight(FontWeight(style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child(label)
+                .child(kbd_chip("\u{21B5}"))
+                .child("|")
+                .child("Actions")
+                .child(kbd_chip("Ctrl"))
+                .child(kbd_chip("K")),
+        )
+}
