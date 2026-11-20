@@ -133,7 +133,177 @@ pub fn manifest_logo(root: &std::path::Path, manifest: &str) -> Option<Vec<u8>> 
     Some(image.into_raw())
 }
 
+/// Cache key for a file-type icon (cached per extension / folder).
+///
+/// `path_or_ext` may be a full path, a bare filename, or a bare extension
+/// (`.txt`, `txt`, `.rs`). The key is `file_icon:.txt` / `file_icon:__folder__`
+/// so every file with the same extension shares one 64 px extraction.
+pub fn file_icon_cache_key(path_or_ext: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "file_icon:__folder__".to_owned();
+    }
+    let stem = path_or_ext.rsplit(['\\', '/']).next().unwrap_or(path_or_ext);
+    let ext = if let Some((_, e)) = stem.rsplit_once('.') {
+        e.to_ascii_lowercase()
+    } else if !stem.is_empty()
+        && !path_or_ext.contains(['\\', '/'])
+        && stem.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        stem.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    if ext.is_empty() {
+        "file_icon:__file__".to_owned()
+    } else {
+        format!("file_icon:.{ext}")
+    }
+}
+
+/// Extract a real Windows file/folder icon via `SHGetFileInfoW`
+/// (`SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES`).
+///
+/// `path_or_ext` is treated as a logical filename (extension determines the
+/// icon) when `USEFILEATTRIBUTES` is set, so `"file.txt"`, `".txt"` and a
+/// full `C:\\…\\notes.txt` all resolve to the same `.txt` icon. Lab/dry-run
+/// returns `None` without touching the OS.
+pub fn extract_file_icon(path_or_ext: &str, is_dir: bool) -> Option<Vec<u8>> {
+    if zug_platform::skip_if_dry_run(
+        "SHGetFileInfoW",
+        if is_dir {
+            "<folder>".to_owned()
+        } else {
+            path_or_ext.to_owned()
+        },
+    ) {
+        return None;
+    }
+    extract_file_icon_native(path_or_ext, is_dir)
+}
+
+fn display_name_for_file(path_or_ext: &str, is_dir: bool) -> String {
+    if is_dir {
+        return "folder".to_owned();
+    }
+    let name = path_or_ext.rsplit(['\\', '/']).next().unwrap_or(path_or_ext);
+    if name.is_empty() {
+        return "file".to_owned();
+    }
+    if name.contains('.') {
+        return name.to_owned();
+    }
+    if path_or_ext.starts_with('.') {
+        return format!("file{name}");
+    }
+    if !path_or_ext.contains(['\\', '/']) && name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return format!("file.{name}");
+    }
+    name.to_owned()
+}
+
+#[cfg(not(windows))]
+fn extract_file_icon_native(_path_or_ext: &str, _is_dir: bool) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(windows)]
+fn extract_file_icon_native(path_or_ext: &str, is_dir: bool) -> Option<Vec<u8>> {
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
+            UI::Shell::{
+                SHGetFileInfoW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+                SHFILEINFOW,
+            },
+        },
+    };
+    unsafe {
+        let display = display_name_for_file(path_or_ext, is_dir);
+        let attr = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY.0
+        } else {
+            FILE_ATTRIBUTE_NORMAL.0
+        };
+        let flags = SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES;
+        let mut psfi = SHFILEINFOW::default();
+        let sz = std::mem::size_of::<SHFILEINFOW>() as u32;
+        let ret = SHGetFileInfoW(
+            &HSTRING::from(display),
+            attr,
+            &mut psfi as *mut SHFILEINFOW,
+            sz,
+            flags.0,
+        );
+        if ret == 0 || psfi.hIcon.is_invalid() {
+            return None;
+        }
+        let hicon = psfi.hIcon;
+        let bytes = hicon_to_bytes(hicon);
+        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+        bytes
+    }
+}
+
+#[cfg(windows)]
+fn hicon_to_bytes(hicon: windows::Win32::Foundation::HICON) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+        },
+        UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL},
+    };
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 64,
+                biHeight: -64,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &mut bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        if bmp.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        // Zero-initialised DIB is transparent; DrawIconEx scales the
+        // 32 px icon up to 64 px and blends over it.
+        if DrawIconEx(dc, 0, 0, hicon, 64, 64, 0, None, DI_NORMAL).is_err() {
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(bits.cast::<u8>(), ICON_BYTES);
+        let mut out = slice.to_vec();
+        for px in out.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let _ = SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(dc);
+        Some(out)
+    }
+}
+
 /// Extract a shell icon, with all native access suppressed during lab/dry-run.
+///
+/// Uses `IShellItemImageFactory` at 64x64 with
+/// `SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY` (crisp high-DPI Store/MSIX/Win32
+/// icons), falling back to `SHGetFileInfoW` when the shell factory fails
+/// (e.g. missing `.ico`).
 pub fn extract_shell(path: &std::path::Path) -> Option<Vec<u8>> {
     if zug_platform::skip_if_dry_run(
         "IShellItemImageFactory::GetImage",
@@ -158,7 +328,10 @@ fn extract_native(path: &std::path::Path) -> Option<Vec<u8>> {
                 BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
             },
             System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
-            UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY},
+            UI::Shell::{
+                IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+                SIIGBF_ICONONLY,
+            },
         },
     };
     unsafe {
@@ -166,9 +339,10 @@ fn extract_native(path: &std::path::Path) -> Option<Vec<u8>> {
         let result = (|| {
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
-            let bitmap = factory
-                .GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY)
-                .ok()?;
+            let bitmap = match factory.GetImage(SIZE { cx: 64, cy: 64 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK) {
+                Ok(b) => b,
+                Err(_) => return extract_file_icon_native(&path.to_string_lossy(), false),
+            };
             let dc = CreateCompatibleDC(None);
             let mut info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -195,7 +369,7 @@ fn extract_native(path: &std::path::Path) -> Option<Vec<u8>> {
             let _ = DeleteDC(dc);
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
             if rows != 64 {
-                return None;
+                return extract_file_icon_native(&path.to_string_lossy(), false);
             }
             for px in pixels.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);

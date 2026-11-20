@@ -1,9 +1,10 @@
 //! Embedded vector icons and category/settings/subview icon helpers (UI-POLISH).
 //!
 //! Every tile paints a crisp embedded SVG from `assets/icons/` (served by
-//! [`crate::assets::ZugAssets`]) at ~14 px inside a token-pure 20 px
-//! rounded tile, tinted with colours from `zug_ui::Tokens::get()` — never
-//! a hard-coded hex. The pure mappings ([`row_icon`],
+//! [`crate::assets::ZugAssets`]). Built-in commands and Settings categories
+//! get a solid 20x20 rounded-5px squircle badge in a category fill with a
+//! bright white glyph inside; Windows Settings rows get a clean monochrome
+//! glyph with no box. The pure mappings ([`row_icon`],
 //! [`settings_page_icon_path`], [`ui_icon_path`]) are unit-tested;
 //! [`category_glyph`] stays the symbol table pinned by the footer tests.
 
@@ -34,6 +35,13 @@ pub enum UiIcon {
     Display,
     Audio,
     System,
+    Moon,
+    Power,
+    Refresh,
+    Gamepad,
+    Code,
+    Target,
+    Shield,
 }
 
 /// One row's icon: the embedded asset path plus the token foreground
@@ -61,32 +69,75 @@ pub fn category_glyph(row: &Row) -> &'static str {
     }
 }
 
+fn is_windows_settings(row: &Row) -> bool {
+    row.tag == "Windows Settings"
+}
+
 /// The embedded SVG + token tint for `row`, chosen by `row.id` / `row.tag`.
 ///
 /// Pure mapping (no rendering) so the table is unit-testable: AI gets
 /// sparkles, commands keep their domain glyph, apps fall back to the
-/// grid when no `.ico` is available.
+/// grid when no `.ico` is available. Built-in commands get solid squircle
+/// badges (white glyph on a category fill); Windows Settings rows are
+/// rendered monochrome without a box by [`row_icon_tile`].
 pub fn row_icon(row: &Row) -> RowIcon {
     let colors = &Tokens::get().color;
     let id = row.id.as_str();
     let tag = row.tag.as_str();
+    let fg = colors.text_primary;
     if id == "quick-ai" || tag.eq_ignore_ascii_case("ai") {
         RowIcon {
             path: "icons/sparkles.svg",
-            fg: colors.accent,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.danger,
+        }
+    } else if id == "check-updates" || id.contains("update") || tag.eq_ignore_ascii_case("update") {
+        RowIcon {
+            path: "icons/refresh.svg",
+            fg,
+            bg: colors.success,
+        }
+    } else if id == "toggle-game-mode" || id.contains("game") {
+        RowIcon {
+            path: "icons/gamepad.svg",
+            fg,
+            bg: colors.accent,
+        }
+    } else if id == "sleep" || id == "hibernate" || id.contains("sleep") {
+        RowIcon {
+            path: "icons/moon.svg",
+            fg,
+            bg: colors.text_secondary,
+        }
+    } else if id == "restart" || id == "shut-down" || id == "shutdown" || id.contains("shut") {
+        RowIcon {
+            path: "icons/power.svg",
+            fg,
+            bg: colors.danger,
+        }
+    } else if id.contains("hyper") || id.contains("keyboard") || tag.eq_ignore_ascii_case("keyboard") {
+        RowIcon {
+            path: "icons/keyboard.svg",
+            fg,
+            bg: colors.accent_strong,
+        }
+    } else if id == "toggle-do-not-disturb" || id.contains("do-not-disturb") || id.contains("focus") {
+        RowIcon {
+            path: "icons/target.svg",
+            fg,
+            bg: colors.success,
         }
     } else if id.contains("calculator") || tag == "Calculator" {
         RowIcon {
             path: "icons/calculator.svg",
-            fg: colors.accent,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.warning,
         }
     } else if id.contains("clipboard") || tag == "clipboard" {
         RowIcon {
             path: "icons/clipboard.svg",
-            fg: colors.tag_text,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.warning,
         }
     } else if id == "search-files"
         || id == "search-file"
@@ -96,26 +147,44 @@ pub fn row_icon(row: &Row) -> RowIcon {
     {
         RowIcon {
             path: "icons/folder.svg",
-            fg: colors.accent,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.accent,
         }
     } else if id.starts_with("quicklink:") {
         RowIcon {
             path: "icons/link.svg",
-            fg: colors.accent,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.accent_strong,
         }
     } else if id.contains("snippet") {
         RowIcon {
             path: "icons/snippet.svg",
-            fg: colors.tag_text,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.accent_strong,
         }
-    } else if id.starts_with("window-") {
+    } else if id.contains("developer") || tag.eq_ignore_ascii_case("developer") || id.contains("code") {
+        RowIcon {
+            path: "icons/code.svg",
+            fg,
+            bg: colors.accent_strong,
+        }
+    } else if id.contains("browser") || tag.eq_ignore_ascii_case("browser") {
+        RowIcon {
+            path: "icons/globe.svg",
+            fg,
+            bg: colors.accent,
+        }
+    } else if id.contains("extension") || tag.eq_ignore_ascii_case("extension") {
+        RowIcon {
+            path: "icons/puzzle.svg",
+            fg,
+            bg: colors.tag_text,
+        }
+    } else if id.starts_with("window-") || id.contains("window") && id.contains("split") {
         RowIcon {
             path: "icons/window-split.svg",
-            fg: colors.tag_text,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.accent,
         }
     } else if id.starts_with("settings:")
         || id == "open-settings"
@@ -136,8 +205,8 @@ pub fn row_icon(row: &Row) -> RowIcon {
     {
         RowIcon {
             path: "icons/display.svg",
-            fg: colors.warning,
-            bg: colors.kbd_bg,
+            fg,
+            bg: colors.accent,
         }
     } else if id.contains("volume")
         || id.contains("audio")
@@ -147,51 +216,75 @@ pub fn row_icon(row: &Row) -> RowIcon {
     {
         RowIcon {
             path: "icons/audio.svg",
-            fg: colors.success,
-            bg: colors.kbd_bg,
+            fg,
+            bg: colors.success,
         }
     } else if id.contains("emoji") || tag == "emoji" {
         RowIcon {
             path: "icons/emoji.svg",
-            fg: colors.warning,
-            bg: colors.kbd_bg,
+            fg,
+            bg: colors.warning,
         }
     } else if tag == "Application" {
         RowIcon {
             path: "icons/app-grid.svg",
-            fg: colors.tag_text,
-            bg: colors.tag_bg,
+            fg,
+            bg: colors.text_secondary,
+        }
+    } else if tag == "File" || tag == "Folder" {
+        RowIcon {
+            path: "icons/folder.svg",
+            fg,
+            bg: colors.accent,
         }
     } else {
         RowIcon {
             path: "icons/command.svg",
-            fg: colors.text_secondary,
-            bg: colors.kbd_bg,
+            fg,
+            bg: colors.text_secondary,
         }
     }
 }
 
-/// Crisp 20 px icon tile for a search result row (used when no live `.ico`
-/// image is available): the row's embedded SVG at 14 px, centred on the
-/// mapped token background.
+/// Crisp 20 px icon tile for a search result row.
+///
+/// Built-in commands get a solid 20x20 rounded-5px squircle badge
+/// (category fill + white 13 px glyph). Windows Settings rows get a
+/// clean monochrome 18 px glyph with no box.
 pub fn row_icon_tile(row: &Row) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let icon = row_icon(row);
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(layout.row_icon))
-        .rounded(px(6.0))
-        .bg(gpui_color(icon.bg))
-        .child(
-            svg()
-                .path(icon.path)
-                .size(px(14.0))
-                .text_color(gpui_color(icon.fg)),
-        )
+    if is_windows_settings(row) {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(layout.row_icon))
+            .child(
+                svg()
+                    .path(icon.path)
+                    .size(px(18.0))
+                    .text_color(gpui_color(tokens.color.text_secondary)),
+            )
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .size(px(layout.row_icon))
+            .rounded(px(5.0))
+            .bg(gpui_color(icon.bg))
+            .child(
+                svg()
+                    .path(icon.path)
+                    .size(px(13.0))
+                    .text_color(gpui_color(icon.fg)),
+            )
+    }
 }
 
 /// The embedded SVG asset for a Settings page (pure mapping).
@@ -211,31 +304,48 @@ pub fn settings_page_icon_path(page: SettingsPage) -> &'static str {
     }
 }
 
-/// Crisp sidebar icon tile for a Settings page: the page's embedded SVG
-/// at 14 px, accent-on-`tag_bg` when selected, secondary-on-`kbd_bg`
-/// otherwise.
-pub fn settings_page_icon(page: SettingsPage, selected: bool) -> Div {
+fn settings_page_badge(page: SettingsPage) -> Rgba {
+    let colors = &Tokens::get().color;
+    match page {
+        SettingsPage::General => colors.accent,
+        SettingsPage::Launcher => colors.accent_strong,
+        SettingsPage::Shortcuts => colors.warning,
+        SettingsPage::Keyboard => colors.accent,
+        SettingsPage::CloudSync => colors.tag_text,
+        SettingsPage::Advanced => colors.text_secondary,
+        SettingsPage::About => colors.text_secondary,
+        SettingsPage::Ai => colors.danger,
+        SettingsPage::Applications => colors.accent,
+        SettingsPage::Browser => colors.accent,
+        SettingsPage::Extensions => colors.success,
+    }
+}
+
+/// Crisp sidebar icon tile for a Settings page: solid 20x20 rounded-5px
+/// squircle badge (category fill + white 13 px glyph) for every page.
+pub fn settings_page_icon(page: SettingsPage, _selected: bool) -> Div {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let (fg, bg) = if selected {
-        (tokens.color.accent, tokens.color.tag_bg)
-    } else {
-        (tokens.color.text_secondary, tokens.color.kbd_bg)
-    };
+    let bg = settings_page_badge(page);
+    let _fg = tokens.color.text_primary;
     div()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
         .size(px(layout.row_icon))
-        .rounded(px(6.0))
+        .rounded(px(5.0))
         .bg(gpui_color(bg))
         .child(
             svg()
                 .path(settings_page_icon_path(page))
-                .size(px(14.0))
-                .text_color(gpui_color(fg)),
+                .size(px(13.0))
+                .text_color(gpui_color(colors_white())),
         )
+}
+
+fn colors_white() -> Rgba {
+    Tokens::get().color.text_primary
 }
 
 /// The embedded SVG asset for a [`UiIcon`] (pure mapping).
@@ -258,6 +368,13 @@ pub fn ui_icon_path(icon: UiIcon) -> &'static str {
         UiIcon::Display => "icons/display.svg",
         UiIcon::Audio => "icons/audio.svg",
         UiIcon::System => "icons/system.svg",
+        UiIcon::Moon => "icons/moon.svg",
+        UiIcon::Power => "icons/power.svg",
+        UiIcon::Refresh => "icons/refresh.svg",
+        UiIcon::Gamepad => "icons/gamepad.svg",
+        UiIcon::Code => "icons/code.svg",
+        UiIcon::Target => "icons/target.svg",
+        UiIcon::Shield => "icons/shield.svg",
     }
 }
 
@@ -315,78 +432,78 @@ mod tests {
                 "quick-ai",
                 "Command",
                 "icons/sparkles.svg",
-                colors.accent,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.danger,
             ),
             (
                 "search-ai",
                 "ai",
                 "icons/sparkles.svg",
-                colors.accent,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.danger,
             ),
             (
                 "__zug_calculator",
                 "Calculator",
                 "icons/calculator.svg",
-                colors.accent,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.warning,
             ),
             (
                 "open-calculator",
                 "Command",
                 "icons/calculator.svg",
-                colors.accent,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.warning,
             ),
             (
                 "clipboard-history",
                 "Command",
                 "icons/clipboard.svg",
-                colors.tag_text,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.warning,
             ),
             (
                 "search-files",
                 "Command",
                 "icons/folder.svg",
+                colors.text_primary,
                 colors.accent,
-                colors.tag_bg,
             ),
             (
                 "notes.txt",
                 "File",
                 "icons/folder.svg",
+                colors.text_primary,
                 colors.accent,
-                colors.tag_bg,
             ),
             (
                 "docs",
                 "Folder",
                 "icons/folder.svg",
+                colors.text_primary,
                 colors.accent,
-                colors.tag_bg,
             ),
             (
                 "quicklink:docs",
                 "Command",
                 "icons/link.svg",
-                colors.accent,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.accent_strong,
             ),
             (
                 "snippet:greeting",
                 "Command",
                 "icons/snippet.svg",
-                colors.tag_text,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.accent_strong,
             ),
             (
                 "window-left-half",
                 "Command",
                 "icons/window-split.svg",
-                colors.tag_text,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.accent,
             ),
             (
                 "settings:general",
@@ -406,85 +523,141 @@ mod tests {
                 "toggle-hdr",
                 "Command",
                 "icons/display.svg",
-                colors.warning,
-                colors.kbd_bg,
+                colors.text_primary,
+                colors.accent,
             ),
             (
                 "brightness-up",
                 "Command",
                 "icons/display.svg",
-                colors.warning,
-                colors.kbd_bg,
+                colors.text_primary,
+                colors.accent,
             ),
             (
                 "toggle-night-light",
                 "Command",
                 "icons/display.svg",
-                colors.warning,
-                colors.kbd_bg,
+                colors.text_primary,
+                colors.accent,
             ),
             (
                 "open-display-settings",
                 "Command",
                 "icons/display.svg",
-                colors.warning,
-                colors.kbd_bg,
+                colors.text_primary,
+                colors.accent,
             ),
             (
                 "raise-volume",
                 "Command",
                 "icons/audio.svg",
+                colors.text_primary,
                 colors.success,
-                colors.kbd_bg,
             ),
             (
                 "mute-volume",
                 "Command",
                 "icons/audio.svg",
+                colors.text_primary,
                 colors.success,
-                colors.kbd_bg,
             ),
             (
                 "switch-audio-output",
                 "Command",
                 "icons/audio.svg",
+                colors.text_primary,
                 colors.success,
-                colors.kbd_bg,
             ),
             (
                 "open-emoji-panel",
                 "Command",
                 "icons/emoji.svg",
+                colors.text_primary,
                 colors.warning,
-                colors.kbd_bg,
             ),
             (
                 "arc",
                 "Application",
                 "icons/app-grid.svg",
-                colors.tag_text,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.text_secondary,
             ),
             (
                 "sleep",
                 "Command",
-                "icons/command.svg",
+                "icons/moon.svg",
+                colors.text_primary,
                 colors.text_secondary,
-                colors.kbd_bg,
             ),
             (
                 "file-explorer",
                 "Application",
                 "icons/app-grid.svg",
-                colors.tag_text,
-                colors.tag_bg,
+                colors.text_primary,
+                colors.text_secondary,
             ),
             (
                 "window-next-display",
                 "Command",
                 "icons/window-split.svg",
+                colors.text_primary,
+                colors.accent,
+            ),
+            (
+                "check-updates",
+                "Command",
+                "icons/refresh.svg",
+                colors.text_primary,
+                colors.success,
+            ),
+            (
+                "toggle-game-mode",
+                "Command",
+                "icons/gamepad.svg",
+                colors.text_primary,
+                colors.accent,
+            ),
+            (
+                "restart",
+                "Command",
+                "icons/power.svg",
+                colors.text_primary,
+                colors.danger,
+            ),
+            (
+                "toggle-hyper-key",
+                "Command",
+                "icons/keyboard.svg",
+                colors.text_primary,
+                colors.accent_strong,
+            ),
+            (
+                "toggle-do-not-disturb",
+                "Command",
+                "icons/target.svg",
+                colors.text_primary,
+                colors.success,
+            ),
+            (
+                "open-browser",
+                "Command",
+                "icons/globe.svg",
+                colors.text_primary,
+                colors.accent,
+            ),
+            (
+                "open-developer-tools",
+                "Command",
+                "icons/code.svg",
+                colors.text_primary,
+                colors.accent_strong,
+            ),
+            (
+                "open-extensions",
+                "Command",
+                "icons/puzzle.svg",
+                colors.text_primary,
                 colors.tag_text,
-                colors.tag_bg,
             ),
         ];
         for (id, tag, path, fg, bg) in cases {
@@ -554,6 +727,13 @@ mod tests {
             UiIcon::Display,
             UiIcon::Audio,
             UiIcon::System,
+            UiIcon::Moon,
+            UiIcon::Power,
+            UiIcon::Refresh,
+            UiIcon::Gamepad,
+            UiIcon::Code,
+            UiIcon::Target,
+            UiIcon::Shield,
         ];
         for icon in icons {
             assert_icon_loads(ui_icon_path(icon));
