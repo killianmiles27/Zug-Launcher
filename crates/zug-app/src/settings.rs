@@ -13,7 +13,7 @@
 //! * [`settings_shell`] — search header, sidebar/pane row, footer.
 //! * [`settings_sidebar`] — the eleven pages, with match badges while searching.
 //! * [`settings_pane`] — page header, the setting entries (or info-only
-//!   pages like About), and the config file path in the footer.
+//!   pages like About), and the save status in the footer.
 //!
 //! [`settings_search_items`] exports the same IA to root search
 //! ([`zug_search::SearchItem`], `Command` kind — matching Raycast's
@@ -33,8 +33,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window,
 };
 use zug_config::{
-    entries_for_page, entry_by_id, ConfigStore, SettingValue, SettingsModel, SettingsPage,
-    SETTING_ENTRIES,
+    entries_for_page, entry_by_id, ConfigStore, SettingKind, SettingValue, SettingsModel,
+    SettingsPage, SETTING_ENTRIES,
 };
 use zug_search::{ItemKind, SearchItem};
 use zug_ui::{Rgba, Tokens};
@@ -209,7 +209,8 @@ impl SettingsView {
         &self.state
     }
 
-    /// Navy-black window tint from `[color]` (the shell's background).
+    /// Navy-black window tint from `[color]` (painted by
+    /// [`crate::glass::glass_root`] behind the shell).
     pub fn background(&self) -> Rgba {
         Tokens::get().color.window_tint
     }
@@ -298,6 +299,11 @@ fn hairline(tokens: &Tokens) -> f32 {
 }
 
 /// The full Settings window: search header, sidebar + pane, footer.
+///
+/// The liquid-glass surface ([`crate::glass::glass_root`]) already paints
+/// the window tint, rim, sheen, radius, and outer border; this shell adds
+/// no second background or border of its own, so the glass backdrop shines
+/// cleanly through the whole window.
 pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -306,10 +312,8 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
         .flex_col()
         .size_full()
         .rounded(px(layout.window_radius))
-        .border(px(hairline(tokens)))
-        .border_color(gpui_color(tokens.color.glass_border))
-        .bg(gpui_color(tokens.color.window_tint))
         .child(settings_search_header(state))
+        .child(divider_bar(&tokens))
         .child(
             div()
                 .flex()
@@ -325,23 +329,30 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
                 )
                 .child(settings_pane(state)),
         )
+        .child(divider_bar(&tokens))
         .child(settings_footer(state))
 }
 
-/// Search header: logo, query text (or placeholder), page count.
+/// One 1 px horizontal divider used between the Settings window regions.
+fn divider_bar(tokens: &Tokens) -> impl IntoElement {
+    div()
+        .h(px(hairline(tokens)))
+        .bg(gpui_color(tokens.color.divider))
+}
+
+/// Search header: the Zug glyph, a rounded search box, and the page
+/// count plus an Esc hint chip on the right.
 fn settings_search_header(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let input = &tokens.type_.search_input;
     let model = state.model_snapshot();
     let (text, color) = if model.query.is_empty() {
-        (
-            "Search Zug settings…".to_string(),
-            tokens.color.text_tertiary,
-        )
+        ("Search settings…".to_string(), tokens.color.text_tertiary)
     } else {
         (model.query.clone(), tokens.color.text_primary)
     };
+    let tag_style = &tokens.type_.type_tag;
     div()
         .flex()
         .flex_row()
@@ -349,42 +360,46 @@ fn settings_search_header(state: &SettingsState) -> impl IntoElement {
         .gap(px(layout.spacing[2]))
         .h(px(layout.search_bar_height))
         .px(px(layout.spacing[3]))
+        .child(crate::ui_root::zug_glyph(layout.logo_size))
         .child(
             div()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(layout.logo_size))
+                .flex_1()
+                .h(px(32.0))
+                .px(px(layout.spacing[2]))
                 .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.accent_soft))
+                .border(px(hairline(&tokens)))
+                .border_color(gpui_color(tokens.color.kbd_border))
+                .bg(gpui_color(tokens.color.kbd_bg))
                 .child(
                     div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.accent))
-                        .child("Z"),
+                        .text_size(px(input.size))
+                        .font_weight(FontWeight(input.weight as f32))
+                        .text_color(gpui_color(color))
+                        .truncate()
+                        .child(text),
                 ),
         )
         .child(
             div()
-                .flex_1()
-                .text_size(px(input.size))
-                .font_weight(FontWeight(input.weight as f32))
-                .text_color(gpui_color(color))
-                .truncate()
-                .child(text),
-        )
-        .child(
-            div()
-                .text_size(px(tokens.type_.row_subtitle.size))
-                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .flex_shrink_0()
+                .text_size(px(tag_style.size))
+                .font_weight(FontWeight(tag_style.weight as f32))
+                .text_color(gpui_color(tokens.color.text_tertiary))
                 .child(format!("{} pages", SettingsPage::ALL.len())),
         )
+        .child(crate::ui_root::kbd_chip("Esc"))
 }
 
-/// The sidebar: all eleven pages; the selected page uses `accent_soft`,
-/// and while searching every page with matches wears a count badge.
+/// The sidebar: all eleven pages with a glyph beside every title; the
+/// selected page uses `accent_soft`, unselected rows hover with
+/// `row_hover`, and while searching every page with matches wears a
+/// count badge. A 1 px divider separates the core pages
+/// (`General`..`About`) from the feature group (`AI`..`Extensions`).
+/// Rows run 30 px tall with a 2 px gap so all eleven pages fit inside
+/// the 474 px window without clipping.
 pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -400,10 +415,10 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     let mut sidebar = div()
         .flex()
         .flex_col()
-        .gap(px(layout.spacing[0]))
+        .gap(px(2.0))
         .w(px(layout.spacing[4] * 8.0))
         .px(px(layout.spacing[1]))
-        .py(px(layout.spacing[2]))
+        .py(px(layout.spacing[1]))
         .overflow_hidden();
     for page in SettingsPage::ALL {
         let selected = page == model.page;
@@ -413,9 +428,10 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .flex_row()
             .items_center()
             .gap(px(layout.spacing[1]))
-            .h(px(layout.row_height))
+            .h(px(30.0))
             .px(px(layout.spacing[2]))
             .rounded(px(layout.row_radius))
+            .child(crate::icons::settings_page_icon(page, selected))
             .child(
                 div()
                     .flex_1()
@@ -431,6 +447,8 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             );
         if selected {
             item = item.bg(gpui_color(tokens.color.accent_soft));
+        } else {
+            item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
         }
         if searching && count > 0 {
             item = item.child(
@@ -446,12 +464,19 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             );
         }
         sidebar = sidebar.child(item);
+        if page == SettingsPage::About {
+            sidebar = sidebar.child(
+                div()
+                    .h(px(hairline(&tokens)))
+                    .bg(gpui_color(tokens.color.divider)),
+            );
+        }
     }
     sidebar
 }
 
-/// The pane: page header, info line (info-only pages), then the visible
-/// entries with their bound values.
+/// The pane: page header, info line (info-only pages), then the
+/// visible entries with their bound values inside a grouped card.
 pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -478,9 +503,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         )
         .child(
             div()
-                .h(px(hairline(tokens)))
+                .h(px(hairline(&tokens)))
                 .bg(gpui_color(tokens.color.divider))
-                .my(px(layout.spacing[1])),
+                .my(px(layout.spacing[1])), 
         );
     if !searching {
         if let Some(info) = page_info(model.page) {
@@ -506,15 +531,29 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             ),
         );
     }
+    // The grouped card: one rounded container with 1 px divider lines
+    // between rows, like the Raycast Settings groups.
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(layout.row_radius))
+        .border(px(hairline(&tokens)))
+        .border_color(gpui_color(tokens.color.divider))
+        .bg(gpui_color(tokens.color.kbd_bg))
+        .overflow_hidden();
+    let mut index = 0_usize;
+    let mut first = true;
     if !searching && model.page == SettingsPage::General {
-        pane = pane.child(autostart_row(state));
+        card = card_push(card, &mut first, autostart_row(state));
     }
     let mut current_page: Option<SettingsPage> = None;
     for entry in &visible {
         if searching && current_page != Some(entry.page) {
-            pane = pane.child(
+            card = card_push(
+                card,
+                &mut first,
                 div()
-                    .px(px(layout.spacing[0]))
+                    .px(px(layout.spacing[2]))
                     .py(px(layout.spacing[0]))
                     .text_size(px(tokens.type_.section_header.size))
                     .font_weight(FontWeight(tokens.type_.section_header.weight as f32))
@@ -523,12 +562,37 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             );
             current_page = Some(entry.page);
         }
-        pane = pane.child(setting_row(entry, &model));
+        card = card_push(card, &mut first, setting_row(entry, &model, state, index));
+        index += 1;
     }
-    pane
+    pane.child(card)
+}
+
+/// Appends `row` to the grouped card, inserting a 1 px divider before
+/// every row but the first.
+fn card_push(
+    card: gpui::Div,
+    first: &mut bool,
+    row: impl IntoElement,
+) -> gpui::Div {
+    let tokens = Tokens::get();
+    let card = if *first {
+        *first = false;
+        card
+    } else {
+        card.child(
+            div()
+                .h(px(hairline(&tokens)))
+                .bg(gpui_color(tokens.color.divider)),
+        )
+    };
+    card.child(row)
 }
 
 /// Cycles through the three supported login registration modes.
+///
+/// The mode is a Raycast-style choice pill on the right; the row
+/// title carries the human-readable label, not the TOML key.
 fn autostart_row(state: &SettingsState) -> impl IntoElement {
     use crate::autostart::AutostartMode;
     let tokens = Tokens::get();
@@ -545,17 +609,30 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(tokens.layout.row_height + tokens.layout.spacing[2]))
-        .text_size(px(tokens.type_.row_title.size))
-        .text_color(gpui_color(tokens.color.text_primary))
-        .child("Open at Login")
+        .gap(px(tokens.layout.spacing[2]))
+        .h(px(tokens.layout.row_height + tokens.layout.spacing[1]))
+        .px(px(tokens.layout.spacing[2]))
         .child(
             div()
-                .px(px(tokens.layout.spacing[2]))
+                .flex_1()
+                .text_size(px(tokens.type_.row_title.size))
+                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .truncate()
+                .child("Open at Login"),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(10.0))
                 .py(px(tokens.layout.spacing[0]))
-                .rounded(px(tokens.layout.row_radius))
+                .rounded(px(6.0))
+                .border(px(hairline(&tokens)))
+                .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
-                .text_color(gpui_color(tokens.color.tag_text))
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
                 .child(label),
         )
         .on_click(move |_, window, _| {
@@ -621,73 +698,135 @@ fn diagnostics_panel() -> impl IntoElement {
     panel
 }
 
-/// One setting row: title + help on the left, bound value pill + key on the right.
-fn setting_row(entry: &zug_config::SettingEntry, model: &SettingsModel) -> impl IntoElement {
+/// One setting row: title + help on the left, the bound control on
+/// the right — a toggle switch for boolean values, a pill for the
+/// rest. The raw TOML snake_case key never renders; the row reads as
+/// the human-readable title plus its help line.
+fn setting_row(
+    entry: &zug_config::SettingEntry,
+    model: &SettingsModel,
+    state: &SettingsState,
+    index: usize,
+) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let tag_style = &tokens.type_.type_tag;
-    div()
+    let left = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .child(
+            div()
+                .text_size(px(tokens.type_.row_title.size))
+                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                .text_color(gpui_color(tokens.color.text_primary))
+                .truncate()
+                .child(entry.title.to_string()),
+        )
+        .child(
+            div()
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .truncate()
+                .child(entry.description.to_string()),
+        );
+    let row = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[2]))
-        .child(
+        .h(px(layout.row_height + layout.spacing[1]))
+        .px(px(layout.spacing[2]))
+        .child(left);
+    let row = if entry.key.kind() == SettingKind::Bool {
+        let on = matches!(model.value_text(entry).as_str(), "On");
+        row.child(bool_toggle(entry, on, state, index))
+    } else {
+        row.child(
             div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child(entry.title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .truncate()
-                        .child(entry.description.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .px(px(layout.spacing[2]))
+                .flex_shrink_0()
+                .px(px(10.0))
                 .py(px(layout.spacing[0]))
-                .rounded(px(layout.row_radius))
-                .border(px(hairline(tokens)))
+                .rounded(px(6.0))
+                .border(px(hairline(&tokens)))
                 .border_color(gpui_color(tokens.color.kbd_border))
                 .bg(gpui_color(tokens.color.kbd_bg))
                 .text_size(px(tag_style.size))
                 .font_weight(FontWeight(tag_style.weight as f32))
-                .text_color(gpui_color(tokens.color.tag_text))
+                .text_color(gpui_color(tokens.color.text_primary))
                 .child(model.value_text(entry)),
         )
-        .child(
-            div()
-                .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .child(entry.key.as_str().to_string()),
-        )
+    };
+    row
 }
 
-/// Footer: config file path left, save outcome right.
+/// A real 36x20 toggle switch: an accent track with the knob pushed
+/// to the right while on, a bordered `kbd_bg` track with the knob at
+/// rest while off. Clicking applies the flipped value through the
+/// same [`SettingsState::apply`] path the headless tests drive.
+fn bool_toggle(
+    entry: &zug_config::SettingEntry,
+    on: bool,
+    state: &SettingsState,
+    index: usize,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let entry_id = entry.id;
+    let next = !on;
+    let state = state.clone();
+    let track = div()
+        .id(("setting-toggle", index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .w(px(36.0))
+        .h(px(20.0))
+        .px(px(2.0))
+        .rounded(px(10.0))
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(16.0))
+                .h(px(16.0))
+                .rounded(px(8.0))
+                .bg(gpui_color(tokens.color.text_primary)),
+        );
+    let track = if on {
+        track
+            .justify_end()
+            .bg(gpui_color(tokens.color.accent))
+    } else {
+        track
+            .justify_start()
+            .bg(gpui_color(tokens.color.kbd_bg))
+            .border(px(hairline(&tokens)))
+            .border_color(gpui_color(tokens.color.kbd_border))
+    };
+    track.on_click(move |_, window, _| {
+        let _ = state.apply(entry_id, SettingValue::Bool(next));
+        window.refresh();
+    })
+}
+
+/// Footer: a green status dot plus the save outcome and a `config.toml`
+/// badge on the left, `Close` with an Esc hint chip on the right.
 fn settings_footer(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
-    let path = state.config_path().to_string_lossy().replace('\\', "/");
     let (status, color) = if let Some(err) = state.last_error() {
         (err, tokens.color.danger)
     } else if state.last_saved() {
         ("Saved to config.toml".to_string(), tokens.color.success)
     } else {
-        ("Live reload on".to_string(), tokens.color.text_secondary)
+        ("Live reload".to_string(), tokens.color.text_secondary)
+    };
+    let dot_color = if state.last_error().is_some() {
+        tokens.color.danger
+    } else {
+        tokens.color.success
     };
     div()
         .flex()
@@ -699,20 +838,42 @@ fn settings_footer(state: &SettingsState) -> impl IntoElement {
         .px(px(layout.spacing[3]))
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[1]))
                 .flex_1()
-                .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .truncate()
-                .child(path),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(gpui_color(dot_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(style.size))
+                        .font_weight(FontWeight(style.weight as f32))
+                        .text_color(gpui_color(color))
+                        .truncate()
+                        .child(status),
+                )
+                .child(crate::ui_root::kbd_chip("config.toml")),
         )
         .child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
                 .text_size(px(style.size))
                 .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(color))
-                .truncate()
-                .child(status),
+                .text_color(gpui_color(tokens.color.text_secondary))
+                .child("Close")
+                .child(crate::ui_root::kbd_chip("Esc")),
         )
 }
 
