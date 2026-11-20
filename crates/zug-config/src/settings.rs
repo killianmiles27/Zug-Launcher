@@ -938,7 +938,7 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
     SettingEntry {
         id: "app-hotkey-action",
         page: SettingsPage::Applications,
-        title: "Hotkey Action",
+        title: "Application Hotkey Action",
         description: "Behaviour when triggering an application hotkey",
         keywords: &["hotkey action", "toggle visibility", "app hotkey", "focus"],
         key: ConfigKey::AppHotkeyAction,
