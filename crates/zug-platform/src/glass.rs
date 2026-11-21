@@ -56,6 +56,10 @@ pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 pub const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 /// `DWMWA_BORDER_COLOR` — `COLORREF` border (`0x00BBGGRR`).
 pub const DWMWA_BORDER_COLOR: u32 = 34;
+/// `DWMWA_COLOR_NONE` (`0xFFFFFFFE`) — suppresses the solid Win11 DWM border
+/// while preserving `DWMWCP_ROUND` rounded corners and DWM shadow, so GPUI's
+/// own translucent hairline border paints cleanly with alpha.
+pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
 
 /// `DWMSBT_TRANSIENTWINDOW` — DWM Acrylic on Windows 11.
 pub const DWMSBT_TRANSIENTWINDOW: i32 = 3;

@@ -165,6 +165,7 @@ mod tests {
                         output_per_mtok: output,
                         currency: "USD".to_owned(),
                     },
+                    enabled: true,
                 }],
             })
             .collect();

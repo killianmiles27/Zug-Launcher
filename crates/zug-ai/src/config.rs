@@ -157,6 +157,10 @@ impl ModelPricing {
 
 /// One model offered by a provider. Deserializes from a bare string
 /// (`"gpt-4o"`) or a table with `id` plus abilities / pricing.
+///
+/// Disabled models (`enabled = false`) stay in the file (so a user's
+/// curated list survives a round-trip) but are excluded from
+/// [`ProviderRegistry::enabled_models`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelEntry {
     /// Model id (or Azure deployment name).
@@ -165,6 +169,9 @@ pub struct ModelEntry {
     pub capabilities: ModelCapabilities,
     /// Cost-meter pricing.
     pub pricing: ModelPricing,
+    /// Whether the model is enabled (default `true`; bare strings
+    /// always enable).
+    pub enabled: bool,
 }
 
 impl ModelEntry {
@@ -174,8 +181,14 @@ impl ModelEntry {
             id: id.into(),
             capabilities: ModelCapabilities::default(),
             pricing: ModelPricing::default(),
+            enabled: true,
         }
     }
+}
+
+/// Default for `ModelEntry::enabled` (table form omits it when enabled).
+fn default_enabled() -> bool {
+    true
 }
 
 impl<'de> Deserialize<'de> for ModelEntry {
@@ -210,6 +223,8 @@ impl<'de> Deserialize<'de> for ModelEntry {
             output_per_mtok: Option<f64>,
             #[serde(default)]
             currency: Option<String>,
+            #[serde(default = "default_enabled")]
+            enabled: bool,
         }
 
         match Form::deserialize(deserializer)? {
@@ -228,6 +243,7 @@ impl<'de> Deserialize<'de> for ModelEntry {
                     output_per_mtok: table.output_per_mtok,
                     currency: table.currency.unwrap_or_else(default_currency),
                 },
+                enabled: table.enabled,
             }),
         }
     }
@@ -250,12 +266,16 @@ impl Serialize for ModelEntry {
             || capabilities.reasoning_effort.is_some()
             || pricing.input_per_mtok.is_some()
             || pricing.output_per_mtok.is_some()
-            || pricing.currency != "USD";
+            || pricing.currency != "USD"
+            || !self.enabled;
         if !has_extras {
             return serializer.serialize_str(&self.id);
         }
         let mut map = serializer.serialize_map(Some(1))?;
         map.serialize_entry("id", &self.id)?;
+        if !self.enabled {
+            map.serialize_entry("enabled", &false)?;
+        }
         if let Some(temperature) = &capabilities.temperature {
             map.serialize_entry("temperature", temperature)?;
         }
@@ -361,7 +381,23 @@ impl ProviderEntry {
 struct ProvidersTomlFile {
     #[serde(default)]
     providers: Vec<ProviderEntry>,
+    #[serde(default)]
+    defaults: Option<RegistryDefaults>,
 }
+
+/// `[defaults]` table inside `providers.toml`: global picker defaults.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+struct RegistryDefaults {
+    #[serde(default)]
+    default_provider: Option<String>,
+    #[serde(default)]
+    default_model: Option<String>,
+    #[serde(default)]
+    quick_ai_timeout_secs: Option<u64>,
+}
+
+/// Default Quick AI timeout (seconds) when `[defaults]` omits it.
+pub const DEFAULT_QUICK_AI_TIMEOUT_SECS: u64 = 300;
 
 /// YAML wrapper for the `providers: [...]` mapping form.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -390,21 +426,47 @@ pub fn parse_providers_yaml(text: &str) -> Result<Vec<ProviderEntry>, AiError> {
 }
 
 /// Parses Zug `providers.toml` text. Empty input yields no providers.
+///
+/// The optional `[defaults]` table is only surfaced through
+/// [`load_registry`]; this function keeps its `Vec` signature for
+/// backward compatibility.
 pub fn parse_providers_toml(text: &str) -> Result<Vec<ProviderEntry>, AiError> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    toml::from_str::<ProvidersTomlFile>(trimmed)
-        .map(|file| file.providers)
-        .map_err(AiError::from)
+    parse_providers_toml_file(text).map(|file| file.providers)
 }
 
-/// The merged provider registry: effective entries in stable order.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Parses a full `providers.toml` file (providers + `[defaults]`).
+fn parse_providers_toml_file(text: &str) -> Result<ProvidersTomlFile, AiError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(ProvidersTomlFile::default());
+    }
+    toml::from_str(trimmed).map_err(AiError::from)
+}
+
+/// The merged provider registry: effective entries in stable order,
+/// plus global picker defaults from the `[defaults]` table of
+/// `providers.toml`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderRegistry {
     /// Merged providers (see merge rule in the module docs).
     pub providers: Vec<ProviderEntry>,
+    /// Global default provider id, if configured (`[defaults]`).
+    pub default_provider: Option<String>,
+    /// Global default model id, if configured (`[defaults]`).
+    pub default_model: Option<String>,
+    /// Quick AI idle timeout in seconds (`[defaults]`, default 300).
+    pub quick_ai_timeout_secs: u64,
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self {
+            providers: Vec::new(),
+            default_provider: None,
+            default_model: None,
+            quick_ai_timeout_secs: DEFAULT_QUICK_AI_TIMEOUT_SECS,
+        }
+    }
 }
 
 impl ProviderRegistry {
@@ -414,10 +476,13 @@ impl ProviderRegistry {
     }
 
     /// Builds a registry from ordered entries (later ids overwrite earlier
-    /// case-insensitive duplicates).
+    /// case-insensitive duplicates). Global defaults start empty.
     pub fn from_entries(entries: Vec<ProviderEntry>) -> Self {
         Self {
             providers: merge_entries(Vec::new(), entries),
+            default_provider: None,
+            default_model: None,
+            quick_ai_timeout_secs: DEFAULT_QUICK_AI_TIMEOUT_SECS,
         }
     }
 
@@ -444,6 +509,21 @@ impl ProviderRegistry {
                 entry
                     .models
                     .iter()
+                    .map(move |model| (entry.effective_id(), model.id.clone()))
+            })
+            .collect()
+    }
+
+    /// Every `(provider_id, model_id)` that is enabled (`enabled = false`
+    /// entries are kept in the file but skipped here).
+    pub fn enabled_models(&self) -> Vec<(String, String)> {
+        self.providers
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .filter(|model| model.enabled)
                     .map(move |model| (entry.effective_id(), model.id.clone()))
             })
             .collect()
@@ -492,12 +572,21 @@ pub fn load_registry(dir: impl AsRef<Path>) -> Result<ProviderRegistry, AiError>
     let yaml_path = dir.join(PROVIDERS_YAML);
     let mut toml_entries = Vec::new();
     let mut yaml_entries = Vec::new();
+    let mut registry = ProviderRegistry::default();
     if toml_path.exists() {
         let text = std::fs::read_to_string(&toml_path).map_err(|err| {
             AiError::config(format!("cannot read {}: {err}", toml_path.display()))
         })?;
-        toml_entries = parse_providers_toml(&text)
+        let file = parse_providers_toml_file(&text)
             .map_err(|err| AiError::config(format!("{}: {err}", toml_path.display())))?;
+        toml_entries = file.providers;
+        if let Some(defaults) = file.defaults {
+            registry.default_provider = defaults.default_provider;
+            registry.default_model = defaults.default_model;
+            if let Some(timeout) = defaults.quick_ai_timeout_secs {
+                registry.quick_ai_timeout_secs = timeout;
+            }
+        }
     }
     if yaml_path.exists() {
         let text = std::fs::read_to_string(&yaml_path).map_err(|err| {
@@ -506,9 +595,70 @@ pub fn load_registry(dir: impl AsRef<Path>) -> Result<ProviderRegistry, AiError>
         yaml_entries = parse_providers_yaml(&text)
             .map_err(|err| AiError::config(format!("{}: {err}", yaml_path.display())))?;
     }
-    Ok(ProviderRegistry {
-        providers: merge_entries(yaml_entries, toml_entries),
-    })
+    registry.providers = merge_entries(yaml_entries, toml_entries);
+    Ok(registry)
+}
+
+// ---- persistence (atomic save) --------------------------------------------
+
+/// Serialization wrapper for `providers.toml`: providers plus an
+/// optional `[defaults]` table (only written when the registry
+/// carries non-default global defaults).
+#[derive(Serialize)]
+struct ProvidersFileOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defaults: Option<RegistryDefaultsOut>,
+    providers: &'a [ProviderEntry],
+}
+
+#[derive(Serialize)]
+struct RegistryDefaultsOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_model: Option<String>,
+    quick_ai_timeout_secs: u64,
+}
+
+/// Serializes a registry to `providers.toml` text.
+fn registry_to_toml(registry: &ProviderRegistry) -> Result<String, AiError> {
+    let has_defaults = registry.default_provider.is_some()
+        || registry.default_model.is_some()
+        || registry.quick_ai_timeout_secs != DEFAULT_QUICK_AI_TIMEOUT_SECS;
+    let output = ProvidersFileOut {
+        defaults: if has_defaults {
+            Some(RegistryDefaultsOut {
+                default_provider: registry.default_provider.clone(),
+                default_model: registry.default_model.clone(),
+                quick_ai_timeout_secs: registry.quick_ai_timeout_secs,
+            })
+        } else {
+            None
+        },
+        providers: &registry.providers,
+    };
+    toml::to_string(&output)
+        .map_err(|err| AiError::config(format!("serialize providers.toml: {err}")))
+}
+
+/// Atomically writes `registry` to `<dir>/providers.toml`.
+///
+/// The text is first written to `<dir>/providers.toml.tmp-<pid>` and
+/// then renamed over the target, so a crash cannot leave a half-written
+/// config behind.
+pub fn save_providers_toml(dir: &Path, registry: &ProviderRegistry) -> Result<(), AiError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|err| AiError::config(format!("cannot create {}: {err}", dir.display())))?;
+    let text = registry_to_toml(registry)?;
+    let target = dir.join(PROVIDERS_TOML);
+    let tmp = dir.join(format!("{PROVIDERS_TOML}.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &text)
+        .map_err(|err| AiError::config(format!("cannot write {}: {err}", tmp.display())))?;
+    std::fs::rename(&tmp, &target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        AiError::config(format!("cannot save {}: {err}", target.display()))
+    })?;
+    Ok(())
 }
 
 // ---- hot reload (last-known-good) -------------------------------------------
@@ -782,6 +932,7 @@ output_per_mtok = 15.0
                     output_per_mtok: Some(8.0),
                     currency: "USD".to_owned(),
                 },
+                enabled: true,
             }],
         }]);
         assert!(registry.find_provider("CUSTOM").is_some());
@@ -896,5 +1047,115 @@ output_per_mtok = 15.0
             "gpt-4o",
             "snapshot follows the fix"
         );
+    }
+
+    #[test]
+    fn model_entry_enabled_defaults_true_and_round_trips() {
+        assert!(ModelEntry::bare("m").enabled);
+        let entries = parse_providers_toml(
+            "[[providers]]\nid = \"p\"\nmodels = [{ id = \"off\", enabled = false }, \"on\"]\n",
+        )
+        .unwrap();
+        let models = &entries[0].models;
+        assert!(!models[0].enabled);
+        assert!(models[1].enabled, "bare strings enable");
+        // Disabled serializes in table form with `enabled = false`;
+        // enabled bare stays a bare string.
+        let disabled = serde_json::to_string(&models[0]).unwrap();
+        assert!(disabled.contains(r#""enabled":false"#), "got: {disabled}");
+        assert_eq!(serde_json::to_string(&models[1]).unwrap(), r#""on""#);
+        let parsed: ModelEntry = serde_json::from_str(&disabled).unwrap();
+        assert!(!parsed.enabled);
+    }
+
+    #[test]
+    fn enabled_models_filters_disabled_entries() {
+        let registry = ProviderRegistry {
+            providers: vec![ProviderEntry {
+                id: "openai".to_owned(),
+                name: String::new(),
+                base_url: String::new(),
+                kind: String::new(),
+                models: vec![
+                    ModelEntry::bare("on"),
+                    ModelEntry {
+                        enabled: false,
+                        ..ModelEntry::bare("off")
+                    },
+                ],
+            }],
+            ..ProviderRegistry::default()
+        };
+        assert_eq!(
+            registry.enabled_models(),
+            vec![("openai".to_owned(), "on".to_owned())]
+        );
+        assert_eq!(registry.all_models().len(), 2, "all_models ignores enabled");
+        assert_eq!(registry.quick_ai_timeout_secs, 300);
+        assert_eq!(registry.default_provider, None);
+        assert_eq!(registry.default_model, None);
+    }
+
+    #[test]
+    fn defaults_section_loads_and_missing_section_keeps_defaults() {
+        let dir = temp_dir("defaults");
+        std::fs::write(
+            dir.join(PROVIDERS_TOML),
+            "[defaults]\ndefault_provider = \"openai\"\ndefault_model = \"gpt-4o-mini\"\nquick_ai_timeout_secs = 120\n[[providers]]\nid = \"openai\"\nmodels = [\"gpt-4o-mini\"]\n",
+        )
+        .unwrap();
+        let registry = load_registry(&dir).unwrap();
+        assert_eq!(registry.default_provider.as_deref(), Some("openai"));
+        assert_eq!(registry.default_model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(registry.quick_ai_timeout_secs, 120);
+        // Old files without `[defaults]` still load with defaults.
+        let legacy = temp_dir("defaults-legacy");
+        std::fs::write(
+            legacy.join(PROVIDERS_TOML),
+            "[[providers]]\nid = \"openai\"\nmodels = [\"gpt-4o\"]\n",
+        )
+        .unwrap();
+        let registry = load_registry(&legacy).unwrap();
+        assert_eq!(registry.quick_ai_timeout_secs, 300);
+        assert_eq!(registry.default_provider, None);
+        assert_eq!(registry.providers.len(), 1);
+    }
+
+    #[test]
+    fn save_then_load_round_trips_providers_and_defaults() {
+        let dir = temp_dir("save");
+        let mut registry = ProviderRegistry::from_entries(vec![ProviderEntry {
+            id: "openai".to_owned(),
+            name: "OpenAI".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            kind: "openai".to_owned(),
+            models: vec![
+                ModelEntry::bare("gpt-4o-mini"),
+                ModelEntry {
+                    enabled: false,
+                    ..ModelEntry::bare("gpt-4o")
+                },
+            ],
+        }]);
+        registry.default_provider = Some("openai".to_owned());
+        registry.default_model = Some("gpt-4o-mini".to_owned());
+        registry.quick_ai_timeout_secs = 90;
+        save_providers_toml(&dir, &registry).unwrap();
+        let text = std::fs::read_to_string(dir.join(PROVIDERS_TOML)).unwrap();
+        assert!(text.contains("[defaults]"), "got: {text}");
+        assert!(text.contains("enabled = false"), "got: {text}");
+        let loaded = load_registry(&dir).unwrap();
+        assert_eq!(loaded.default_provider.as_deref(), Some("openai"));
+        assert_eq!(loaded.default_model.as_deref(), Some("gpt-4o-mini"));
+        assert_eq!(loaded.quick_ai_timeout_secs, 90);
+        assert_eq!(
+            loaded.enabled_models(),
+            vec![("openai".to_owned(), "gpt-4o-mini".to_owned())]
+        );
+        // A registry without defaults saves without the `[defaults]` table.
+        let plain_dir = temp_dir("save-plain");
+        save_providers_toml(&plain_dir, &ProviderRegistry::empty()).unwrap();
+        let text = std::fs::read_to_string(plain_dir.join(PROVIDERS_TOML)).unwrap();
+        assert!(!text.contains("[defaults]"), "got: {text}");
     }
 }

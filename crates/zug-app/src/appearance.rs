@@ -448,7 +448,7 @@ mod tests {
         let palette = palette_for(EffectiveTheme::Dark);
         assert_eq!(palette.theme, EffectiveTheme::Dark);
         assert_eq!(palette.window_tint, color.window_tint);
-        assert_eq!(palette.window_tint.to_hex(), 0x060A_16B8);
+        assert_eq!(palette.window_tint.to_hex(), 0x1015_22B8);
         assert_eq!(palette.text_primary, color.text_primary);
         assert_eq!(palette.text_secondary, color.text_secondary);
         assert_eq!(palette.text_tertiary, color.text_tertiary);

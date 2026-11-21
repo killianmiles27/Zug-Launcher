@@ -90,7 +90,24 @@ pub struct SettingsState {
     history: Arc<Mutex<SettingsHistory>>,
     sidebar_scroll: ScrollHandle,
     pane_scroll: ScrollHandle,
+    ai: crate::ai_settings::AiSettingsState,
 }
+
+/// Pages that carry real, actionable controls in the Settings sidebar.
+/// Info-only stub tabs (Browser, Extensions, and the 20 empty FeaturePage
+/// placeholders like Script Commands / Games / Dictation) are omitted from
+/// the sidebar so Settings stays crisp and uncluttered.
+const VISIBLE_SETTINGS_PAGES: &[SettingsPage] = &[
+    SettingsPage::General,
+    SettingsPage::Launcher,
+    SettingsPage::Ai,
+    SettingsPage::Shortcuts,
+    SettingsPage::Keyboard,
+    SettingsPage::Applications,
+    SettingsPage::CloudSync,
+    SettingsPage::Advanced,
+    SettingsPage::About,
+];
 
 impl SettingsState {
     /// State over `store`'s current snapshot, registered for live reload:
@@ -123,12 +140,17 @@ impl SettingsState {
             })),
             sidebar_scroll: ScrollHandle::new(),
             pane_scroll: ScrollHandle::new(),
+            ai: crate::ai_settings::AiSettingsState::new(),
         }
     }
 
     /// A snapshot of the view-model (what the components render).
     pub fn model_snapshot(&self) -> SettingsModel {
         self.model.read().expect("settings model lock").clone()
+    }
+
+    pub(crate) fn reload_ai(&self) {
+        self.ai.reload();
     }
 
     /// The `config.toml` this window edits.
@@ -158,40 +180,16 @@ impl SettingsState {
     }
 
     /// Steps the sidebar selection by `delta` (`+1` Down, `-1` Up) across
-    /// all core pages and built-in feature pages, and scrolls the sidebar
-    /// viewport so the newly selected row is always visible.
+    /// the visible functional Settings pages, scrolling the sidebar viewport
+    /// so the newly selected row is always visible.
     pub fn step_sidebar(&self, delta: isize) {
-        let mut all: Vec<SettingsDestination> = SettingsPage::ALL
-            .iter()
-            .copied()
-            .map(SettingsDestination::Page)
-            .collect();
-        all.extend(
-            FeaturePage::ALL
-                .iter()
-                .copied()
-                .map(SettingsDestination::Feature),
-        );
+        let all = VISIBLE_SETTINGS_PAGES;
         let model = self.model_snapshot();
-        let current = match model.feature {
-            Some(feature) => SettingsDestination::Feature(feature),
-            None => SettingsDestination::Page(model.page),
-        };
-        let pos = all.iter().position(|d| *d == current).unwrap_or(0) as isize;
+        let pos = all.iter().position(|p| *p == model.page).unwrap_or(0) as isize;
         let next_pos = (pos + delta).clamp(0, all.len().saturating_sub(1) as isize) as usize;
-        match all[next_pos] {
-            SettingsDestination::Page(page) => self.select_page(page),
-            SettingsDestination::Feature(feature) => self.select_feature(feature),
-        }
-        // Account for the 2 section headers in the sidebar child list:
-        // child 0 = "Settings" label, children 1..=7 = General..About,
-        // child 8 = "Extensions" label, children 9.. = AI..Windows Settings.
-        let child_index = if next_pos < 7 {
-            next_pos + 1
-        } else {
-            next_pos + 2
-        };
-        self.sidebar_scroll.scroll_to_item(child_index);
+        self.select_page(all[next_pos]);
+        // Child 0 is the "Settings" section header; pages start at child 1.
+        self.sidebar_scroll.scroll_to_item(next_pos + 1);
     }
 
     /// Whether `<` can go back (the history cursor is not at the
@@ -835,7 +833,7 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         .pb(px(layout.spacing[2]))
         .overflow_y_scroll();
     sidebar = sidebar.child(sidebar_section_header("Settings", true));
-    for page in SettingsPage::ALL {
+    for &page in VISIBLE_SETTINGS_PAGES {
         let selected = model.feature.is_none() && page == model.page;
         let count = hits.iter().filter(|entry| entry.page == page).count();
         let click_page = page;
@@ -891,52 +889,6 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         }
         item = item.on_click(move |_, window, _| {
             click_state.select_page(click_page);
-            window.refresh();
-        });
-        sidebar = sidebar.child(item);
-        if page == SettingsPage::About {
-            sidebar = sidebar.child(sidebar_section_header("Extensions", false));
-        }
-    }
-    for feature in FeaturePage::ALL {
-        let selected = model.feature == Some(feature);
-        let click_feature = feature;
-        let click_state = state.clone();
-        let mut item = div()
-            .id(gpui::SharedString::from(format!(
-                "settings-feature-{}",
-                feature.id()
-            )))
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .gap(px(10.0))
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .child(sidebar_icon_tile(feature_icon_path(feature), selected))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight(if selected { 600.0 } else { 500.0 }))
-                    .text_color(gpui_color(if selected {
-                        tokens.color.text_primary
-                    } else {
-                        tokens.color.text_secondary
-                    }))
-                    .truncate()
-                    .child(feature.title().to_string()),
-            );
-        if selected {
-            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-            item = item.bg(hl.opacity(0.10));
-        } else {
-            item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
-        }
-        item = item.on_click(move |_, window, _| {
-            click_state.select_feature(click_feature);
             window.refresh();
         });
         sidebar = sidebar.child(item);
@@ -1470,11 +1422,10 @@ fn ai_pane(
     model: &SettingsModel,
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
-    let tokens = Tokens::get();
     let mut pane = pane.child(hero_header(
         crate::icons::settings_page_icon_path(SettingsPage::Ai),
         "AI (Bring Your Own Key)",
-        "Connect your own API keys or local Ollama models for Quick AI.",
+        "Sign in with ChatGPT, connect local Ollama, or paste an API key — then pick which models to enable.",
     ));
     let mut card = grouped_card();
     let mut first = true;
@@ -1482,29 +1433,8 @@ fn ai_pane(
         card = card_push(card, &mut first, setting_row(entry, model, state, index));
     }
     pane = pane.child(card);
-    pane = pane.child(section_label("Providers"));
-    let detected = crate::desktop_shell::detect_configured_model();
-    let mut providers = grouped_card();
-    let mut first = true;
-    for (id, name) in [
-        ("openai", "OpenAI"),
-        ("anthropic", "Anthropic"),
-        ("google", "Google Gemini"),
-        ("ollama", "Ollama (Local)"),
-    ] {
-        let connected = detected
-            .as_ref()
-            .is_some_and(|m| m.provider.eq_ignore_ascii_case(id));
-        let (status, color) = if connected {
-            ("Connected", tokens.color.success)
-        } else {
-            ("Not configured", tokens.color.text_tertiary)
-        };
-        providers = card_push(providers, &mut first, info_kv_row(name, status, color));
-    }
-    pane.child(providers).child(pane_note(
-        "Configure providers in ai.toml and store API keys in Windows Credential Manager.",
-    ))
+    pane = pane.child(section_label("Quick AI & Providers"));
+    pane.child(crate::ai_settings::render_ai_providers_section(&state.ai))
 }
 
 /// About page: Zug hero + clean grouped Diagnostics card.
@@ -2181,7 +2111,7 @@ mod tests {
         let options = cx.update(|cx| settings_window_options(cx));
         let view = SettingsView::new(store);
         assert_eq!(view.background(), Tokens::get().color.window_tint);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0x060A_16B8));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0x1015_22B8));
         let handle = cx
             .update(|cx| cx.open_window(options, |_, cx| cx.new(move |_| view)))
             .expect("open the Settings window headlessly");
@@ -2445,16 +2375,17 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_step_reaches_every_core_and_feature_page() {
+    fn sidebar_step_reaches_every_visible_settings_page() {
         let (state, dir) = state_in("step-sidebar");
-        let total = SettingsPage::ALL.len() + FeaturePage::ALL.len();
+        let total = VISIBLE_SETTINGS_PAGES.len();
         for _ in 0..total {
             state.step_sidebar(1);
         }
+        assert_eq!(state.model_snapshot().feature, None);
         assert_eq!(
-            state.model_snapshot().feature,
-            FeaturePage::ALL.last().copied(),
-            "Arrow Down must reach the very last feature page"
+            state.model_snapshot().page,
+            *VISIBLE_SETTINGS_PAGES.last().unwrap(),
+            "Arrow Down must reach the last visible settings page"
         );
         for _ in 0..total {
             state.step_sidebar(-1);

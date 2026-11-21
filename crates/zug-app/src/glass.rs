@@ -273,14 +273,15 @@ pub fn glass_root() -> Div {
 // ── DWM wiring ──
 
 /// Win32 colours for [`platform_glass::apply_glass`], from the tokens:
-/// border `COLORREF` from `glass_border`, gradient `ABGR` from
-/// `window_tint`.
+/// suppress the solid Win11 DWM border (`DWMWA_COLOR_NONE`) so GPUI's own
+/// translucent `glass_border` hairline paints cleanly with alpha (instead of
+/// an opaque white `0x00FFFFFF` OS frame), and pass `window_tint` as the
+/// Win10 fallback `ABGR` gradient.
 pub fn glass_config() -> platform_glass::GlassConfig {
     let tokens = Tokens::get();
-    let border = tokens.color.glass_border;
     let tint = tokens.color.window_tint;
     platform_glass::GlassConfig::new(
-        platform_glass::colorref_from_rgb(border.r, border.g, border.b),
+        platform_glass::DWMWA_COLOR_NONE,
         platform_glass::abgr_from_rgba(tint.r, tint.g, tint.b, tint.a),
     )
 }
@@ -350,10 +351,10 @@ mod tests {
         assert_eq!(rim_top(), tokens.color.glass_rim_top);
         assert_eq!(sheen(), tokens.color.glass_sheen);
         assert_eq!(window_radius(), tokens.layout.window_radius);
-        assert_eq!(gpui_color(window_tint()), gpui::rgba(0x060A_16B8));
-        assert_eq!(gpui_color(rim_top()), gpui::rgba(0xFFFF_FF14));
-        assert_eq!(gpui_color(glass_border()), gpui::rgba(0xFFFF_FF1A));
-        assert_eq!(gpui_color(sheen()), gpui::rgba(0x4C8D_FF0A));
+        assert_eq!(gpui_color(window_tint()), gpui::rgba(0x1015_22B8));
+        assert_eq!(gpui_color(rim_top()), gpui::rgba(0xFFFF_FF22));
+        assert_eq!(gpui_color(glass_border()), gpui::rgba(0xFFFF_FF1C));
+        assert_eq!(gpui_color(sheen()), gpui::rgba(0x4C8D_FF0C));
     }
 
     #[test]
@@ -444,17 +445,13 @@ mod tests {
     #[test]
     fn glass_config_converts_the_token_colours_to_win32() {
         let config = glass_config();
-        // glass_border #FFFFFF → COLORREF 0x00FFFFFF; window_tint
-        // #060A16B8 → ABGR 0xB8160A06.
-        assert_eq!(config.border_color, 0x00FF_FFFF);
-        assert_eq!(config.gradient_color, 0xB816_0A06);
-        assert_eq!(
-            config.border_color,
-            platform_glass::colorref_from_rgb(0xFF, 0xFF, 0xFF)
-        );
+        // DWMWA_COLOR_NONE suppresses the opaque white Win11 OS border;
+        // window_tint #101522B8 → ABGR 0xB8221510.
+        assert_eq!(config.border_color, platform_glass::DWMWA_COLOR_NONE);
+        assert_eq!(config.gradient_color, 0xB822_1510);
         assert_eq!(
             config.gradient_color,
-            platform_glass::abgr_from_rgba(0x06, 0x0A, 0x16, 0xB8)
+            platform_glass::abgr_from_rgba(0x10, 0x15, 0x22, 0xB8)
         );
     }
 }

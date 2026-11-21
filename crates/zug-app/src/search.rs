@@ -368,8 +368,8 @@ fn with_favorites_injected(
 /// New tags come from [`zug_search::ItemKind::type_tag`]; the legacy
 /// 6-fixture tags (`display`, `apps`, `ai`, …) collapse to `Commands`,
 /// which is also the single-section title dumps already carry.
-pub fn section_for_tag(tag: &str) -> (String, String) {
-    let (id, title) = match tag {
+pub fn section_for_tag(tag: &str) -> (&'static str, &'static str) {
+    match tag {
         "Application" | "Applications" | "apps" => ("applications", "Applications"),
         "Command" | "Commands" | "display" | "clipboard" | "ai" | "settings" => {
             ("commands", "Commands")
@@ -379,8 +379,7 @@ pub fn section_for_tag(tag: &str) -> (String, String) {
         "Folder" | "folders" => ("folders", "Folders"),
         "Calculator" => ("calculator", "Calculator"),
         _ => ("commands", "Commands"),
-    };
-    (id.to_owned(), title.to_owned())
+    }
 }
 
 /// Standalone shell snapshot for the non-lab window: empty query over

@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::FocusHandle;
+use zug_ai::structured::{parse_ui_blocks, UiBlock};
 use zug_ai::{ChatRequest, Message, ModelRef, QuickAiSession};
 use zug_lab::LabAppState;
 
@@ -35,41 +36,158 @@ const FILE_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
 /// typing collapses into a single search and only the newest query runs.
 const FILE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(35);
 
-/// Inline Quick AI mode (DESK-03): Tab from root search toggles it, pre-filling prompt from the typed query. Enter dispatches on a background thread; Esc/Tab returns to root.
+/// Web search grounding mode for Quick AI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebSearchMode {
+    /// Automatically search the web when the prompt asks for live/current info.
+    #[default]
+    Auto,
+    /// Always ground the next prompt with a live web search.
+    On,
+    /// Never run web search.
+    Off,
+}
+
+impl WebSearchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Web: Auto",
+            Self::On => "Web: On",
+            Self::Off => "Web: Off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
+/// One pending attachment queued for the next Quick AI turn.
+#[derive(Clone, Debug)]
+pub enum PendingAttachment {
+    Image {
+        label: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
+    File {
+        label: String,
+        path: String,
+        text: String,
+    },
+}
+
+impl PendingAttachment {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Image { label, .. } | Self::File { label, .. } => label,
+        }
+    }
+}
+
+/// One completed Quick AI conversation turn (with optional web citations).
+#[derive(Clone, Debug)]
+pub struct QuickAiTurn {
+    pub user: String,
+    pub assistant: String,
+    pub blocks: Vec<UiBlock>,
+    pub model: ModelRef,
+    pub citations: Vec<zug_ai::web_live::WebCitation>,
+    pub had_image: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct QuickAiSignals {
+    pub screen_capture_requested: AtomicBool,
+    pub stream_updated: AtomicBool,
+}
+
+/// Inline Quick AI mode (DESK-03): Tab from root search toggles it, pre-filling
+/// prompt from the typed query. Persists across close/reopen for a configurable
+/// inactivity timeout (5 min default), supports attachments, auto screen capture,
+/// live web grounding, model switching, and transcript export.
 #[derive(Clone, Debug)]
 pub struct QuickAiState {
     pub active: bool,
     pub prompt: String,
     pub session: QuickAiSession,
+    pub turns: Arc<Vec<QuickAiTurn>>,
+    pub attachments: Vec<PendingAttachment>,
+    pub web_mode: WebSearchMode,
+    pub model_picker_open: bool,
+    available_models: Arc<[ModelRef]>,
     pub status: String,
+    pub notice: Option<String>,
     pub pending: bool,
+    pub streaming_prompt: String,
+    pub streaming_text: String,
+    pub streaming_had_image: bool,
+    pub scroll_to_bottom_seq: u64,
+    pub last_activity: Instant,
+    pub timeout_secs: u64,
+    pub signals: Arc<QuickAiSignals>,
 }
 
-/// Detects a real configured AI provider/model from `ai.toml` + Windows
-/// Credential Manager. Returns `None` when no API key (or keyless local
-/// provider such as Ollama) is connected — never fakes a model name.
-pub fn detect_configured_model() -> Option<ModelRef> {
+fn load_ai_registry() -> zug_ai::ProviderRegistry {
+    if zug_platform::dry_run_enabled() {
+        return zug_ai::ProviderRegistry::empty();
+    }
+    let dir = zug_config::ConfigPaths::from_env().dir;
+    zug_ai::load_registry(&dir).unwrap_or_else(|_| zug_ai::ProviderRegistry::empty())
+}
+
+/// Detects the default (or first enabled + connected) AI provider/model from
+/// `providers.toml` + Windows Credential Manager.
+fn configured_model(registry: &zug_ai::ProviderRegistry) -> Option<ModelRef> {
     if zug_platform::dry_run_enabled() {
         return None;
     }
-    let dir = zug_config::ConfigPaths::from_env().dir;
-    let registry = zug_ai::load_registry(&dir).ok()?;
     let store = zug_ai::CredentialManagerStore::new();
-    for (provider_id, model_id) in registry.all_models() {
-        let Some(entry) = registry.find_provider(&provider_id) else {
-            continue;
-        };
-        let keyless = entry.auth_style() == zug_ai::AuthStyle::None;
-        let has_key = keyless
-            || zug_ai::SecretStore::get(&store, &provider_id)
-                .ok()
-                .flatten()
-                .is_some();
-        if has_key {
-            return Some(ModelRef::new(provider_id, model_id));
-        }
-    }
-    None
+    connected_default_model(registry, &store).or_else(|| connected_models(registry, &store).next())
+}
+
+fn provider_has_auth(
+    store: &impl zug_ai::SecretStore,
+    provider_id: &str,
+    entry: Option<&zug_ai::ProviderEntry>,
+) -> bool {
+    entry.is_some_and(|entry| entry.auth_style() == zug_ai::AuthStyle::None)
+        || store.get(provider_id).ok().flatten().is_some()
+}
+
+fn connected_default_model(
+    registry: &zug_ai::ProviderRegistry,
+    store: &impl zug_ai::SecretStore,
+) -> Option<ModelRef> {
+    let provider_id = registry.default_provider.as_deref()?;
+    let model_id = registry.default_model.as_deref()?;
+    provider_has_auth(store, provider_id, registry.find_provider(provider_id))
+        .then(|| ModelRef::new(provider_id, model_id))
+}
+
+fn connected_models<'a>(
+    registry: &'a zug_ai::ProviderRegistry,
+    store: &'a impl zug_ai::SecretStore,
+) -> impl Iterator<Item = ModelRef> + 'a {
+    registry
+        .providers
+        .iter()
+        .filter_map(move |entry| {
+            let provider_id = entry.effective_id();
+            (entry.models.iter().any(|model| model.enabled)
+                && provider_has_auth(store, &provider_id, Some(entry)))
+            .then_some((provider_id, &entry.models))
+        })
+        .flat_map(|(provider_id, models)| {
+            models
+                .iter()
+                .filter(|model| model.enabled)
+                .map(move |model| ModelRef::new(&provider_id, &model.id))
+        })
 }
 
 fn quick_ai_initial_status(session: &QuickAiSession) -> String {
@@ -78,52 +196,302 @@ fn quick_ai_initial_status(session: &QuickAiSession) -> String {
     } else if session.model().is_set() {
         "Type a question and press Enter to ask.".to_owned()
     } else {
-        "No API key is connected yet. Open Settings (Ctrl+,) \u{2192} AI to add your own key (OpenAI, Anthropic, Gemini, or local Ollama).".to_owned()
+        "No AI provider connected yet. Open Settings (Ctrl+,) \u{2192} AI to add OpenCode Go, OpenRouter, ChatGPT Sub, Ollama, Anthropic, Mistral, Command Code, or any OpenAI-compatible key.".to_owned()
     }
 }
 
 impl QuickAiState {
     pub fn new() -> Self {
-        let model = detect_configured_model().unwrap_or_default();
-        let session = QuickAiSession::new(model);
+        // Quick AI is created with the hidden launcher. Load its providers
+        // when the user actually enters the view.
+        let session = QuickAiSession::new(ModelRef::default());
         let status = quick_ai_initial_status(&session);
         Self {
             active: false,
             prompt: String::new(),
             session,
+            turns: Arc::default(),
+            attachments: Vec::new(),
+            web_mode: WebSearchMode::Auto,
+            model_picker_open: false,
+            available_models: Arc::default(),
             status,
+            notice: None,
             pending: false,
+            streaming_prompt: String::new(),
+            streaming_text: String::new(),
+            streaming_had_image: false,
+            scroll_to_bottom_seq: 0,
+            last_activity: Instant::now(),
+            timeout_secs: zug_ai::ProviderRegistry::empty().quick_ai_timeout_secs,
+            signals: Arc::default(),
         }
     }
+
     pub fn enter(&mut self, prefill: &str) {
+        let registry = load_ai_registry();
+        self.timeout_secs = registry.quick_ai_timeout_secs;
+        // Enforce configurable inactivity timeout (default 5 min; 0 = never expire).
+        if self.timeout_secs > 0
+            && !self.turns.is_empty()
+            && self.last_activity.elapsed() > Duration::from_secs(self.timeout_secs)
+        {
+            self.reset_chat();
+        }
         self.active = true;
-        self.prompt = prefill.to_owned();
+        self.model_picker_open = false;
+        self.notice = None;
+        if !prefill.is_empty() {
+            self.prompt = prefill.to_owned();
+        }
+        self.refresh_models(&registry);
         if !self.session.model().is_set() {
-            if let Some(model) = detect_configured_model() {
-                self.session = QuickAiSession::new(model);
+            let store = zug_ai::CredentialManagerStore::new();
+            if let Some(model) = connected_default_model(&registry, &store)
+                .or_else(|| self.available_models.first().cloned())
+            {
+                self.session.set_model(model);
             }
         }
         self.status = quick_ai_initial_status(&self.session);
+        self.last_activity = Instant::now();
         self.session.touch();
     }
+
     pub fn exit(&mut self) {
         self.active = false;
+        self.model_picker_open = false;
         self.session.touch();
     }
+
+    pub fn reset_chat(&mut self) {
+        self.turns = Arc::default();
+        self.attachments.clear();
+        self.prompt.clear();
+        self.session.reset();
+        self.notice = Some("Started a fresh chat.".to_owned());
+        self.status = quick_ai_initial_status(&self.session);
+        self.last_activity = Instant::now();
+    }
+
     pub fn is_active(&self) -> bool {
         self.active
     }
+
     pub fn push_text(&mut self, text: &str) {
         self.prompt.push_str(text);
+        self.notice = None;
+        self.last_activity = Instant::now();
         self.session.touch();
     }
+
     pub fn pop_char(&mut self) -> bool {
         let deleted = self.prompt.pop().is_some();
         if deleted {
+            self.last_activity = Instant::now();
             self.session.touch();
         }
         deleted
     }
+
+    /// Deletes the trailing word (`Ctrl+Backspace`).
+    pub fn pop_word(&mut self) -> bool {
+        let before = self.prompt.len();
+        while self.prompt.ends_with(char::is_whitespace) {
+            self.prompt.pop();
+        }
+        while !self.prompt.is_empty() && !self.prompt.ends_with(char::is_whitespace) {
+            self.prompt.pop();
+        }
+        let changed = self.prompt.len() != before;
+        if changed {
+            self.last_activity = Instant::now();
+            self.session.touch();
+        }
+        changed
+    }
+
+    /// Clears the current prompt (`Ctrl+U` / `Ctrl+Shift+Backspace`).
+    pub fn clear_prompt(&mut self) {
+        if !self.prompt.is_empty() {
+            self.prompt.clear();
+            self.last_activity = Instant::now();
+            self.session.touch();
+        }
+    }
+
+    pub fn cycle_web_mode(&mut self) {
+        self.web_mode = self.web_mode.next();
+    }
+
+    pub fn select_model(&mut self, model: ModelRef) {
+        self.session.set_model(model);
+        self.last_activity = Instant::now();
+    }
+
+    pub fn toggle_model_picker(&mut self) {
+        self.model_picker_open = !self.model_picker_open;
+        if self.model_picker_open {
+            self.refresh_models(&load_ai_registry());
+        }
+    }
+
+    pub fn available_models(&self) -> Arc<[ModelRef]> {
+        Arc::clone(&self.available_models)
+    }
+
+    fn refresh_models(&mut self, registry: &zug_ai::ProviderRegistry) {
+        let store = zug_ai::CredentialManagerStore::new();
+        self.available_models = connected_models(registry, &store).collect();
+    }
+
+    pub fn attach_screenshot_png(&mut self, bytes: Vec<u8>) {
+        self.attachments.push(PendingAttachment::Image {
+            label: "Screen capture".to_owned(),
+            mime: "image/png".to_owned(),
+            bytes,
+        });
+        self.notice = Some("Screen captured — ask anything about it.".to_owned());
+        self.last_activity = Instant::now();
+    }
+
+    pub fn attach_file_path(&mut self, path: &std::path::Path) {
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mime = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                };
+                self.attachments.push(PendingAttachment::Image {
+                    label,
+                    mime: mime.to_owned(),
+                    bytes,
+                });
+                self.notice = Some("Attached image.".to_owned());
+                return;
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let truncated = zug_ai::context::truncate_text(&text);
+            self.attachments.push(PendingAttachment::File {
+                label,
+                path: path.display().to_string(),
+                text: truncated,
+            });
+            self.notice = Some("Attached file.".to_owned());
+        }
+    }
+
+    pub fn paste_from_clipboard(&mut self) {
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            // First check for raw clipboard bitmap (e.g. Win+Shift+S screenshot!).
+            if let Ok(bmp_bytes) = clipboard_win::get_clipboard(clipboard_win::formats::Bitmap) {
+                if let Ok(png) = zug_ai::context::image_bytes_to_downscaled_png(&bmp_bytes, 1280) {
+                    self.attachments.push(PendingAttachment::Image {
+                        label: "Clipboard image".to_owned(),
+                        mime: "image/png".to_owned(),
+                        bytes: png,
+                    });
+                    self.notice = Some("Attached image from clipboard.".to_owned());
+                    self.last_activity = Instant::now();
+                    return;
+                }
+            }
+            if let Ok(text) = clipboard_win::get_clipboard_string() {
+                let trimmed = text.trim().trim_matches('"');
+                let candidate = std::path::Path::new(trimmed);
+                if !trimmed.is_empty() && candidate.is_file() {
+                    self.attach_file_path(candidate);
+                } else {
+                    self.push_text(&text);
+                }
+            }
+        }
+    }
+
+    pub fn remove_attachment(&mut self, idx: usize) {
+        if idx < self.attachments.len() {
+            self.attachments.remove(idx);
+        }
+    }
+
+    pub fn export_transcript_markdown(&self) -> String {
+        let mut out = String::from("# Zug Quick AI Transcript\n\n");
+        for turn in self.turns.iter() {
+            out.push_str("## User\n\n");
+            out.push_str(&turn.user);
+            out.push_str("\n\n## Assistant (");
+            out.push_str(&turn.model.provider);
+            out.push('/');
+            out.push_str(&turn.model.model);
+            out.push_str(")\n\n");
+            out.push_str(&turn.assistant);
+            out.push_str("\n\n");
+        }
+        out
+    }
+
+    pub fn copy_text(&mut self, text: &str, ok_notice: &str) {
+        if zug_platform::dry_run_enabled() {
+            self.notice = Some(ok_notice.to_owned());
+            return;
+        }
+        #[cfg(windows)]
+        {
+            if clipboard_win::set_clipboard_string(text).is_ok() {
+                self.notice = Some(ok_notice.to_owned());
+            } else {
+                self.notice = Some("Clipboard unavailable.".to_owned());
+            }
+        }
+    }
+
+    pub fn copy_transcript(&mut self) {
+        let md = self.export_transcript_markdown();
+        self.copy_text(&md, "Copied full chat transcript to clipboard.");
+    }
+
+    pub fn save_transcript(&mut self) {
+        if zug_platform::dry_run_enabled() {
+            self.notice = Some("Saved transcript (dry-run).".to_owned());
+            return;
+        }
+        let md = self.export_transcript_markdown();
+        let home = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = home.join("Downloads");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("zug-ai-chat-{ts}.md"));
+        match std::fs::write(&path, md) {
+            Ok(()) => {
+                self.notice = Some(format!("Saved to Downloads\\zug-ai-chat-{ts}.md"));
+            }
+            Err(err) => {
+                self.notice = Some(format!("Save failed: {err}"));
+            }
+        }
+    }
+
     pub fn model_label(&self) -> String {
         let model = self.session.model();
         if model.is_set() {
@@ -140,7 +508,12 @@ impl Default for QuickAiState {
     }
 }
 
-pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, String> {
+pub fn run_quick_ai(
+    prompt: &str,
+    session: &QuickAiSession,
+    attachments: &[PendingAttachment],
+    web_mode: WebSearchMode,
+) -> Result<(String, Vec<zug_ai::web_live::WebCitation>), String> {
     let prompt = prompt.trim();
     if prompt.is_empty() {
         return Err("Type a question first, then press Enter.".to_owned());
@@ -151,11 +524,11 @@ pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, St
     let model = session.model().clone();
     let (provider_id, model_id) = if model.is_set() {
         (model.provider.clone(), model.model.clone())
-    } else if let Some(detected) = detect_configured_model() {
+    } else if let Some(detected) = configured_model(&registry) {
         (detected.provider, detected.model)
     } else {
         return Err(
-            "No API key connected \u{2014} add one in Settings (Ctrl+,) \u{2192} AI (BYOK)."
+            "No AI provider connected \u{2014} add one in Settings (Ctrl+,) \u{2192} AI."
                 .to_owned(),
         );
     };
@@ -172,20 +545,62 @@ pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, St
     let needs_key = auth.is_some_and(|style| style != zug_ai::AuthStyle::None);
     if api_key.is_none() && (needs_key || registry.find_provider(&provider_id).is_none()) {
         return Err(format!(
-            "No API key for {provider_id} - add one in Settings, AI (BYOK)."
+            "No API key for {provider_id} \u{2014} connect it in Settings (Ctrl+,) \u{2192} AI."
         ));
     }
+
+    // Live web grounding (Auto / On)
+    let do_search = match web_mode {
+        WebSearchMode::On => true,
+        WebSearchMode::Off => false,
+        WebSearchMode::Auto => zug_ai::web_live::needs_web_search(prompt),
+    };
+    let citations = if do_search {
+        zug_ai::web_live::search_web_live(prompt, 4)
+    } else {
+        Vec::new()
+    };
+
+    let mut system_parts = vec![
+        "You are a helpful, concise desktop assistant. Answer naturally in clear, plain language. Use markdown (short lists, tables, or fenced code blocks) only when it genuinely helps answer the user's question."
+            .to_owned(),
+    ];
+    if !citations.is_empty() {
+        system_parts.push(zug_ai::web_live::format_web_grounding(prompt, &citations));
+    }
+
+    let mut user_text = String::new();
+    let mut images = Vec::new();
+    for att in attachments {
+        match att {
+            PendingAttachment::File { label, text, .. } => {
+                user_text.push_str(&format!("[Attached file: {label}]\n{text}\n\n"));
+            }
+            PendingAttachment::Image { mime, bytes, .. } => {
+                images.push(zug_ai::adapter::ImagePart {
+                    mime: mime.clone(),
+                    base64: zug_ai::adapter::encode_base64(bytes),
+                });
+            }
+        }
+    }
+    user_text.push_str(prompt);
+
     let adapter = zug_ai::adapter_for(&provider_id, kind, auth);
     let mut messages = session.messages();
-    messages.push(Message::user(prompt.to_owned()));
+    messages.push(if images.is_empty() {
+        Message::user(user_text)
+    } else {
+        Message::user_with_images(user_text, images)
+    });
     let request = ChatRequest {
         model: model_id,
         messages,
         temperature: None,
         reasoning_effort: None,
         stream: false,
-        system: None,
-        conversation_id: None,
+        system: Some(system_parts.join("\n\n")),
+        conversation_id: Some(session.session_id().to_owned()),
     };
     let transport = zug_ai::transport::ReqwestTransport::new();
     let response = zug_ai::transport::send_chat(
@@ -196,40 +611,217 @@ pub fn run_quick_ai(prompt: &str, session: &QuickAiSession) -> Result<String, St
         api_key.as_ref(),
     )
     .map_err(|err| err.to_string())?;
-    Ok(response.text)
+    Ok((response.text, citations))
 }
 
 pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
-    let (prompt, session) = {
+    let (prompt, session, attachments, web_mode, model) = {
         let mut guard = shared.lock().expect("quick ai lock poisoned");
         if guard.pending {
             return;
         }
         let prompt = guard.prompt.clone();
-        let session = guard.session.clone();
         if prompt.trim().is_empty() {
             guard.status = "Type a question first, then press Enter.".to_owned();
             return;
         }
+        // If user asked about their screen and no screenshot is attached yet,
+        // signal `main.rs` to hide Zug briefly, capture the screen, and re-submit!
+        let has_image = guard
+            .attachments
+            .iter()
+            .any(|a| matches!(a, PendingAttachment::Image { .. }));
+        if !has_image
+            && !zug_platform::dry_run_enabled()
+            && zug_ai::screen_intent::wants_screen_capture(&prompt)
+        {
+            guard.status = "Capturing screen...".to_owned();
+            guard
+                .signals
+                .screen_capture_requested
+                .store(true, Ordering::Relaxed);
+            return;
+        }
+        let session = guard.session.clone();
+        let attachments = std::mem::take(&mut guard.attachments);
+        let web_mode = guard.web_mode;
+        let model = guard.session.model().clone();
+        guard.prompt.clear();
         guard.pending = true;
-        guard.status = "Thinking...".to_owned();
+        guard.notice = None;
+        guard.status = if matches!(web_mode, WebSearchMode::On)
+            || (matches!(web_mode, WebSearchMode::Auto)
+                && zug_ai::web_live::needs_web_search(&prompt))
+        {
+            "Searching web & thinking...".to_owned()
+        } else {
+            "Thinking...".to_owned()
+        };
+        guard.last_activity = Instant::now();
         guard.session.touch();
-        (prompt, session)
+        (prompt, session, attachments, web_mode, model)
     };
+    let had_image = attachments
+        .iter()
+        .any(|a| matches!(a, PendingAttachment::Image { .. }));
+    {
+        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        guard.streaming_prompt = prompt.clone();
+        guard.streaming_text.clear();
+        guard.streaming_had_image = had_image;
+        guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
+    }
+    let stream_shared = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let outcome = run_quick_ai(&prompt, &session);
+        let outcome =
+            run_quick_ai_streaming(&prompt, &session, &attachments, web_mode, move |chunk| {
+                if !chunk.is_empty() {
+                    let mut guard = stream_shared.lock().expect("quick ai lock poisoned");
+                    guard.streaming_text.push_str(chunk);
+                    guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
+                    guard.signals.stream_updated.store(true, Ordering::Relaxed);
+                }
+            });
+        let outcome = outcome.map(|(answer, citations)| {
+            let blocks = parse_ui_blocks(&answer);
+            (answer, citations, blocks)
+        });
         let mut guard = shared.lock().expect("quick ai lock poisoned");
         guard.pending = false;
+        guard.streaming_prompt.clear();
+        guard.streaming_text.clear();
+        guard.streaming_had_image = false;
+        guard.last_activity = Instant::now();
         match outcome {
-            Ok(answer) => {
-                guard.session.append_exchange(prompt, answer.clone());
+            Ok((answer, citations, blocks)) => {
+                guard
+                    .session
+                    .append_exchange(prompt.clone(), answer.clone());
+                Arc::make_mut(&mut guard.turns).push(QuickAiTurn {
+                    user: prompt,
+                    assistant: answer.clone(),
+                    blocks,
+                    model,
+                    citations,
+                    had_image,
+                });
                 guard.status = answer;
+                guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
             }
             Err(message) => {
                 guard.status = message;
             }
         }
+        guard.signals.stream_updated.store(true, Ordering::Relaxed);
     });
+}
+
+fn run_quick_ai_streaming<F>(
+    prompt: &str,
+    session: &QuickAiSession,
+    attachments: &[PendingAttachment],
+    web_mode: WebSearchMode,
+    on_delta: F,
+) -> Result<(String, Vec<zug_ai::web_live::WebCitation>), String>
+where
+    F: FnMut(&str),
+{
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("Type a question first, then press Enter.".to_owned());
+    }
+    let dir = zug_config::ConfigPaths::from_env().dir;
+    let registry =
+        zug_ai::load_registry(&dir).unwrap_or_else(|_| zug_ai::ProviderRegistry::empty());
+    let model = session.model().clone();
+    let (provider_id, model_id) = if model.is_set() {
+        (model.provider.clone(), model.model.clone())
+    } else if let Some(detected) = configured_model(&registry) {
+        (detected.provider, detected.model)
+    } else {
+        return Err(
+            "No AI provider connected \u{2014} add one in Settings (Ctrl+,) \u{2192} AI."
+                .to_owned(),
+        );
+    };
+    let (kind, auth, base_url) = match registry.find_provider(&provider_id) {
+        Some(entry) => (
+            Some(entry.adapter_kind()),
+            Some(entry.auth_style()),
+            entry.effective_base_url(),
+        ),
+        None => (None, None, String::new()),
+    };
+    let store = zug_ai::CredentialManagerStore::new();
+    let api_key = zug_ai::SecretStore::get(&store, &provider_id).map_err(|err| err.to_string())?;
+    let needs_key = auth.is_some_and(|style| style != zug_ai::AuthStyle::None);
+    if api_key.is_none() && (needs_key || registry.find_provider(&provider_id).is_none()) {
+        return Err(format!(
+            "No API key for {provider_id} \u{2014} connect it in Settings (Ctrl+,) \u{2192} AI."
+        ));
+    }
+
+    let do_search = match web_mode {
+        WebSearchMode::On => true,
+        WebSearchMode::Off => false,
+        WebSearchMode::Auto => zug_ai::web_live::needs_web_search(prompt),
+    };
+    let citations = if do_search {
+        zug_ai::web_live::search_web_live(prompt, 4)
+    } else {
+        Vec::new()
+    };
+
+    let mut system_parts = vec![
+        "You are a helpful, concise desktop assistant. Answer naturally in clear, plain language. Use markdown (short lists, tables, or fenced code blocks) only when it genuinely helps answer the user's question."
+            .to_owned(),
+    ];
+    if !citations.is_empty() {
+        system_parts.push(zug_ai::web_live::format_web_grounding(prompt, &citations));
+    }
+
+    let mut user_text = String::new();
+    let mut images = Vec::new();
+    for att in attachments {
+        match att {
+            PendingAttachment::File { label, text, .. } => {
+                user_text.push_str(&format!("[Attached file: {label}]\n{text}\n\n"));
+            }
+            PendingAttachment::Image { mime, bytes, .. } => {
+                images.push(zug_ai::adapter::ImagePart {
+                    mime: mime.clone(),
+                    base64: zug_ai::adapter::encode_base64(bytes),
+                });
+            }
+        }
+    }
+    user_text.push_str(prompt);
+
+    let adapter = zug_ai::adapter_for(&provider_id, kind, auth);
+    let mut messages = session.messages();
+    messages.push(if images.is_empty() {
+        Message::user(user_text)
+    } else {
+        Message::user_with_images(user_text, images)
+    });
+    let request = ChatRequest {
+        model: model_id,
+        messages,
+        temperature: None,
+        reasoning_effort: None,
+        stream: true,
+        system: Some(system_parts.join("\n\n")),
+        conversation_id: Some(session.session_id().to_owned()),
+    };
+    let response = zug_ai::transport::send_chat_stream(
+        adapter.as_ref(),
+        &base_url,
+        &request,
+        api_key.as_ref(),
+        on_delta,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok((response.text, citations))
 }
 
 /// Active inline sub-view of the desktop shell (DESK-04B).
@@ -876,6 +1468,8 @@ pub struct DesktopShell {
     pub focus: FocusHandle,
     /// Inline Quick AI mode (Tab toggles it).
     pub quick_ai: Arc<Mutex<QuickAiState>>,
+    /// UI-thread scroll handle for the Quick AI conversation body (Up/Down keys).
+    pub quick_ai_scroll: gpui::ScrollHandle,
     /// Active inline sub-view (DESK-04B): root search, Quick AI,
     /// Clipboard History or File Search. Pure view state — lab
     /// constructors keep `Root` and never render a sub-view.
@@ -1135,14 +1729,15 @@ mod tests {
         let session = QuickAiSession::new(ModelRef::new("openai", "gpt-4o-mini"));
         // Dry-run CredentialManagerStore reports no key, so this never
         // touches the network: a clear BYOK setup message instead.
-        let err = run_quick_ai("hello", &session).expect_err("no key in dry-run");
+        let err = run_quick_ai("hello", &session, &[], WebSearchMode::Off)
+            .expect_err("no key in dry-run");
         assert!(err.contains("No API key"), "setup prompt: {err}");
         assert!(
             err.contains("Settings"),
             "setup prompt points at Settings: {err}"
         );
         assert_eq!(
-            run_quick_ai("   ", &session).expect_err("empty prompt"),
+            run_quick_ai("   ", &session, &[], WebSearchMode::Off).expect_err("empty prompt"),
             "Type a question first, then press Enter."
         );
         // Async submit on an empty prompt stays offline and sets the hint.
@@ -1347,6 +1942,7 @@ mod tests {
                         exec,
                         Arc::default(),
                         Arc::default(),
+                        false,
                         cx,
                     )
                 })

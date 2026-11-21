@@ -20,7 +20,7 @@ use crate::{app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, wi
 /// `desktop_state` is `Some` only in `LauncherView::desktop` mode:
 /// rows get their click handler from it (never in lab).
 pub fn root_shell(
-    snapshot: StateSnapshot,
+    snapshot: &StateSnapshot,
     toast_text: &str,
     desktop_state: Option<Arc<LabAppState>>,
 ) -> impl IntoElement {
@@ -30,13 +30,13 @@ pub fn root_shell(
         .flex()
         .flex_col()
         .size_full()
-        .child(search_bar(&snapshot))
+        .child(search_bar(snapshot))
         .child(divider())
-        .child(result_list(&snapshot, desktop_state))
+        .child(result_list(snapshot, desktop_state))
         .child(divider())
         .child(footer(toast_text, selected_row));
     if snapshot.actions_open {
-        shell = shell.child(ui_actions::action_panel(&snapshot));
+        shell = shell.child(ui_actions::action_panel(snapshot));
     }
     shell
 }
@@ -156,29 +156,32 @@ pub fn caret() -> impl IntoElement {
         .bg(gpui_color(tokens.color.text_primary))
 }
 
-/// Crisp keycap badge (`kbd_bg`, 1 px `kbd_border`, 4 px radius).
+/// Crisp Raycast-style keycap badge (`kbd_bg`, whisper `kbd_border`, 5 px radius).
 ///
-/// Tight tactile keycap: 20 px tall, 20 px min-width so single symbols
-/// (`↵`, `K`) read as square caps while wider labels (`Ctrl`, `Tab`, `Esc`)
-/// expand naturally with balanced horizontal padding.
+/// Softly filled frosted keycap: 21 px tall, 21 px min-width so single symbols
+/// (`↵`, `K`) read as crisp square caps while wider labels (`Ctrl`, `Tab`, `Esc`)
+/// expand naturally with tight horizontal padding.
 pub fn kbd_chip(label: &str) -> impl IntoElement {
     let tokens = Tokens::get();
+    let is_symbol = label == "\u{21B5}" || label.chars().count() == 1;
+    let font_size = if label == "\u{21B5}" { 12.5 } else { 11.0 };
+    let text_color: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .min_w(px(20.0))
-        .h(px(20.0))
-        .px(px(6.0))
-        .rounded(px(4.0))
+        .min_w(px(21.0))
+        .h(px(21.0))
+        .px(px(if is_symbol { 4.0 } else { 6.0 }))
+        .rounded(px(5.0))
         .bg(gpui_color(tokens.color.kbd_bg))
         .border(px(glass::hairline_thickness()))
         .border_color(gpui_color(tokens.color.kbd_border))
-        .text_size(px(11.0))
+        .text_size(px(font_size))
         .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(tokens.color.text_secondary))
+        .text_color(text_color.opacity(0.84))
         .child(label.to_owned())
 }
 
@@ -227,8 +230,8 @@ pub fn search_bar(snapshot: &StateSnapshot) -> impl IntoElement {
                 .flex_shrink_0()
                 .gap(px(layout.spacing[1]))
                 .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(tokens.color.text_secondary))
                 .child("Quick AI")
                 .child(kbd_chip("Tab")),
         )
@@ -305,7 +308,7 @@ pub fn result_list(
         .flex_1()
         .gap(px(0.0))
         .px(px(layout.spacing[1]))
-        .py(px(layout.spacing[1]))
+        .py(px(layout.spacing[0]))
         .overflow_hidden();
     if snapshot.rows.is_empty() {
         let title = snapshot
@@ -327,9 +330,8 @@ pub fn result_list(
         let title = snapshot
             .sections
             .first()
-            .map(|section| section.title.clone())
-            .unwrap_or_else(|| "Commands".to_owned());
-        list = list.child(section_header(&title));
+            .map_or("Commands", |section| section.title.as_str());
+        list = list.child(section_header(title));
         for row in &snapshot.rows {
             list = list.child(list_row(
                 row,
@@ -342,20 +344,24 @@ pub fn result_list(
         }
         return list;
     }
-    let favorite_ids = search::favorite_ids();
-    let favorites_section = snapshot
+    let favorite_ids = if snapshot
         .sections
         .iter()
-        .any(|section| section.id == "favorites");
-    let mut current: Option<String> = None;
+        .any(|section| section.id == "favorites")
+    {
+        search::favorite_ids()
+    } else {
+        Vec::new()
+    };
+    let mut current = None;
     for row in &snapshot.rows {
-        let title = if favorites_section && favorite_ids.contains(&row.id) {
-            "Favorites".to_owned()
+        let title = if favorite_ids.contains(&row.id) {
+            "Favorites"
         } else {
             search::section_for_tag(&row.tag).1
         };
-        if current.as_deref() != Some(title.as_str()) {
-            list = list.child(section_header(&title));
+        if current != Some(title) {
+            list = list.child(section_header(title));
             current = Some(title);
         }
         list = list.child(list_row(
@@ -380,7 +386,7 @@ pub fn section_header(title: &str) -> impl IntoElement {
         .pt(px(tokens.layout.spacing[1]))
         .pb(px(tokens.layout.spacing[0]))
         .text_size(px(style.size))
-        .font_weight(FontWeight(500.0))
+        .font_weight(FontWeight(style.weight as f32))
         .text_color(gpui_color(tokens.color.text_tertiary))
         .child(title.to_owned())
 }
@@ -444,10 +450,10 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .px(px(layout.spacing[2]))
         .rounded(px(layout.row_radius));
     if selected {
-        // Calm Raycast highlight: neutral translucent white
-        // (`text_primary` at 10%), flat with NO outer border.
+        // Calm Raycast-grade frosted selection pill: soft elevated translucent
+        // highlight (`text_primary` at 11%), flat with NO outer border.
         let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-        row_div = row_div.bg(hl.opacity(0.10));
+        row_div = row_div.bg(hl.opacity(0.11));
     } else {
         row_div = row_div.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
     }
@@ -595,6 +601,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .child(toast_text.to_owned()),
         );
     }
+    let footer_bg: gpui::Hsla = gpui_color(tokens.glass.shadow_outer.color).into();
     div()
         .flex()
         .flex_row()
@@ -603,6 +610,7 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
         .gap(px(layout.spacing[2]))
         .h(px(layout.footer_height))
         .px(px(layout.spacing[3]))
+        .bg(footer_bg.opacity(0.22))
         .child(left)
         .child(
             div()
@@ -614,16 +622,16 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
                 .child(
                     div()
                         .text_size(px(tag.size))
-                        .font_weight(FontWeight(500.0))
+                        .font_weight(FontWeight(600.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(label),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
+                .child(div().px(px(layout.spacing[0])).child(v_divider(14.0)))
                 .child(
                     div()
                         .text_size(px(tag.size))
-                        .font_weight(FontWeight(tag.weight as f32))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .child("Actions"),
                 )

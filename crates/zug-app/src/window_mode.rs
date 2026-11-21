@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(row_icon(), 20.0);
         assert_eq!(row_radius(), 8.0);
         assert_eq!(window_tint_compact(), tokens.color.window_tint_compact);
-        assert_eq!(window_tint_compact_gpui(), gpui::rgba(0x060A_16CC));
+        assert_eq!(window_tint_compact_gpui(), gpui::rgba(0x1015_22D9));
         assert_eq!(target_height(WindowMode::Compact), compact_height());
         assert_eq!(target_height(WindowMode::Expanded), expanded_height());
     }

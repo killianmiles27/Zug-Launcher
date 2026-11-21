@@ -12,6 +12,7 @@
 //! development cannot fight the user's real launcher (AGENTS.md §2.2).
 
 pub mod a11y;
+pub mod ai_settings;
 pub mod animations;
 pub mod app_icons;
 pub mod appearance;
@@ -46,6 +47,7 @@ pub mod tray;
 pub mod tray_host;
 pub mod ui_actions;
 pub mod ui_calc;
+pub mod ui_quick_ai;
 pub mod ui_root;
 pub mod ui_subviews;
 pub mod update;
@@ -68,8 +70,9 @@ use zug_lab::LabAppState;
 use zug_ui::{Rgba, Tokens};
 
 pub use desktop_shell::{map_key_down, DesktopKeyAction};
+use ui_quick_ai::quick_ai_shell;
 use ui_root::{compact_shell, root_shell};
-use ui_subviews::{clipboard_rows_for, clipboard_shell, file_shell, quick_ai_shell};
+use ui_subviews::{clipboard_rows_for, clipboard_shell, file_shell};
 
 /// Window title, also used by the lab layout dump in LAB-02.
 pub const WINDOW_TITLE: &str = "Zug";
@@ -134,7 +137,7 @@ pub struct LauncherView {
     glass_attempted: bool,
     app_state: Option<Arc<LabAppState>>,
     viewed_version: Option<u64>,
-    viewed_snapshot: Option<StateSnapshot>,
+    viewed_snapshot: Option<Arc<StateSnapshot>>,
     /// The CORE-22 Settings window, created lazily on the first
     /// `Open Settings` trigger so views that never open it pay nothing.
     settings: Option<settings::SettingsView>,
@@ -169,10 +172,22 @@ pub struct LauncherView {
     last_visible: bool,
     last_actions_open: bool,
     last_view_tag: u8,
+    last_quick_ai_scroll_seq: u64,
 }
 
 impl Default for LauncherView {
     fn default() -> Self {
+        Self::with_window_mode(ConfigStore::from_env().snapshot().app.compact_mode)
+    }
+}
+
+impl LauncherView {
+    fn with_window_mode(compact_mode: bool) -> Self {
+        let window_mode = if compact_mode {
+            window_mode::WindowModeConfig::compact_with_favorites()
+        } else {
+            window_mode::WindowModeConfig::expanded()
+        };
         Self {
             glass_applied: false,
             glass_attempted: false,
@@ -187,7 +202,7 @@ impl Default for LauncherView {
             last_toast_text: "Ready".to_owned(),
             toast_manager: hud::ToastManager::new(),
             started: Instant::now(),
-            window_mode: Self::configured_window_mode(),
+            window_mode,
             desktop: None,
             opened_at: None,
             view_transition_at: None,
@@ -195,11 +210,9 @@ impl Default for LauncherView {
             last_visible: false,
             last_actions_open: false,
             last_view_tag: 0,
+            last_quick_ai_scroll_seq: 0,
         }
     }
-}
-
-impl LauncherView {
     /// Standalone window: the unified empty-query root shell.
     pub fn new() -> Self {
         Self::default()
@@ -225,6 +238,7 @@ impl LauncherView {
         exec: Arc<Mutex<desktop_exec::DesktopExecContext>>,
         hide_requested: Arc<AtomicBool>,
         quit_requested: Arc<AtomicBool>,
+        compact_mode: bool,
         cx: &mut gpui::Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
@@ -237,11 +251,12 @@ impl LauncherView {
                 quit_requested,
                 focus,
                 quick_ai: Arc::new(Mutex::new(desktop_shell::QuickAiState::new())),
+                quick_ai_scroll: gpui::ScrollHandle::new(),
                 sub_view: desktop_shell::ActiveSubView::Root,
                 clipboard: desktop_shell::ClipboardHistoryState::new(),
                 files: desktop_shell::FileSearchState::new(),
             }),
-            ..Self::default()
+            ..Self::with_window_mode(compact_mode)
         }
     }
 
@@ -304,6 +319,66 @@ impl LauncherView {
             .expect("quick ai lock poisoned")
             .enter(prefill);
         desktop.sub_view = desktop_shell::ActiveSubView::QuickAi;
+    }
+
+    /// Opens Quick AI with a freshly captured screenshot already attached
+    /// (used by the `Alt+PrintScreen` global hotkey).
+    pub fn enter_quick_ai_with_screenshot(&mut self, png_bytes: Vec<u8>) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        {
+            let mut guard = desktop.quick_ai.lock().expect("quick ai lock poisoned");
+            guard.enter("");
+            guard.attach_screenshot_png(png_bytes);
+        }
+        desktop.sub_view = desktop_shell::ActiveSubView::QuickAi;
+    }
+
+    /// Shares the signals the desktop loop can consume without borrowing
+    /// the window or locking the Quick AI conversation.
+    pub fn quick_ai_signals(&self) -> Option<Arc<desktop_shell::QuickAiSignals>> {
+        self.desktop.as_ref().map(|desktop| {
+            Arc::clone(
+                &desktop
+                    .quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .signals,
+            )
+        })
+    }
+
+    /// Repaints streamed text only while Quick AI is on screen.
+    pub fn refresh_quick_ai_stream(&self, cx: &mut Context<Self>) {
+        if self.desktop.as_ref().is_some_and(|desktop| {
+            desktop
+                .quick_ai
+                .lock()
+                .expect("quick ai lock poisoned")
+                .is_active()
+        }) {
+            cx.notify();
+        }
+    }
+
+    /// Attaches an auto-captured screenshot and submits the pending Quick AI prompt.
+    pub fn deliver_screen_capture_and_submit(
+        &mut self,
+        png_bytes: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(desktop) = &self.desktop else {
+            return;
+        };
+        {
+            let mut guard = desktop.quick_ai.lock().expect("quick ai lock poisoned");
+            if let Some(bytes) = png_bytes {
+                guard.attach_screenshot_png(bytes);
+            }
+        }
+        desktop_shell::submit_quick_ai(Arc::clone(&desktop.quick_ai));
+        cx.notify();
     }
 
     /// Routes one per-command hotkey trigger (SRCH-07) to its command.
@@ -434,37 +509,21 @@ impl LauncherView {
     }
 
     /// Snapshot for this frame, re-read only on mutation.
-    fn snapshot_for_render(&mut self) -> StateSnapshot {
+    fn snapshot_for_render(&mut self) -> Arc<StateSnapshot> {
         if let Some(state) = &self.app_state {
             let version = state.version();
             let fresh = self.viewed_version != Some(version);
             if fresh || self.viewed_snapshot.is_none() {
                 let snapshot = state.snapshot();
                 self.viewed_version = Some(version);
-                self.viewed_snapshot = Some(snapshot);
+                self.viewed_snapshot = Some(Arc::new(snapshot));
             }
         } else if self.viewed_snapshot.is_none() {
-            self.viewed_snapshot = Some(search::standalone_snapshot());
+            self.viewed_snapshot = Some(Arc::new(search::standalone_snapshot()));
         }
         self.viewed_snapshot
             .clone()
             .expect("render cache is filled")
-    }
-
-    /// Window mode from the live `config.toml` (`compact_mode`).
-    ///
-    /// Compact carries the favorites strip (`compact_with_favorites`):
-    /// the config has no dedicated "show favorites in compact" key, and
-    /// the strip is the whole point of the mode on an empty query. Reads
-    /// go through `ConfigStore::from_env`, so lab windows read the
-    /// isolated lab config dir, and a missing/invalid file is expanded.
-    fn configured_window_mode() -> window_mode::WindowModeConfig {
-        let store = ConfigStore::from_env();
-        if store.snapshot().app.compact_mode {
-            window_mode::WindowModeConfig::compact_with_favorites()
-        } else {
-            window_mode::WindowModeConfig::expanded()
-        }
     }
 
     /// The CORE-22 Settings window route, latched on the first trigger.
@@ -474,7 +533,11 @@ impl LauncherView {
     /// `config.toml` — where `autostart_row` shows the current
     /// `Open at login` mode (CORE-12) from the platform read.
     fn open_settings_route(&mut self) {
-        if self.settings.is_none() {
+        if let Some(view) = &self.settings {
+            if !self.settings_open {
+                view.state().reload_ai();
+            }
+        } else {
             self.settings = Some(settings::SettingsView::new(Arc::new(
                 ConfigStore::from_env(),
             )));
@@ -1036,7 +1099,6 @@ impl LauncherView {
         else {
             return;
         };
-        let snapshot = state.snapshot();
         // Alt+Space closes the launcher immediately from ANY view
         // (Quick AI, Clipboard History, File Search, Settings, Action Panel, or Root).
         if matches!(action, DesktopKeyAction::CloseLauncher) {
@@ -1055,6 +1117,45 @@ impl LauncherView {
         // the prompt, Backspace deletes, Enter dispatches async, and
         // Esc/Tab returns to root search. Root-search keys are untouched.
         if quick_ai.lock().expect("quick ai lock poisoned").is_active() {
+            let mods = &event.keystroke.modifiers;
+            let key_lc = event.keystroke.key.to_ascii_lowercase();
+            if mods.control && key_lc == "backspace" {
+                quick_ai.lock().expect("quick ai lock poisoned").pop_word();
+                cx.notify();
+                return;
+            }
+            if mods.control && (key_lc == "u" || key_lc == "a") {
+                quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .clear_prompt();
+                cx.notify();
+                return;
+            }
+            if mods.control && key_lc == "v" {
+                quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .paste_from_clipboard();
+                cx.notify();
+                return;
+            }
+            if mods.control && key_lc == "n" {
+                quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .reset_chat();
+                cx.notify();
+                return;
+            }
+            if mods.control && mods.shift && key_lc == "c" {
+                quick_ai
+                    .lock()
+                    .expect("quick ai lock poisoned")
+                    .copy_transcript();
+                cx.notify();
+                return;
+            }
             match action {
                 DesktopKeyAction::Escape | DesktopKeyAction::QuickAi => {
                     quick_ai.lock().expect("quick ai lock poisoned").exit();
@@ -1072,6 +1173,26 @@ impl LauncherView {
                         .lock()
                         .expect("quick ai lock poisoned")
                         .push_text(&text);
+                    cx.notify();
+                }
+                DesktopKeyAction::Up => {
+                    if let Some(desktop) = &self.desktop {
+                        let cur = desktop.quick_ai_scroll.offset();
+                        let next_y = (f32::from(cur.y) + 64.0).min(0.0);
+                        desktop
+                            .quick_ai_scroll
+                            .set_offset(gpui::point(cur.x, px(next_y)));
+                    }
+                    cx.notify();
+                }
+                DesktopKeyAction::Down => {
+                    if let Some(desktop) = &self.desktop {
+                        let cur = desktop.quick_ai_scroll.offset();
+                        let next_y = (f32::from(cur.y) - 64.0).min(0.0);
+                        desktop
+                            .quick_ai_scroll
+                            .set_offset(gpui::point(cur.x, px(next_y)));
+                    }
                     cx.notify();
                 }
                 DesktopKeyAction::Activate => {
@@ -1094,6 +1215,7 @@ impl LauncherView {
             self.handle_file_key(&action, &state, &exec, &hide_requested, cx);
             return;
         }
+        let snapshot = state.snapshot();
         match action {
             DesktopKeyAction::QuickAi => {
                 quick_ai
@@ -1159,6 +1281,20 @@ impl LauncherView {
                     // Settings owns typing: pop its search box, never
                     // the hidden root query behind it.
                     self.pop_settings_char();
+                } else if event.keystroke.modifiers.control {
+                    let mut q = snapshot.query.clone();
+                    let before_chars = q.chars().count();
+                    while q.ends_with(char::is_whitespace) {
+                        q.pop();
+                    }
+                    while !q.is_empty() && !q.ends_with(char::is_whitespace) {
+                        q.pop();
+                    }
+                    let delete_count = before_chars.saturating_sub(q.chars().count());
+                    for _ in 0..delete_count {
+                        let _ = state.press_key("backspace");
+                    }
+                    self.action_selection = 0;
                 } else {
                     let _ = state.press_key("backspace");
                     self.action_selection = 0;
@@ -1432,12 +1568,20 @@ impl Render for LauncherView {
         if let Some(desktop) = &self.desktop {
             let qa = desktop.quick_ai.lock().expect("quick ai lock poisoned");
             if qa.is_active() {
-                if qa.pending {
-                    window.request_animation_frame();
-                }
+                let seq = qa.scroll_to_bottom_seq;
                 drop(qa);
+                if seq != self.last_quick_ai_scroll_seq {
+                    self.last_quick_ai_scroll_seq = seq;
+                    desktop
+                        .quick_ai_scroll
+                        .set_offset(gpui::point(px(0.0), px(-100_000.0)));
+                }
                 return root.child(wrap_content(
-                    quick_ai_shell(Arc::clone(&desktop.quick_ai)).into_any_element(),
+                    quick_ai_shell(
+                        Arc::clone(&desktop.quick_ai),
+                        desktop.quick_ai_scroll.clone(),
+                    )
+                    .into_any_element(),
                 ));
             }
         }
@@ -1539,7 +1683,7 @@ impl Render for LauncherView {
         ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
         root.child(wrap_content(
-            root_shell(snapshot, &toast_text, desktop_state).into_any_element(),
+            root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
         ))
     }
 }
@@ -1617,7 +1761,7 @@ mod tests {
         assert_eq!(view.background(), tokens.color.window_tint);
         assert_eq!(view.border(), tokens.color.glass_border);
         assert_eq!(view.radius(), tokens.layout.window_radius);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0x060A_16B8));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0x1015_22B8));
     }
 
     #[test]
@@ -1722,7 +1866,9 @@ mod tests {
             .update(|cx| {
                 cx.open_window(options, move |_, cx| {
                     cx.new(move |cx| {
-                        LauncherView::desktop(state_open, exec_open, hide_open, quit_open, cx)
+                        LauncherView::desktop(
+                            state_open, exec_open, hide_open, quit_open, false, cx,
+                        )
                     })
                 })
             })
@@ -1769,7 +1915,9 @@ mod tests {
             .update(|cx| {
                 cx.open_window(options, move |_, cx| {
                     cx.new(move |cx| {
-                        LauncherView::desktop(state_open, exec_open, hide_open, quit_open, cx)
+                        LauncherView::desktop(
+                            state_open, exec_open, hide_open, quit_open, false, cx,
+                        )
                     })
                 })
             })

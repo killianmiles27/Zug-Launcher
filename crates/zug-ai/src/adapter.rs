@@ -93,6 +93,19 @@ pub enum Role {
     Assistant,
 }
 
+/// One image attached to a message (multimodal / vision).
+///
+/// `base64` is the raw image bytes encoded with standard base64
+/// ([`encode_base64`]); adapters embed it as a data URL or inline part
+/// so uploads never touch the network seam separately.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// MIME type (`"image/png"`, …).
+    pub mime: String,
+    /// Standard base64 (padded) of the image bytes.
+    pub base64: String,
+}
+
 /// One chat message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -100,6 +113,10 @@ pub struct Message {
     pub role: Role,
     /// Message text.
     pub content: String,
+    /// Attached images (empty for text-only messages; skipped on the
+    /// wire so text-only payloads keep their exact legacy shape).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePart>,
 }
 
 impl Message {
@@ -108,6 +125,7 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            images: Vec::new(),
         }
     }
 
@@ -115,6 +133,42 @@ impl Message {
     pub fn user(content: impl Into<String>) -> Self {
         Self::new(Role::User, content)
     }
+
+    /// User message with attached images.
+    pub fn user_with_images(content: impl Into<String>, images: Vec<ImagePart>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            images,
+        }
+    }
+}
+
+/// Standard base64 (padded) encoding of `bytes`.
+///
+/// Pure and offline; vision adapters use it to build data URLs /
+/// inline image payloads from raw screenshot bytes.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = ((u32::from(chunk[0])) << 16)
+            | ((u32::from(*chunk.get(1).unwrap_or(&0))) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// One chat completion / message request.
@@ -345,6 +399,109 @@ fn chat_messages(request: &ChatRequest) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Wire role string (`"user"` / `"assistant"`; system turns are filtered
+/// out before this is called).
+fn wire_role(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+/// OpenAI / compatible `content`: a plain string when the message has no
+/// images (exact legacy shape), else a parts array with the text first
+/// and one `image_url` data-URL part per image.
+fn openai_content(message: &Message) -> serde_json::Value {
+    if message.images.is_empty() {
+        return serde_json::json!(message.content);
+    }
+    let mut parts = vec![serde_json::json!({"type": "text", "text": message.content})];
+    for image in &message.images {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{};base64,{}", image.mime, image.base64)}
+        }));
+    }
+    serde_json::Value::Array(parts)
+}
+
+/// Anthropic `content`: a plain string when the message has no images,
+/// else image blocks (base64 source) first, then the text block.
+fn anthropic_content(message: &Message) -> serde_json::Value {
+    if message.images.is_empty() {
+        return serde_json::json!(message.content);
+    }
+    let mut parts: Vec<serde_json::Value> = message
+        .images
+        .iter()
+        .map(|image| {
+            serde_json::json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": image.mime, "data": image.base64}
+            })
+        })
+        .collect();
+    parts.push(serde_json::json!({"type": "text", "text": message.content}));
+    serde_json::Value::Array(parts)
+}
+
+/// OpenAI / compatible chat messages (multimodal-aware).
+fn openai_messages(request: &ChatRequest) -> Vec<serde_json::Value> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .map(|message| {
+            serde_json::json!({
+                "role": wire_role(message.role),
+                "content": openai_content(message),
+            })
+        })
+        .collect()
+}
+
+/// Anthropic chat messages (multimodal-aware).
+fn anthropic_messages(request: &ChatRequest) -> Vec<serde_json::Value> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .map(|message| {
+            serde_json::json!({
+                "role": wire_role(message.role),
+                "content": anthropic_content(message),
+            })
+        })
+        .collect()
+}
+
+/// Ollama `/api/chat` messages: plain string content, plus an `images`
+/// array of base64 payloads when the message carries images.
+fn ollama_messages(request: &ChatRequest) -> Vec<serde_json::Value> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .map(|message| {
+            let mut entry = serde_json::json!({
+                "role": wire_role(message.role),
+                "content": message.content,
+            });
+            if !message.images.is_empty() {
+                entry["images"] = serde_json::Value::Array(
+                    message
+                        .images
+                        .iter()
+                        .map(|image| serde_json::Value::String(image.base64.clone()))
+                        .collect(),
+                );
+            }
+            entry
+        })
+        .collect()
+}
+
 /// Reads `usage.prompt_tokens` / `completion_tokens` (OpenAI shape) if present.
 fn openai_usage(body: &serde_json::Value) -> Usage {
     let prompt = body
@@ -570,7 +727,7 @@ impl LlmAdapter for OpenAiAdapter {
         if let Some(system) = request.system.as_deref() {
             messages.push(serde_json::json!({"role": "system", "content": system}));
         }
-        messages.extend(chat_messages(request));
+        messages.extend(openai_messages(request));
         let mut body = serde_json::json!({
             "model": request.model,
             "messages": messages,
@@ -766,7 +923,7 @@ impl LlmAdapter for AnthropicAdapter {
         let mut body = serde_json::json!({
             "model": request.model,
             "max_tokens": 1024,
-            "messages": chat_messages(request),
+            "messages": anthropic_messages(request),
             "stream": request.stream,
         });
         if let Some(system) = request.system.as_deref() {
@@ -869,13 +1026,19 @@ impl LlmAdapter for GeminiAdapter {
             .iter()
             .filter(|message| message.role != Role::System)
             .map(|message| {
+                let mut parts = vec![serde_json::json!({"text": message.content})];
+                for image in &message.images {
+                    parts.push(serde_json::json!({
+                        "inlineData": {"mimeType": image.mime, "data": image.base64}
+                    }));
+                }
                 serde_json::json!({
                     "role": match message.role {
                         Role::User => "user",
                         Role::Assistant => "model",
                         Role::System => "user",
                     },
-                    "parts": [{"text": message.content}],
+                    "parts": parts,
                 })
             })
             .collect();
@@ -1007,11 +1170,20 @@ impl LlmAdapter for CompatAdapter {
     ) -> BuiltRequest {
         let mut headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
         push_auth(&mut headers, self.auth, api_key);
+        if self.provider_id == "opencode-go" || base_url.contains("opencode.ai") {
+            let session_id = request
+                .conversation_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("zug-quick-ai-session");
+            headers.push(("x-opencode-session".to_owned(), session_id.to_owned()));
+            headers.push(("x-opencode-client".to_owned(), "zug-launcher".to_owned()));
+        }
         let mut messages = Vec::new();
         if let Some(system) = request.system.as_deref() {
             messages.push(serde_json::json!({"role": "system", "content": system}));
         }
-        messages.extend(chat_messages(request));
+        messages.extend(openai_messages(request));
         let mut body = serde_json::json!({
             "model": request.model,
             "messages": messages,
@@ -1070,7 +1242,7 @@ impl LlmAdapter for OllamaAdapter {
         if let Some(system) = request.system.as_deref() {
             messages.push(serde_json::json!({"role": "system", "content": system}));
         }
-        messages.extend(chat_messages(request));
+        messages.extend(ollama_messages(request));
         let mut body = serde_json::json!({
             "model": request.model,
             "messages": messages,
@@ -1231,6 +1403,14 @@ pub fn adapter_for(
     let needle = provider_id.trim().to_ascii_lowercase();
     if let Some(resolved) = kind {
         return match resolved {
+            // `OpenAiAdapter` is literally for `"openai"`: a subscription /
+            // proxy endpoint that only declares the OpenAI wire format
+            // (e.g. `"openai-codex"`) gets a compat adapter so the
+            // provider id — and not the wire kind — names the adapter.
+            // The wire shape is identical (Chat Completions + Bearer).
+            AdapterKind::OpenAi if needle != "openai" => {
+                Box::new(CompatAdapter::bearer(leak_id(&needle)))
+            }
             AdapterKind::OpenAi => Box::new(OpenAiAdapter),
             AdapterKind::Anthropic => Box::new(AnthropicAdapter),
             AdapterKind::Gemini => Box::new(GeminiAdapter),
@@ -1548,5 +1728,128 @@ mod tests {
         let label = request_label("https://api.openai.com/v1/models?key=secret");
         assert!(!label.contains("secret"));
         assert!(label.contains("api.openai.com"));
+    }
+
+    fn image_request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![Message::user_with_images(
+                "what is in this image?",
+                vec![ImagePart {
+                    mime: "image/png".to_owned(),
+                    base64: "iVBORw==".to_owned(),
+                }],
+            )],
+            ..ChatRequest::single("m", "placeholder")
+        }
+    }
+
+    #[test]
+    fn encode_base64_matches_known_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[251, 255]), "+/8=");
+    }
+
+    #[test]
+    fn openai_and_compat_embed_images_as_data_urls() {
+        for adapter in [
+            &OpenAiAdapter as &dyn LlmAdapter,
+            &CompatAdapter::bearer("openrouter") as &dyn LlmAdapter,
+        ] {
+            let built = adapter.build_chat("https://example.com/v1", &image_request(), None);
+            let content = &built.body["messages"][0]["content"];
+            assert_eq!(content[0]["type"], "text");
+            assert_eq!(content[0]["text"], "what is in this image?");
+            assert_eq!(content[1]["type"], "image_url");
+            assert_eq!(
+                content[1]["image_url"]["url"],
+                "data:image/png;base64,iVBORw=="
+            );
+        }
+        // Text-only messages keep the plain-string shape.
+        let built = OpenAiAdapter.build_chat(
+            "https://example.com/v1",
+            &ChatRequest::single("m", "hello"),
+            None,
+        );
+        assert_eq!(built.body["messages"][0]["content"], "hello");
+        assert!(built.body["messages"][0]["content"].is_string());
+    }
+
+    #[test]
+    fn anthropic_embeds_images_as_base64_blocks_first() {
+        let built = AnthropicAdapter.build_chat("https://example.com/v1", &image_request(), None);
+        let content = &built.body["messages"][0]["content"];
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], "iVBORw==");
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "what is in this image?");
+        let plain = AnthropicAdapter.build_chat(
+            "https://example.com/v1",
+            &ChatRequest::single("m", "hello"),
+            None,
+        );
+        assert_eq!(plain.body["messages"][0]["content"], "hello");
+    }
+
+    #[test]
+    fn gemini_appends_inline_data_parts() {
+        let built = GeminiAdapter.build_chat("https://example.com/v1", &image_request(), None);
+        let parts = &built.body["contents"][0]["parts"];
+        assert_eq!(parts[0]["text"], "what is in this image?");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "iVBORw==");
+        let plain = GeminiAdapter.build_chat(
+            "https://example.com/v1",
+            &ChatRequest::single("m", "hello"),
+            None,
+        );
+        assert_eq!(
+            plain.body["contents"][0]["parts"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(plain.body["contents"][0]["parts"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn ollama_adds_images_array_only_with_images() {
+        let built = OllamaAdapter.build_chat("http://localhost:11434", &image_request(), None);
+        let message = &built.body["messages"][0];
+        assert_eq!(message["content"], "what is in this image?");
+        assert_eq!(message["images"], serde_json::json!(["iVBORw=="]));
+        let plain = OllamaAdapter.build_chat(
+            "http://localhost:11434",
+            &ChatRequest::single("m", "hello"),
+            None,
+        );
+        assert!(plain.body["messages"][0].get("images").is_none());
+        assert_eq!(plain.body["messages"][0]["content"], "hello");
+    }
+
+    #[test]
+    fn message_images_skip_serialization_when_empty() {
+        let plain = serde_json::to_string(&Message::user("hi")).unwrap();
+        assert_eq!(plain, r#"{"role":"user","content":"hi"}"#);
+        let with_image = serde_json::to_string(&Message::user_with_images(
+            "hi",
+            vec![ImagePart {
+                mime: "image/png".to_owned(),
+                base64: "AA==".to_owned(),
+            }],
+        ))
+        .unwrap();
+        let roundtripped: Message = serde_json::from_str(&with_image).unwrap();
+        assert_eq!(roundtripped.images.len(), 1);
+        assert_eq!(roundtripped.images[0].mime, "image/png");
+        // Legacy JSON without `images` still parses.
+        let parsed: Message = serde_json::from_str(r#"{"role":"user","content":"hi"}"#).unwrap();
+        assert!(parsed.images.is_empty());
     }
 }

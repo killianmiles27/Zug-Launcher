@@ -3,21 +3,21 @@
 # Colours: "#RRGGBB" or "#RRGGBBAA". Sizes: logical px at 100% scale. Durations: ms.
 
 [color]
-window_tint          = "#060A16B8"   # navy-black, 72% over DWM acrylic
-window_tint_compact  = "#060A16CC"   # 80%, bar-only mode reads denser
-glass_border         = "#FFFFFF1A"   # outer 1px hairline, neutral-cool 10%
-glass_rim_top        = "#FFFFFF14"   # 1px inner rim, top-lit, 7.8% → fades to 0 at glass_rim_fade
-glass_sheen          = "#4C8DFF0A"   # 135° sheen in upper-left, 4% → transparent
+window_tint          = "#101522B8"   # luminous obsidian-navy, 72% over DWM acrylic
+window_tint_compact  = "#101522D9"   # 85%, bar-only mode & overlays read denser
+glass_border         = "#FFFFFF1C"   # outer 1px hairline, neutral-cool 11%
+glass_rim_top        = "#FFFFFF22"   # 1px inner rim, top-lit, 13% → fades to 0 at glass_rim_fade
+glass_sheen          = "#4C8DFF0C"   # 135° sheen in upper-left, 4.7% → transparent
 accent               = "#4C8DFF"     # glacier blue (replaces Raycast red)
 accent_strong        = "#2F6BFF"     # pressed / focus ring
 accent_soft          = "#4C8DFF2E"   # selected row background, 18%
-row_hover            = "#FFFFFF0D"
-text_primary         = "#E9EEF8"
-text_secondary       = "#9AA6BC"
-text_tertiary        = "#66728A"
-divider              = "#FFFFFF12"
-kbd_bg               = "#FFFFFF0F"
-kbd_border           = "#FFFFFF1F"
+row_hover            = "#FFFFFF0E"
+text_primary         = "#F1F5FC"
+text_secondary       = "#A3AFC4"
+text_tertiary        = "#7E8AA0"
+divider              = "#FFFFFF18"
+kbd_bg               = "#FFFFFF18"
+kbd_border           = "#FFFFFF14"
 tag_bg               = "#4C8DFF29"
 tag_text             = "#8FB5FF"
 danger               = "#FF5C6C"

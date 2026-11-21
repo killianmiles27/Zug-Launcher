@@ -542,9 +542,9 @@ impl NoActivateOutcome {
 /// the workspace (docs tooling, `cargo check --target` experiments) still links.
 #[cfg(windows)]
 pub use win::{
-    apply_no_activate, client_rect, foreground_window, frame_delta, is_visible, place_no_activate,
-    process_windows, restore_foreground, show_no_activate, window_ex_style, window_rect,
-    window_title, WindowRect,
+    apply_no_activate, client_rect, foreground_window, frame_delta, is_screenshot_overlay_window,
+    is_visible, place_no_activate, process_windows, restore_foreground, show_no_activate,
+    window_ex_style, window_rect, window_title, WindowRect,
 };
 
 /// Constants mirrored from `windows::Win32::UI::WindowsAndMessaging`, kept
@@ -620,6 +620,36 @@ mod win {
     pub fn foreground_window() -> Option<isize> {
         let hwnd = unsafe { GetForegroundWindow() };
         (hwnd.0 as isize != 0).then(|| as_isize(hwnd))
+    }
+
+    /// Returns `true` when `hwnd` belongs to Windows Snipping Tool / Screen
+    /// Clipping overlay (`Win+Shift+S`) so the launcher stays visible while
+    /// the user takes a screenshot of it.
+    pub fn is_screenshot_overlay_window(hwnd: isize) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
+        let handle = hwnd_of(hwnd);
+        let mut class_buf = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(handle, &mut class_buf) };
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+        let mut title_buf = [0u16; 128];
+        let title_len = unsafe { GetWindowTextW(handle, &mut title_buf) };
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            String::new()
+        };
+        let title_lc = title.to_ascii_lowercase();
+        title_lc.contains("snipping tool")
+            || title_lc.contains("screen snipping")
+            || title_lc.contains("screen sketch")
+            || (class_name == "Windows.UI.Core.CoreWindow"
+                && (title_lc.is_empty()
+                    || title_lc.contains("snip")
+                    || title_lc.contains("screen")))
     }
 
     /// Restores `hwnd` as the foreground window (used after a lab window opened).

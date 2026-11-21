@@ -17,7 +17,8 @@
 //! High-level helpers ([`send_chat`], [`crate::picker::fetch_models`]) sit
 //! on top of the seam and are themselves fully testable offline.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::{
     adapter::{request_label, BuiltRequest, ChatResponse, LlmAdapter},
@@ -210,16 +211,51 @@ impl HttpTransport for MockTransport {
 #[derive(Debug, Default)]
 pub struct ReqwestTransport;
 
+pub(crate) struct PooledClient {
+    client: OnceLock<reqwest::blocking::Client>,
+    initialization: Mutex<()>,
+    timeout: Duration,
+}
+
+impl PooledClient {
+    // Blocking client timeouts apply to individual reads. A request-level
+    // timeout would also impose a deadline on the entire streaming body.
+    pub(crate) const fn new(timeout_secs: u64) -> Self {
+        Self {
+            client: OnceLock::new(),
+            initialization: Mutex::new(()),
+            timeout: Duration::from_secs(timeout_secs),
+        }
+    }
+
+    pub(crate) fn get(&self) -> reqwest::Result<&reqwest::blocking::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let _initialization = self
+            .initialization
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(client) = self.client.get() {
+            return Ok(client);
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(self.timeout)
+            .build()?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+
 impl ReqwestTransport {
     /// The production transport (stateless).
     pub fn new() -> Self {
         Self
     }
 
-    fn client(&self) -> Result<reqwest::blocking::Client, AiError> {
-        reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
+    fn client(&self) -> Result<&'static reqwest::blocking::Client, AiError> {
+        static CLIENT: PooledClient = PooledClient::new(60);
+        CLIENT
+            .get()
             .map_err(|err| AiError::network(format!("client build failed: {err}")))
     }
 
@@ -254,12 +290,22 @@ impl HttpTransport for ReqwestTransport {
             .text()
             .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
         if !status.is_success() {
-            // The status + label only; never the body (it may echo input).
-            return Err(AiError::network(format!(
-                "POST {} returned {}",
-                request_label(&request.url),
-                status.as_u16()
-            )));
+            // Surface a short safe error message (e.g. JSON `error.message`)
+            // without echoing full payloads or credentials.
+            let detail = extract_safe_error_detail(&text);
+            let msg = match detail {
+                Some(reason) => format!(
+                    "POST {} returned {}: {reason}",
+                    request_label(&request.url),
+                    status.as_u16()
+                ),
+                None => format!(
+                    "POST {} returned {}",
+                    request_label(&request.url),
+                    status.as_u16()
+                ),
+            };
+            return Err(AiError::network(msg));
         }
         Ok(text)
     }
@@ -312,6 +358,156 @@ pub fn send_chat(
         parsed.model = request.model.clone();
     }
     Ok(parsed)
+}
+
+/// Sends one chat request with `stream: true`, invoking `on_delta` for each
+/// incremental text chunk as SSE / NDJSON lines arrive. Falls back cleanly
+/// to non-streaming JSON parsing if the provider responds with a single JSON
+/// body. Dry-run gated: refuses live network calls under lab/dry-run.
+pub fn send_chat_stream<F>(
+    adapter: &dyn LlmAdapter,
+    base_url: &str,
+    request: &crate::adapter::ChatRequest,
+    api_key: Option<&crate::secret::SecretBuf>,
+    mut on_delta: F,
+) -> Result<ChatResponse, AiError>
+where
+    F: FnMut(&str),
+{
+    let mut streamed_req = request.clone();
+    streamed_req.stream = true;
+    let built = adapter.build_chat(base_url, &streamed_req, api_key);
+    if zug_platform::skip_if_dry_run(
+        "HttpPostStream",
+        format!("url={}", request_label(&built.url)),
+    ) {
+        return Err(AiError::offline(format!(
+            "live stream POST blocked in dry-run/lab for {}",
+            request_label(&built.url)
+        )));
+    }
+    static CLIENT: PooledClient = PooledClient::new(90);
+    let client = CLIENT
+        .get()
+        .map_err(|err| AiError::network(format!("client build failed: {err}")))?;
+    let mut builder = client.post(&built.url).json(&built.body);
+    for (name, value) in &built.headers {
+        builder = builder.header(name, value);
+    }
+    let response = builder.send().map_err(|err| {
+        AiError::network(format!("POST {} failed: {err}", request_label(&built.url)))
+    })?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !status.is_success() {
+        let text = response.text().unwrap_or_default();
+        let detail = extract_safe_error_detail(&text);
+        let msg = match detail {
+            Some(reason) => format!(
+                "POST {} returned {}: {reason}",
+                request_label(&built.url),
+                status.as_u16()
+            ),
+            None => format!(
+                "POST {} returned {}",
+                request_label(&built.url),
+                status.as_u16()
+            ),
+        };
+        return Err(AiError::network(msg));
+    }
+    // If the provider ignored `stream: true` and returned a regular JSON object, parse it directly.
+    if content_type.contains("application/json") && !content_type.contains("ndjson") {
+        let raw = response
+            .text()
+            .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        let mut parsed = adapter.parse_chat(&value)?;
+        if parsed.model.trim().is_empty() {
+            parsed.model = request.model.clone();
+        }
+        if !parsed.text.is_empty() {
+            on_delta(&parsed.text);
+        }
+        return Ok(parsed);
+    }
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(response);
+    let mut full_text = String::new();
+    let mut event_buf = String::new();
+    for line_res in reader.lines() {
+        let line =
+            line_res.map_err(|err| AiError::network(format!("stream read interrupted: {err}")))?;
+        if line.is_empty() {
+            if !event_buf.is_empty() {
+                for delta in adapter.parse_sse_text(&event_buf) {
+                    if !delta.text.is_empty() {
+                        full_text.push_str(&delta.text);
+                        on_delta(&delta.text);
+                    }
+                }
+                event_buf.clear();
+            }
+            continue;
+        }
+        if line.starts_with('{') {
+            // NDJSON (e.g. Ollama `/api/chat`)
+            for delta in adapter.parse_sse_text(&line) {
+                if !delta.text.is_empty() {
+                    full_text.push_str(&delta.text);
+                    on_delta(&delta.text);
+                }
+            }
+        } else {
+            event_buf.push_str(&line);
+            event_buf.push('\n');
+        }
+    }
+    if !event_buf.is_empty() {
+        for delta in adapter.parse_sse_text(&event_buf) {
+            if !delta.text.is_empty() {
+                full_text.push_str(&delta.text);
+                on_delta(&delta.text);
+            }
+        }
+    }
+    Ok(ChatResponse {
+        text: full_text,
+        model: request.model.clone(),
+        usage: crate::adapter::Usage::default(),
+    })
+}
+
+fn extract_safe_error_detail(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| trimmed.to_owned());
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = single_line.chars().take(180).collect();
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
+    }
 }
 
 #[cfg(test)]

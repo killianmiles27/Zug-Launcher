@@ -27,11 +27,15 @@
 //! offline-testable: tests feed canned provider JSON and assert on
 //! [`ModelInfo`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{adapter::AdapterKind, transport::HttpTransport, AiError};
+use crate::{
+    adapter::AdapterKind, presets::curated_models_for, secret::SecretBuf, transport::HttpTransport,
+    AiError,
+};
 
 /// Which launcher surface wants a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -437,6 +441,110 @@ pub fn fetch_models(
     parse_models_body(ModelListKind::for_adapter(adapter.kind()), &body)
 }
 
+/// Best-effort model discovery with a short timeout.
+///
+/// Transport used by [`discover_models_live`]: same dry-run guard as
+/// [`crate::transport::ReqwestTransport`], but a 3-second timeout so a
+/// hung `/models` endpoint never blocks the picker.
+#[derive(Debug, Default)]
+struct ShortTimeoutTransport;
+
+impl ModelListTransport for ShortTimeoutTransport {
+    fn list_models(
+        &self,
+        adapter: &dyn crate::adapter::LlmAdapter,
+        base_url: &str,
+        headers: &[(String, String)],
+    ) -> Result<String, AiError> {
+        let url = adapter.models_url(base_url);
+        if zug_platform::skip_if_dry_run(
+            "HttpGet",
+            format!("url={}", crate::adapter::request_label(&url)),
+        ) {
+            return Err(AiError::offline(format!(
+                "live GET blocked in dry-run/lab for {}",
+                crate::adapter::request_label(&url)
+            )));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|err| AiError::network(format!("client build failed: {err}")))?;
+        let mut builder = client.get(&url);
+        for (name, value) in headers {
+            builder = builder.header(name, value);
+        }
+        let response = builder.send().map_err(|err| {
+            AiError::network(format!(
+                "GET {} failed: {err}",
+                crate::adapter::request_label(&url)
+            ))
+        })?;
+        let status = response.status();
+        let text = response
+            .text()
+            .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
+        if !status.is_success() {
+            return Err(AiError::network(format!(
+                "GET {} returned {}",
+                crate::adapter::request_label(&url),
+                status.as_u16()
+            )));
+        }
+        Ok(text)
+    }
+}
+
+/// Discovers model ids for a provider, best-effort.
+///
+/// In dry-run/lab this is a pure function returning
+/// [`curated_models_for`]. Outside dry-run it tries the provider's
+/// `/models` endpoint (short timeout, auth header from the preset) and
+/// returns the live ids sorted + deduped when the provider answers;
+/// on any failure — or when the response lists nothing — it falls back
+/// to the curated list. Never errors.
+pub fn discover_models_live(
+    provider_id: &str,
+    base_url: &str,
+    api_key: Option<&SecretBuf>,
+    adapter_kind: AdapterKind,
+) -> Vec<String> {
+    let curated: Vec<String> = curated_models_for(provider_id)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if zug_platform::dry_run_enabled() {
+        return curated;
+    }
+    let base = if base_url.trim().is_empty() {
+        crate::presets::preset(provider_id)
+            .map(|preset| preset.base_url.to_owned())
+            .unwrap_or_default()
+    } else {
+        base_url.to_owned()
+    };
+    if base.trim().is_empty() {
+        return curated;
+    }
+    let auth = crate::presets::preset(provider_id)
+        .map(|preset| preset.auth)
+        .unwrap_or(crate::presets::AuthStyle::Bearer);
+    let adapter = crate::adapter::adapter_for(provider_id, Some(adapter_kind), Some(auth));
+    let mut headers: Vec<(String, String)> = Vec::new();
+    crate::adapter::push_auth(&mut headers, auth, api_key);
+    let transport = ShortTimeoutTransport;
+    match fetch_models(&transport, &*adapter, &base, &headers) {
+        Ok(models) if !models.is_empty() => models
+            .into_iter()
+            .map(|model| model.id)
+            .filter(|id| !id.is_empty())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        _ => curated,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,5 +722,35 @@ summarize = { provider = "openai", model = "gpt-4o-mini" }
         .unwrap();
         assert_eq!(models[0].id, "llama3.1");
         assert!(ollama_transport.requests()[0].url.ends_with("/api/tags"));
+    }
+
+    #[test]
+    fn discover_models_live_returns_curated_under_dry_run() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        // No network, no transport: dry-run short-circuits to curated.
+        let discovered = discover_models_live(
+            "openai-codex",
+            "https://chatgpt.com/backend-api/codex",
+            Some(&crate::secret::SecretBuf::from_text("key-never-sent")),
+            AdapterKind::OpenAi,
+        );
+        assert!(!discovered.is_empty());
+        assert_eq!(
+            discovered,
+            crate::presets::curated_models_for("openai-codex")
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            discover_models_live("unknown-provider", "", None, AdapterKind::OpenAiCompatible)
+                .is_empty()
+        );
+        match prior {
+            Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
     }
 }

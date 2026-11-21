@@ -38,10 +38,11 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc,
-};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::mpsc;
+#[cfg(windows)]
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 // ── Virtual keys (mirrors `windows::Win32::UI::Input::KeyboardAndMouse`) ──
@@ -590,7 +591,8 @@ pub struct HotkeyHandle {
     def: HotkeyDef,
     kind: RegistrationKind,
     hotkey_id: i32,
-    shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
     receiver: mpsc::Receiver<HotkeyTrigger>,
 }
@@ -614,17 +616,13 @@ impl HotkeyHandle {
     }
 
     /// Explicit shutdown (also happens on drop).
-    pub fn close(mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+    pub fn close(self) {}
 }
 
 impl Drop for HotkeyHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        #[cfg(windows)]
+        signal_shutdown(&self.shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -685,7 +683,7 @@ pub fn register_hotkey(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> {
 fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> {
     let (tx, rx) = mpsc::channel::<HotkeyTrigger>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<RegistrationKind, HotkeyError>>();
-    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown = Arc::new(shutdown_event()?);
     let thread_shutdown = Arc::clone(&shutdown);
     let handle = std::thread::spawn(move || {
         hotkey_thread(def, tx, thread_shutdown, ready_tx);
@@ -710,6 +708,31 @@ fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> 
             })
         }
     }
+}
+
+#[cfg(windows)]
+fn shutdown_event() -> Result<OwnedHandle, HotkeyError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::CreateEventW;
+
+    // SAFETY: an unnamed event with default security attributes needs no pointers.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|err| {
+        HotkeyError::Win32 {
+            api: "CreateEventW".to_owned(),
+            win32_code: err.code().0 as u32 & 0xffff,
+        }
+    })?;
+    // SAFETY: CreateEventW returned a new handle that must be closed once.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+#[cfg(windows)]
+fn signal_shutdown(event: &OwnedHandle) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Threading::SetEvent;
+
+    // SAFETY: the owned event stays open through the signal and the worker join.
+    let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
 }
 
 // ── Windows hotkey thread (RegisterHotKey + WH_KEYBOARD_LL fallback) ──
@@ -756,7 +779,7 @@ fn current_held_keys(def: HotkeyDef) -> Vec<(u32, bool)> {
 fn hotkey_thread(
     def: HotkeyDef,
     tx: mpsc::Sender<HotkeyTrigger>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: Arc<OwnedHandle>,
     ready_tx: mpsc::Sender<Result<RegistrationKind, HotkeyError>>,
 ) {
     use windows::core::w;
@@ -799,41 +822,46 @@ fn hotkey_thread(
     };
 
     let mods = HOT_KEY_MODIFIERS(def.win32_modifiers());
+    // Prefer `WH_KEYBOARD_LL` as the primary detector so holding a modifier
+    // (e.g. Alt) and pressing the trigger key (Space) repeatedly toggles
+    // every time without releasing Alt, while still filtering OS auto-repeat
+    // and injected events. We also attempt `RegisterHotKey` on the same
+    // thread as a secondary fallback for elevated foreground windows (UIPI
+    // skips our non-elevated LL hook, so `RegisterHotKey` catches those; for
+    // normal windows `low_level_proc` swallows `Triggered`/`RepeatSuppressed`
+    // with `LRESULT(1)` so `RegisterHotKey` never double-fires).
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_proc), None, 0) };
     let registered = unsafe { RegisterHotKey(Some(hwnd), LAUNCHER_HOTKEY_ID, mods, def.vk) };
-    match registered {
-        Ok(()) => {
-            let _ = ready_tx.send(Ok(RegistrationKind::RegisterHotKey));
-            run_message_loop(hwnd, def, tx, &shutdown, None);
+    match hook {
+        Ok(hook) => {
+            let _ = ready_tx.send(Ok(RegistrationKind::LowLevelHook));
+            // Reconcile initially held modifiers/main key so the first
+            // events after install see the real keyboard state (see
+            // `seed_held_keys`). Best-effort: keys may move between
+            // the snapshot and hook installation; later transitions
+            // reconcile.
+            let initial = current_held_keys(def);
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = Some(HookCtx {
+                    machine: HotkeyStateMachine::with_held_keys(def, &initial),
+                    tx: tx.clone(),
+                    def,
+                });
+            });
+            run_message_loop(def, tx, &shutdown, Some(hook));
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         }
         Err(_) => {
-            let code = unsafe { GetLastError() }.0;
-            // Preferred fallback per spec: WH_KEYBOARD_LL when the combo is
-            // already owned. Other RegisterHotKey failures also try the hook;
-            // if the hook fails too, surface the original Windows code.
-            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_proc), None, 0) };
-            match hook {
-                Ok(hook) => {
-                    let _ = ready_tx.send(Ok(RegistrationKind::LowLevelHook));
-                    // Reconcile initially held modifiers/main key so the first
-                    // events after install see the real keyboard state (see
-                    // `seed_held_keys`). Best-effort: keys may move between
-                    // the snapshot and hook installation; later transitions
-                    // reconcile.
-                    let initial = current_held_keys(def);
-                    HOOK_CTX.with(|cell| {
-                        *cell.borrow_mut() = Some(HookCtx {
-                            machine: HotkeyStateMachine::with_held_keys(def, &initial),
-                            tx: tx.clone(),
-                            def,
-                        });
-                    });
-                    run_message_loop(hwnd, def, tx, &shutdown, Some(hook));
-                    HOOK_CTX.with(|cell| {
-                        *cell.borrow_mut() = None;
-                    });
+            let hook_code = unsafe { GetLastError() }.0;
+            match registered {
+                Ok(()) => {
+                    let _ = ready_tx.send(Ok(RegistrationKind::RegisterHotKey));
+                    run_message_loop(def, tx, &shutdown, None);
                 }
                 Err(_) => {
-                    let hook_code = unsafe { GetLastError() }.0;
+                    let code = unsafe { GetLastError() }.0;
                     let detail = if is_already_registered(code) {
                         describe_conflict(def, code)
                     } else {
@@ -866,63 +894,52 @@ fn hotkey_thread(
 
 #[cfg(windows)]
 fn run_message_loop(
-    _hwnd: windows::Win32::Foundation::HWND,
     def: HotkeyDef,
     tx: mpsc::Sender<HotkeyTrigger>,
-    shutdown: &Arc<AtomicBool>,
+    shutdown: &OwnedHandle,
     hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK>,
 ) {
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::INFINITE;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, TranslateMessage, UnhookWindowsHookEx, PM_REMOVE,
-        WM_HOTKEY, WM_QUIT,
+        DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, TranslateMessage,
+        UnhookWindowsHookEx, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY, WM_QUIT,
     };
     let kind = if hook.is_some() {
         RegistrationKind::LowLevelHook
     } else {
         RegistrationKind::RegisterHotKey
     };
-    // Polling pump: PeekMessageW drives the low-level hook on this thread
-    // (WH_KEYBOARD_LL requires the installing thread to pump), while WM_HOTKEY
-    // arrives via the same queue on the hotkey path. Polling (rather than a
-    // blocking GetMessageW) lets Drop shut down by flag + join within ~5 ms
-    // without needing a cross-thread WM_QUIT. Shutdown is checked inside
-    // the drain loop and WM_QUIT breaks the outer loop, so a busy queue can
-    // never stall Drop/close.
-    'outer: loop {
-        if shutdown.load(Ordering::Relaxed) {
+    let handles = [HANDLE(shutdown.as_raw_handle())];
+    loop {
+        // SAFETY: the event remains owned for the duration of the wait.
+        let ready = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        // The event has priority over queued input, even when the queue is busy.
+        if ready.0 != WAIT_OBJECT_0.0 + 1 {
             break;
         }
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break 'outer;
-            }
-            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-            // SAFETY: `msg` is valid storage for one retrieved message.
-            let has = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
-            if !has.as_bool() {
-                break;
-            }
-            if msg.message == WM_QUIT {
-                break 'outer;
-            }
-            if msg.message == WM_HOTKEY {
-                let id = msg.wParam.0 as i32;
-                if id == LAUNCHER_HOTKEY_ID {
-                    // Unbounded channel: send never blocks the pump thread.
-                    let _ = tx.send(HotkeyTrigger { def, kind });
-                }
-            } else {
-                // SAFETY: `msg` was filled by PeekMessageW above.
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    let _ = DispatchMessageW(&msg);
-                }
-            }
+        let mut msg = MSG::default();
+        // SAFETY: `msg` is valid storage. Peek also dispatches sent messages,
+        // including low-level hook callbacks that have no posted message.
+        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            continue;
         }
-        if shutdown.load(Ordering::Relaxed) {
+        if msg.message == WM_QUIT {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        if msg.message == WM_HOTKEY {
+            if msg.wParam.0 as i32 == LAUNCHER_HOTKEY_ID {
+                let _ = tx.send(HotkeyTrigger { def, kind });
+            }
+        } else {
+            // SAFETY: `msg` was filled by PeekMessageW above.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
     }
     // Unhook here while still on the installing thread (the hook was
     // installed on this thread, so it must be removed from it).
@@ -985,25 +1002,93 @@ unsafe extern "system" fn low_level_proc(
         }
     };
     let event = KeyEvent { vk, flags, down };
+    let mut swallow = false;
     HOOK_CTX.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             if let Some(ctx) = slot.as_mut() {
-                if ctx.machine.feed(event) == HotkeyOutcome::Triggered {
-                    let _ = ctx.tx.send(HotkeyTrigger {
-                        def: ctx.def,
-                        kind: RegistrationKind::LowLevelHook,
-                    });
+                match ctx.machine.feed(event) {
+                    HotkeyOutcome::Triggered => {
+                        let _ = ctx.tx.send(HotkeyTrigger {
+                            def: ctx.def,
+                            kind: RegistrationKind::LowLevelHook,
+                        });
+                        swallow = true;
+                    }
+                    HotkeyOutcome::RepeatSuppressed => {
+                        swallow = true;
+                    }
+                    _ => {}
                 }
             }
         }
     });
-    // SAFETY: always chain so the message reaches the foreground app.
+    if swallow {
+        // Swallow the matched trigger keydown (and its auto-repeats) so the
+        // foreground app never opens the Alt+Space system menu and
+        // `RegisterHotKey` does not double-fire. Keyups and modifiers still
+        // chain normally below.
+        return windows::Win32::Foundation::LRESULT(1);
+    }
+    // SAFETY: always chain non-swallowed events so modifier state stays synced.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn pump_dispatches_queued_hotkey_and_wakes_for_shutdown() {
+        use std::time::Duration;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
+        };
+
+        let def = HotkeyDef::launcher_default();
+        let shutdown = Arc::new(shutdown_event().expect("test event"));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (trigger_tx, trigger_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut msg = MSG::default();
+            // SAFETY: create this thread's message queue before publishing its ID.
+            let id = unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                GetCurrentThreadId()
+            };
+            ready_tx.send(id).unwrap();
+            run_message_loop(def, trigger_tx, &worker_shutdown, None);
+        });
+        let deadline = Duration::from_secs(2);
+        let id = ready_rx.recv_timeout(deadline).expect("pump ready");
+        // SAFETY: the test owns this private message queue. No hotkey is registered.
+        let posted = unsafe {
+            PostThreadMessageW(
+                id,
+                WM_HOTKEY,
+                WPARAM(LAUNCHER_HOTKEY_ID as usize),
+                LPARAM(0),
+            )
+        };
+        let received = trigger_rx.recv_timeout(deadline);
+        signal_shutdown(&shutdown);
+        assert_eq!(
+            trigger_rx.recv_timeout(deadline),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        worker.join().expect("pump exited");
+        posted.expect("test message posted");
+        assert_eq!(
+            received,
+            Ok(HotkeyTrigger {
+                def,
+                kind: RegistrationKind::RegisterHotKey,
+            })
+        );
+    }
 
     fn alt_space() -> HotkeyStateMachine {
         HotkeyStateMachine::launcher()
@@ -1026,6 +1111,25 @@ mod tests {
             HotkeyOutcome::Triggered
         );
         assert_eq!(m.feed(KeyEvent::keyup(VK_SPACE)), HotkeyOutcome::Ignored);
+        assert_eq!(m.feed(KeyEvent::keyup(VK_LMENU)), HotkeyOutcome::Ignored);
+    }
+
+    #[test]
+    fn rapid_repeated_space_toggles_while_alt_held() {
+        let mut m = alt_space();
+        assert_eq!(m.feed(KeyEvent::keydown(VK_LMENU)), HotkeyOutcome::Ignored);
+        for _ in 0..5 {
+            assert_eq!(
+                m.feed(KeyEvent::keydown(VK_SPACE)),
+                HotkeyOutcome::Triggered
+            );
+            // Holding Space briefly produces OS auto-repeat; still suppressed.
+            assert_eq!(
+                m.feed(KeyEvent::keydown(VK_SPACE)),
+                HotkeyOutcome::RepeatSuppressed
+            );
+            assert_eq!(m.feed(KeyEvent::keyup(VK_SPACE)), HotkeyOutcome::Ignored);
+        }
         assert_eq!(m.feed(KeyEvent::keyup(VK_LMENU)), HotkeyOutcome::Ignored);
     }
 

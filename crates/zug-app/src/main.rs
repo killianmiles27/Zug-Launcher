@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui::{px, size, App, AppContext, Application, AsyncApp};
+use gpui::{App, AppContext, Application, AsyncApp};
 use zug_app::{
     assets::ZugAssets,
     desktop_catalog::DesktopCatalog,
@@ -45,15 +45,16 @@ const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 // while visible dismissals and file results stay snappy at 8 ms.
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(12);
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const QUICK_AI_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Grace after a show before clicking outside hides the launcher. Guards
 /// against activation racing the hide (Raycast-style focus-loss).
 const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(250);
 
-/// Debounce after hiding the launcher so a simultaneous in-window
-/// `Alt+Space` keydown and global `RegisterHotKey` trigger never
+/// Debounce after hiding the launcher from an in-window keydown so a
+/// simultaneous in-window `Alt+Space` and global hotkey trigger never
 /// double-toggle the window back open.
-const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(180);
+const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(80);
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
     config
@@ -80,6 +81,8 @@ enum LauncherEvent {
     TrayAiChat,
     /// Tray Settings: show and open Settings directly.
     TraySettings,
+    /// Alt+PrintScreen: capture screen before showing, then open Quick AI with it attached.
+    AltPrintScreen,
 }
 
 /// Applies the per-command hotkeys (SRCH-07) for `snapshot`.
@@ -94,21 +97,17 @@ fn apply_command_hotkeys(hooks: &Arc<Mutex<DesktopHooks>>, snapshot: &zug_config
     }
 }
 
-/// Places the pre-warmed popup on the cursor screen at token size.
+/// Places the pre-warmed popup on the cursor screen at exact physical token
+/// size (DPI-scaled) via `SetWindowPos`.
 ///
-/// Why this exists (DESK-03): with `show: false`, GPUI defers
-/// `SetWindowPlacement`, so raw `ShowWindow(SW_SHOW)` left the window
-/// at `CW_USEDEFAULT` — the giant 1536×864 OS window with the native
-/// titlebar. Placing + resizing immediately after `open_window` and
-/// right before every show pins the exact 750×474 floating popup.
-fn place_and_resize(hwnd: isize, handle: &gpui::WindowHandle<LauncherView>, cx: &mut App) {
+/// We intentionally do NOT call `window.resize(target)` on every show:
+/// `place_on_target` already pins the exact DPI-scaled `750×474` physical
+/// rect before `ShowWindow(SW_SHOW)`. Calling GPUI's `window.resize` right
+/// after fought `SetWindowPos` by the client/frame inset and caused a
+/// visible slight resize jump on every open.
+fn place_and_resize(hwnd: isize, _handle: &gpui::WindowHandle<LauncherView>, _cx: &mut App) {
     let _ = placement::place_on_target(hwnd, zug_platform::monitor::MonitorTarget::Cursor);
     let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
-    let layout = &zug_ui::Tokens::get().layout;
-    let target = size(px(layout.window_width), px(layout.window_height));
-    let _ = handle.update(cx, |_, window, _| {
-        window.resize(target);
-    });
 }
 
 /// Hides a visible launcher: close the view state, hide the warm window,
@@ -193,7 +192,9 @@ fn main() -> ExitCode {
             // dispatched from the view. Lab mode returned above, so none of
             // this ever runs in lab.
             let show_requested = std::env::args().any(|arg| arg == "--show");
-            let catalog = Arc::new(DesktopCatalog::build());
+            let hotkey_config = ConfigStore::from_env();
+            let initial_config = hotkey_config.snapshot();
+            let catalog = Arc::new(DesktopCatalog::build(&initial_config.quicklinks));
             let desktop_state = Arc::new(LabAppState::new());
             desktop_state.set_search_evaluator(DesktopCatalog::evaluator(Arc::clone(&catalog)));
             let exec_ctx = Arc::new(Mutex::new(DesktopExecContext::new(Arc::clone(&catalog))));
@@ -223,6 +224,7 @@ fn main() -> ExitCode {
                     let exec_ctx = Arc::clone(&exec_ctx);
                     let hide_requested = Arc::clone(&hide_requested);
                     let quit_requested = Arc::clone(&quit_requested);
+                    let compact_mode = initial_config.app.compact_mode;
                     move |_, cx| {
                         cx.new(move |cx| {
                             LauncherView::desktop(
@@ -230,6 +232,7 @@ fn main() -> ExitCode {
                                 exec_ctx,
                                 hide_requested,
                                 quit_requested,
+                                compact_mode,
                                 cx,
                             )
                         })
@@ -261,12 +264,23 @@ fn main() -> ExitCode {
             if let Ok(mut guard) = exec_ctx.lock() {
                 guard.own_hwnd = Some(hwnd);
             }
-            let hotkey_config = ConfigStore::from_env();
-            apply_command_hotkeys(&desktop_hooks, &hotkey_config.snapshot());
+            apply_command_hotkeys(&desktop_hooks, &initial_config);
             let mut include_root_files = root_files_enabled(&hotkey_config, true);
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
             place_and_resize(hwnd, &handle, cx);
             let hotkey = AppHotkey::try_install();
+            // Global Alt+PrintScreen hotkey: capture screen & jump straight to Quick AI.
+            // Dry-run / lab gated inside `zug_platform::hotkey::register_hotkey`.
+            let alt_prtsc_hotkey =
+                zug_platform::hotkey::register_hotkey(zug_platform::hotkey::HotkeyDef {
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                    win: false,
+                    vk: 0x2C, // VK_SNAPSHOT (PrintScreen)
+                    no_repeat: true,
+                })
+                .ok();
             // CORE-15: foreground game detection. The WinEvent hook is installed
             // here (non-lab only) and polled on foreground-change events in the
             // loop below; the monitor itself is dry-run gated, so even a caller
@@ -288,7 +302,7 @@ fn main() -> ExitCode {
             // Real Windows tray (Hidden Icons host): dry-run/lab safe —
             // lab never reaches this branch, and the host itself stubs in
             // dry-run so no OS call is ever made while testing.
-            let initial_show_tray = hotkey_config.snapshot().app.show_in_system_tray;
+            let initial_show_tray = initial_config.app.show_in_system_tray;
             let mut tray_host = Some(TrayHost::start(initial_show_tray));
             // Grace clock for the Raycast-style focus-loss hide below.
             let mut last_shown_at = Instant::now();
@@ -331,6 +345,10 @@ fn main() -> ExitCode {
             if let Some(guard) = rollback_guard.as_ref() {
                 guard.mark_healthy();
             }
+            let quick_ai_signals = handle
+                .update(cx, |view, _, _| view.quick_ai_signals())
+                .expect("launcher window is initialized")
+                .expect("desktop launcher supplies Quick AI signals");
             cx.spawn(move |cx: &mut AsyncApp| {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
@@ -344,6 +362,7 @@ fn main() -> ExitCode {
                     .ok();
                 async move {
                     let mut root_files = RootFileSearch::default();
+                    let mut last_quick_ai_repaint = Instant::now();
                     loop {
                         let interval = if warm.state().is_visible() {
                             VISIBLE_POLL_INTERVAL
@@ -411,10 +430,8 @@ fn main() -> ExitCode {
                             }
                             None => {}
                         }
-                        let manual_paused = exec_ctx
-                            .lock()
-                            .map(|guard| guard.game_mode_paused)
-                            .unwrap_or(false);
+                        let manual_paused =
+                            || exec_ctx.lock().is_ok_and(|guard| guard.game_mode_paused);
                         // One trigger per tick, in priority order: the
                         // launcher hotkey (CORE-01), a bare Win tap
                         // (CORE-02), Win+V (CLIP-12), then a
@@ -426,7 +443,7 @@ fn main() -> ExitCode {
                         // so it is only ever taken after that show.
                         let mut hold_released = false;
                         if hotkey.try_recv().is_some()
-                            && !manual_paused
+                            && !manual_paused()
                             && !game_monitor.should_pause_hotkey(true)
                         {
                             let debounced_reopen = !warm.state().is_visible()
@@ -434,6 +451,14 @@ fn main() -> ExitCode {
                             if !debounced_reopen {
                                 event = Some(LauncherEvent::Toggle);
                             }
+                        }
+                        if event.is_none()
+                            && alt_prtsc_hotkey
+                                .as_ref()
+                                .is_some_and(|h| h.try_recv().is_ok())
+                            && !manual_paused()
+                        {
+                            event = Some(LauncherEvent::AltPrintScreen);
                         }
                         if event.is_none() {
                             if let Ok(hooks) = desktop_hooks.lock() {
@@ -478,6 +503,9 @@ fn main() -> ExitCode {
                         }
                         match event {
                             // A toggle on a visible launcher hides it.
+                            // Do not arm `last_hide_at` here: global hotkey
+                            // toggles should allow rapid repeat open/close
+                            // while holding Alt and tapping Space.
                             Some(LauncherEvent::Toggle) if warm.state().is_visible() => {
                                 hide_visible_launcher(
                                     &desktop_state,
@@ -485,27 +513,36 @@ fn main() -> ExitCode {
                                     &mut previous_focus,
                                     &mut taskbar_controller,
                                 );
-                                last_hide_at = Some(Instant::now());
                             }
                             Some(event) => {
+                                // For Alt+PrintScreen, capture the screen BEFORE
+                                // showing Zug (or briefly hide Zug if visible) so
+                                // Zug never blocks what the user wants to ask about.
+                                let captured_screenshot =
+                                    if matches!(&event, LauncherEvent::AltPrintScreen) {
+                                        if warm.state().is_visible() {
+                                            let _ = warm.toggle();
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(70))
+                                                .await;
+                                        }
+                                        zug_ai::context::capture_active_monitor_png(1280).ok()
+                                    } else {
+                                        None
+                                    };
                                 if !warm.state().is_visible() {
                                     previous_focus.capture_before_show();
                                     if let Ok(mut guard) = exec_ctx.lock() {
                                         guard.target_hwnd = previous_focus.previous();
                                     }
                                     desktop_state.open();
-                                    // DESK-03: re-pin before every show
-                                    // (see `place_and_resize`).
+                                    // DESK-03: pin exact DPI-scaled bounds before
+                                    // showing (no redundant GPUI `window.resize`,
+                                    // which caused a visible jump on launch).
                                     let _ = placement::place_on_target(
                                         hwnd,
                                         zug_platform::monitor::MonitorTarget::Cursor,
                                     );
-                                    let layout = &zug_ui::Tokens::get().layout;
-                                    let target =
-                                        size(px(layout.window_width), px(layout.window_height));
-                                    let _ = handle.update(&mut cx, |_, window, _| {
-                                        window.resize(target);
-                                    });
                                     let _ = warm.toggle();
                                     let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
                                     let _ = taskbar_controller.on_launcher_open();
@@ -532,6 +569,14 @@ fn main() -> ExitCode {
                                         }
                                         LauncherEvent::TrayAiChat => {
                                             view.enter_quick_ai("");
+                                            true
+                                        }
+                                        LauncherEvent::AltPrintScreen => {
+                                            if let Some(png) = captured_screenshot {
+                                                view.enter_quick_ai_with_screenshot(png);
+                                            } else {
+                                                view.enter_quick_ai("");
+                                            }
                                             true
                                         }
                                         LauncherEvent::TraySettings => {
@@ -576,10 +621,22 @@ fn main() -> ExitCode {
                         // platforms never hide here; lab never reaches
                         // this loop, and the lab guard makes that explicit.
                         #[cfg(windows)]
-                        let foreground = zug_platform::foreground_window();
+                        let foreground = if warm.state().is_visible()
+                            && last_shown_at.elapsed() >= FOCUS_LOSS_GRACE
+                        {
+                            zug_platform::foreground_window()
+                        } else {
+                            None
+                        };
                         #[cfg(not(windows))]
                         let foreground = None;
+                        #[cfg(windows)]
+                        let screenshot_overlay_active =
+                            foreground.is_some_and(zug_platform::is_screenshot_overlay_window);
+                        #[cfg(not(windows))]
+                        let screenshot_overlay_active = false;
                         if !zug_platform::lab_mode()
+                            && !screenshot_overlay_active
                             && should_hide_on_focus_loss(
                                 warm.state().is_visible(),
                                 last_shown_at.elapsed(),
@@ -595,8 +652,42 @@ fn main() -> ExitCode {
                             );
                         }
                         if warm.state().is_visible() {
+                            // Automatic screen capture when the user asks Quick AI
+                            // "what's on my screen?": hide Zug briefly so it doesn't
+                            // block the screen, capture PNG, re-show, and submit!
+                            let wants_capture = quick_ai_signals
+                                .screen_capture_requested
+                                .swap(false, Ordering::Relaxed);
+                            if wants_capture {
+                                let _ = warm.toggle();
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(70))
+                                    .await;
+                                let captured =
+                                    zug_ai::context::capture_active_monitor_png(1280).ok();
+                                let _ = warm.toggle();
+                                let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                last_shown_at = Instant::now();
+                                let _ = handle.update(&mut cx, move |view, window, cx| {
+                                    view.deliver_screen_capture_and_submit(captured, cx);
+                                    window.activate_window();
+                                    view.focus_desktop(window);
+                                });
+                            }
+                            let repaint_stream = last_quick_ai_repaint.elapsed()
+                                >= QUICK_AI_REPAINT_INTERVAL
+                                && quick_ai_signals.stream_updated.load(Ordering::Relaxed)
+                                && quick_ai_signals
+                                    .stream_updated
+                                    .swap(false, Ordering::Relaxed);
+                            if repaint_stream {
+                                last_quick_ai_repaint = Instant::now();
+                            }
                             let _ = handle.update(&mut cx, |view, _, cx| {
                                 root_files.poll(view, include_root_files, cx);
+                                if repaint_stream {
+                                    view.refresh_quick_ai_stream(cx);
+                                }
                             });
                         } else {
                             root_files.cancel();

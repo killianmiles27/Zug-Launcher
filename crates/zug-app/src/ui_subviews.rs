@@ -127,6 +127,7 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let subtitle = &tokens.type_.row_subtitle;
+    let footer_bg: gpui::Hsla = gpui_color(tokens.glass.shadow_outer.color).into();
     div()
         .flex()
         .flex_row()
@@ -135,6 +136,7 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
         .gap(px(layout.spacing[2]))
         .h(px(layout.footer_height))
         .px(px(layout.spacing[3]))
+        .bg(footer_bg.opacity(0.22))
         .child(
             div()
                 .flex()
@@ -161,16 +163,16 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
                 .child(
                     div()
                         .text_size(px(tokens.type_.type_tag.size))
-                        .font_weight(FontWeight(500.0))
+                        .font_weight(FontWeight(600.0))
                         .text_color(gpui_color(tokens.color.text_primary))
                         .child(primary_label.to_owned()),
                 )
                 .child(kbd_chip("\u{21B5}"))
-                .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
+                .child(div().px(px(layout.spacing[0])).child(v_divider(14.0)))
                 .child(
                     div()
                         .text_size(px(tokens.type_.type_tag.size))
-                        .font_weight(FontWeight(subtitle.weight as f32))
+                        .font_weight(FontWeight(500.0))
                         .text_color(gpui_color(tokens.color.text_secondary))
                         .child("Back"),
                 )

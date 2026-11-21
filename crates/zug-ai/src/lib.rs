@@ -41,14 +41,18 @@ pub mod context;
 pub mod error;
 pub mod markdown;
 pub mod mcp;
+pub mod oauth;
 pub mod picker;
 pub mod presets;
 pub mod quick_ai;
 pub mod quick_fix;
+pub mod screen_intent;
 pub mod secret;
+pub mod structured;
 pub mod tools;
 pub mod transport;
 pub mod usage;
+pub mod web_live;
 
 pub use adapter::{
     adapter_for, join_deltas, request_label, sse_data_payloads, AdapterKind, AnthropicAdapter,

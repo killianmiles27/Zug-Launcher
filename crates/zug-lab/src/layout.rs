@@ -182,13 +182,13 @@ pub const TOKEN_ROW_ICON: f32 = 20.0;
 pub const TOKEN_MIN_HIT_TARGET: f32 = 24.0;
 pub const TOKEN_FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const TOKEN_PLACEHOLDER: &str = "Search for apps and commands…";
-pub const TOKEN_COLOR_WINDOW_TINT: &str = "#060A16B8";
+pub const TOKEN_COLOR_WINDOW_TINT: &str = "#101522B8";
 pub const TOKEN_COLOR_ACCENT: &str = "#4C8DFFFF";
 pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#4C8DFF2E";
-pub const TOKEN_COLOR_ROW_HOVER: &str = "#FFFFFF0D";
-pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#E9EEF8FF";
-pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#9AA6BCFF";
-pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#66728AFF";
+pub const TOKEN_COLOR_ROW_HOVER: &str = "#FFFFFF0E";
+pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#F1F5FCFF";
+pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#A3AFC4FF";
+pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#7E8AA0FF";
 pub const TOKEN_COLOR_TAG_BG: &str = "#4C8DFF29";
 pub const TOKEN_COLOR_TAG_TEXT: &str = "#8FB5FFFF";
 
@@ -498,7 +498,7 @@ pub fn on_grid(value: f32, grid: f32) -> bool {
 /// Opaque window RGB the lint composites translucent surfaces over
 /// (`color.window_tint` over a dark desktop). Kept next to the builder so
 /// xtask and the unit tests share one effective-background model.
-pub const WINDOW_RGB: [u8; 3] = [0x06, 0x0A, 0x16];
+pub const WINDOW_RGB: [u8; 3] = [0x10, 0x15, 0x22];
 
 #[cfg(test)]
 mod tests {
@@ -787,14 +787,12 @@ mod tests {
         assert!(secondary_ratio > 4.5, "secondary {secondary_ratio}");
         assert!(accent_ratio > 3.0, "accent {accent_ratio}");
 
-        // `text_tertiary` tops out at ~4.1 against the window (4.4 even
-        // against pure black), so small tertiary chrome (section headers,
-        // row tags) is linted at the 3.0 icon threshold. See the
-        // `contrast` rule in `xtask/src/ui_lint.rs` and the LAB-04 notes.
+        // `text_tertiary` was lightened for Raycast-grade readability and now
+        // clears the full 4.5:1 WCAG AA body-text threshold against the window.
         let tertiary_ratio = contrast_ratio(tertiary, window);
         assert!(
-            tertiary_ratio > 3.0 && tertiary_ratio < 4.5,
-            "tertiary {tertiary_ratio} should sit between the thresholds"
+            tertiary_ratio >= 4.5,
+            "tertiary {tertiary_ratio} should meet WCAG AA 4.5:1"
         );
     }
 

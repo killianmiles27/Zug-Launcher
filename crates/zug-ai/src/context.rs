@@ -301,6 +301,28 @@ pub fn truncate_text(text: &str) -> String {
     text.chars().take(MAX_ATTACHMENT_CHARS).collect()
 }
 
+/// Decodes raw image bytes (e.g. Windows clipboard BMP / DIB or PNG),
+/// downscales to at most `max_width` pixels wide, and encodes as PNG.
+pub fn image_bytes_to_downscaled_png(bytes: &[u8], max_width: u32) -> Result<Vec<u8>, AiError> {
+    if bytes.is_empty() {
+        return Err(AiError::parse("empty image bytes"));
+    }
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| AiError::parse(format!("invalid clipboard image: {err}")))?;
+    let resized = if max_width > 0 && img.width() > max_width {
+        let new_h =
+            ((img.height() as u64 * max_width as u64) / img.width().max(1) as u64).max(1) as u32;
+        img.resize_exact(max_width, new_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut out = Vec::new();
+    resized
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|err| AiError::parse(format!("png encode failed: {err}")))?;
+    Ok(out)
+}
+
 /// Validates that `bytes` decode as a PNG and reports its dimensions.
 /// Screenshots are PNG-fixture-tested with the `image` crate; a bad or
 /// empty blob is an error rather than a silent blank attachment.
@@ -381,6 +403,91 @@ impl BitBltCapture {
 impl ScreenCapture for BitBltCapture {
     fn capture_png(&self, rect: Option<(i32, i32, i32, i32)>) -> Result<Vec<u8>, AiError> {
         self.capture(rect)
+    }
+}
+
+/// Captures the active (cursor/primary) monitor as a PNG, downscaled to
+/// at most `max_width` pixels wide (e.g. 1280) so vision uploads stay
+/// fast and lightweight. `max_width == 0` keeps full resolution.
+///
+/// Dry-run gated via [`zug_platform::skip_if_dry_run`] (`"BitBlt"` +
+/// the requested width): under lab / dry-run an [`AiError::offline`]
+/// is returned and no capture happens. On Windows the monitor size
+/// comes from `GetDeviceCaps` (`DESKTOPHORZRES` / `DESKTOPVERTRES`,
+/// `Win32_Graphics_Gdi` — already a dependency); elsewhere this is an
+/// [`AiError::unsupported`].
+pub fn capture_active_monitor_png(max_width: u32) -> Result<Vec<u8>, AiError> {
+    if zug_platform::skip_if_dry_run("BitBlt", format!("max_width={max_width}")) {
+        return Err(AiError::offline(
+            "screenshot capture blocked in dry-run/lab",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let (width, height) = screen_dimensions();
+        let bytes = BitBltCapture::new().capture(Some((0, 0, width, height)))?;
+        downscale_png_if_needed(&bytes, max_width)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(AiError::unsupported(
+            "monitor capture is only available on Windows",
+        ))
+    }
+}
+
+/// If `png_bytes` decodes to an image wider than `max_width`, returns a
+/// downscaled (Triangle-filtered, aspect-preserved) re-encode; otherwise
+/// returns the original bytes unchanged. Pure: offline-testable without
+/// any capture. `max_width == 0` disables downscaling.
+pub fn downscale_png_if_needed(png_bytes: &[u8], max_width: u32) -> Result<Vec<u8>, AiError> {
+    if png_bytes.is_empty() {
+        return Err(AiError::parse("empty screenshot bytes"));
+    }
+    let image = image::ImageReader::new(std::io::Cursor::new(png_bytes))
+        .with_guessed_format()
+        .map_err(|err| AiError::parse(format!("screenshot is not a readable image: {err}")))
+        .and_then(|view| {
+            view.decode()
+                .map_err(|err| AiError::parse(format!("screenshot decode failed: {err}")))
+        })?;
+    let (width, height) = (image.width(), image.height());
+    if max_width == 0 || width <= max_width {
+        return Ok(png_bytes.to_vec());
+    }
+    let new_height = ((height as u64 * max_width as u64) / width as u64).max(1) as u32;
+    let resized = image::imageops::resize(
+        &image.to_rgba8(),
+        max_width,
+        new_height,
+        image::imageops::FilterType::Triangle,
+    );
+    encode_png(max_width, new_height, resized.as_raw())
+}
+
+/// Primary-monitor size via `GetDeviceCaps` (GDI `DESKTOPHORZRES` /
+/// `DESKTOPVERTRES`), falling back to 1920×1080 when the query fails.
+#[cfg(windows)]
+fn screen_dimensions() -> (i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetDC, GetDeviceCaps, ReleaseDC, DESKTOPHORZRES, DESKTOPVERTRES,
+    };
+    // SAFETY: the DC from GetDC(None) is borrowed once for the two
+    // GetDeviceCaps queries and released immediately after.
+    let (width, height) = unsafe {
+        let dc = GetDC(None);
+        if dc.is_invalid() {
+            return (1920, 1080);
+        }
+        let width = GetDeviceCaps(Some(dc), DESKTOPHORZRES);
+        let height = GetDeviceCaps(Some(dc), DESKTOPVERTRES);
+        let _ = ReleaseDC(None, dc);
+        (width, height)
+    };
+    if width > 0 && height > 0 {
+        (width, height)
+    } else {
+        (1920, 1080)
     }
 }
 
@@ -730,6 +837,45 @@ mod tests {
             Attachment::Text(text) => assert_eq!(text.chars().count(), MAX_ATTACHMENT_CHARS),
             Attachment::Image(_) => panic!("file must resolve to text"),
         }
+    }
+
+    #[test]
+    fn downscale_png_shrinks_only_when_wider_than_max() {
+        // Synthetic 200x100 opaque image — no capture involved.
+        let rgba = vec![42u8; 200 * 100 * 4];
+        let wide = encode_png(200, 100, &rgba).unwrap();
+        assert_eq!(png_info(&wide).unwrap(), (200, 100));
+        let shrunk = downscale_png_if_needed(&wide, 50).unwrap();
+        assert_eq!(png_info(&shrunk).unwrap(), (50, 25));
+        // Narrower than max, and max_width == 0: byte-identical output.
+        assert_eq!(downscale_png_if_needed(&wide, 1280).unwrap(), wide);
+        assert_eq!(downscale_png_if_needed(&wide, 0).unwrap(), wide);
+        assert_eq!(
+            downscale_png_if_needed(&fixture_png(), 1280).unwrap(),
+            fixture_png()
+        );
+        // Garbage is an error, never a panic.
+        assert!(downscale_png_if_needed(&[1, 2, 3], 100).is_err());
+        assert!(downscale_png_if_needed(&[], 100).is_err());
+    }
+
+    #[test]
+    fn active_monitor_capture_is_dry_run_gated_and_never_touches_os() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        let _ = zug_platform::log().take();
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let err = capture_active_monitor_png(1280).expect_err("dry-run must block capture");
+        assert!(matches!(err, AiError::Offline(_)), "got: {err}");
+        let log = zug_platform::log().take();
+        match prior {
+            Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
+        assert!(
+            log.iter().any(|entry| entry.api == "BitBlt"),
+            "dry-run must record the BitBlt intent: {log:?}"
+        );
     }
 
     #[test]

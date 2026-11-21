@@ -349,6 +349,7 @@ mod tests {
                         output_per_mtok: Some(2.0),
                         currency: "USD".to_owned(),
                     },
+                    enabled: true,
                 },
                 ModelEntry::bare("unpriced"),
             ],

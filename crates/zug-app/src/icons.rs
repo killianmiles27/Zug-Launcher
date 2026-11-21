@@ -193,8 +193,13 @@ pub fn row_icon(row: &Row) -> RowIcon {
             fg,
             bg: colors.accent,
         }
+    } else if id == "open-settings" {
+        RowIcon {
+            path: "icons/settings.svg",
+            fg: colors.text_primary,
+            bg: colors.text_tertiary,
+        }
     } else if id.starts_with("settings:")
-        || id == "open-settings"
         || tag == "Windows Settings"
         || tag.eq_ignore_ascii_case("setting")
         || tag.eq_ignore_ascii_case("settings")
@@ -523,8 +528,8 @@ mod tests {
                 "open-settings",
                 "Command",
                 "icons/settings.svg",
-                colors.text_secondary,
-                colors.kbd_bg,
+                colors.text_primary,
+                colors.text_tertiary,
             ),
             (
                 "toggle-hdr",

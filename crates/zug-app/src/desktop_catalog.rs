@@ -30,7 +30,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zug_apps::index::{discover, App};
-use zug_config::ConfigStore;
 use zug_lab::state::{
     Row as LabRow, ScoreBreakdown as LabScore, SearchResults, Section as LabSection,
 };
@@ -68,12 +67,12 @@ impl DesktopCatalog {
     ///   `clipboard-history`, `quick-ai`, `search-files`,
     ///   `check-updates`, `quit-zug`);
     /// * Settings page deep links (`settings:<page>`).
-    pub fn build() -> Self {
+    pub fn build(configured_quicklinks: &[zug_config::Quicklink]) -> Self {
         let apps = discover(&[], true);
         let system_commands = sys_catalog();
         let wm_commands = all_wm_commands();
         let mut quicklinks = preset_quicklinks();
-        for entry in &ConfigStore::from_env().snapshot().quicklinks {
+        for entry in configured_quicklinks {
             quicklinks.push(ExtendedQuicklink::from_config(entry));
         }
         let builtins = builtin_items();

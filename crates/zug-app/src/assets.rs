@@ -137,6 +137,38 @@ pub const ICONS: &[(&str, &[u8])] = &[
         "icons/shield.svg",
         include_bytes!("../../../assets/icons/shield.svg"),
     ),
+    (
+        "icons/provider-opencode-go.svg",
+        include_bytes!("../../../assets/icons/provider-opencode-go.svg"),
+    ),
+    (
+        "icons/provider-openrouter.svg",
+        include_bytes!("../../../assets/icons/provider-openrouter.svg"),
+    ),
+    (
+        "icons/provider-openai-codex.svg",
+        include_bytes!("../../../assets/icons/provider-openai-codex.svg"),
+    ),
+    (
+        "icons/provider-ollama.svg",
+        include_bytes!("../../../assets/icons/provider-ollama.svg"),
+    ),
+    (
+        "icons/provider-anthropic.svg",
+        include_bytes!("../../../assets/icons/provider-anthropic.svg"),
+    ),
+    (
+        "icons/provider-mistral.svg",
+        include_bytes!("../../../assets/icons/provider-mistral.svg"),
+    ),
+    (
+        "icons/provider-command-code.svg",
+        include_bytes!("../../../assets/icons/provider-command-code.svg"),
+    ),
+    (
+        "icons/provider-custom.svg",
+        include_bytes!("../../../assets/icons/provider-custom.svg"),
+    ),
 ];
 
 /// GPUI asset source serving the embedded Zug glyph and icon set.
@@ -229,6 +261,6 @@ mod tests {
                 "{path} must appear in list"
             );
         }
-        assert_eq!(ICONS.len(), 29, "the full icon set must ship");
+        assert_eq!(ICONS.len(), 37, "the full icon set must ship");
     }
 }
