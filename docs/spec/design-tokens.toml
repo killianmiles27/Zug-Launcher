@@ -1,45 +1,106 @@
 # Zug design tokens — the ONLY place colours, sizes and motion are defined.
 # Loaded by crates/zug-ui (include_str! + serde) and by `cargo xtask ui-lint` (token rule).
+# Source of truth for the look: DESIGN.md — "Birch Paper" (light, default) and "Moonlit Pine" (dark).
 # Colours: "#RRGGBB" or "#RRGGBBAA". Sizes: logical px at 100% scale. Durations: ms.
+#
+# [color] is the default theme (Birch Paper, light). [color_dark] is Moonlit Pine.
+# [color_light] and [studio_dark] carry the mode-specific roles that have no single
+# value across the two themes. There is NO backdrop blur and NO sheen: surfaces are
+# solid and separated by 1px hairlines (see [glass]).
 
 [color]
-window_tint          = "#101522B8"   # luminous obsidian-navy, 72% over DWM acrylic
-window_tint_compact  = "#101522D9"   # 85%, bar-only mode & overlays read denser
-glass_border         = "#FFFFFF1C"   # outer 1px hairline, neutral-cool 11%
-glass_rim_top        = "#FFFFFF22"   # 1px inner rim, top-lit, 13% → fades to 0 at glass_rim_fade
-glass_sheen          = "#4C8DFF0C"   # 135° sheen in upper-left, 4.7% → transparent
-accent               = "#4C8DFF"     # glacier blue (replaces Raycast red)
-accent_strong        = "#2F6BFF"     # pressed / focus ring
-accent_soft          = "#4C8DFF2E"   # selected row background, 18%
-row_hover            = "#FFFFFF0E"
-text_primary         = "#F1F5FC"
-text_secondary       = "#A3AFC4"
-text_tertiary        = "#7E8AA0"
-divider              = "#FFFFFF18"
-kbd_bg               = "#FFFFFF18"
-kbd_border           = "#FFFFFF14"
-tag_bg               = "#4C8DFF29"
-tag_text             = "#8FB5FF"
-danger               = "#FF5C6C"
-success              = "#3DDC97"
-warning              = "#FFB547"
+window_tint          = "#F5F7F3FF"   # Birch Paper canvas (opaque)
+window_tint_compact  = "#FFFFFFFF"   # compact bar surface, bar-only mode & overlays
+glass_border         = "#D5DFD5FF"   # outer 1px composer rim
+glass_rim_top        = "#D5DFD5FF"   # inner rim: same hairline, no gradient rim
+glass_sheen          = "#00000000"   # disabled: flat paper, no specular sweep
+accent               = "#236F58FF"   # pine-green brand accent (Saturn mark, caret)
+accent_strong        = "#1B5946FF"   # hovered / pressed solid accent fill
+accent_soft          = "#236F581A"   # selected row fill (paired with accent_border)
+row_hover            = "#EDF2ECFF"   # hover wash / subtle input wells
+text_primary         = "#18211EFF"
+text_secondary       = "#5E7169FF"
+text_tertiary        = "#5E7169FF"   # 4.82:1 on window_tint, 5.20:1 on card
+divider              = "#D5DFD5FF"
+kbd_bg               = "#E3EBE3FF"
+kbd_border           = "#C9D6C9FF"
+tag_bg               = "#E9EFE9FF"
+tag_text             = "#236F58FF"
+danger               = "#C43232FF"
+success              = "#1E7A4CFF"
+warning              = "#B86622FF"
+
+[color_light]        # Birch Paper roles that the default [color] table does not carry
+rail                 = "#E9EFE9FF"   # settings sidebar, footer bar, secondary chrome
+surface              = "#EDF2ECFF"   # surface-2: hover wash, inset chips
+card                 = "#FFFFFFFF"   # settings cards, action panel, previews
+accent_hover         = "#1B5946FF"
+accent_active        = "#144738FF"
+accent_focus         = "#2A8C6EFF"   # focus rings, caret
+accent_ink           = "#FFFFFFFF"   # ink/icons on solid accent fills
+accent_border        = "#236F5840"   # 1px selected-row border, pairs with accent_soft
+presence             = "#D4843EFF"   # copper: presence dot, warm Quick AI highlight
+footer_bg            = "#E9EFE9FF"
+studio_doc           = "#236F58FF"   # commands, docs, core actions
+studio_slides        = "#B86622FF"   # presentations, media, display
+studio_sheet         = "#2F7D4AFF"   # calculator, data, utilities
+studio_design        = "#495E8AFF"   # apps, files, window management
+studio_whiteboard    = "#6E5B43FF"   # notes, snippets, clipboard
+
+[color_dark]         # Moonlit Pine
+bg                   = "#0B1110FF"
+compact_bg           = "#0F1614FF"
+rail                 = "#0F1614FF"
+surface              = "#141F1CFF"
+card                 = "#141F1CFF"
+ink                  = "#ECF3F0FF"
+muted                = "#7D948BFF"
+border               = "#1E2E2AFF"
+divider              = "#1E2E2AFF"
+accent               = "#4CC9A0FF"   # mint-emerald brand accent, caret, focus
+accent_btn           = "#2F9675FF"   # solid primary buttons & active toggles
+accent_hover         = "#37A983FF"
+accent_active        = "#287F63FF"
+accent_focus         = "#4CC9A0FF"
+accent_ink           = "#071410FF"   # high-contrast ink on mint surfaces
+accent_soft          = "#4CC9A01F"
+accent_border        = "#4CC9A045"
+presence             = "#E8A054FF"   # lantern amber: presence, warnings, Quick AI
+row_hover            = "#192723FF"
+kbd_bg               = "#192622FF"
+kbd_border           = "#283C36FF"
+tag_bg               = "#4CC9A01F"
+tag_text             = "#4CC9A0FF"
+footer_bg            = "#0F1614FF"
+danger               = "#F47878FF"
+success              = "#4CC9A0FF"
+warning              = "#E8A054FF"
+
+[studio_dark]        # Moonlit Pine category accents
+doc                  = "#4CC9A0FF"
+slides               = "#E8A054FF"
+sheet                = "#67D48CFF"
+design               = "#8FA9E0FF"
+whiteboard           = "#C9B08AFF"
 
 [glass]
-rim_fade_fraction    = 0.18          # rim highlight fades over top 18% of height
-sheen_angle_deg      = 135
-noise_opacity        = 0.02          # kills gradient banding
+rim_fade_fraction    = 0.0           # no rim gradient: one crisp hairline
+sheen_angle_deg      = 0.0
+noise_opacity        = 0.0           # no grain, no bokeh
+blur_px              = 0.0           # backdrop = none (DESIGN.md forbids blur)
 shadow_outer         = { y = 24, blur = 64, color = "#0000008C" }
 shadow_inner         = { y = 2,  blur = 8,  color = "#00000059" }
 
 [type]
-family               = "Segoe UI Variable Text"
+family               = "Archivo"
 family_fallback      = "Segoe UI"
-family_mono          = "Cascadia Code"
-search_input         = { size = 18, weight = 400, color = "text_primary" }
+family_serif         = "Newsreader"
+family_mono          = "JetBrains Mono"
+search_input         = { size = 17, weight = 500, color = "text_primary" }
 row_title            = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle         = { size = 13, weight = 400, color = "text_secondary" }
-section_header       = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag             = { size = 12.5, weight = 400, color = "text_tertiary" }
+row_subtitle         = { size = 12.5, weight = 400, color = "text_secondary" }
+section_header       = { size = 11.5, weight = 600, color = "text_tertiary" }
+type_tag             = { size = 12, weight = 400, color = "text_tertiary" }
 placeholder          = "Search for apps and commands…"
 
 [layout]
@@ -47,16 +108,22 @@ window_width         = 750
 window_height        = 474
 compact_height       = 64
 favorites_strip      = 44
-window_radius        = 12
+window_radius        = 10            # == radii.modal
 search_bar_height    = 56
 logo_size            = 20
 row_height           = 40
 row_icon             = 20
-row_radius           = 8
+row_radius           = 8             # == radii.card
 footer_height        = 40
 spacing              = [4, 8, 12, 16, 24]
 min_hit_target       = 24
 top_offset_fraction  = 0.22          # window top at 22% of work area height
+
+[radii]
+control              = 5             # inputs, buttons, keycaps, chips, icon tiles
+card                 = 8             # list rows, settings cards, preview panes
+modal                = 10            # outer window, action panel popover, modals
+pill                 = 999           # toggles, status dots, presence pills
 
 [motion]
 open_ms              = 110

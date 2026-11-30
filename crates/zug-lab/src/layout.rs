@@ -180,17 +180,18 @@ pub const TOKEN_ROW_HEIGHT: f32 = 40.0;
 pub const TOKEN_FOOTER_HEIGHT: f32 = 40.0;
 pub const TOKEN_ROW_ICON: f32 = 20.0;
 pub const TOKEN_MIN_HIT_TARGET: f32 = 24.0;
-pub const TOKEN_FONT_FAMILY: &str = "Segoe UI Variable Text";
+pub const TOKEN_FONT_FAMILY: &str = "Archivo";
 pub const TOKEN_PLACEHOLDER: &str = "Search for apps and commands…";
-pub const TOKEN_COLOR_WINDOW_TINT: &str = "#101522B8";
-pub const TOKEN_COLOR_ACCENT: &str = "#4C8DFFFF";
-pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#4C8DFF2E";
-pub const TOKEN_COLOR_ROW_HOVER: &str = "#FFFFFF0E";
-pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#F1F5FCFF";
-pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#A3AFC4FF";
-pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#7E8AA0FF";
-pub const TOKEN_COLOR_TAG_BG: &str = "#4C8DFF29";
-pub const TOKEN_COLOR_TAG_TEXT: &str = "#8FB5FFFF";
+// Birch Paper (light) is the default theme, so the dump mirrors `[color]`.
+pub const TOKEN_COLOR_WINDOW_TINT: &str = "#F5F7F3FF";
+pub const TOKEN_COLOR_ACCENT: &str = "#236F58FF";
+pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#236F581A";
+pub const TOKEN_COLOR_ROW_HOVER: &str = "#EDF2ECFF";
+pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#18211EFF";
+pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#5E7169FF";
+pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#5E7169FF";
+pub const TOKEN_COLOR_TAG_BG: &str = "#E9EFE9FF";
+pub const TOKEN_COLOR_TAG_TEXT: &str = "#236F58FF";
 
 // Geometry inside the window (logical px). Window padding and every gap
 // take `layout.spacing` values (4/8/12/16/24), so the dump stays on the
@@ -255,7 +256,7 @@ fn build_search(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
         role: "search-input".to_owned(),
         bounds: input_bounds,
         text: Some(input_text),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 18.0, 400)),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 17.0, 500)),
         color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
         token_source: Some("color.text_primary".to_owned()),
         baseline_y: Some(y + 34.0),
@@ -301,7 +302,7 @@ fn build_list(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
         role: "section-header".to_owned(),
         bounds: header_bounds,
         text: Some(section_title),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 600)),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 11.5, 600)),
         color: Some(TOKEN_COLOR_TEXT_TERTIARY.to_owned()),
         token_source: Some("color.text_tertiary".to_owned()),
         baseline_y: Some(header_bounds.y + 14.0),
@@ -339,13 +340,22 @@ fn build_list(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
             ..LayoutNode::leaf("row-title", title_bounds)
         };
         let subtitle_bounds = Bounds::new(x + 36.0, row_y + 22.0, 400.0, 14.0);
+        // A selected row sits on `accent_soft`; `text_secondary` measures
+        // 4.19:1 over that tint in Birch Paper, so the highlighted row promotes
+        // its subtitle to `text_primary` (13.4:1) to keep WCAG AA. Unselected
+        // rows keep the muted subtitle.
+        let (subtitle_color, subtitle_source) = if selected {
+            (TOKEN_COLOR_TEXT_PRIMARY, "color.text_primary")
+        } else {
+            (TOKEN_COLOR_TEXT_SECONDARY, "color.text_secondary")
+        };
         let subtitle_node = LayoutNode {
             role: "row-subtitle".to_owned(),
             bounds: subtitle_bounds,
             text: Some(row.subtitle.clone()),
-            font: Some(Font::new(TOKEN_FONT_FAMILY, 13.0, 400)),
-            color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
-            token_source: Some("color.text_secondary".to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+            color: Some(subtitle_color.to_owned()),
+            token_source: Some(subtitle_source.to_owned()),
             truncatable: true,
             baseline_y: Some(subtitle_bounds.y + 12.0),
             ..LayoutNode::leaf("row-subtitle", subtitle_bounds)
@@ -400,7 +410,7 @@ fn build_footer(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
         role: "footer-context".to_owned(),
         bounds: left_bounds,
         text: Some(context),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 13.0, 400)),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
         truncatable: true,
@@ -410,7 +420,7 @@ fn build_footer(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
         role: "footer-actions".to_owned(),
         bounds: right_bounds,
         text: Some("↵ | Actions Ctrl K".to_owned()),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 13.0, 400)),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
         ..LayoutNode::leaf("footer-actions", right_bounds)
@@ -496,9 +506,9 @@ pub fn on_grid(value: f32, grid: f32) -> bool {
 }
 
 /// Opaque window RGB the lint composites translucent surfaces over
-/// (`color.window_tint` over a dark desktop). Kept next to the builder so
+/// (`color.window_tint`, Birch Paper light). Kept next to the builder so
 /// xtask and the unit tests share one effective-background model.
-pub const WINDOW_RGB: [u8; 3] = [0x10, 0x15, 0x22];
+pub const WINDOW_RGB: [u8; 3] = [0xF5, 0xF7, 0xF3];
 
 #[cfg(test)]
 mod tests {
@@ -542,7 +552,7 @@ mod tests {
         let input = &tree.children[0].children[1];
         assert_eq!(input.role, "search-input");
         assert_eq!(input.text.as_deref(), Some(TOKEN_PLACEHOLDER));
-        assert_eq!(input.font.as_ref().map(|font| font.size), Some(18.0));
+        assert_eq!(input.font.as_ref().map(|font| font.size), Some(17.0));
 
         // List carries the section header plus one row per ranked fixture.
         let list = &tree.children[1];
@@ -761,14 +771,14 @@ mod tests {
         assert_eq!(parse_hex("#4C8DF"), None);
         assert_eq!(parse_hex("#GGGGGG"), None);
 
-        // Opaque over anything is itself; translucent tints over the
-        // window RGB stay dark.
+        // Opaque over anything is itself; a translucent accent tint over the
+        // light canvas darkens it (Birch Paper has no light-on-dark sheen).
         assert_eq!(
             composite_over([0xFF, 0x00, 0x00, 0xFF], [0x06, 0x0A, 0x16]),
             [0xFF, 0x00, 0x00]
         );
-        let sheen = composite_over(parse_hex(TOKEN_COLOR_ACCENT_SOFT).expect("hex"), WINDOW_RGB);
-        assert!(sheen[0] > WINDOW_RGB[0] && sheen[2] > WINDOW_RGB[2]);
+        let tint = composite_over(parse_hex(TOKEN_COLOR_ACCENT_SOFT).expect("hex"), WINDOW_RGB);
+        assert!(tint[0] < WINDOW_RGB[0] && tint[1] < WINDOW_RGB[1] && tint[2] < WINDOW_RGB[2]);
     }
 
     #[test]

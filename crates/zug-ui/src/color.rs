@@ -59,6 +59,48 @@ impl Rgba {
     pub fn alpha_f32(self) -> f32 {
         f32::from(self.a) / 255.0
     }
+
+    /// Straight-alpha composite of `self` over `backdrop` (the backdrop is
+    /// treated as opaque, which is how surfaces stack in the launcher).
+    pub fn over(self, backdrop: Self) -> Self {
+        let alpha = self.alpha_f32();
+        let mix = |fore: u8, back: u8| -> u8 {
+            (alpha * f32::from(fore) + (1.0 - alpha) * f32::from(back)).round() as u8
+        };
+        Self::new(
+            mix(self.r, backdrop.r),
+            mix(self.g, backdrop.g),
+            mix(self.b, backdrop.b),
+            0xFF,
+        )
+    }
+
+    /// WCAG 2.x relative luminance of the RGB channels (alpha ignored).
+    pub fn relative_luminance(self) -> f32 {
+        let channel = |value: u8| -> f32 {
+            let c = f32::from(value) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+    }
+
+    /// WCAG 2.x contrast ratio of `self` drawn over `backdrop`.
+    ///
+    /// `self` is composited first, so a translucent tint is measured against
+    /// what actually shows on screen. `backdrop` must already be opaque —
+    /// flatten a translucent surface over what it sits on first
+    /// (`accent_soft.over(card)`), because a translucent backdrop flattened
+    /// over itself is not the colour the user sees.
+    pub fn contrast_ratio_over(self, backdrop: Self) -> f32 {
+        let fg = self.over(backdrop).relative_luminance();
+        let bg = backdrop.over(backdrop).relative_luminance();
+        let (light, dark) = if fg >= bg { (fg, bg) } else { (bg, fg) };
+        (light + 0.05) / (dark + 0.05)
+    }
 }
 
 impl fmt::Display for Rgba {
@@ -114,5 +156,28 @@ mod tests {
         assert_eq!(colour.to_hex(), 0x060A_16B8);
         assert_eq!(colour.to_string(), "#060A16B8");
         assert!((colour.alpha_f32() - 0.72).abs() < 0.01);
+    }
+
+    #[test]
+    fn composites_straight_alpha_over_an_opaque_backdrop() {
+        let white_half = Rgba::new(0xFF, 0xFF, 0xFF, 0x80);
+        let over_black = white_half.over(Rgba::new(0, 0, 0, 0xFF));
+        assert_eq!(over_black, Rgba::new(0x80, 0x80, 0x80, 0xFF));
+
+        let opaque = Rgba::new(0x12, 0x34, 0x56, 0xFF);
+        assert_eq!(opaque.over(Rgba::new(0xFF, 0xFF, 0xFF, 0xFF)), opaque);
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_extremes() {
+        let black = Rgba::new(0, 0, 0, 0xFF);
+        let white = Rgba::new(0xFF, 0xFF, 0xFF, 0xFF);
+        assert!((white.contrast_ratio_over(black) - 21.0).abs() < 0.01);
+        assert!((black.contrast_ratio_over(black) - 1.0).abs() < 0.001);
+        assert!((white.contrast_ratio_over(white) - 1.0).abs() < 0.001);
+        // Order does not matter: the ratio is symmetric.
+        assert!(
+            (black.contrast_ratio_over(white) - white.contrast_ratio_over(black)).abs() < 0.001
+        );
     }
 }
