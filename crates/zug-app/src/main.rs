@@ -25,9 +25,7 @@ use zug_app::{
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
-    placement,
-    restore_focus::PreviousFocusTracker,
-    taskbar,
+    placement, taskbar,
     tray_host::{TrayAction, TrayHost},
     update, window_lifecycle, LauncherView,
 };
@@ -110,19 +108,51 @@ fn place_and_resize(hwnd: isize, _handle: &gpui::WindowHandle<LauncherView>, _cx
     let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
 }
 
-/// Hides a visible launcher: close the view state, hide the warm window,
-/// restore the previous focus and put the taskbar back. This is the one
-/// hide path the Toggle trigger and a hold-to-show release both use.
+/// Hides a visible launcher: close the view state, hide the warm window
+/// (which restores the app the user came from, CORE-06) and put the
+/// taskbar back. This is the one hide path the Toggle trigger and a
+/// hold-to-show release both use.
+///
+/// The focus restore lives in [`window_lifecycle::PreWarmWindow`] alone:
+/// `show_now` captures the previous foreground and `hide_now` restores it,
+/// so the shell must not run a second tracker over the same hide (that
+/// restored the target twice).
 fn hide_visible_launcher(
     desktop_state: &LabAppState,
     warm: &mut window_lifecycle::PreWarmWindow,
-    previous_focus: &mut PreviousFocusTracker,
     taskbar_controller: &mut taskbar::TaskbarController,
 ) {
     desktop_state.close();
     let _ = warm.toggle();
-    let _ = previous_focus.restore_on_hide();
     let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Hides a visible launcher after focus loss (the user clicked another
+/// window, e.g. a tray menu, a Settings dialog or a paste target).
+///
+/// Restoring the app the user came from would steal focus back from the
+/// window they just picked, so this path hides **without** a restore and
+/// discards the recorded target as part of the hide.
+fn hide_after_focus_loss(
+    desktop_state: &LabAppState,
+    warm: &mut window_lifecycle::PreWarmWindow,
+    taskbar_controller: &mut taskbar::TaskbarController,
+) {
+    desktop_state.close();
+    let _ = warm.hide_without_restoring_focus();
+    let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Copies the paste target `warm` captured on the last show (the app the
+/// user came from) into the exec context, so a paste action knows where to
+/// send `Ctrl+V`.
+fn sync_paste_target(
+    warm: &window_lifecycle::PreWarmWindow,
+    exec_ctx: &Arc<Mutex<DesktopExecContext>>,
+) {
+    if let Ok(mut guard) = exec_ctx.lock() {
+        guard.target_hwnd = warm.previous_focus().previous();
+    }
 }
 
 /// Whether a poll tick's hold-to-show release hides the launcher: only a
@@ -175,6 +205,23 @@ fn main() -> ExitCode {
     Application::new()
         .with_assets(ZugAssets)
         .run(move |cx: &mut App| {
+            // W1: the bundled faces (Archivo, Newsreader, JetBrains Mono) must
+            // be registered before the first window exists, in lab and in the
+            // desktop launcher alike, or GPUI's text system falls back to the
+            // system UI font for the whole first paint.
+            zug_app::assets::register_bundled_fonts(cx);
+
+            // Theme: Birch Paper is the default. `ZUG_THEME` (`light`/`dark`)
+            // pins the palette — that is how a lab capture exercises both
+            // themes — and otherwise `config.toml`'s `theme` decides. Applied
+            // before any window paints.
+            let theme_env = std::env::var("ZUG_THEME").ok();
+            let startup_config = ConfigStore::from_env();
+            let mut applied_theme = zug_app::apply_startup_theme(
+                theme_env.as_deref(),
+                &startup_config.snapshot().app.theme,
+            );
+
             if let Some(lab) = runner.as_ref() {
                 if !lab.open_window(cx) {
                     eprintln!(
@@ -192,7 +239,9 @@ fn main() -> ExitCode {
             // dispatched from the view. Lab mode returned above, so none of
             // this ever runs in lab.
             let show_requested = std::env::args().any(|arg| arg == "--show");
-            let hotkey_config = ConfigStore::from_env();
+            // One config store for hotkeys, tray, root files and the theme
+            // re-read on reload.
+            let hotkey_config = startup_config;
             let initial_config = hotkey_config.snapshot();
             let catalog = Arc::new(DesktopCatalog::build(&initial_config.quicklinks));
             let desktop_state = Arc::new(LabAppState::new());
@@ -294,7 +343,6 @@ fn main() -> ExitCode {
             // and the controller's queries are dry-run-aware regardless.
             let mut taskbar_controller = taskbar::TaskbarController::new(true);
             let mut warm = window_lifecycle::PreWarmWindow::new(hwnd);
-            let mut previous_focus = PreviousFocusTracker::new(hwnd);
             // GPUI already drew one frame inside `open_window`, so the swapchain
             // is warm before the window is parked hidden.
             warm.mark_painted();
@@ -324,13 +372,12 @@ fn main() -> ExitCode {
             }
             let show_immediately = show_requested || hotkey_conflict.is_some();
             if show_immediately {
-                previous_focus.capture_before_show();
-                if let Ok(mut guard) = exec_ctx.lock() {
-                    guard.target_hwnd = previous_focus.previous();
-                }
                 desktop_state.open();
                 place_and_resize(hwnd, &handle, cx);
+                // `show_now` captures the previous foreground itself (CORE-06),
+                // so the paste target is read after the show.
                 let _ = warm.toggle();
+                sync_paste_target(&warm, &exec_ctx);
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
                     window.activate_window();
@@ -398,7 +445,6 @@ fn main() -> ExitCode {
                             && warm.state().is_visible()
                         {
                             let _ = warm.toggle();
-                            let _ = previous_focus.restore_on_hide();
                             let _ = taskbar_controller.on_launcher_close();
                             last_hide_at = Some(Instant::now());
                         }
@@ -498,6 +544,22 @@ fn main() -> ExitCode {
                                     if let Some(host) = tray_host.as_ref() {
                                         host.set_visible(snapshot.app.show_in_system_tray);
                                     }
+                                    // A `theme` edit switches the palette live;
+                                    // `reduce_motion` re-arms the animation gate
+                                    // (the Windows flag is re-queried with it).
+                                    let theme = zug_app::apply_startup_theme(
+                                        theme_env.as_deref(),
+                                        &snapshot.app.theme,
+                                    );
+                                    let theme_changed = theme != applied_theme;
+                                    applied_theme = theme;
+                                    let motion = snapshot.app.reduce_motion;
+                                    let _ = handle.update(&mut cx, |view, _, cx| {
+                                        view.refresh_motion(motion);
+                                        if theme_changed {
+                                            cx.notify();
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -510,7 +572,6 @@ fn main() -> ExitCode {
                                 hide_visible_launcher(
                                     &desktop_state,
                                     &mut warm,
-                                    &mut previous_focus,
                                     &mut taskbar_controller,
                                 );
                             }
@@ -531,10 +592,6 @@ fn main() -> ExitCode {
                                         None
                                     };
                                 if !warm.state().is_visible() {
-                                    previous_focus.capture_before_show();
-                                    if let Ok(mut guard) = exec_ctx.lock() {
-                                        guard.target_hwnd = previous_focus.previous();
-                                    }
                                     desktop_state.open();
                                     // DESK-03: pin exact DPI-scaled bounds before
                                     // showing (no redundant GPUI `window.resize`,
@@ -543,7 +600,10 @@ fn main() -> ExitCode {
                                         hwnd,
                                         zug_platform::monitor::MonitorTarget::Cursor,
                                     );
+                                    // `show_now` captures the previous foreground
+                                    // (CORE-06), so the paste target comes after.
                                     let _ = warm.toggle();
+                                    sync_paste_target(&warm, &exec_ctx);
                                     let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
                                     let _ = taskbar_controller.on_launcher_open();
                                     last_shown_at = Instant::now();
@@ -611,7 +671,6 @@ fn main() -> ExitCode {
                             hide_visible_launcher(
                                 &desktop_state,
                                 &mut warm,
-                                &mut previous_focus,
                                 &mut taskbar_controller,
                             );
                         }
@@ -644,10 +703,11 @@ fn main() -> ExitCode {
                                 hwnd,
                             )
                         {
-                            hide_visible_launcher(
+                            // The user clicked another window: never steal
+                            // focus back from it (CORE-06).
+                            hide_after_focus_loss(
                                 &desktop_state,
                                 &mut warm,
-                                &mut previous_focus,
                                 &mut taskbar_controller,
                             );
                         }
@@ -684,9 +744,16 @@ fn main() -> ExitCode {
                                 last_quick_ai_repaint = Instant::now();
                             }
                             let _ = handle.update(&mut cx, |view, _, cx| {
+                                // Async AI work (OAuth, model discovery, key
+                                // storage) finishes on a worker thread; this
+                                // flag is the only thing that repaints for it.
+                                let ai_dirty = zug_app::ai_settings::take_dirty();
                                 root_files.poll(view, include_root_files, cx);
                                 if repaint_stream {
                                     view.refresh_quick_ai_stream(cx);
+                                }
+                                if ai_dirty {
+                                    cx.notify();
                                 }
                             });
                         } else {

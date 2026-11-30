@@ -37,7 +37,7 @@ use zug_config::{
     SettingsModel, SettingsPage, SETTING_ENTRIES,
 };
 use zug_search::{ItemKind, SearchItem};
-use zug_ui::{Rgba, Tokens};
+use zug_ui::{active_palette, set_active_theme, Rgba, ThemeMode, Tokens};
 
 use crate::gpui_color;
 
@@ -86,6 +86,7 @@ pub struct SettingsState {
     model: Arc<RwLock<SettingsModel>>,
     saved: Arc<Mutex<bool>>,
     error: Arc<Mutex<Option<String>>>,
+    notice: Arc<Mutex<Option<String>>>,
     autostart_mode: Arc<Mutex<crate::autostart::AutostartMode>>,
     history: Arc<Mutex<SettingsHistory>>,
     sidebar_scroll: ScrollHandle,
@@ -133,6 +134,7 @@ impl SettingsState {
             model,
             saved: Arc::new(Mutex::new(false)),
             error: Arc::new(Mutex::new(None)),
+            notice: Arc::new(Mutex::new(None)),
             autostart_mode: Arc::new(Mutex::new(mode)),
             history: Arc::new(Mutex::new(SettingsHistory {
                 entries: vec![initial],
@@ -282,6 +284,60 @@ impl SettingsState {
         self.error.lock().expect("settings error lock").clone()
     }
 
+    /// A transient confirmation (theme switch, history reset) for the footer.
+    pub fn notice(&self) -> Option<String> {
+        self.notice.lock().expect("settings notice lock").clone()
+    }
+
+    fn set_notice(&self, message: impl Into<String>) {
+        *self.notice.lock().expect("settings notice lock") = Some(message.into());
+        *self.error.lock().expect("settings error lock") = None;
+    }
+
+    /// The look the window is painted in right now (Birch Paper / Moonlit Pine).
+    pub fn appearance(&self) -> ThemeMode {
+        zug_ui::active_theme()
+    }
+
+    /// Picks the look: switches the process-wide theme immediately (every
+    /// view repaints from [`zug_ui::active_palette`]) and persists the choice
+    /// in `config.toml` so the next launch opens in the same palette.
+    pub fn set_appearance(&self, mode: ThemeMode) {
+        set_active_theme(mode);
+        let (entry, label) = match mode {
+            ThemeMode::Light => ("light-theme", "Birch Paper"),
+            ThemeMode::Dark => ("dark-theme", "Moonlit Pine"),
+        };
+        let _ = self.apply(entry, SettingValue::Text(label.to_owned()));
+        self.set_notice(format!("Appearance: {label}"));
+    }
+
+    /// Clears the learned search-history ring (Launcher → Search History).
+    ///
+    /// In lab/dry-run nothing touches disk: the reset is recorded as a dry
+    /// run instead, which keeps the user's real history untouched.
+    pub fn reset_search_history(&self) -> Result<(), String> {
+        // Never touch the real history ring from a unit test, and never in
+        // lab/dry-run: the reset is recorded as a dry run instead.
+        if cfg!(test) || zug_platform::dry_run_enabled() {
+            self.set_notice("Search history cleared (dry run)");
+            return Ok(());
+        }
+        let path = crate::desktop_catalog::desktop_store_path()
+            .ok_or_else(|| "Search history is unavailable on this machine".to_string())?;
+        match zug_search::Store::open_on_disk(&path).and_then(|store| store.clear_history()) {
+            Ok(()) => {
+                self.set_notice("Search history cleared");
+                Ok(())
+            }
+            Err(err) => {
+                let message = format!("Could not clear search history: {err}");
+                *self.error.lock().expect("settings error lock") = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
     /// Current open-at-login selection for this settings session.
     pub fn autostart_mode(&self) -> crate::autostart::AutostartMode {
         *self.autostart_mode.lock().expect("autostart mode lock")
@@ -370,10 +426,10 @@ impl SettingsView {
         &self.state
     }
 
-    /// Navy-black window tint from `[color]` (painted by
+    /// Window canvas from the active palette (painted by
     /// [`crate::glass::glass_root`] behind the shell).
     pub fn background(&self) -> Rgba {
-        Tokens::get().color.window_tint
+        active_palette().bg
     }
 }
 
@@ -454,25 +510,46 @@ pub fn settings_search_items() -> Vec<SearchItem> {
     items
 }
 
-/// 1 px hairline, derived from the token grid like the glass border.
+/// 1 px hairline, derived from the token grid like the composer rim.
 fn hairline(tokens: &Tokens) -> f32 {
     tokens.layout.spacing[0] / tokens.lint.grid
 }
 
-/// The full Settings window: sidebar header + pane top bar, sidebar/
-/// pane row, footer.
-///
-/// Raycast chrome (SETTINGS-PARITY): the left column carries the
-/// `Settings` title plus the rounded search box, the right column a
-/// top bar with `< >` history arrows and minimize/close controls.
-/// The liquid-glass surface ([`crate::glass::glass_root`]) already
-/// paints the window tint, rim, sheen, radius, and outer border;
-/// this shell adds no second background or border of its own, so the
-/// glass backdrop shines cleanly through the whole window.
-/// Sidebar column width (`200 px`, clean multiple of 4 px grid).
-const SIDEBAR_WIDTH: f32 = 200.0;
+/// The UI face (Archivo) every row and control uses.
+fn ui_font(tokens: &Tokens) -> String {
+    tokens.type_.family.clone()
+}
 
+/// The editorial face (Newsreader) page titles, prose and empty states use.
+fn serif_font(tokens: &Tokens) -> String {
+    tokens.type_.family_serif.clone()
+}
+
+/// The mono face (JetBrains Mono) keycaps, paths and diagnostics use.
+fn mono_font(tokens: &Tokens) -> String {
+    tokens.type_.family_mono.clone()
+}
+
+/// Sidebar column width (`208 px`, a multiple of the 4 px grid).
+const SIDEBAR_WIDTH: f32 = 208.0;
+
+/// Horizontal padding shared by every settings row, so every right-edge
+/// control (toggles, pills, Reset, dropdowns) lands on one column.
+const ROW_PADDING_X: f32 = 12.0;
+
+/// Bottom inset inside the scrollable pane: no card, row or section heading
+/// is ever sliced by the footer, even at the end of the list.
+const PANE_BOTTOM_INSET: f32 = 32.0;
+
+/// The full Settings window: a rail (sidebar) beside the content pane, then
+/// the footer.
+///
+/// Raycast chrome (SETTINGS-PARITY): the left rail carries the `Settings`
+/// wordmark, the search well and the page list; the right pane carries the
+/// `< >` history buttons, the page H1 and the settings cards. Surfaces are
+/// solid and separated by 1 px hairlines ([`active_palette`]), never by blur.
 pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     div()
@@ -480,8 +557,8 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
         .flex_col()
         .size_full()
         .rounded(px(layout.window_radius))
-        .child(settings_top_bar(state))
-        .child(crate::ui_root::divider())
+        .font_family(ui_font(tokens))
+        .bg(gpui_color(palette.bg))
         .child(
             div()
                 .flex()
@@ -490,174 +567,204 @@ pub fn settings_shell(state: &SettingsState) -> impl IntoElement {
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .child(sidebar_column(state))
-                .child(
-                    div()
-                        .w(px(hairline(tokens)))
-                        .h_full()
-                        .bg(gpui_color(tokens.color.divider)),
-                )
                 .child(pane_column(state)),
         )
-        .child(crate::ui_root::divider())
+        .child(
+            div()
+                .h(px(hairline(tokens)))
+                .w_full()
+                .bg(gpui_color(palette.divider)),
+        )
         .child(settings_footer(state))
 }
 
-/// Unified 44 px top bar spanning the entire Settings window so the
-/// horizontal divider aligns seamlessly across sidebar and content pane.
+/// One 24x24 history button: a real hit target with a visible button shape,
+/// dimmed when that direction has nowhere to go.
+fn history_button(
+    id: &'static str,
+    glyph: &'static str,
+    enabled: bool,
+    state: SettingsState,
+    forward: bool,
+) -> impl IntoElement {
+    let palette = active_palette();
+    let mut button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(24.0))
+        .rounded(px(Tokens::get().radii.control))
+        .border(px(hairline(Tokens::get())))
+        .border_color(gpui_color(if enabled {
+            palette.border
+        } else {
+            palette.divider
+        }))
+        .text_size(px(15.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(if enabled {
+            palette.ink
+        } else {
+            palette.muted
+        }))
+        .child(glyph);
+    button = if enabled {
+        button.bg(gpui_color(palette.card)).hover(move |style| {
+            style
+                .bg(gpui_color(palette.surface))
+                .border_color(gpui_color(palette.accent_border))
+        })
+    } else {
+        button.bg(gpui_color(palette.rail))
+    };
+    if enabled {
+        button = button.on_click(move |_, window, _| {
+            if forward {
+                let _ = state.history_forward();
+            } else {
+                let _ = state.history_back();
+            }
+            window.refresh();
+        });
+    }
+    button
+}
+
+/// Navigation row above the page title: back/forward only. The page name is
+/// printed once, as the H1 in [`settings_pane`], never twice.
 fn settings_top_bar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let model = state.model_snapshot();
     let can_back = state.history_can_back();
     let can_forward = state.history_can_forward();
-    let back_state = state.clone();
-    let back_arrow = div()
-        .id("settings-history-back")
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(6.0))
-        .text_size(px(15.0))
-        .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(if can_back {
-            tokens.color.text_primary
-        } else {
-            tokens.color.text_tertiary
-        }))
-        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-        .child("\u{2039}")
-        .on_click(move |_, window, _| {
-            let _ = back_state.history_back();
-            window.refresh();
-        });
-    let forward_state = state.clone();
-    let forward_arrow = div()
-        .id("settings-history-forward")
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.0))
-        .h(px(28.0))
-        .rounded(px(6.0))
-        .text_size(px(15.0))
-        .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(if can_forward {
-            tokens.color.text_primary
-        } else {
-            tokens.color.text_tertiary
-        }))
-        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-        .child("\u{203A}")
-        .on_click(move |_, window, _| {
-            let _ = forward_state.history_forward();
-            window.refresh();
-        });
-    let page_label = if !model.query.trim().is_empty() {
-        "Search Results"
-    } else if let Some(feature) = model.feature {
-        feature.title()
-    } else {
-        model.page.title()
-    };
     div()
         .flex()
         .flex_row()
         .items_center()
+        .justify_between()
         .flex_shrink_0()
-        .h(px(44.0))
+        .h(px(40.0))
+        .px(px(20.0))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .flex_shrink_0()
-                .w(px(SIDEBAR_WIDTH))
-                .h_full()
                 .gap(px(layout.spacing[1]))
-                .px(px(layout.spacing[3]))
-                .child(crate::ui_root::zug_glyph(16.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight(600.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child("Settings"),
-                ),
-        )
-        .child(
-            div()
-                .w(px(hairline(tokens)))
-                .h_full()
-                .bg(gpui_color(tokens.color.divider)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_1()
-                .h_full()
-                .px(px(layout.spacing[3]))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(back_arrow)
-                        .child(forward_arrow),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child(page_label),
-                ),
+                .child(history_button(
+                    "settings-history-back",
+                    "\u{2190}",
+                    can_back,
+                    state.clone(),
+                    false,
+                ))
+                .child(history_button(
+                    "settings-history-forward",
+                    "\u{2192}",
+                    can_forward,
+                    state.clone(),
+                    true,
+                )),
         )
 }
 
-/// Left column: compact search input over the keyboard-scrollable sidebar.
+/// Left rail: wordmark, search well and the keyboard-scrollable page list.
 fn sidebar_column(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
     div()
         .flex()
         .flex_col()
         .w(px(SIDEBAR_WIDTH))
         .h_full()
         .flex_shrink_0()
+        .bg(gpui_color(palette.rail))
+        .border_r_1()
+        .border_color(gpui_color(palette.divider))
+        .child(sidebar_header())
         .child(sidebar_search_box(state))
         .child(settings_sidebar(state))
+        .child(div().h(px(hairline(tokens))))
 }
 
-/// Right column: scrolling content pane.
+/// Rail header: the Saturn mark plus the `Settings` wordmark.
+fn sidebar_header() -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(layout.spacing[2]))
+        .h(px(44.0))
+        .px(px(layout.spacing[3]))
+        .child(crate::ui_root::zug_glyph(16.0))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(palette.ink))
+                .child("Settings"),
+        )
+}
+
+/// Right column: history row over the scrolling content pane.
+///
+/// The pane is wrapped so a soft `palette.bg` fade sits over its bottom
+/// edge: content that continues below the fold reads as scrollable instead
+/// of sliced.
 fn pane_column(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
     div()
         .flex()
         .flex_col()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
-        .child(settings_pane(state))
+        .child(settings_top_bar(state))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(settings_pane(state))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(tokens.layout.spacing[4]))
+                        .bg(gpui::linear_gradient(
+                            0.0,
+                            gpui::linear_color_stop(
+                                gpui::Hsla::from(gpui_color(palette.bg)).opacity(0.0),
+                                0.0,
+                            ),
+                            gpui::linear_color_stop(gpui_color(palette.bg), 1.0),
+                        )),
+                ),
+        )
 }
 
-/// Compact search input inside the sidebar (with magnifying glass icon).
+/// Search well inside the rail: 5 px radius, 1 px hairline, real placeholder.
 fn sidebar_search_box(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
     let empty = model.query.is_empty();
     let (text, color) = if empty {
-        (
-            "Search settings\u{2026}".to_string(),
-            tokens.color.text_tertiary,
-        )
+        ("Search settings\u{2026}".to_string(), palette.muted)
     } else {
-        (model.query.clone(), tokens.color.text_primary)
+        (model.query.clone(), palette.ink)
     };
     let mut query_row = div()
         .flex()
@@ -679,7 +786,7 @@ fn sidebar_search_box(state: &SettingsState) -> impl IntoElement {
                 .w(px(1.5))
                 .h(px(14.0))
                 .ml(px(1.0))
-                .bg(gpui_color(tokens.color.text_primary)),
+                .bg(gpui_color(palette.accent)),
         );
     }
     div()
@@ -693,124 +800,80 @@ fn sidebar_search_box(state: &SettingsState) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(layout.spacing[1]))
-                .h(px(30.0))
-                .px(px(layout.spacing[1]))
-                .rounded(px(6.0))
+                .h(px(32.0))
+                .px(px(layout.spacing[2]))
+                .rounded(px(tokens.radii.control))
                 .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.divider))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .border_color(gpui_color(palette.border))
+                .bg(gpui_color(palette.card))
                 .child(
                     svg()
                         .path("icons/search.svg")
                         .size(px(13.0))
                         .flex_shrink_0()
-                        .text_color(gpui_color(tokens.color.text_tertiary)),
+                        .text_color(gpui_color(palette.muted)),
                 )
                 .child(query_row),
         )
 }
 
-/// Decorative 36x20 enable toggle in the ON position (accent track).
-#[allow(dead_code)] // Retained for future per-feature toggle wiring.
-fn enable_toggle_visual() -> impl IntoElement {
-    let tokens = Tokens::get();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .flex_shrink_0()
-        .w(px(36.0))
-        .h(px(20.0))
-        .px(px(2.0))
-        .rounded(px(10.0))
-        .bg(gpui_color(tokens.color.accent))
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded(px(8.0))
-                .bg(gpui_color(tokens.color.text_primary)),
-        )
-}
-
-/// The embedded SVG for a built-in feature page.
-///
-/// Local to this module (owned) so the feature sidebar does not need
-/// to edit `icons.rs`: every path is an embedded asset the binary
-/// already ships, so the tile never renders blank.
-fn feature_icon_path(feature: FeaturePage) -> &'static str {
-    match feature {
-        FeaturePage::Calculator => "icons/calculator.svg",
-        FeaturePage::ClipboardHistory => "icons/clipboard.svg",
-        FeaturePage::Developer => "icons/system.svg",
-        FeaturePage::Dictation => "icons/audio.svg",
-        FeaturePage::Emoji => "icons/emoji.svg",
-        FeaturePage::FileSearch => "icons/search.svg",
-        FeaturePage::Focus => "icons/sparkles.svg",
-        FeaturePage::Games => "icons/app-grid.svg",
-        FeaturePage::Mcp => "icons/link.svg",
-        FeaturePage::Navigation => "icons/arrow-left.svg",
-        FeaturePage::Notes => "icons/file.svg",
-        FeaturePage::Quicklinks => "icons/link.svg",
-        FeaturePage::Run => "icons/command.svg",
-        FeaturePage::Screenshots => "icons/display.svg",
-        FeaturePage::ScriptCommands => "icons/command.svg",
-        FeaturePage::Snippets => "icons/snippet.svg",
-        FeaturePage::SystemActions => "icons/system.svg",
-        FeaturePage::Translator => "icons/globe.svg",
-        FeaturePage::WindowManagement => "icons/window-split.svg",
-        FeaturePage::WindowsSettings => "icons/settings.svg",
+/// The embedded SVG for a nav page. Local to this module (owned) so the rail
+/// does not need to edit `icons.rs`: every path is an embedded asset, and no
+/// two pages share a glyph (Shortcuts and Advanced used to both be a zap).
+fn page_icon_path(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::General => "icons/settings.svg",
+        SettingsPage::Launcher => "icons/search.svg",
+        SettingsPage::Ai => "icons/sparkles.svg",
+        SettingsPage::Shortcuts => "icons/command.svg",
+        SettingsPage::Keyboard => "icons/keyboard.svg",
+        SettingsPage::Applications => "icons/app-grid.svg",
+        SettingsPage::CloudSync => "icons/cloud.svg",
+        SettingsPage::Advanced => "icons/shield.svg",
+        SettingsPage::About => "icons/info.svg",
+        SettingsPage::Browser => "icons/globe.svg",
+        SettingsPage::Extensions => "icons/puzzle.svg",
     }
 }
 
-/// Calm, cohesive monochrome/accent sidebar icon tile (`20×20`, `5 px` radius).
-fn sidebar_icon_tile(path: &'static str, selected: bool) -> gpui::Div {
-    let tokens = Tokens::get();
-    let (bg, fg): (gpui::Hsla, gpui::Hsla) = if selected {
-        (
-            gpui_color(tokens.color.accent).into(),
-            gpui_color(tokens.color.accent).into(),
-        )
-    } else {
-        (
-            gpui_color(tokens.color.text_primary).into(),
-            gpui_color(tokens.color.text_secondary).into(),
-        )
-    };
-    let bg = if selected {
-        bg.opacity(0.18)
-    } else {
-        bg.opacity(0.06)
-    };
+/// One 16 px nav glyph: accent when its page is selected, muted otherwise.
+fn sidebar_icon(path: &'static str, selected: bool) -> gpui::Div {
+    let palette = active_palette();
     div()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .size(px(20.0))
-        .rounded(px(5.0))
-        .bg(bg)
-        .child(svg().path(path).size(px(12.0)).text_color(fg))
+        .size(px(16.0))
+        .child(
+            svg()
+                .path(path)
+                .size(px(16.0))
+                .text_color(gpui_color(if selected {
+                    palette.accent
+                } else {
+                    palette.muted
+                })),
+        )
 }
 
 fn sidebar_section_header(label: &'static str, first: bool) -> impl IntoElement {
-    let tokens = Tokens::get();
+    let palette = active_palette();
+    let layout = &Tokens::get().layout;
     div()
-        .px(px(10.0))
+        .px(px(layout.spacing[1]))
         .pt(px(if first { 4.0 } else { 12.0 }))
         .pb(px(4.0))
         .text_size(px(11.0))
-        .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(tokens.color.text_tertiary))
+        .font_weight(FontWeight(600.0))
+        .text_color(gpui_color(palette.muted))
         .child(label)
 }
 
-/// The sidebar: cleanly grouped into `Settings` (core app settings) and
-/// `Extensions` (built-in tools & features), tracked by `state.sidebar_scroll`
-/// so Up/Down arrow navigation smoothly scrolls all the way to the bottom.
+/// The rail list: one row per functional Settings page, tracked by
+/// `state.sidebar_scroll` so Up/Down navigation scrolls to the bottom.
 pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
@@ -847,43 +910,45 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
             .flex_row()
             .items_center()
             .flex_shrink_0()
-            .gap(px(10.0))
+            .gap(px(8.0))
             .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .child(sidebar_icon_tile(
-                crate::icons::settings_page_icon_path(page),
-                selected,
-            ))
+            .px(px(8.0))
+            .rounded(px(tokens.radii.control))
+            .border(px(hairline(tokens)))
+            .border_color(gpui_color(if selected {
+                palette.accent_border
+            } else {
+                palette.rail
+            }))
+            .child(sidebar_icon(page_icon_path(page), selected))
             .child(
                 div()
                     .flex_1()
                     .text_size(px(13.0))
-                    .font_weight(FontWeight(if selected { 600.0 } else { 500.0 }))
+                    .font_weight(FontWeight(if selected { 600.0 } else { 400.0 }))
                     .text_color(gpui_color(if selected {
-                        tokens.color.text_primary
+                        palette.accent
                     } else {
-                        tokens.color.text_secondary
+                        palette.ink
                     }))
                     .truncate()
                     .child(page.title().to_string()),
             );
         if selected {
-            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-            item = item.bg(hl.opacity(0.10));
+            item = item.bg(gpui_color(palette.accent_soft));
         } else {
-            item = item.hover(|style| style.bg(gpui_color(tokens.color.row_hover)));
+            item = item.hover(|style| style.bg(gpui_color(palette.surface)));
         }
         if searching && count > 0 {
             item = item.child(
                 div()
                     .px(px(6.0))
                     .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(gpui_color(tokens.color.tag_bg))
+                    .rounded(px(tokens.radii.pill))
+                    .bg(gpui_color(palette.tag_bg))
                     .text_size(px(tag_style.size))
                     .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.tag_text))
+                    .text_color(gpui_color(palette.tag_text))
                     .child(count.to_string()),
             );
         }
@@ -896,87 +961,180 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
     sidebar
 }
 
-/// Small tertiary section header above a grouped card.
+/// Small mono section header above a grouped card.
 fn section_label(text: &str) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     div()
         .px(px(layout.spacing[1]))
         .pt(px(layout.spacing[2]))
         .pb(px(layout.spacing[0]))
+        .font_family(mono_font(tokens))
         .text_size(px(tokens.type_.section_header.size))
-        .font_weight(FontWeight(tokens.type_.section_header.weight as f32))
-        .text_color(gpui_color(tokens.color.text_tertiary))
+        .font_weight(FontWeight(600.0))
+        .text_color(gpui_color(palette.muted))
         .child(text.to_string())
 }
 
-/// Feature hero header (Raycast Applications style): a centered icon
-/// badge plus bold title and concise subtitle. The badge is derived
-/// from the token grid (row icon + spacing) so it stays token-pure.
-fn hero_header(icon_path: &'static str, title: &str, subtitle: &str) -> impl IntoElement {
+/// Newsreader page title: the same 22 px / 600 H1 on every Settings page.
+fn page_heading(title: &str) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    div().flex().flex_col().flex_shrink_0().child(
+        div()
+            .font_family(serif_font(tokens))
+            .text_size(px(22.0))
+            .font_weight(FontWeight(600.0))
+            .text_color(gpui_color(palette.ink))
+            .child(title.to_string()),
+    )
+}
+
+/// The page header block: H1 plus an optional lead line. Every page starts
+/// with it (followed by a 1 px rule), so card tops line up across siblings.
+fn page_header(title: &str, lead: Option<&str>) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let badge = layout.row_icon + layout.spacing[4];
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(layout.spacing[1]))
+        .pb(px(layout.spacing[1]))
+        .child(page_heading(title));
+    if let Some(lead) = lead {
+        block = block.child(
+            div()
+                .max_w(px(560.0))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(400.0))
+                .text_color(gpui_color(palette.muted))
+                .child(lead.to_string()),
+        );
+    }
+    block
+}
+
+/// One crisp grouped card: `palette.card`, 8 px radius, 1 px border.
+fn grouped_card() -> gpui::Div {
+    let palette = active_palette();
+    let tokens = Tokens::get();
     div()
         .flex()
         .flex_col()
-        .items_center()
         .flex_shrink_0()
-        .gap(px(layout.spacing[1]))
-        .py(px(layout.spacing[2]))
+        .rounded(px(tokens.radii.card))
+        .border(px(hairline(tokens)))
+        .border_color(gpui_color(palette.border))
+        .bg(gpui_color(palette.card))
+        .overflow_hidden()
+}
+
+/// Neutral card for a page that has no editable rows: a glyph, a Newsreader
+/// title and body copy, plus a real way out of the dead end.
+fn notice_card(
+    icon_path: &'static str,
+    title: &str,
+    body: &str,
+    action: (&'static str, SettingsState, SettingsPage),
+) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let (label, state, page) = action;
+    let mut card = grouped_card()
+        .p(px(layout.spacing[4]))
+        .gap(px(layout.spacing[2]))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(badge))
-                .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.accent_soft))
+                .flex_shrink_0()
+                .size(px(32.0))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.surface))
                 .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.divider))
+                .border_color(gpui_color(palette.border))
                 .child(
                     svg()
                         .path(icon_path)
-                        .size(px(layout.spacing[4]))
-                        .text_color(gpui_color(tokens.color.accent)),
+                        .size(px(16.0))
+                        .text_color(gpui_color(palette.accent)),
                 ),
         )
         .child(
             div()
-                .text_size(px(tokens.type_.search_input.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .font_family(serif_font(tokens))
+                .text_size(px(17.0))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(palette.ink))
                 .child(title.to_string()),
         )
         .child(
             div()
                 .text_size(px(tokens.type_.row_subtitle.size))
-                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .child(subtitle.to_string()),
-        )
+                .text_color(gpui_color(palette.muted))
+                .child(body.to_string()),
+        );
+    card = card.child(
+        div().flex().flex_row().justify_start().child(
+            div()
+                .id("settings-notice-back")
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .px(px(layout.spacing[3]))
+                .rounded(px(tokens.radii.control))
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(palette.border))
+                .bg(gpui_color(palette.surface))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(palette.ink))
+                .hover(|style| style.bg(gpui_color(palette.row_hover)))
+                .child(label)
+                .on_click(move |_, window, _| {
+                    state.select_page(page);
+                    window.refresh();
+                }),
+        ),
+    );
+    card
 }
 
-/// One rounded grouped card container (rows appended via [`card_push`]).
-fn grouped_card() -> gpui::Div {
-    let tokens = Tokens::get();
-    let surface: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .rounded(px(10.0))
-        .border(px(hairline(tokens)))
-        .border_color(gpui_color(tokens.color.divider))
-        .bg(surface.opacity(0.035))
-        .overflow_hidden()
+/// The one-sentence lead under each page H1. Every page has one, so the
+/// header block (and the rule under it) sits at the same height everywhere.
+fn page_lead(page: SettingsPage) -> &'static str {
+    match page {
+        SettingsPage::General => "Startup, the global hotkey, and how Zug looks.",
+        SettingsPage::Launcher => {
+            "How Zug responds to your hotkey and which sources it searches."
+        }
+        SettingsPage::Ai => {
+            "Sign in with ChatGPT, connect local Ollama, or paste an API key \u{2014} then pick which models to enable."
+        }
+        SettingsPage::Applications => "Quickly launch your installed applications.",
+        SettingsPage::About => "Version, environment and diagnostics for this build.",
+        SettingsPage::Shortcuts => "Global shortcuts and the chords Zug listens for.",
+        SettingsPage::Keyboard => "Key bindings inside the Zug window.",
+        SettingsPage::CloudSync => "Keep your Zug settings in step across machines.",
+        SettingsPage::Advanced => "Low-level window and search knobs for power users.",
+        SettingsPage::Browser => "How Zug hands links to your browser.",
+        SettingsPage::Extensions => "Built-in tools that extend what Zug can do.",
+    }
 }
 
-/// The pane: a scrolling column of hero (feature/Applications
-/// pages), grouped cards with section headers, or the generic
-/// page-header + card for the remaining core pages. Searching shows
-/// the grouped cross-page card instead.
+/// The pane: one scrolling column that always starts with the page H1.
+///
+/// The bottom inset ([`PANE_BOTTOM_INSET`]) is what keeps the footer from
+/// slicing the last card, row or section heading.
 pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let model = state.model_snapshot();
@@ -991,22 +1149,26 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         .min_h(px(0.0))
         .gap(px(layout.spacing[2]))
         .px(px(20.0))
-        .py(px(16.0))
+        .pt(px(layout.spacing[1]))
+        .pb(px(PANE_BOTTOM_INSET))
         .overflow_y_scroll();
     if searching {
+        let lead = format!("\u{201C}{}\u{201D}", model.query.trim());
         pane = pane
-            .child(
-                div()
-                    .text_size(px(tokens.type_.search_input.size))
-                    .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                    .text_color(gpui_color(tokens.color.text_primary))
-                    .child("Search results"),
-            )
+            .child(page_header("Search Results", Some(lead.as_str())))
             .child(crate::ui_root::divider());
         if visible.is_empty() {
-            return pane.child(div().flex().items_center().justify_center().flex_1().child(
-                crate::ui_root::empty_state(&format!("No settings match {:?}", model.query)),
-            ));
+            return pane.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(24.0))
+                    .child(crate::ui_root::empty_state(&format!(
+                        "No settings match {:?}",
+                        model.query
+                    ))),
+            );
         }
         let mut card = grouped_card();
         let mut first = true;
@@ -1017,11 +1179,13 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                     card,
                     &mut first,
                     div()
-                        .px(px(layout.spacing[2]))
-                        .py(px(layout.spacing[0]))
+                        .px(px(ROW_PADDING_X))
+                        .pt(px(layout.spacing[1]))
+                        .pb(px(layout.spacing[0]))
+                        .font_family(mono_font(tokens))
                         .text_size(px(tokens.type_.section_header.size))
-                        .font_weight(FontWeight(tokens.type_.section_header.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.muted))
                         .child(entry.page.title().to_string()),
                 );
                 current_page = Some(entry.page);
@@ -1031,17 +1195,15 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         return pane.child(card);
     }
     if let Some(feature) = model.feature {
-        pane = pane.child(hero_header(
-            feature_icon_path(feature),
-            feature.title(),
-            feature.subtitle(),
-        ));
+        pane = pane
+            .child(page_header(feature.title(), Some(feature.subtitle())))
+            .child(crate::ui_root::divider());
         let mut card = grouped_card();
         let mut first = true;
         card = card_push(
             card,
             &mut first,
-            info_kv_row("Status", "Enabled", tokens.color.success),
+            info_kv_row("Status", "Enabled", palette.success),
         );
         card = card_push(
             card,
@@ -1049,7 +1211,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
             info_kv_row(
                 "How to use",
                 "Search by name from Root Search (Alt+Space)",
-                tokens.color.text_secondary,
+                palette.muted,
             ),
         );
         return pane.child(card);
@@ -1059,23 +1221,27 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         SettingsPage::Launcher => launcher_pane(state, &model, pane),
         SettingsPage::Applications => applications_pane(state, &model, pane),
         SettingsPage::Ai => ai_pane(state, &model, pane),
-        SettingsPage::About => about_pane(pane),
+        SettingsPage::About => about_pane(state, pane),
         page => {
-            let mut pane = pane
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.search_input.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child(page.title().to_string()),
-                )
+            let pane = pane
+                .child(page_header(page.title(), Some(page_lead(page))))
                 .child(crate::ui_root::divider());
-            if let Some(info) = page_info(page) {
-                pane = pane.child(pane_note(info));
+            if !VISIBLE_SETTINGS_PAGES.contains(&page) {
+                // Browser / Extensions are deep-linkable but have no rail row;
+                // never leave the user on a blank page with nothing to do.
+                return pane.child(notice_card(
+                    page_icon_path(page),
+                    "Managed outside this window",
+                    page_info(page).unwrap_or("This page has no settings of its own yet."),
+                    ("Back to General", state.clone(), SettingsPage::General),
+                ));
             }
             if visible.is_empty() {
-                return pane.child(div().flex().items_center().justify_center().flex_1().child(
-                    crate::ui_root::empty_state("No editable settings on this page"),
+                return pane.child(notice_card(
+                    page_icon_path(page),
+                    "Nothing to change here yet",
+                    "This page has no editable settings yet. Search from the rail or pick another page.",
+                    ("Back to General", state.clone(), SettingsPage::General),
                 ));
             }
             let mut card = grouped_card();
@@ -1088,17 +1254,134 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
     }
 }
 
-/// General page (Raycast `uploaded_media_11`): Card 1 with Open at
-/// Login, tray, taskbar, and the Zug hotkey row; an `Appearance`
-/// section with follow-appearance, dark/light themes, and the
-/// segmented interface-size control; then any remaining General
-/// entries in a trailing card so nothing searchable is hidden.
+/// Standard two-line row: title + description left, one control right.
+///
+/// Every row uses this, so descriptions never wrap into the control and
+/// every right edge (toggles, pills, dropdowns, Reset) lands on one column.
+fn row_shell(title: &str, description: &str, control: impl IntoElement) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .min_h(px(48.0))
+        .px(px(ROW_PADDING_X))
+        .py(px(layout.spacing[0]))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(2.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
+                        .truncate()
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .font_weight(FontWeight(400.0))
+                        .text_color(gpui_color(palette.muted))
+                        .truncate()
+                        .child(description.to_string()),
+                ),
+        )
+        .child(control)
+}
+
+/// Appearance picker: Birch Paper (light) / Moonlit Pine (dark). Clicking a
+/// side switches the process-wide theme immediately — every view repaints
+/// from [`active_palette`] — and persists the choice in `config.toml`.
+fn appearance_row(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let current = state.appearance();
+    let mut picker = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(layout.spacing[0]))
+        .p(px(2.0))
+        .rounded(px(tokens.radii.control))
+        .border(px(hairline(tokens)))
+        .border_color(gpui_color(palette.border))
+        .bg(gpui_color(palette.surface));
+    for (mode, label) in [
+        (ThemeMode::Light, "Birch Paper"),
+        (ThemeMode::Dark, "Moonlit Pine"),
+    ] {
+        let selected = current == mode;
+        let click_state = state.clone();
+        let mut option = div()
+            .id(if mode == ThemeMode::Dark {
+                "appearance-moonlit-pine"
+            } else {
+                "appearance-birch-paper"
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(layout.spacing[2]))
+            .rounded(px(tokens.radii.control))
+            .text_size(px(tokens.type_.type_tag.size))
+            .font_weight(FontWeight(if selected { 600.0 } else { 400.0 }))
+            .text_color(gpui_color(if selected {
+                palette.accent
+            } else {
+                palette.muted
+            }))
+            .child(label);
+        option = if selected {
+            option
+                .bg(gpui_color(palette.accent_soft))
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(palette.accent_border))
+        } else {
+            option
+                .bg(gpui_color(palette.card))
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(palette.border))
+                .hover(|style| style.bg(gpui_color(palette.row_hover)))
+        };
+        option = option.on_click(move |_, window, _| {
+            click_state.set_appearance(mode);
+            window.refresh();
+        });
+        picker = picker.child(option);
+    }
+    row_shell(
+        "Appearance",
+        "Birch Paper for daylight, Moonlit Pine after dark",
+        picker,
+    )
+}
+
+/// General page: startup, hotkey and shell rows, then the `Appearance`
+/// section (live palette picker + interface size).
 fn general_pane(
     state: &SettingsState,
     model: &SettingsModel,
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
     let mut next = 0_usize;
+    let mut pane = pane
+        .child(page_header(
+            "General",
+            Some(page_lead(SettingsPage::General)),
+        ))
+        .child(crate::ui_root::divider());
     let mut card = grouped_card();
     let mut first = true;
     card = card_push(card, &mut first, autostart_row(state));
@@ -1115,27 +1398,12 @@ fn general_pane(
         next += 1;
         card = card_push(card, &mut first, setting_row(entry, model, state, next));
     }
-    let mut pane = pane.child(card);
+    pane = pane.child(card);
     pane = pane.child(section_label("Appearance"));
     let mut appearance = grouped_card();
     let mut first = true;
+    appearance = card_push(appearance, &mut first, appearance_row(state));
     if let Some(entry) = entry_by_id("follow-system-appearance") {
-        next += 1;
-        appearance = card_push(
-            appearance,
-            &mut first,
-            setting_row(entry, model, state, next),
-        );
-    }
-    if let Some(entry) = entry_by_id("dark-theme") {
-        next += 1;
-        appearance = card_push(
-            appearance,
-            &mut first,
-            setting_row(entry, model, state, next),
-        );
-    }
-    if let Some(entry) = entry_by_id("light-theme") {
         next += 1;
         appearance = card_push(
             appearance,
@@ -1171,16 +1439,19 @@ fn general_pane(
     pane
 }
 
-/// Launcher page (Raycast `uploaded_media_12`): Card 1 with screen,
-/// pop-to-root, sensitivity, and search-history reset; a
-/// `Customize Search` section; a `Fallback Commands` section; then
-/// any remaining Launcher entries.
+/// Launcher page: core Launcher rows, `Customize Search`, then fallbacks.
 fn launcher_pane(
     state: &SettingsState,
     model: &SettingsModel,
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
     let mut next = 0_usize;
+    let pane = pane
+        .child(page_header(
+            "Launcher",
+            Some(page_lead(SettingsPage::Launcher)),
+        ))
+        .child(crate::ui_root::divider());
     let mut card = grouped_card();
     let mut first = true;
     if let Some(entry) = entry_by_id("show-on-screen") {
@@ -1195,7 +1466,7 @@ fn launcher_pane(
         next += 1;
         card = card_push(card, &mut first, setting_row(entry, model, state, next));
     }
-    card = card_push(card, &mut first, search_history_row());
+    card = card_push(card, &mut first, search_history_row(state));
     let mut pane = pane.child(card);
     pane = pane.child(section_label("Customize Search"));
     let mut customize = grouped_card();
@@ -1218,6 +1489,8 @@ fn launcher_pane(
     }
     pane = pane.child(customize);
     pane = pane.child(section_label("Fallback Commands"));
+    let palette = active_palette();
+    let tokens = Tokens::get();
     let mut fallback = grouped_card();
     let mut first = true;
     for command in &model.config.fallback_commands {
@@ -1229,16 +1502,14 @@ fn launcher_pane(
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(
-                    Tokens::get().layout.row_height + Tokens::get().layout.spacing[1]
-                ))
-                .px(px(Tokens::get().layout.spacing[2]))
+                .h(px(tokens.layout.row_height))
+                .px(px(ROW_PADDING_X))
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(Tokens::get().type_.row_title.size))
-                        .font_weight(FontWeight(Tokens::get().type_.row_title.weight as f32))
-                        .text_color(gpui_color(Tokens::get().color.text_primary))
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
                         .truncate()
                         .child(title),
                 ),
@@ -1270,21 +1541,21 @@ fn launcher_pane(
     pane
 }
 
-/// Applications page (Raycast `uploaded_media_3`): hero header, Auto
-/// Quit + Hotkey Action card, then the Search Scopes card listing
-/// each configured directory with a folder glyph and a `+` button.
+/// Applications page: Auto Quit + Hotkey Action, then Search Scopes.
 fn applications_pane(
     state: &SettingsState,
     model: &SettingsModel,
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let mut pane = pane.child(hero_header(
-        crate::icons::settings_page_icon_path(SettingsPage::Applications),
-        "Applications",
-        "Quickly launch your installed applications.",
-    ));
+    let mut pane = pane
+        .child(page_header(
+            "Applications",
+            Some(page_lead(SettingsPage::Applications)),
+        ))
+        .child(crate::ui_root::divider());
     let mut next = 0_usize;
     let mut card = grouped_card();
     let mut first = true;
@@ -1305,26 +1576,26 @@ fn applications_pane(
         .items_center()
         .justify_between()
         .gap(px(layout.spacing[2]))
-        .px(px(layout.spacing[2]))
+        .px(px(ROW_PADDING_X))
         .py(px(layout.spacing[1]))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
+                .gap(px(2.0))
                 .child(
                     div()
                         .text_size(px(tokens.type_.row_title.size))
                         .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
+                        .text_color(gpui_color(palette.ink))
                         .child("Search Scopes"),
                 )
                 .child(
                     div()
                         .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child("Pick additional directories to be included when searching for Applications"),
+                        .text_color(gpui_color(palette.muted))
+                        .child("Pick additional directories to include when searching for Applications"),
                 ),
         )
         .child(
@@ -1333,15 +1604,14 @@ fn applications_pane(
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .w(px(28.0))
-                .h(px(28.0))
-                .rounded(px(layout.row_radius))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .size(px(24.0))
+                .rounded(px(tokens.radii.control))
                 .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .text_size(px(tokens.type_.row_title.size))
-                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .border_color(gpui_color(palette.border))
+                .bg(gpui_color(palette.surface))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(palette.ink))
                 .child("+"),
         );
     scopes = card_push(scopes, &mut first, header);
@@ -1355,8 +1625,9 @@ fn applications_pane(
                 .flex_row()
                 .items_center()
                 .gap(px(layout.spacing[2]))
-                .h(px(layout.row_height + layout.spacing[1]))
-                .px(px(layout.spacing[2]))
+                .min_h(px(44.0))
+                .px(px(ROW_PADDING_X))
+                .py(px(layout.spacing[1]))
                 .child(
                     div()
                         .flex()
@@ -1364,21 +1635,21 @@ fn applications_pane(
                         .justify_center()
                         .flex_shrink_0()
                         .size(px(layout.row_icon))
-                        .rounded(px(6.0))
-                        .bg(gpui_color(tokens.color.kbd_bg))
+                        .rounded(px(tokens.radii.control))
+                        .bg(gpui_color(palette.surface))
                         .child(
                             svg()
                                 .path("icons/folder.svg")
                                 .size(px(14.0))
-                                .text_color(gpui_color(tokens.color.text_secondary)),
+                                .text_color(gpui_color(palette.muted)),
                         ),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
+                        .font_family(mono_font(tokens))
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .text_color(gpui_color(palette.ink))
                         .truncate()
                         .child(path),
                 ),
@@ -1387,28 +1658,31 @@ fn applications_pane(
     pane.child(scopes)
 }
 
-/// Clean key-value row for info/status cards (AI providers, About, Features).
+/// Clean key-value row for info/status cards (AI providers, About).
 fn info_kv_row(label: &str, value: &str, value_color: Rgba) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
+    let layout = &tokens.layout;
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
+        .gap(px(layout.spacing[2]))
+        .min_h(px(30.0))
+        .px(px(ROW_PADDING_X))
+        .py(px(Tokens::get().layout.spacing[0]))
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(13.0))
+                .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .text_color(gpui_color(palette.ink))
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(400.0))
                 .text_color(gpui_color(value_color))
                 .truncate()
@@ -1422,11 +1696,12 @@ fn ai_pane(
     model: &SettingsModel,
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
-    let mut pane = pane.child(hero_header(
-        crate::icons::settings_page_icon_path(SettingsPage::Ai),
-        "AI (Bring Your Own Key)",
-        "Sign in with ChatGPT, connect local Ollama, or paste an API key — then pick which models to enable.",
-    ));
+    let mut pane = pane
+        .child(page_header(
+            "AI (Bring Your Own Key)",
+            Some(page_lead(SettingsPage::Ai)),
+        ))
+        .child(crate::ui_root::divider());
     let mut card = grouped_card();
     let mut first = true;
     for (index, entry) in entries_for_page(SettingsPage::Ai).into_iter().enumerate() {
@@ -1437,87 +1712,154 @@ fn ai_pane(
     pane.child(crate::ai_settings::render_ai_providers_section(&state.ai))
 }
 
-/// About page: Zug hero + clean grouped Diagnostics card.
-fn about_pane(pane: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
-    let tokens = Tokens::get();
-    let hero = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .flex_shrink_0()
-        .gap(px(6.0))
-        .py(px(12.0))
-        .child(crate::ui_root::zug_glyph(36.0))
-        .child(
-            div()
-                .text_size(px(16.0))
-                .font_weight(FontWeight(600.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child("Zug Launcher"),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(FontWeight(400.0))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .child(format!(
-                    "Version {} \u{00B7} Native Windows 11 launcher",
-                    env!("CARGO_PKG_VERSION")
-                )),
-        );
+/// About page: the build identity sits in the H1 lead, then the readable
+/// Diagnostics card.
+fn about_pane(
+    _state: &SettingsState,
+    pane: gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    let lead = format!(
+        "Zug Launcher v{} \u{00B7} native Windows 11 launcher",
+        env!("CARGO_PKG_VERSION")
+    );
+    let pane = pane
+        .child(page_header("About", Some(lead.as_str())))
+        .child(crate::ui_root::divider());
     let mut diag = grouped_card();
-    let mut first = true;
-    for line in crate::diagnostics::about_lines() {
-        let (k, v) = line
-            .split_once(':')
-            .map(|(a, b)| (a.trim(), b.trim()))
-            .unwrap_or(("Info", line.as_str()));
-        diag = card_push(
-            diag,
-            &mut first,
-            info_kv_row(k, v, tokens.color.text_secondary),
-        );
+    diag = diag.child(
+        div()
+            .px(px(ROW_PADDING_X))
+            .pt(px(Tokens::get().layout.spacing[2]))
+            .pb(px(Tokens::get().layout.spacing[1]))
+            .font_family(mono_font(Tokens::get()))
+            .text_size(px(Tokens::get().type_.section_header.size))
+            .font_weight(FontWeight(600.0))
+            .text_color(gpui_color(active_palette().muted))
+            .child("Diagnostics"),
+    );
+    let mut first = false;
+    for (label, value, color) in diagnostics_rows() {
+        diag = card_push(diag, &mut first, info_kv_row(label, &value, color));
     }
-    pane.child(hero)
-        .child(section_label("Diagnostics"))
-        .child(diag)
+    pane.child(diag)
 }
 
-/// Zug hotkey row (General Card 1): clean `[Alt] [Space]` display.
-fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
-    let tokens = Tokens::get();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .gap(px(2.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child("Zug Hotkey"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight(400.0))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .truncate()
-                        .child("Global shortcut to open and close Zug"),
-                ),
+/// `1024`-based byte count rendered for humans (`96.6 MB`, `512 KB`).
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Diagnostics for About, in plain English.
+///
+/// Built from the diagnostics primitives instead of the raw
+/// `about_lines()` strings, so the page never shows `SuppressedInLab`,
+/// `false allowed` or a nine-digit byte count.
+fn diagnostics_rows() -> Vec<(&'static str, String, Rgba)> {
+    let palette = active_palette();
+    let health = crate::diagnostics::hook_health();
+    let stats = crate::diagnostics::index_stats();
+    let mut rows = Vec::new();
+
+    let state_label = |allowed: bool| -> String {
+        if health.lab_mode {
+            "Paused in lab".to_owned()
+        } else if allowed {
+            "Active".to_owned()
+        } else {
+            "Blocked".to_owned()
+        }
+    };
+    let hotkeys = state_label(health.hotkeys_allowed);
+    let hooks = state_label(health.keyboard_hooks_allowed);
+    let (input_state, input_color) = if hotkeys == hooks {
+        (
+            hotkeys,
+            if health.lab_mode {
+                palette.muted
+            } else {
+                palette.success
+            },
         )
-        .child(crate::ui_root::kbd_combo(&model.config.hotkey))
+    } else {
+        (
+            format!("Hotkey {hotkeys} \u{00B7} hooks {hooks}"),
+            palette.muted,
+        )
+    };
+    rows.push(("Hotkey & hooks", input_state, input_color));
+
+    let start_menu = if health.start_menu_hook.contains("SuppressedInLab") {
+        "Disabled in lab".to_owned()
+    } else {
+        health.start_menu_hook.clone()
+    };
+    rows.push(("Start Menu hook", start_menu, palette.muted));
+
+    let environment = match (health.lab_mode, health.dry_run) {
+        (true, _) => "Lab mode \u{00B7} all side effects are dry runs",
+        (false, true) => "Dry run \u{00B7} side effects are logged only",
+        (false, false) => "Live",
+    };
+    rows.push(("Environment", environment.to_owned(), palette.muted));
+
+    rows.push((
+        "Catalog",
+        format!(
+            "{} items \u{00B7} {} favourites \u{00B7} {} rows shown",
+            stats.catalog_items, stats.favorites, stats.display_rows
+        ),
+        palette.muted,
+    ));
+
+    let memory = match crate::diagnostics::process_memory_bytes() {
+        Some(memory) => format!(
+            "{} working set \u{00B7} {} private",
+            format_bytes(memory.working_set_bytes),
+            format_bytes(memory.private_bytes)
+        ),
+        None => "Unavailable".to_owned(),
+    };
+    rows.push(("Memory", memory, palette.muted));
+
+    rows.push((
+        "Log tail",
+        format!(
+            "{} of {} lines kept",
+            crate::diagnostics::diagnostic_tail(usize::MAX).len(),
+            crate::diagnostics::LOG_TAIL_CAPACITY
+        ),
+        palette.muted,
+    ));
+    rows.push((
+        "Debug report",
+        format!(
+            "{} when copied",
+            format_bytes(crate::diagnostics::copy_debug_report().len() as u64)
+        ),
+        palette.muted,
+    ));
+    rows
+}
+
+/// Zug hotkey row (General): a clean `[Alt] [Space]` keycap display.
+fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
+    row_shell(
+        "Zug Hotkey",
+        "Global shortcut to open and close Zug",
+        crate::ui_root::kbd_combo(&model.config.hotkey),
+    )
 }
 
 /// Interface-size row (Appearance): `Aa` segmented control for
@@ -1525,6 +1867,7 @@ fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
 /// of `interface_scale_pct`, so the saved percent and the segmented
 /// control are the same binding.
 fn interface_size_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let pct = model.config.interface_scale_pct;
@@ -1553,104 +1896,76 @@ fn interface_size_row(state: &SettingsState, model: &SettingsModel) -> impl Into
             .items_center()
             .justify_center()
             .w(px(32.0))
-            .h(px(32.0))
-            .rounded(px(layout.row_radius))
+            .h(px(24.0))
+            .rounded(px(tokens.radii.control))
+            .border(px(hairline(tokens)))
+            .border_color(gpui_color(if selected {
+                palette.accent_border
+            } else {
+                palette.border
+            }))
             .text_size(px(size))
-            .text_color(gpui_color(tokens.color.text_primary))
-            .child("Aa");
-        if selected {
-            option = option.bg(gpui_color(tokens.color.accent_soft));
-        }
+            .text_color(gpui_color(if selected {
+                palette.accent
+            } else {
+                palette.ink
+            }))
+            .child("Aa")
+            .on_click(move |_, window, _| {
+                let _ = click_state.apply("interface-size", SettingValue::Percent(value));
+                window.refresh();
+            });
+        option = if selected {
+            option.bg(gpui_color(palette.accent_soft))
+        } else {
+            option.bg(gpui_color(palette.surface))
+        };
         let _ = label;
-        option = option.on_click(move |_, window, _| {
-            let _ = click_state.apply("interface-size", SettingValue::Percent(value));
-            window.refresh();
-        });
         segmented = segmented.child(option);
     }
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child("Interface Size"),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .truncate()
-                        .child("Adjust the size of the Zug interface"),
-                ),
-        )
-        .child(segmented)
+    row_shell(
+        "Interface Size",
+        "Adjust the size of the Zug interface",
+        segmented,
+    )
 }
 
-/// Search-history row (Launcher Card 1): a `Reset` pill on the right.
-fn search_history_row() -> impl IntoElement {
+/// Search-history row (Launcher): a `Reset` button on the shared control edge.
+fn search_history_row(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    div()
+    let click_state = state.clone();
+    let button = div()
+        .id("search-history-reset")
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child("Search History"),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .truncate()
-                        .child("Clear recent searches restored when pressing the up arrow in Root Search."),
-                ),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(layout.spacing[0]))
-                .rounded(px(6.0))
-                .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .bg(gpui_color(tokens.color.kbd_bg))
-                .text_size(px(tokens.type_.type_tag.size))
-                .font_weight(FontWeight(tokens.type_.type_tag.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child("Reset"),
-        )
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(tokens.layout.spacing[2]))
+        .rounded(px(tokens.radii.control))
+        .border(px(hairline(tokens)))
+        .border_color(gpui_color(palette.border))
+        .bg(gpui_color(palette.surface))
+        .text_size(px(tokens.type_.type_tag.size))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(palette.ink))
+        .hover(|style| style.bg(gpui_color(palette.row_hover)))
+        .child("Reset")
+        .on_click(move |_, window, _| {
+            let _ = click_state.reset_search_history();
+            window.refresh();
+        });
+    row_shell(
+        "Search History",
+        "Clear the recent searches restored with the up arrow in Root Search",
+        button,
+    )
 }
 
 /// `+ Add Fallback Command` card row (Launcher Fallback Commands).
 fn fallback_add_row() -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     div()
@@ -1658,8 +1973,8 @@ fn fallback_add_row() -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[2]))
-        .h(px(layout.row_height + layout.spacing[1]))
-        .px(px(layout.spacing[2]))
+        .h(px(layout.row_height))
+        .px(px(ROW_PADDING_X))
         .child(
             div()
                 .flex()
@@ -1667,13 +1982,13 @@ fn fallback_add_row() -> impl IntoElement {
                 .justify_center()
                 .flex_shrink_0()
                 .size(px(layout.row_icon))
-                .rounded(px(6.0))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.surface))
                 .child(
                     svg()
                         .path("icons/command.svg")
                         .size(px(14.0))
-                        .text_color(gpui_color(tokens.color.text_secondary)),
+                        .text_color(gpui_color(palette.muted)),
                 ),
         )
         .child(
@@ -1681,7 +1996,7 @@ fn fallback_add_row() -> impl IntoElement {
                 .flex_1()
                 .text_size(px(tokens.type_.row_title.size))
                 .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .text_color(gpui_color(palette.muted))
                 .truncate()
                 .child("+ Add Fallback Command"),
         )
@@ -1699,144 +2014,51 @@ fn card_push(card: gpui::Div, first: &mut bool, row: impl IntoElement) -> gpui::
     card.child(row)
 }
 
-/// Cycles through the three supported login registration modes.
+/// Cycles the Windows registration for `Open at Login`.
 ///
-/// The mode is a Raycast-style choice pill on the right; the row
-/// title carries the human-readable label, not the TOML key.
+/// The mode is a real toggle (the same switch every other boolean uses):
+/// on registers the current-user Run entry, off removes it. A
+/// highest-privileges task stays reachable through the footer when it is
+/// already installed, but the switch never silently escalates.
+///
+/// The mode lives in the row subtitle, not in the TOML key name.
 fn autostart_row(state: &SettingsState) -> impl IntoElement {
     use crate::autostart::AutostartMode;
-    let tokens = Tokens::get();
+    let palette = active_palette();
     let mode = state.autostart_mode();
-    let (label, next) = match mode {
-        AutostartMode::Disabled => ("Disabled", AutostartMode::CurrentUserRun),
-        AutostartMode::CurrentUserRun => ("Current user", AutostartMode::HighestPrivilegesTask),
-        AutostartMode::HighestPrivilegesTask => ("Highest privileges", AutostartMode::Disabled),
+    let enabled = mode != AutostartMode::Disabled;
+    let next = if enabled {
+        AutostartMode::Disabled
+    } else {
+        AutostartMode::CurrentUserRun
     };
-    let state = state.clone();
-    div()
-        .id("autostart-mode")
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .gap(px(2.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .truncate()
-                        .child("Open at Login"),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight(400.0))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .truncate()
-                        .child("Start Zug automatically when you sign in to Windows"),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .h(px(28.0))
-                .gap(px(4.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .border(px(hairline(tokens)))
-                .border_color(gpui_color(tokens.color.kbd_border))
-                .bg(gpui_color(tokens.color.kbd_bg))
-                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.type_tag.size))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child("\u{25BE}"),
-                ),
-        )
-        .on_click(move |_, window, _| {
-            let _ = state.set_autostart_mode(next);
-            window.refresh();
-        })
+    let detail = match mode {
+        AutostartMode::Disabled => "Start Zug automatically when you sign in to Windows".to_owned(),
+        AutostartMode::CurrentUserRun => "On \u{00B7} starts with Windows for this user".to_owned(),
+        AutostartMode::HighestPrivilegesTask => {
+            "On \u{00B7} scheduled task with highest privileges".to_owned()
+        }
+    };
+    let click_state = state.clone();
+    let toggle = toggle_control("autostart-toggle", enabled, move |window| {
+        let _ = click_state.set_autostart_mode(next);
+        window.refresh();
+    });
+    let _ = palette;
+    row_shell("Open at Login", &detail, toggle)
 }
 
-/// One-line help for pages without control bindings.
+/// One-line help for pages that belong to another surface.
 fn page_info(page: SettingsPage) -> Option<&'static str> {
     match page {
-        SettingsPage::About => {
-            Some("Zug settings · stored in config.toml · changes apply without restart")
-        }
-        SettingsPage::Applications => Some("Applications are managed by the Zug apps index"),
-        SettingsPage::Browser => Some("Browser behaviour is managed by the system"),
-        SettingsPage::Extensions => Some("Extensions are managed by the extensions catalog"),
+        SettingsPage::Browser => Some(
+            "Browser behaviour is managed by the system. Zug only opens links in your default browser.",
+        ),
+        SettingsPage::Extensions => Some(
+            "Extensions are managed by the extensions catalog, not by this window.",
+        ),
         _ => None,
     }
-}
-
-fn pane_note(text: &str) -> impl IntoElement {
-    let tokens = Tokens::get();
-    div()
-        .text_size(px(tokens.type_.row_subtitle.size))
-        .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-        .text_color(gpui_color(tokens.color.text_tertiary))
-        .child(text.to_string())
-}
-
-/// The CORE-24 diagnostics panel for the About page: hotkey conflicts,
-/// hook health, index stats, memory footprint, log-tail state and the
-/// `'Copy Debug Report'` byte count. One line per fact, token-pure
-/// styles; the secret-safe report text comes from
-/// [`crate::diagnostics`] (redacted by construction).
-#[allow(dead_code)] // Superseded by grouped Diagnostics card in about_pane.
-fn diagnostics_panel() -> impl IntoElement {
-    let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let mut panel = div()
-        .flex()
-        .flex_col()
-        .gap(px(layout.spacing[0]))
-        .py(px(layout.spacing[1]));
-    panel = panel.child(
-        div()
-            .px(px(layout.spacing[0]))
-            .py(px(layout.spacing[0]))
-            .text_size(px(tokens.type_.section_header.size))
-            .font_weight(FontWeight(tokens.type_.section_header.weight as f32))
-            .text_color(gpui_color(tokens.color.text_tertiary))
-            .child("Diagnostics"),
-    );
-    for line in crate::diagnostics::about_lines() {
-        panel = panel.child(
-            div()
-                .text_size(px(tokens.type_.row_subtitle.size))
-                .font_weight(FontWeight(tokens.type_.row_subtitle.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
-                .truncate()
-                .child(line),
-        );
-    }
-    panel
 }
 
 /// Next choice value when clicking a cycleable Settings dropdown pill.
@@ -1849,8 +2071,10 @@ fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
         SettingValue::Text(choices[(pos + 1) % choices.len()].to_owned())
     };
     match entry_id {
-        "dark-theme" => Some(cycle_text(&["Zug Dark", "Zug Night", "Obsidian"])),
-        "light-theme" => Some(cycle_text(&["Zug Light", "Glacier Light"])),
+        // The Appearance picker in General owns these two; the row pills stay
+        // honest when a deep link opens them from search.
+        "dark-theme" => Some(cycle_text(&["Moonlit Pine"])),
+        "light-theme" => Some(cycle_text(&["Birch Paper"])),
         "show-on-screen" => Some(cycle_text(&["Cursor", "Primary", "Active"])),
         "root-search-sensitivity" => Some(cycle_text(&["Low", "Medium", "High"])),
         "app-hotkey-action" => Some(cycle_text(&["Toggle Visibility", "Focus Window"])),
@@ -1867,52 +2091,21 @@ fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
     }
 }
 
-/// One setting row: title + help on the left, the bound control on
-/// the right — a toggle switch for boolean values, a pill for the
-/// rest. The raw TOML snake_case key never renders; the row reads as
-/// the human-readable title plus its help line.
+/// One setting row: title + help on the left, the bound control on the
+/// right — a pill toggle for boolean values, a bordered dropdown for the
+/// rest. The raw TOML snake_case key never renders; the row reads as the
+/// human-readable title plus its help line.
 fn setting_row(
     entry: &zug_config::SettingEntry,
     model: &SettingsModel,
     state: &SettingsState,
     index: usize,
 ) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let layout = &tokens.layout;
-    let tag_style = &tokens.type_.type_tag;
-    let left = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .gap(px(2.0))
-        .overflow_hidden()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .truncate()
-                .child(entry.title.to_string()),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .font_weight(FontWeight(400.0))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .truncate()
-                .child(entry.description.to_string()),
-        );
-    let row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .child(left);
-    let row = if entry.key.kind() == SettingKind::Bool {
+    let control: gpui::AnyElement = if entry.key.kind() == SettingKind::Bool {
         let on = matches!(model.value_text(entry).as_str(), "On");
-        row.child(bool_toggle(entry, on, state, index))
+        bool_toggle(entry, on, state, index).into_any_element()
     } else {
         let current = model.value_text(entry);
         let next_value = next_choice_value(entry.id, &current);
@@ -1923,19 +2116,19 @@ fn setting_row(
             .items_center()
             .justify_center()
             .flex_shrink_0()
-            .h(px(28.0))
-            .gap(px(layout.spacing[0]))
-            .px(px(10.0))
-            .rounded(px(6.0))
+            .h(px(24.0))
+            .gap(px(tokens.layout.spacing[0]))
+            .px(px(tokens.layout.spacing[2]))
+            .rounded(px(tokens.radii.control))
             .border(px(hairline(tokens)))
-            .border_color(gpui_color(tokens.color.kbd_border))
-            .bg(gpui_color(tokens.color.kbd_bg))
-            .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+            .border_color(gpui_color(palette.border))
+            .bg(gpui_color(palette.surface))
+            .hover(|style| style.bg(gpui_color(palette.row_hover)))
             .child(
                 div()
-                    .text_size(px(tag_style.size))
+                    .text_size(px(tokens.type_.type_tag.size))
                     .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.text_primary))
+                    .text_color(gpui_color(palette.ink))
                     .truncate()
                     .child(current),
             );
@@ -1946,9 +2139,8 @@ fn setting_row(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
+                        .text_size(px(10.0))
+                        .text_color(gpui_color(palette.muted))
                         .child("\u{25BE}"),
                 )
                 .on_click(move |_, window, _| {
@@ -1956,87 +2148,111 @@ fn setting_row(
                     window.refresh();
                 });
         }
-        row.child(pill)
+        pill.into_any_element()
     };
-    row
+    row_shell(entry.title, entry.description, control)
 }
 
-/// A real 36x20 toggle switch: an accent track with the knob pushed
-/// to the right while on, a bordered `kbd_bg` track with the knob at
-/// rest while off. Clicking applies the flipped value through the
-/// same [`SettingsState::apply`] path the headless tests drive.
-fn bool_toggle(
-    entry: &zug_config::SettingEntry,
+/// A 36x20 pill switch in a 40x24 hit target.
+///
+/// On: solid `palette.accent_btn` track with the knob at the right. Off:
+/// `palette.surface` track with a hairline and the knob at rest. Every
+/// boolean in Settings renders through this one control.
+fn toggle_control(
+    id: impl Into<gpui::ElementId>,
     on: bool,
-    state: &SettingsState,
-    index: usize,
+    on_click: impl Fn(&mut gpui::Window) + 'static,
 ) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let entry_id = entry.id;
-    let next = !on;
-    let state = state.clone();
     let track = div()
-        .id(("setting-toggle", index))
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
         .w(px(36.0))
         .h(px(20.0))
-        .px(px(2.0))
-        .rounded(px(10.0))
+        .p(px(2.0))
+        .rounded(px(tokens.radii.pill))
         .child(
             div()
                 .flex_shrink_0()
-                .w(px(16.0))
-                .h(px(16.0))
-                .rounded(px(8.0))
-                .bg(gpui_color(tokens.color.text_primary)),
+                .size(px(16.0))
+                .rounded(px(tokens.radii.pill))
+                .bg(gpui_color(if on {
+                    palette.accent_ink
+                } else {
+                    palette.muted
+                })),
         );
     let track = if on {
-        track.justify_end().bg(gpui_color(tokens.color.accent))
+        track.justify_end().bg(gpui_color(palette.accent_btn))
     } else {
         track
             .justify_start()
-            .bg(gpui_color(tokens.color.kbd_bg))
+            .bg(gpui_color(palette.surface))
             .border(px(hairline(tokens)))
-            .border_color(gpui_color(tokens.color.kbd_border))
+            .border_color(gpui_color(palette.border))
     };
-    track.on_click(move |_, window, _| {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_end()
+        .flex_shrink_0()
+        .w(px(40.0))
+        .h(px(24.0))
+        .child(track)
+        .on_click(move |_, window, _| on_click(window))
+}
+
+/// A real boolean switch bound to `entry`: clicking flips the saved value
+/// through the same [`SettingsState::apply`] path the headless tests drive.
+fn bool_toggle(
+    entry: &zug_config::SettingEntry,
+    on: bool,
+    state: &SettingsState,
+    index: usize,
+) -> impl IntoElement {
+    let entry_id = entry.id;
+    let next = !on;
+    let state = state.clone();
+    toggle_control(("setting-toggle", index), on, move |window| {
         let _ = state.apply(entry_id, SettingValue::Bool(next));
         window.refresh();
     })
 }
 
-/// Footer: a green status dot plus the save outcome and a `config.toml`
-/// badge on the left, `Close` with an Esc hint chip on the right.
+/// Footer: status dot plus the save outcome (or the last notice) on the
+/// left, `Close` with an Esc hint on the right.
 fn settings_footer(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
-    let (status, color) = if let Some(err) = state.last_error() {
-        (err, tokens.color.danger)
+    let (status, color, dot) = if let Some(err) = state.last_error() {
+        (err, palette.danger, palette.danger)
+    } else if let Some(notice) = state.notice() {
+        (notice, palette.ink, palette.success)
     } else if state.last_saved() {
-        ("Changes saved".to_string(), tokens.color.success)
+        ("Changes saved".to_string(), palette.ink, palette.success)
     } else {
         (
             "Changes save automatically".to_string(),
-            tokens.color.text_tertiary,
+            palette.ink,
+            palette.muted,
         )
-    };
-    let dot_color = if state.last_error().is_some() {
-        tokens.color.danger
-    } else {
-        tokens.color.success
     };
     div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_shrink_0()
         .gap(px(layout.spacing[2]))
         .h(px(layout.footer_height))
         .px(px(layout.spacing[3]))
+        .bg(gpui_color(palette.rail))
         .child(
             div()
                 .flex()
@@ -2048,15 +2264,14 @@ fn settings_footer(state: &SettingsState) -> impl IntoElement {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded(px(3.0))
-                        .bg(gpui_color(dot_color)),
+                        .size(px(6.0))
+                        .rounded(px(tokens.radii.pill))
+                        .bg(gpui_color(dot)),
                 )
                 .child(
                     div()
                         .text_size(px(style.size))
-                        .font_weight(FontWeight(style.weight as f32))
+                        .font_weight(FontWeight(400.0))
                         .text_color(gpui_color(color))
                         .truncate()
                         .child(status),
@@ -2070,8 +2285,7 @@ fn settings_footer(state: &SettingsState) -> impl IntoElement {
                 .flex_shrink_0()
                 .gap(px(layout.spacing[1]))
                 .text_size(px(style.size))
-                .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_color(gpui_color(palette.ink))
                 .child("Close")
                 .child(crate::ui_root::kbd_chip("Esc")),
         )
@@ -2106,12 +2320,13 @@ mod tests {
 
     #[test]
     fn settings_window_opens_headless_at_750_by_474() {
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Light);
         let mut cx = TestAppContext::single();
         let (store, dir) = temp_store("window");
         let options = cx.update(|cx| settings_window_options(cx));
         let view = SettingsView::new(store);
-        assert_eq!(view.background(), Tokens::get().color.window_tint);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0x1015_22B8));
+        assert_eq!(view.background(), active_palette().bg);
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF5F7_F3FF));
         let handle = cx
             .update(|cx| cx.open_window(options, |_, cx| cx.new(move |_| view)))
             .expect("open the Settings window headlessly");
@@ -2120,6 +2335,57 @@ mod tests {
             .expect("read the Settings window bounds");
         assert_eq!(bounds.size.width, px(750.0));
         assert_eq!(bounds.size.height, px(474.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_picker_switches_the_live_palette_and_persists() {
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Light);
+        let (state, dir) = state_in("appearance");
+
+        // Birch Paper is the default look.
+        assert_eq!(state.appearance(), ThemeMode::Light);
+
+        // Clicking Moonlit Pine switches the process-wide theme immediately.
+        state.set_appearance(ThemeMode::Dark);
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Dark);
+        assert_eq!(state.appearance(), ThemeMode::Dark);
+        assert_eq!(
+            active_palette(),
+            Tokens::get().palette(ThemeMode::Dark),
+            "every view repaints from the active palette"
+        );
+        assert!(
+            state.notice().unwrap_or_default().contains("Moonlit Pine"),
+            "footer confirms the switch: {:?}",
+            state.notice()
+        );
+        // The whole window keeps rendering in the dark palette.
+        state.select_page(SettingsPage::About);
+        let _ = settings_shell(&state);
+        state.select_page(SettingsPage::General);
+
+        // The choice survives a restart (it is written to config.toml).
+        let reopened = ConfigStore::new(&dir);
+        assert_eq!(reopened.snapshot().app.dark_theme, "Moonlit Pine");
+
+        state.set_appearance(ThemeMode::Light);
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
+        let reopened = ConfigStore::new(&dir);
+        assert_eq!(reopened.snapshot().app.light_theme, "Birch Paper");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_history_reset_is_wired_and_safe_in_tests() {
+        let (state, dir) = state_in("history-reset");
+        state.reset_search_history().expect("reset succeeds");
+        assert!(state
+            .notice()
+            .unwrap_or_default()
+            .contains("Search history"));
+        assert!(state.last_error().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

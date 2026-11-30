@@ -811,7 +811,7 @@ mod render_tests {
         WindowOptions,
     };
     use zug_index::entry::{EntryKind, FileEntry};
-    use zug_ui::{set_active_theme, ThemeMode};
+    use zug_ui::{ThemeMode, ThemeTestGuard};
 
     use super::*;
 
@@ -845,25 +845,6 @@ mod render_tests {
             _cx: &mut gpui::Context<Self>,
         ) -> impl IntoElement {
             file_shell(self.hits.clone(), &self.query, self.selection, self.pending)
-        }
-    }
-
-    /// Restores the process-wide theme even if a render assertion panics.
-    struct ThemeGuard {
-        previous: ThemeMode,
-    }
-
-    impl ThemeGuard {
-        fn set(mode: ThemeMode) -> Self {
-            let previous = zug_ui::active_theme();
-            set_active_theme(mode);
-            Self { previous }
-        }
-    }
-
-    impl Drop for ThemeGuard {
-        fn drop(&mut self) {
-            set_active_theme(self.previous);
         }
     }
 
@@ -905,7 +886,7 @@ mod render_tests {
     fn clipboard_shell_lays_out_in_both_themes() {
         let mut cx = TestAppContext::single();
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let _guard = ThemeGuard::set(mode);
+            let _guard = ThemeTestGuard::set(mode);
             let surface = ClipboardSurface {
                 rows: clipboard_rows(),
                 query: "clip".to_owned(),

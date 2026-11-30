@@ -1743,6 +1743,28 @@ pub fn is_clipboard_paste(keystroke: &gpui::Keystroke) -> bool {
         && keystroke.key.eq_ignore_ascii_case("v")
 }
 
+/// The clipboard's text, for `Ctrl+V` in root search (and Settings).
+///
+/// Returns `None` in dry-run/lab before touching Win32, so an automated lab
+/// instance can never paste the developer's real clipboard into a query.
+/// Non-text clipboards (a bitmap, a file list) also return `None` and leave
+/// the query alone.
+pub fn clipboard_paste_text() -> Option<String> {
+    if zug_platform::dry_run_enabled() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        clipboard_win::get_clipboard_string()
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// The printable text a modifier-clean keystroke types, if any.
 fn printable_text(keystroke: &gpui::Keystroke) -> Option<String> {
     if let Some(ch) = keystroke.key_char.as_deref() {

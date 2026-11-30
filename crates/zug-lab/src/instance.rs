@@ -69,6 +69,14 @@ impl LabFontPolicy {
             bundled: false,
         }
     }
+
+    /// Records that the launcher ships these faces in the binary
+    /// (`assets/fonts/`) and registers them with GPUI at startup, so the lab
+    /// renders the repo's own Archivo instead of an installed look-alike.
+    pub fn with_bundled(mut self, bundled: bool) -> Self {
+        self.bundled = bundled;
+        self
+    }
 }
 
 /// What the app measured after creating the lab window.

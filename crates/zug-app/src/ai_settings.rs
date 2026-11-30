@@ -5,7 +5,10 @@
 //! Ollama (local auto-detect), Anthropic, Mistral, Command Code, and
 //! OpenAI-Compatible custom endpoints.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use gpui::{
     div, px, svg, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -18,9 +21,27 @@ use zug_ai::{
     presets::{curated_models_for, preset, AuthStyle},
     CredentialManagerStore, SecretBuf, SecretStore,
 };
-use zug_ui::Tokens;
+use zug_ui::{active_palette, Tokens};
 
 use crate::gpui_color;
+
+/// Set whenever an async connect finishes, so the main loop can repaint the
+/// Settings window (or any other AI surface) without polling.
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// True once after the last async connect finished, then cleared.
+///
+/// Long AI work (OAuth, model discovery, clipboard key storage) runs on a
+/// worker thread; the UI thread polls this between frames and calls
+/// `window.refresh()` when it returns `true`.
+pub fn take_dirty() -> bool {
+    DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// Flags an async completion for the UI thread.
+fn mark_dirty() {
+    DIRTY.store(true, Ordering::Release);
+}
 
 /// Metadata for one featured AI provider shown in Settings → AI and the
 /// Quick AI model picker.
@@ -342,25 +363,51 @@ impl AiSettingsState {
         });
     }
 
+    /// Saves the endpoint copied to the clipboard as the custom Base URL.
+    ///
+    /// Only `http(s)` text is accepted, and nothing else is touched: a
+    /// non-URL clipboard never overwrites the saved API key or the saved
+    /// endpoint.
+    fn paste_base_url_from_clipboard(&self) {
+        let text = read_clipboard_text().unwrap_or_default();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.set_status(
+                "Copy your Base URL (https://…) to the clipboard first, then click Paste Base URL.",
+            );
+            return;
+        }
+        if !is_http_url(trimmed) {
+            self.set_status(
+                "That clipboard text is not an http(s) Base URL, so nothing changed. Your saved key is untouched.",
+            );
+            return;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.custom_base_url = trimmed.to_owned();
+            guard.status_message = Some(format!(
+                "Custom Base URL set to {trimmed}. Now copy your API key and click Paste API Key & Connect."
+            ));
+        }
+        mark_dirty();
+    }
+
     fn connect_api_key_from_clipboard(&self, provider_id: &str) {
         let provider_id = provider_id.to_owned();
         let clip_text = read_clipboard_text().unwrap_or_default();
         let trimmed = clip_text.trim().to_owned();
         if trimmed.is_empty() {
             self.set_status(
-                "Copy your API key to the clipboard first, then click Paste & Connect.",
+                "Copy your API key to the clipboard first, then click Paste API Key & Connect.",
             );
             return;
         }
-        if provider_id == "custom"
-            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        {
-            if let Ok(mut guard) = self.inner.lock() {
-                guard.custom_base_url = trimmed.clone();
-                guard.status_message = Some(format!(
-                    "Custom Base URL set to {trimmed}. Now copy your API key and click Paste Key & Connect."
-                ));
-            }
+        // A URL is an endpoint, not a key: never store it in the credential
+        // store and never let it replace the saved endpoint either.
+        if is_http_url(&trimmed) {
+            self.set_status(
+                "That looks like a Base URL, not an API key. Use Paste Base URL first, then copy the key.",
+            );
             return;
         }
         let custom_url = self
@@ -371,7 +418,7 @@ impl AiSettingsState {
             .unwrap_or_default();
         if provider_id == "custom" && custom_url.trim().is_empty() {
             self.set_status(
-                "Copy your OpenAI-compatible Base URL (https://...) first and click Paste URL, then paste your API key.",
+                "Copy your OpenAI-compatible Base URL (https://...) first and click Paste Base URL, then paste your API key.",
             );
             return;
         }
@@ -484,6 +531,7 @@ impl AiSettingsState {
     }
 
     fn finish_connect(&self, _provider_id: &str, result: Result<String, String>) {
+        mark_dirty();
         if let Ok(mut guard) = self.inner.lock() {
             guard.busy_provider = None;
             guard.status_message = Some(match result {
@@ -531,6 +579,19 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
+/// `http://` or `https://` followed by a non-empty host.
+fn is_http_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    ["http://", "https://"].iter().any(|scheme| {
+        trimmed
+            .get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+            && trimmed
+                .get(scheme.len()..)
+                .is_some_and(|host| !host.trim_matches('/').is_empty())
+    })
+}
+
 pub fn timeout_label(secs: u64) -> &'static str {
     match secs {
         0 => "Never",
@@ -543,8 +604,12 @@ pub fn timeout_label(secs: u64) -> &'static str {
 
 /// Renders the rich Settings → AI provider cards, model enablement toggles,
 /// default model indicator, and Quick AI session persistence controls.
+///
+/// Every colour comes from [`active_palette`], so the pane follows the
+/// Birch Paper / Moonlit Pine switch like the rest of Settings.
 pub fn render_ai_providers_section(ai_state: &AiSettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
+    let layout = &tokens.layout;
     let (expanded, status_msg, busy, custom_url, registry, connected) = {
         let guard = ai_state.inner.lock().expect("ai settings lock");
         (
@@ -557,11 +622,35 @@ pub fn render_ai_providers_section(ai_state: &AiSettingsState) -> impl IntoEleme
         )
     };
 
-    let mut container = div().flex().flex_col().gap(px(10.0));
+    let mut container = div().flex().flex_col().gap(px(layout.spacing[2]));
+    container = container.child(persistence_card(ai_state, registry.quick_ai_timeout_secs));
+    if let Some(msg) = status_msg {
+        container = container.child(status_banner(&msg));
+    }
+    for (provider, connected) in FEATURED_PROVIDERS.iter().zip(connected) {
+        container = container.child(provider_card(
+            ai_state,
+            provider,
+            connected,
+            expanded.as_deref() == Some(provider.id),
+            busy.as_deref() == Some(provider.id),
+            &registry,
+            &custom_url,
+        ));
+    }
+    container
+}
 
-    // Quick AI chat persistence timeout selector
-    let timeout_secs = registry.quick_ai_timeout_secs;
-    let mut timeout_pills = div().flex().flex_row().items_center().gap(px(4.0));
+/// `Keep Quick AI Chat Open` card: a 5 px pill per persistence window.
+fn persistence_card(ai_state: &AiSettingsState, timeout_secs: u64) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut pills = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]));
     for (secs, label) in [
         (120_u64, "2m"),
         (300, "5m"),
@@ -573,488 +662,564 @@ pub fn render_ai_providers_section(ai_state: &AiSettingsState) -> impl IntoEleme
         let click_state = ai_state.clone();
         let pill = div()
             .id(gpui::SharedString::from(format!("ai-timeout-{secs}")))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(layout.spacing[2]))
+            .rounded(px(tokens.radii.control))
             .bg(gpui_color(if active {
-                tokens.color.accent_soft
+                palette.accent_soft
             } else {
-                tokens.color.kbd_bg
+                palette.surface
             }))
             .border(px(1.0))
             .border_color(gpui_color(if active {
-                tokens.color.accent
+                palette.accent_border
             } else {
-                tokens.color.kbd_border
+                palette.border
             }))
-            .text_size(px(11.5))
+            .text_size(px(tokens.type_.type_tag.size))
             .font_weight(FontWeight(if active { 600.0 } else { 500.0 }))
             .text_color(gpui_color(if active {
-                tokens.color.text_primary
+                palette.accent
             } else {
-                tokens.color.text_secondary
+                palette.ink
             }))
             .child(label)
             .on_click(move |_, window, _| {
                 click_state.set_timeout_secs(secs);
                 window.refresh();
             });
-        timeout_pills = timeout_pills.child(pill);
+        pills = pills.child(pill);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(layout.spacing[2]))
+        .p(px(layout.spacing[3]))
+        .rounded(px(tokens.radii.card))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
+        .bg(gpui_color(palette.card))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
+                        .child("Keep Quick AI Chat Open"),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .text_color(gpui_color(palette.muted))
+                        .child("Remember your conversation when reopening Zug"),
+                ),
+        )
+        .child(pills)
+}
+
+/// Connection status line for the pane (success text or an error).
+fn status_banner(message: &str) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    div()
+        .px(px(tokens.layout.spacing[3]))
+        .py(px(tokens.layout.spacing[2]))
+        .rounded(px(tokens.radii.card))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.accent_border))
+        .bg(gpui_color(palette.accent_soft))
+        .text_size(px(tokens.type_.row_subtitle.size))
+        .text_color(gpui_color(palette.ink))
+        .child(message.to_owned())
+}
+
+/// One provider card: clickable header plus the expanded detail body.
+fn provider_card(
+    ai_state: &AiSettingsState,
+    provider: &FeaturedProvider,
+    connected: bool,
+    is_expanded: bool,
+    is_busy: bool,
+    registry: &ProviderRegistry,
+    custom_url: &str,
+) -> gpui::Div {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let reg_entry = registry.find_provider(provider.id);
+    let enabled_count = reg_entry
+        .map(|entry| entry.models.iter().filter(|model| model.enabled).count())
+        .unwrap_or(0);
+    let total_count = reg_entry.map(|entry| entry.models.len()).unwrap_or(0);
+    let status_label = if is_busy {
+        "Connecting…".to_owned()
+    } else if connected {
+        if total_count > 0 {
+            format!("Connected \u{00B7} {enabled_count}/{total_count} models")
+        } else {
+            "Connected".to_owned()
+        }
+    } else {
+        "Add".to_owned()
+    };
+
+    let toggle_state = ai_state.clone();
+    let provider_id = provider.id;
+    let header_row = div()
+        .id(gpui::SharedString::from(format!("ai-prov-{}", provider.id)))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .px(px(layout.spacing[3]))
+        .py(px(layout.spacing[2]))
+        .hover(|style| style.bg(gpui_color(palette.row_hover)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(28.0))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(if connected {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                }))
+                .child(
+                    svg()
+                        .path(provider.logo_path)
+                        .size(px(16.0))
+                        .text_color(gpui_color(if connected {
+                            palette.accent
+                        } else {
+                            palette.ink
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(1.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
+                        .truncate()
+                        .child(provider.name),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .text_color(gpui_color(palette.muted))
+                        .truncate()
+                        .child(provider.subtitle),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(px(layout.spacing[2]))
+                .py(px(2.0))
+                .rounded(px(tokens.radii.pill))
+                .bg(gpui_color(if connected {
+                    palette.surface
+                } else {
+                    palette.accent_soft
+                }))
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(if connected {
+                    palette.success
+                } else {
+                    palette.accent
+                }))
+                .child(status_label),
+        )
+        .on_click(move |_, window, _| {
+            toggle_state.toggle_expanded(provider_id);
+            window.refresh();
+        });
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(px(tokens.radii.card))
+        .border(px(1.0))
+        .border_color(gpui_color(if is_expanded {
+            palette.accent_border
+        } else {
+            palette.border
+        }))
+        .bg(gpui_color(palette.card))
+        .overflow_hidden()
+        .child(header_row);
+
+    if !is_expanded {
+        return card;
     }
 
-    container = container.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(gpui_color(tokens.color.kbd_bg))
-            .border(px(1.0))
-            .border_color(gpui_color(tokens.color.divider))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight(500.0))
-                            .text_color(gpui_color(tokens.color.text_primary))
-                            .child("Keep Quick AI Chat Open"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(gpui_color(tokens.color.text_tertiary))
-                            .child("Remember your conversation when reopening Zug"),
-                    ),
-            )
-            .child(timeout_pills),
-    );
+    let mut details = div()
+        .flex()
+        .flex_col()
+        .gap(px(layout.spacing[2]))
+        .px(px(layout.spacing[3]))
+        .pt(px(layout.spacing[2]))
+        .pb(px(layout.spacing[3]))
+        .border_t_1()
+        .border_color(gpui_color(palette.divider));
 
-    if let Some(msg) = status_msg {
-        container = container.child(
+    // Action bar: Connect / Sign In / Disconnect.
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]));
+    if provider.is_oauth {
+        let state = ai_state.clone();
+        actions = actions.child(action_button(
+            "ai-btn-oauth-chatgpt",
+            if connected {
+                "Re-authenticate ChatGPT"
+            } else {
+                "Sign in with ChatGPT"
+            },
+            true,
+            move |window| {
+                state.connect_oauth_chatgpt();
+                window.refresh();
+            },
+        ));
+    } else if provider.is_local {
+        let state = ai_state.clone();
+        actions = actions.child(action_button(
+            "ai-btn-ollama-detect",
+            "Detect Local Models",
+            true,
+            move |window| {
+                state.connect_local_ollama();
+                window.refresh();
+            },
+        ));
+    } else {
+        if provider.needs_base_url {
+            let state = ai_state.clone();
+            actions = actions.child(action_button(
+                "ai-btn-custom-url",
+                if custom_url.is_empty() {
+                    "Paste Base URL"
+                } else {
+                    "Update Base URL"
+                },
+                false,
+                move |window| {
+                    state.paste_base_url_from_clipboard();
+                    window.refresh();
+                },
+            ));
+        }
+        let state = ai_state.clone();
+        let provider_id = provider.id.to_owned();
+        actions = actions.child(action_button(
+            format!("ai-btn-paste-key-{}", provider.id),
+            if connected {
+                "Replace Key from Clipboard"
+            } else {
+                "Paste API Key & Connect"
+            },
+            true,
+            move |window| {
+                state.connect_api_key_from_clipboard(&provider_id);
+                window.refresh();
+            },
+        ));
+    }
+    if connected {
+        let state = ai_state.clone();
+        let provider_id = provider.id.to_owned();
+        actions = actions.child(action_button(
+            format!("ai-btn-disc-{}", provider.id),
+            "Disconnect",
+            false,
+            move |window| {
+                state.disconnect_provider(&provider_id);
+                window.refresh();
+            },
+        ));
+    }
+    details = details.child(actions);
+
+    if provider.needs_base_url && !custom_url.is_empty() {
+        details = details.child(
             div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .bg(gpui_color(tokens.color.tag_bg))
-                .border(px(1.0))
-                .border_color(gpui_color(tokens.color.accent))
-                .text_size(px(12.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child(msg),
+                .font_family(tokens.type_.family_mono.clone())
+                .text_size(px(tokens.type_.type_tag.size))
+                .text_color(gpui_color(palette.muted))
+                .truncate()
+                .child(format!("Endpoint: {custom_url}")),
         );
     }
 
-    // Provider cards
-    for (provider, connected) in FEATURED_PROVIDERS.iter().zip(connected) {
-        let is_expanded = expanded.as_deref() == Some(provider.id);
-        let is_busy = busy.as_deref() == Some(provider.id);
-        let reg_entry = registry.find_provider(provider.id);
-        let enabled_count = reg_entry
-            .map(|e| e.models.iter().filter(|m| m.enabled).count())
-            .unwrap_or(0);
-        let total_count = reg_entry.map(|e| e.models.len()).unwrap_or(0);
-
-        let status_label = if is_busy {
-            "Connecting...".to_owned()
-        } else if connected {
-            if total_count > 0 {
-                format!("Connected · {enabled_count}/{total_count} models")
-            } else {
-                "Connected".to_owned()
-            }
-        } else {
-            "Add".to_owned()
-        };
-
-        let toggle_state = ai_state.clone();
-        let pid = provider.id;
-        let header_row =
-            div()
-                .id(gpui::SharedString::from(format!("ai-prov-{}", provider.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .size(px(28.0))
-                        .rounded(px(7.0))
-                        .bg(gpui_color(if connected {
-                            tokens.color.accent_soft
-                        } else {
-                            tokens.color.kbd_bg
-                        }))
-                        .child(svg().path(provider.logo_path).size(px(16.0)).text_color(
-                            gpui_color(if connected {
-                                tokens.color.accent
-                            } else {
-                                tokens.color.text_primary
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .gap(px(1.0))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight(600.0))
-                                .text_color(gpui_color(tokens.color.text_primary))
-                                .truncate()
-                                .child(provider.name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(gpui_color(tokens.color.text_tertiary))
-                                .truncate()
-                                .child(provider.subtitle),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(gpui_color(if connected {
-                            tokens.color.kbd_bg
-                        } else {
-                            tokens.color.accent_soft
-                        }))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(if connected {
-                            tokens.color.success
-                        } else {
-                            tokens.color.tag_text
-                        }))
-                        .child(status_label),
-                )
-                .on_click(move |_, window, _| {
-                    toggle_state.toggle_expanded(pid);
-                    window.refresh();
-                });
-
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .rounded(px(10.0))
-            .bg(gpui_color(tokens.color.kbd_bg))
-            .border(px(1.0))
-            .border_color(gpui_color(if is_expanded {
-                tokens.color.accent
-            } else {
-                tokens.color.divider
-            }))
-            .overflow_hidden()
-            .child(header_row);
-
-        if is_expanded {
-            let mut details = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .px(px(14.0))
-                .pb(px(12.0))
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(gpui_color(tokens.color.divider));
-
-            // Action bar: Connect / Sign In / Disconnect
-            let mut actions = div().flex().flex_row().items_center().gap(px(8.0));
-            if provider.is_oauth {
-                let st = ai_state.clone();
-                actions = actions.child(action_button(
-                    "ai-btn-oauth-chatgpt",
-                    if connected {
-                        "Re-authenticate ChatGPT"
-                    } else {
-                        "Sign in with ChatGPT"
-                    },
-                    true,
-                    move |window| {
-                        st.connect_oauth_chatgpt();
-                        window.refresh();
-                    },
-                ));
-            } else if provider.is_local {
-                let st = ai_state.clone();
-                actions = actions.child(action_button(
-                    "ai-btn-ollama-detect",
-                    "Detect Local Models",
-                    true,
-                    move |window| {
-                        st.connect_local_ollama();
-                        window.refresh();
-                    },
-                ));
-            } else {
-                if provider.needs_base_url {
-                    let st_url = ai_state.clone();
-                    let url_label = if custom_url.is_empty() {
-                        "Paste Base URL"
-                    } else {
-                        "Update Base URL"
-                    };
-                    actions = actions.child(action_button(
-                        "ai-btn-custom-url",
-                        url_label,
-                        false,
-                        move |window| {
-                            st_url.connect_api_key_from_clipboard("custom");
-                            window.refresh();
-                        },
-                    ));
-                }
-                let st_key = ai_state.clone();
-                let pid_str = provider.id.to_owned();
-                actions = actions.child(action_button(
-                    format!("ai-btn-paste-key-{}", provider.id),
-                    if connected {
-                        "Replace Key from Clipboard"
-                    } else {
-                        "Paste API Key & Connect"
-                    },
-                    true,
-                    move |window| {
-                        st_key.connect_api_key_from_clipboard(&pid_str);
-                        window.refresh();
-                    },
-                ));
-            }
-            if connected {
-                let st_disc = ai_state.clone();
-                let pid_disc = provider.id.to_owned();
-                actions = actions.child(action_button(
-                    format!("ai-btn-disc-{}", provider.id),
-                    "Disconnect",
-                    false,
-                    move |window| {
-                        st_disc.disconnect_provider(&pid_disc);
-                        window.refresh();
-                    },
-                ));
-            }
-            details = details.child(actions);
-
-            if provider.needs_base_url && !custom_url.is_empty() {
-                details = details.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(gpui_color(tokens.color.text_tertiary))
-                        .child(format!("Endpoint: {custom_url}")),
-                );
-            }
-
-            // Models list with Enable All / per-model toggles / Set Default
-            if let Some(entry) = reg_entry {
-                if !entry.models.is_empty() {
-                    let st_all = ai_state.clone();
-                    let pid_all = provider.id.to_owned();
-                    let st_none = ai_state.clone();
-                    let pid_none = provider.id.to_owned();
-                    details = details.child(
+    if let Some(entry) = reg_entry {
+        if !entry.models.is_empty() {
+            let state_all = ai_state.clone();
+            let id_all = provider.id.to_owned();
+            let state_none = ai_state.clone();
+            let id_none = provider.id.to_owned();
+            details = details.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(tokens.type_.family_mono.clone())
+                            .text_size(px(tokens.type_.type_tag.size))
+                            .text_color(gpui_color(palette.muted))
+                            .child(format!(
+                                "Available models ({}/{} enabled)",
+                                enabled_count,
+                                entry.models.len()
+                            )),
+                    )
+                    .child(
                         div()
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight(600.0))
-                                    .text_color(gpui_color(tokens.color.text_secondary))
-                                    .child(format!(
-                                        "Available Models ({enabled_count}/{} enabled)",
-                                        entry.models.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.0))
-                                    .child(action_button(
-                                        format!("ai-en-all-{}", provider.id),
-                                        "Enable All",
-                                        false,
-                                        move |window| {
-                                            st_all.set_all_models_enabled(&pid_all, true);
-                                            window.refresh();
-                                        },
-                                    ))
-                                    .child(action_button(
-                                        format!("ai-dis-all-{}", provider.id),
-                                        "Disable All",
-                                        false,
-                                        move |window| {
-                                            st_none.set_all_models_enabled(&pid_none, false);
-                                            window.refresh();
-                                        },
-                                    )),
-                            ),
-                    );
+                            .gap(px(layout.spacing[1]))
+                            .child(action_button(
+                                format!("ai-en-all-{}", provider.id),
+                                "Enable All",
+                                false,
+                                move |window| {
+                                    state_all.set_all_models_enabled(&id_all, true);
+                                    window.refresh();
+                                },
+                            ))
+                            .child(action_button(
+                                format!("ai-dis-all-{}", provider.id),
+                                "Disable All",
+                                false,
+                                move |window| {
+                                    state_none.set_all_models_enabled(&id_none, false);
+                                    window.refresh();
+                                },
+                            )),
+                    ),
+            );
 
-                    let mut model_list = div().flex().flex_col().gap(px(4.0));
-                    for (idx, model) in entry.models.iter().take(24).enumerate() {
-                        let is_default = registry
-                            .default_provider
-                            .as_deref()
-                            .is_some_and(|p| p.eq_ignore_ascii_case(provider.id))
-                            && registry.default_model.as_deref() == Some(model.id.as_str());
-                        let st_tog = ai_state.clone();
-                        let pid_t = provider.id.to_owned();
-                        let mid_t = model.id.clone();
-                        let st_def = ai_state.clone();
-                        let pid_d = provider.id.to_owned();
-                        let mid_d = model.id.clone();
+            let mut model_list = div().flex().flex_col().gap(px(2.0));
+            for (idx, model) in entry.models.iter().take(24).enumerate() {
+                let is_default = registry
+                    .default_provider
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(provider.id))
+                    && registry.default_model.as_deref() == Some(model.id.as_str());
+                let state_toggle = ai_state.clone();
+                let id_toggle = provider.id.to_owned();
+                let model_toggle = model.id.clone();
+                let state_default = ai_state.clone();
+                let id_default = provider.id.to_owned();
+                let model_default = model.id.clone();
 
-                        let row = div()
+                let row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(layout.spacing[2]))
+                    .min_h(px(28.0))
+                    .px(px(6.0))
+                    .rounded(px(tokens.radii.control))
+                    .hover(|style| style.bg(gpui_color(palette.row_hover)))
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "ai-mod-tog-{}-{idx}",
+                                provider.id
+                            )))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(gpui_color(tokens.color.row_hover))
+                            .gap(px(layout.spacing[1]))
+                            .flex_1()
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .id(gpui::SharedString::from(format!(
-                                        "ai-mod-tog-{}-{idx}",
-                                        provider.id
-                                    )))
                                     .flex()
-                                    .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .size(px(14.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .bg(gpui_color(if model.enabled {
-                                                tokens.color.accent
-                                            } else {
-                                                tokens.color.kbd_bg
-                                            }))
-                                            .border(px(1.0))
-                                            .border_color(gpui_color(if model.enabled {
-                                                tokens.color.accent
-                                            } else {
-                                                tokens.color.kbd_border
-                                            }))
-                                            .text_size(px(10.0))
-                                            .text_color(gpui_color(tokens.color.text_primary))
-                                            .child(if model.enabled { "\u{2713}" } else { "" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(gpui_color(if model.enabled {
-                                                tokens.color.text_primary
-                                            } else {
-                                                tokens.color.text_tertiary
-                                            }))
-                                            .truncate()
-                                            .child(model.id.clone()),
-                                    )
-                                    .on_click(move |_, window, _| {
-                                        st_tog.toggle_model(&pid_t, &mid_t);
-                                        window.refresh();
-                                    }),
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .size(px(16.0))
+                                    .rounded(px(tokens.radii.control))
+                                    .bg(gpui_color(if model.enabled {
+                                        palette.accent_btn
+                                    } else {
+                                        palette.surface
+                                    }))
+                                    .border(px(1.0))
+                                    .border_color(gpui_color(if model.enabled {
+                                        palette.accent_btn
+                                    } else {
+                                        palette.border
+                                    }))
+                                    .text_size(px(10.0))
+                                    .text_color(gpui_color(palette.accent_ink))
+                                    .child(if model.enabled { "\u{2713}" } else { "" }),
                             )
                             .child(
                                 div()
-                                    .id(gpui::SharedString::from(format!(
-                                        "ai-mod-def-{}-{idx}",
-                                        provider.id
-                                    )))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(gpui_color(if is_default {
-                                        tokens.color.accent_soft
+                                    .font_family(tokens.type_.family_mono.clone())
+                                    .text_size(px(tokens.type_.type_tag.size))
+                                    .text_color(gpui_color(if model.enabled {
+                                        palette.ink
                                     } else {
-                                        tokens.color.kbd_bg
+                                        palette.muted
                                     }))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight(if is_default { 600.0 } else { 400.0 }))
-                                    .text_color(gpui_color(if is_default {
-                                        tokens.color.tag_text
-                                    } else {
-                                        tokens.color.text_tertiary
-                                    }))
-                                    .child(if is_default { "Default" } else { "Set Default" })
-                                    .on_click(move |_, window, _| {
-                                        st_def.set_default_model(&pid_d, &mid_d);
-                                        window.refresh();
-                                    }),
-                            );
-                        model_list = model_list.child(row);
-                    }
-                    details = details.child(model_list);
-                }
+                                    .truncate()
+                                    .child(model.id.clone()),
+                            )
+                            .on_click(move |_, window, _| {
+                                state_toggle.toggle_model(&id_toggle, &model_toggle);
+                                window.refresh();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(gpui::SharedString::from(format!(
+                                "ai-mod-def-{}-{idx}",
+                                provider.id
+                            )))
+                            .flex_shrink_0()
+                            .px(px(layout.spacing[1]))
+                            .py(px(2.0))
+                            .rounded(px(tokens.radii.control))
+                            .bg(gpui_color(if is_default {
+                                palette.accent_soft
+                            } else {
+                                palette.surface
+                            }))
+                            .text_size(px(tokens.type_.type_tag.size))
+                            .font_weight(FontWeight(if is_default { 600.0 } else { 400.0 }))
+                            .text_color(gpui_color(if is_default {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            }))
+                            .child(if is_default { "Default" } else { "Set Default" })
+                            .on_click(move |_, window, _| {
+                                state_default.set_default_model(&id_default, &model_default);
+                                window.refresh();
+                            }),
+                    );
+                model_list = model_list.child(row);
             }
-
-            card = card.child(details);
+            details = details.child(model_list);
         }
-        container = container.child(card);
     }
 
-    container
+    card = card.child(details);
+    card
 }
 
+/// 24 px high action button: solid `accent_btn` for the primary action,
+/// hairline `surface` otherwise.
 fn action_button(
     id: impl Into<gpui::SharedString>,
     label: &str,
     primary: bool,
     on_press: impl Fn(&mut gpui::Window) + 'static,
 ) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     div()
         .id(id.into())
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(gpui_color(if primary {
-            tokens.color.accent
-        } else {
-            tokens.color.kbd_bg
-        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(tokens.layout.spacing[2]))
+        .rounded(px(tokens.radii.control))
         .border(px(1.0))
         .border_color(gpui_color(if primary {
-            tokens.color.accent
+            palette.accent_btn
         } else {
-            tokens.color.kbd_border
+            palette.border
         }))
-        .text_size(px(11.5))
+        .bg(gpui_color(if primary {
+            palette.accent_btn
+        } else {
+            palette.surface
+        }))
+        .text_size(px(tokens.type_.type_tag.size))
         .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(tokens.color.text_primary))
+        .text_color(gpui_color(if primary {
+            palette.accent_ink
+        } else {
+            palette.ink
+        }))
         .child(label.to_owned())
         .on_click(move |_, window, _| on_press(window))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `DIRTY` is process-wide, so the flag tests must not interleave.
+    static DIRTY_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn api_key_and_base_url_text_are_told_apart() {
+        for url in [
+            "https://api.example.com/v1",
+            "  http://localhost:11434  ",
+            "HTTPS://EXAMPLE.COM",
+        ] {
+            assert!(is_http_url(url), "{url:?} is a URL");
+        }
+        for key in [
+            "sk-1234567890abcdef",
+            "https://",
+            "ftp://example.com",
+            "not a url at all",
+            "",
+        ] {
+            assert!(!is_http_url(key), "{key:?} is not an http(s) URL");
+        }
+    }
+
+    #[test]
+    fn finish_connect_flags_the_ui_dirty_once() {
+        let _guard = DIRTY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let state = AiSettingsState::new();
+        let _ = take_dirty(); // clear whatever an earlier test left
+        state.finish_connect("custom", Ok("connected".to_owned()));
+        assert!(take_dirty(), "a finished connect must request a repaint");
+        assert!(!take_dirty(), "the flag is consumed by the first reader");
+    }
+
+    #[test]
+    fn a_failed_connect_also_flags_dirty() {
+        let _guard = DIRTY_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let state = AiSettingsState::new();
+        let _ = take_dirty();
+        state.finish_connect("custom", Err("boom".to_owned()));
+        assert!(take_dirty(), "errors need a repaint too");
+    }
 }

@@ -383,7 +383,7 @@ mod tests {
             at100.search_input_size,
             tokens.type_.search_input.size
         ));
-        assert_eq!(at100.search_input_size, 18.0);
+        assert_eq!(at100.search_input_size, 17.0);
         assert!(approx(at100.row_title_size, tokens.type_.row_title.size));
         assert_eq!(at100.row_title_size, 14.0);
         assert_eq!(at100.spacing, tokens.layout.spacing);

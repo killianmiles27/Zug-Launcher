@@ -2,7 +2,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU8, Ordering},
-        OnceLock,
+        Mutex, MutexGuard, OnceLock,
     },
 };
 
@@ -422,6 +422,45 @@ pub fn toggle_active_theme() -> ThemeMode {
     next
 }
 
+/// Serialises tests that read or move the process-wide theme.
+///
+/// [`set_active_theme`] is global to the test binary, so a test that asserts
+/// an absolute palette colour and a test that switches themes can otherwise
+/// run at the same time and see each other's writes. Every test that touches
+/// the theme takes this guard first, which makes palette assertions
+/// deterministic; [`ThemeTestGuard::set`] also restores the previous theme on
+/// drop so a panicking assertion cannot leak a theme into the next test.
+#[must_use = "hold the guard for as long as the theme must stay put"]
+pub struct ThemeTestGuard {
+    previous: ThemeMode,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ThemeTestGuard {
+    /// Locks the theme without changing it.
+    pub fn lock() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self {
+            previous: active_theme(),
+            _lock: lock,
+        }
+    }
+
+    /// Locks the theme and switches the process to `mode`.
+    pub fn set(mode: ThemeMode) -> Self {
+        let guard = Self::lock();
+        set_active_theme(mode);
+        guard
+    }
+}
+
+impl Drop for ThemeTestGuard {
+    fn drop(&mut self) {
+        set_active_theme(self.previous);
+    }
+}
+
 /// The palette for [`active_theme`] from the embedded token file.
 pub fn active_palette() -> ResolvedPalette {
     Tokens::get().palette(active_theme())
@@ -683,12 +722,7 @@ pub struct LintTokens {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use super::*;
-
-    /// Serialises tests that move the process-wide theme.
-    static THEME_MUTEX: Mutex<()> = Mutex::new(());
 
     fn tokens() -> &'static Tokens {
         Tokens::get()
@@ -810,8 +844,8 @@ mod tests {
 
     #[test]
     fn active_theme_defaults_to_birch_paper_and_is_settable() {
-        let _guard = THEME_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let restore = active_theme();
+        let _guard = ThemeTestGuard::lock();
         // The process starts light: Birch Paper is the recommended default.
         assert_eq!(ThemeMode::default(), ThemeMode::Light);
 

@@ -1,10 +1,10 @@
 //! Themes & theme editor (DATA-04).
 //!
 //! A theme is a TOML document of design tokens in exactly the shape of
-//! `docs/spec/design-tokens.toml` (`[color]`, `[glass]`, `[type]`, `[layout]`,
-//! `[motion]`, `[lint]`) plus a top-level `name`. The Settings UI theme
-//! editor (outside this crate) builds and validates themes through this
-//! module:
+//! `docs/spec/design-tokens.toml` (`[color]`, `[color_light]`, `[color_dark]`,
+//! `[studio_dark]`, `[glass]`, `[type]`, `[layout]`, `[radii]`, `[motion]`,
+//! `[lint]`) plus a top-level `name`. The Settings UI theme editor (outside
+//! this crate) builds and validates themes through this module:
 //!
 //! * [`Theme::parse`] / [`Theme::to_toml`] — TOML round-trips.
 //! * [`Theme::validate`] — semantic checks mirroring the `zug-ui` token
@@ -16,9 +16,12 @@
 //!   changed relative to the current theme, plus whether the candidate is
 //!   valid to apply right now.
 //! * [`Theme::builtin`] / [`Theme::builtin_names`] — the four shipped
-//!   themes: `'Zug Night'` (default; token-for-token the values in
-//!   `docs/spec/design-tokens.toml`), `'Glacier'`, `'Black Ice'`, and the
-//!   light `'Firn'`.
+//!   theme documents: `'Zug Night'` (the canonical one; token-for-token the
+//!   values in `docs/spec/design-tokens.toml`, which now carries the Birch
+//!   Paper (light) `[color]` table, the Moonlit Pine `[color_dark]` table and
+//!   the shared radii), `'Glacier'`, `'Black Ice'`, and `'Firn'`. The
+//!   in-app look is chosen with [`zug_ui::ThemeMode`](ThemeMode) — light is
+//!   Birch Paper, dark is Moonlit Pine.
 //!
 //! Colours are kept as hex strings, never parsed into pixels here, so a
 //! theme file stays exactly what the user edited (and diffs stay readable).
@@ -68,8 +71,14 @@ pub struct Theme {
     /// Display name, e.g. `"Zug Night"`. Empty only in nameless drafts.
     #[serde(default)]
     pub name: String,
-    /// The `[color]` table.
+    /// The `[color]` table: the default (light, Birch Paper) palette.
     pub color: ColorTokens,
+    /// The `[color_light]` table: Birch Paper roles the default table lacks.
+    pub color_light: LightColorTokens,
+    /// The `[color_dark]` table: Moonlit Pine.
+    pub color_dark: DarkColorTokens,
+    /// The `[studio_dark]` table: Moonlit Pine category accents.
+    pub studio_dark: StudioDarkTokens,
     /// The `[glass]` table.
     pub glass: GlassTokens,
     /// The `[type]` table.
@@ -77,6 +86,8 @@ pub struct Theme {
     pub type_: TypeTokens,
     /// The `[layout]` table.
     pub layout: LayoutTokens,
+    /// The `[radii]` table: the four allowed corner radii.
+    pub radii: RadiiTokens,
     /// The `[motion]` table.
     pub motion: MotionTokens,
     /// The `[lint]` table (also consumed by `cargo xtask ui-lint`).
@@ -151,6 +162,204 @@ pub struct ColorTokens {
     pub warning: String,
 }
 
+/// The `[color_light]` table: Birch Paper roles the default `[color]` table
+/// does not carry. Values are `#RRGGBB` or `#RRGGBBAA` hex strings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightColorTokens {
+    /// Settings sidebar, footer bar, secondary chrome.
+    pub rail: String,
+    /// Surface-2: hover wash, inset chips.
+    pub surface: String,
+    /// Settings cards, action panel, previews.
+    pub card: String,
+    /// Hovered primary button.
+    pub accent_hover: String,
+    /// Pressed primary button.
+    pub accent_active: String,
+    /// Focus rings, caret.
+    pub accent_focus: String,
+    /// Ink/icons on solid accent fills.
+    pub accent_ink: String,
+    /// 1 px border around a selected row.
+    pub accent_border: String,
+    /// Copper presence dot / warm highlight.
+    pub presence: String,
+    /// Footer bar background.
+    pub footer_bg: String,
+    /// Studio category: commands, docs, core actions.
+    pub studio_doc: String,
+    /// Studio category: presentations, media, display.
+    pub studio_slides: String,
+    /// Studio category: calculator, data, utilities.
+    pub studio_sheet: String,
+    /// Studio category: apps, files, window management.
+    pub studio_design: String,
+    /// Studio category: notes, snippets, clipboard.
+    pub studio_whiteboard: String,
+}
+
+impl LightColorTokens {
+    /// Every `(name, hex)` pair, in file order.
+    pub fn entries(&self) -> [(&'static str, &str); 15] {
+        [
+            ("rail", self.rail.as_str()),
+            ("surface", self.surface.as_str()),
+            ("card", self.card.as_str()),
+            ("accent_hover", self.accent_hover.as_str()),
+            ("accent_active", self.accent_active.as_str()),
+            ("accent_focus", self.accent_focus.as_str()),
+            ("accent_ink", self.accent_ink.as_str()),
+            ("accent_border", self.accent_border.as_str()),
+            ("presence", self.presence.as_str()),
+            ("footer_bg", self.footer_bg.as_str()),
+            ("studio_doc", self.studio_doc.as_str()),
+            ("studio_slides", self.studio_slides.as_str()),
+            ("studio_sheet", self.studio_sheet.as_str()),
+            ("studio_design", self.studio_design.as_str()),
+            ("studio_whiteboard", self.studio_whiteboard.as_str()),
+        ]
+    }
+}
+
+/// The `[color_dark]` table: Moonlit Pine.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DarkColorTokens {
+    /// Window canvas (opaque).
+    pub bg: String,
+    /// Compact (bar-only) surface.
+    pub compact_bg: String,
+    /// Sidebar / footer / secondary chrome.
+    pub rail: String,
+    /// Surface-2: hover wash, inset wells.
+    pub surface: String,
+    /// Elevated cards and previews.
+    pub card: String,
+    /// Primary text.
+    pub ink: String,
+    /// Secondary text, descriptions, hints.
+    pub muted: String,
+    /// 1 px window rim and card borders.
+    pub border: String,
+    /// Horizontal rules.
+    pub divider: String,
+    /// Mint-emerald brand accent.
+    pub accent: String,
+    /// Solid primary-button fill and active toggles.
+    pub accent_btn: String,
+    /// Hovered primary button.
+    pub accent_hover: String,
+    /// Pressed primary button.
+    pub accent_active: String,
+    /// Focus rings and caret.
+    pub accent_focus: String,
+    /// High-contrast ink on mint surfaces.
+    pub accent_ink: String,
+    /// Selected row fill.
+    pub accent_soft: String,
+    /// 1 px selected-row border.
+    pub accent_border: String,
+    /// Lantern-amber presence / warm highlight.
+    pub presence: String,
+    /// Row hover wash.
+    pub row_hover: String,
+    /// Keycap background.
+    pub kbd_bg: String,
+    /// Keycap border.
+    pub kbd_border: String,
+    /// Tag chip background.
+    pub tag_bg: String,
+    /// Tag chip text.
+    pub tag_text: String,
+    /// Footer bar background.
+    pub footer_bg: String,
+    /// Danger state.
+    pub danger: String,
+    /// Success state.
+    pub success: String,
+    /// Warning state.
+    pub warning: String,
+}
+
+impl DarkColorTokens {
+    /// Every `(name, hex)` pair, in file order.
+    pub fn entries(&self) -> [(&'static str, &str); 27] {
+        [
+            ("bg", self.bg.as_str()),
+            ("compact_bg", self.compact_bg.as_str()),
+            ("rail", self.rail.as_str()),
+            ("surface", self.surface.as_str()),
+            ("card", self.card.as_str()),
+            ("ink", self.ink.as_str()),
+            ("muted", self.muted.as_str()),
+            ("border", self.border.as_str()),
+            ("divider", self.divider.as_str()),
+            ("accent", self.accent.as_str()),
+            ("accent_btn", self.accent_btn.as_str()),
+            ("accent_hover", self.accent_hover.as_str()),
+            ("accent_active", self.accent_active.as_str()),
+            ("accent_focus", self.accent_focus.as_str()),
+            ("accent_ink", self.accent_ink.as_str()),
+            ("accent_soft", self.accent_soft.as_str()),
+            ("accent_border", self.accent_border.as_str()),
+            ("presence", self.presence.as_str()),
+            ("row_hover", self.row_hover.as_str()),
+            ("kbd_bg", self.kbd_bg.as_str()),
+            ("kbd_border", self.kbd_border.as_str()),
+            ("tag_bg", self.tag_bg.as_str()),
+            ("tag_text", self.tag_text.as_str()),
+            ("footer_bg", self.footer_bg.as_str()),
+            ("danger", self.danger.as_str()),
+            ("success", self.success.as_str()),
+            ("warning", self.warning.as_str()),
+        ]
+    }
+}
+
+/// The `[studio_dark]` table: Moonlit Pine category accents.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioDarkTokens {
+    /// Commands, docs, core actions.
+    pub doc: String,
+    /// Presentations, media, display.
+    pub slides: String,
+    /// Calculator, data, utilities.
+    pub sheet: String,
+    /// Apps, files, window management.
+    pub design: String,
+    /// Notes, snippets, clipboard.
+    pub whiteboard: String,
+}
+
+impl StudioDarkTokens {
+    /// Every `(name, hex)` pair, in file order.
+    pub fn entries(&self) -> [(&'static str, &str); 5] {
+        [
+            ("doc", self.doc.as_str()),
+            ("slides", self.slides.as_str()),
+            ("sheet", self.sheet.as_str()),
+            ("design", self.design.as_str()),
+            ("whiteboard", self.whiteboard.as_str()),
+        ]
+    }
+}
+
+/// The `[radii]` table: the four corner radii the design system allows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadiiTokens {
+    /// Inputs, buttons, keycaps, chips, icon tiles.
+    pub control: f32,
+    /// Settings cards, list rows, preview panes.
+    pub card: f32,
+    /// Outer window, popovers, modals.
+    pub modal: f32,
+    /// Toggles, status dots, presence pills.
+    pub pill: f32,
+}
+
 /// The `[glass]` table.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +370,9 @@ pub struct GlassTokens {
     pub sheen_angle_deg: f32,
     /// Grain opacity (kills gradient banding).
     pub noise_opacity: f32,
+    /// Backdrop blur in logical px. Always `0.0` (DESIGN.md: no blur).
+    #[serde(default)]
+    pub blur_px: f32,
     /// Outer window shadow.
     pub shadow_outer: ShadowTokens,
     /// Inner highlight shadow.
@@ -187,6 +399,9 @@ pub struct TypeTokens {
     pub family: String,
     /// Fallback font family.
     pub family_fallback: String,
+    /// Editorial serif family (page titles, prose, calculator answers).
+    #[serde(default)]
+    pub family_serif: String,
     /// Monospace family.
     pub family_mono: String,
     /// Search input style.
@@ -387,6 +602,27 @@ impl Theme {
                 ));
             }
         }
+        for (name, hex) in self.color_light.entries() {
+            if !is_hex_color(hex) {
+                errors.push(format!(
+                    "color_light.{name} must be #RRGGBB or #RRGGBBAA hex (got {hex:?})"
+                ));
+            }
+        }
+        for (name, hex) in self.color_dark.entries() {
+            if !is_hex_color(hex) {
+                errors.push(format!(
+                    "color_dark.{name} must be #RRGGBB or #RRGGBBAA hex (got {hex:?})"
+                ));
+            }
+        }
+        for (name, hex) in self.studio_dark.entries() {
+            if !is_hex_color(hex) {
+                errors.push(format!(
+                    "studio_dark.{name} must be #RRGGBB or #RRGGBBAA hex (got {hex:?})"
+                ));
+            }
+        }
         for (label, hex) in [
             (
                 "glass.shadow_outer.color",
@@ -403,6 +639,42 @@ impl Theme {
         }
         if self.layout.window_width <= 0.0 || self.layout.window_height <= 0.0 {
             errors.push("layout.window_width and window_height must be > 0".to_owned());
+        }
+        for (name, value) in [
+            ("control", self.radii.control),
+            ("card", self.radii.card),
+            ("modal", self.radii.modal),
+            ("pill", self.radii.pill),
+        ] {
+            if value < 0.0 {
+                errors.push(format!("radii.{name} must be >= 0 (got {value})"));
+            }
+        }
+        if self.radii.control > self.radii.card || self.radii.card > self.radii.modal {
+            errors.push(format!(
+                "radii must grow control ({}) <= card ({}) <= modal ({})",
+                self.radii.control, self.radii.card, self.radii.modal
+            ));
+        }
+        if (self.layout.window_radius - self.radii.modal).abs() > f32::EPSILON {
+            errors.push(format!(
+                "layout.window_radius ({}) must equal radii.modal ({})",
+                self.layout.window_radius, self.radii.modal
+            ));
+        }
+        if (self.layout.row_radius - self.radii.card).abs() > f32::EPSILON {
+            errors.push(format!(
+                "layout.row_radius ({}) must equal radii.card ({})",
+                self.layout.row_radius, self.radii.card
+            ));
+        }
+        // DESIGN.md: solid surfaces, `backdrop = none`. A non-zero blur is a
+        // look change, not a tweak, so it has to come with a design decision.
+        if self.glass.blur_px != 0.0 {
+            errors.push(format!(
+                "glass.blur_px must be 0 (got {}); DESIGN.md forbids backdrop blur",
+                self.glass.blur_px
+            ));
         }
         if self.lint.grid <= 0.0 {
             errors.push("lint.grid must be > 0".to_owned());
@@ -445,6 +717,12 @@ impl Theme {
         if self.type_.family.trim().is_empty() {
             errors.push("type.family must not be empty".to_owned());
         }
+        if self.type_.family_serif.trim().is_empty() {
+            errors.push("type.family_serif must not be empty".to_owned());
+        }
+        if self.type_.family_mono.trim().is_empty() {
+            errors.push("type.family_mono must not be empty".to_owned());
+        }
         ThemeValidation { errors }
     }
 
@@ -478,7 +756,45 @@ impl Theme {
                 push(format!("color.{name}"), from.to_owned(), to.to_owned());
             }
         }
-        let glass_pairs: [(&str, String, String); 5] = [
+        for ((name, from), (_, to)) in self
+            .color_light
+            .entries()
+            .into_iter()
+            .zip(candidate.color_light.entries())
+        {
+            if from != to {
+                push(
+                    format!("color_light.{name}"),
+                    from.to_owned(),
+                    to.to_owned(),
+                );
+            }
+        }
+        for ((name, from), (_, to)) in self
+            .color_dark
+            .entries()
+            .into_iter()
+            .zip(candidate.color_dark.entries())
+        {
+            if from != to {
+                push(format!("color_dark.{name}"), from.to_owned(), to.to_owned());
+            }
+        }
+        for ((name, from), (_, to)) in self
+            .studio_dark
+            .entries()
+            .into_iter()
+            .zip(candidate.studio_dark.entries())
+        {
+            if from != to {
+                push(
+                    format!("studio_dark.{name}"),
+                    from.to_owned(),
+                    to.to_owned(),
+                );
+            }
+        }
+        let glass_pairs: [(&str, String, String); 6] = [
             (
                 "glass.rim_fade_fraction",
                 render_f32(self.glass.rim_fade_fraction),
@@ -493,6 +809,11 @@ impl Theme {
                 "glass.noise_opacity",
                 render_f32(self.glass.noise_opacity),
                 render_f32(candidate.glass.noise_opacity),
+            ),
+            (
+                "glass.blur_px",
+                render_f32(self.glass.blur_px),
+                render_f32(candidate.glass.blur_px),
             ),
             (
                 "glass.shadow_outer",
@@ -530,6 +851,11 @@ impl Theme {
                 "type.family_fallback",
                 self.type_.family_fallback.clone(),
                 candidate.type_.family_fallback.clone(),
+            ),
+            (
+                "type.family_serif",
+                self.type_.family_serif.clone(),
+                candidate.type_.family_serif.clone(),
             ),
             (
                 "type.family_mono",
@@ -710,6 +1036,14 @@ impl Theme {
             ),
         );
         for (field, from, to) in [
+            ("radii.control", self.radii.control, candidate.radii.control),
+            ("radii.card", self.radii.card, candidate.radii.card),
+            ("radii.modal", self.radii.modal, candidate.radii.modal),
+            ("radii.pill", self.radii.pill, candidate.radii.pill),
+        ] {
+            push(field.into(), render_f32(from), render_f32(to));
+        }
+        for (field, from, to) in [
             (
                 "lint.min_contrast_text",
                 self.lint.min_contrast_text,
@@ -768,305 +1102,226 @@ impl Theme {
             .find(|theme| theme.name.eq_ignore_ascii_case(needle))
     }
 
-    /// `'Zug Night'` — the default theme, token-for-token
+    /// `'Zug Night'` — the canonical shipped document: token-for-token
     /// `docs/spec/design-tokens.toml` (see module docs and the
-    /// `zug_night_matches_repo_token_file` test).
+    /// `zug_night_matches_repo_token_file` test). Its `[color]` table is the
+    /// Birch Paper (light) default; Moonlit Pine travels beside it in
+    /// `[color_dark]`, exactly like the repo file.
     pub fn zug_night() -> Self {
-        Self::from_toml_str(NIGHT_TOML)
+        Self::shipped("Zug Night", NIGHT_COLOR)
     }
 
-    /// `'Glacier'` — lighter glass and a brighter accent over the same
-    /// navy-black window.
+    /// `'Glacier'` — cooler paper and a steel-blue accent.
     pub fn glacier() -> Self {
-        Self::from_toml_str(GLACIER_TOML)
+        Self::shipped("Glacier", GLACIER_COLOR)
     }
 
-    /// `'Black Ice'` — near-black window, icy-white text, steel accent.
+    /// `'Black Ice'` — near-black canvas, icy text, steel accent.
     pub fn black_ice() -> Self {
-        Self::from_toml_str(BLACK_ICE_TOML)
+        Self::shipped("Black Ice", BLACK_ICE_COLOR)
     }
 
-    /// `'Firn'` — the light theme: pale window, dark text, same accent.
+    /// `'Firn'` — the light theme: pale window, dark text, glacier accent.
     pub fn firn() -> Self {
-        Self::from_toml_str(FIRN_TOML)
+        Self::shipped("Firn", FIRN_COLOR)
     }
 
     fn from_toml_str(text: &str) -> Self {
         Self::parse(text).expect("shipped theme TOML must parse")
     }
+
+    /// Builds a shipped theme from its `[color]` table. Every other table is
+    /// shared, so the four documents differ by look only.
+    fn shipped(name: &str, color: &str) -> Self {
+        Self::from_toml_str(&format!("name = \"{name}\"\n{color}\n{SHARED_TABLES}"))
+    }
 }
 
-// Shipped themes. `ZUG-NIGHT`'s token values are verbatim from
+// Shipped theme documents. `'Zug Night'`'s token values are verbatim from
 // docs/spec/design-tokens.toml (the repo file adds only comments and the
-// top-level `name` here); the others change colours only, keeping layout,
-// motion, and lint identical so only the look differs.
+// top-level `name` here); the others change the `[color]` palette only,
+// keeping every other table identical so only the look differs.
 
-const NIGHT_TOML: &str = r##"
-name = "Zug Night"
-
+/// `'Zug Night'` `[color]` — Birch Paper, the repo default.
+const NIGHT_COLOR: &str = r##"
 [color]
-window_tint = "#101522B8"
-window_tint_compact = "#101522D9"
-glass_border = "#FFFFFF1C"
-glass_rim_top = "#FFFFFF22"
-glass_sheen = "#4C8DFF0C"
-accent = "#4C8DFF"
-accent_strong = "#2F6BFF"
-accent_soft = "#4C8DFF2E"
-row_hover = "#FFFFFF0E"
-text_primary = "#F1F5FC"
-text_secondary = "#A3AFC4"
-text_tertiary = "#7E8AA0"
-divider = "#FFFFFF18"
-kbd_bg = "#FFFFFF18"
-kbd_border = "#FFFFFF14"
-tag_bg = "#4C8DFF29"
-tag_text = "#8FB5FF"
-danger = "#FF5C6C"
-success = "#3DDC97"
-warning = "#FFB547"
-
-[glass]
-rim_fade_fraction = 0.18
-sheen_angle_deg = 135
-noise_opacity = 0.02
-shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
-shadow_inner = { y = 2, blur = 8, color = "#00000059" }
-
-[type]
-family = "Segoe UI Variable Text"
-family_fallback = "Segoe UI"
-family_mono = "Cascadia Code"
-search_input = { size = 18, weight = 400, color = "text_primary" }
-row_title = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle = { size = 13, weight = 400, color = "text_secondary" }
-section_header = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag = { size = 12.5, weight = 400, color = "text_tertiary" }
-placeholder = "Search for apps and commands…"
-
-[layout]
-window_width = 750
-window_height = 474
-compact_height = 64
-favorites_strip = 44
-window_radius = 12
-search_bar_height = 56
-logo_size = 20
-row_height = 40
-row_icon = 20
-row_radius = 8
-footer_height = 40
-spacing = [4, 8, 12, 16, 24]
-min_hit_target = 24
-top_offset_fraction = 0.22
-
-[motion]
-open_ms = 110
-open_scale_from = 0.98
-close_ms = 80
-compact_expand_ms = 180
-list_fade_delay_ms = 60
-selection_spring = { stiffness = 500, damping = 40 }
-rim_sweep_ms = 450
-rim_sweep_opacity = 0.06
-
-[lint]
-min_contrast_text = 4.5
-min_contrast_icon = 3.0
-grid = 4
+window_tint = "#F5F7F3FF"
+window_tint_compact = "#FFFFFFFF"
+glass_border = "#D5DFD5FF"
+glass_rim_top = "#D5DFD5FF"
+glass_sheen = "#00000000"
+accent = "#236F58FF"
+accent_strong = "#1B5946FF"
+accent_soft = "#236F581A"
+row_hover = "#EDF2ECFF"
+text_primary = "#18211EFF"
+text_secondary = "#5E7169FF"
+text_tertiary = "#5E7169FF"
+divider = "#D5DFD5FF"
+kbd_bg = "#E3EBE3FF"
+kbd_border = "#C9D6C9FF"
+tag_bg = "#E9EFE9FF"
+tag_text = "#236F58FF"
+danger = "#C43232FF"
+success = "#1E7A4CFF"
+warning = "#B86622FF"
 "##;
 
-const GLACIER_TOML: &str = r##"
-name = "Glacier"
-
+/// `'Glacier'` `[color]` — cool paper, steel-blue accent.
+const GLACIER_COLOR: &str = r##"
 [color]
-window_tint = "#0A1830B8"
-window_tint_compact = "#0A1830CC"
-glass_border = "#9CC3FF33"
-glass_rim_top = "#CBE1FF40"
-glass_sheen = "#7FB0FF22"
-accent = "#6FB4FF"
-accent_strong = "#4C90FF"
-accent_soft = "#6FB4FF2E"
-row_hover = "#FFFFFF14"
-text_primary = "#F2F7FF"
-text_secondary = "#AEC6E8"
-text_tertiary = "#7E96B8"
-divider = "#FFFFFF1A"
-kbd_bg = "#FFFFFF14"
-kbd_border = "#FFFFFF26"
-tag_bg = "#6FB4FF29"
-tag_text = "#A8D0FF"
-danger = "#FF6B7A"
-success = "#46E5A6"
-warning = "#FFC060"
-
-[glass]
-rim_fade_fraction = 0.40
-sheen_angle_deg = 135
-noise_opacity = 0.02
-shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
-shadow_inner = { y = 2, blur = 8, color = "#00000059" }
-
-[type]
-family = "Segoe UI Variable Text"
-family_fallback = "Segoe UI"
-family_mono = "Cascadia Code"
-search_input = { size = 18, weight = 400, color = "text_primary" }
-row_title = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle = { size = 13, weight = 400, color = "text_secondary" }
-section_header = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag = { size = 12.5, weight = 400, color = "text_tertiary" }
-placeholder = "Search for apps and commands…"
-
-[layout]
-window_width = 750
-window_height = 474
-compact_height = 64
-favorites_strip = 44
-window_radius = 12
-search_bar_height = 56
-logo_size = 20
-row_height = 40
-row_icon = 20
-row_radius = 8
-footer_height = 40
-spacing = [4, 8, 12, 16, 24]
-min_hit_target = 24
-top_offset_fraction = 0.22
-
-[motion]
-open_ms = 110
-open_scale_from = 0.98
-close_ms = 80
-compact_expand_ms = 180
-list_fade_delay_ms = 60
-selection_spring = { stiffness = 500, damping = 40 }
-rim_sweep_ms = 450
-rim_sweep_opacity = 0.06
-
-[lint]
-min_contrast_text = 4.5
-min_contrast_icon = 3.0
-grid = 4
-"##;
-
-const BLACK_ICE_TOML: &str = r##"
-name = "Black Ice"
-
-[color]
-window_tint = "#00000DCC"
-window_tint_compact = "#00000DD9"
-glass_border = "#FFFFFF1F"
-glass_rim_top = "#EAF4FF2E"
-glass_sheen = "#FFFFFF12"
-accent = "#7FB4FF"
-accent_strong = "#5A8CFF"
-accent_soft = "#7FB4FF26"
-row_hover = "#FFFFFF0A"
-text_primary = "#FFFFFF"
-text_secondary = "#C7D2E4"
-text_tertiary = "#8A99B3"
-divider = "#FFFFFF0F"
-kbd_bg = "#FFFFFF0A"
-kbd_border = "#FFFFFF17"
-tag_bg = "#7FB4FF26"
-tag_text = "#A8D0FF"
-danger = "#FF5C6C"
-success = "#3DDC97"
-warning = "#FFB547"
-
-[glass]
-rim_fade_fraction = 0.40
-sheen_angle_deg = 135
-noise_opacity = 0.02
-shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
-shadow_inner = { y = 2, blur = 8, color = "#00000059" }
-
-[type]
-family = "Segoe UI Variable Text"
-family_fallback = "Segoe UI"
-family_mono = "Cascadia Code"
-search_input = { size = 18, weight = 400, color = "text_primary" }
-row_title = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle = { size = 13, weight = 400, color = "text_secondary" }
-section_header = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag = { size = 12.5, weight = 400, color = "text_tertiary" }
-placeholder = "Search for apps and commands…"
-
-[layout]
-window_width = 750
-window_height = 474
-compact_height = 64
-favorites_strip = 44
-window_radius = 12
-search_bar_height = 56
-logo_size = 20
-row_height = 40
-row_icon = 20
-row_radius = 8
-footer_height = 40
-spacing = [4, 8, 12, 16, 24]
-min_hit_target = 24
-top_offset_fraction = 0.22
-
-[motion]
-open_ms = 110
-open_scale_from = 0.98
-close_ms = 80
-compact_expand_ms = 180
-list_fade_delay_ms = 60
-selection_spring = { stiffness = 500, damping = 40 }
-rim_sweep_ms = 450
-rim_sweep_opacity = 0.06
-
-[lint]
-min_contrast_text = 4.5
-min_contrast_icon = 3.0
-grid = 4
-"##;
-
-const FIRN_TOML: &str = r##"
-name = "Firn"
-
-[color]
-window_tint = "#F4F7FBD9"
-window_tint_compact = "#F4F7FBE6"
-glass_border = "#1A2B4C1F"
-glass_rim_top = "#FFFFFF66"
-glass_sheen = "#D6E4FF40"
+window_tint = "#F3F6FAFF"
+window_tint_compact = "#FFFFFFFF"
+glass_border = "#D3DCE8FF"
+glass_rim_top = "#D3DCE8FF"
+glass_sheen = "#00000000"
 accent = "#2F6BFF"
 accent_strong = "#1E4FD6"
-accent_soft = "#2F6BFF22"
-row_hover = "#1A2B4C0A"
-text_primary = "#141E33"
-text_secondary = "#46536B"
-text_tertiary = "#6B7891"
-divider = "#1A2B4C14"
-kbd_bg = "#1A2B4C0D"
-kbd_border = "#1A2B4C1F"
-tag_bg = "#2F6BFF1F"
-tag_text = "#1E4FD6"
-danger = "#D93647"
-success = "#0E9F6E"
-warning = "#B97A0F"
+accent_soft = "#2F6BFF1A"
+row_hover = "#EAF0F8FF"
+text_primary = "#141E33FF"
+text_secondary = "#4D5B73FF"
+text_tertiary = "#4D5B73FF"
+divider = "#D3DCE8FF"
+kbd_bg = "#E5EDF8FF"
+kbd_border = "#C8D6E8FF"
+tag_bg = "#E9EFF9FF"
+tag_text = "#2F6BFFFF"
+danger = "#C43232FF"
+success = "#1E7A4CFF"
+warning = "#B86622FF"
+"##;
+
+/// `'Black Ice'` `[color]` — near-black canvas, icy text, steel accent.
+const BLACK_ICE_COLOR: &str = r##"
+[color]
+window_tint = "#0F1215FF"
+window_tint_compact = "#161A1EFF"
+glass_border = "#2A3138FF"
+glass_rim_top = "#2A3138FF"
+glass_sheen = "#00000000"
+accent = "#7FB4FFFF"
+accent_strong = "#5A8CFFFF"
+accent_soft = "#7FB4FF26"
+row_hover = "#1B2126FF"
+text_primary = "#F2F6FAFF"
+text_secondary = "#A7B4C2FF"
+text_tertiary = "#A7B4C2FF"
+divider = "#2A3138FF"
+kbd_bg = "#1A1F24FF"
+kbd_border = "#2E363EFF"
+tag_bg = "#1B2126FF"
+tag_text = "#8FBFFFFF"
+danger = "#FF5C6CFF"
+success = "#3DDC97FF"
+warning = "#FFB547FF"
+"##;
+
+/// `'Firn'` `[color]` — pale window, dark text, glacier accent.
+const FIRN_COLOR: &str = r##"
+[color]
+window_tint = "#F4F7FBFF"
+window_tint_compact = "#FFFFFFFF"
+glass_border = "#D6E0ECFF"
+glass_rim_top = "#D6E0ECFF"
+glass_sheen = "#00000000"
+accent = "#2F6BFFFF"
+accent_strong = "#1E4FD6FF"
+accent_soft = "#2F6BFF1A"
+row_hover = "#EDF2FAFF"
+text_primary = "#141E33FF"
+text_secondary = "#4A5870FF"
+text_tertiary = "#4A5870FF"
+divider = "#D6E0ECFF"
+kbd_bg = "#EAF0F8FF"
+kbd_border = "#CDD9E8FF"
+tag_bg = "#EDF2FAFF"
+tag_text = "#1E4FD6FF"
+danger = "#D93647FF"
+success = "#0E9F6EFF"
+warning = "#B97A0FFF"
+"##;
+
+/// Tables every shipped theme shares verbatim: the two palette companions,
+/// studio accents, radii, glass, type, layout, motion and lint.
+const SHARED_TABLES: &str = r##"
+[color_light]
+rail = "#E9EFE9FF"
+surface = "#EDF2ECFF"
+card = "#FFFFFFFF"
+accent_hover = "#1B5946FF"
+accent_active = "#144738FF"
+accent_focus = "#2A8C6EFF"
+accent_ink = "#FFFFFFFF"
+accent_border = "#236F5840"
+presence = "#D4843EFF"
+footer_bg = "#E9EFE9FF"
+studio_doc = "#236F58FF"
+studio_slides = "#B86622FF"
+studio_sheet = "#2F7D4AFF"
+studio_design = "#495E8AFF"
+studio_whiteboard = "#6E5B43FF"
+
+[color_dark]
+bg = "#0B1110FF"
+compact_bg = "#0F1614FF"
+rail = "#0F1614FF"
+surface = "#141F1CFF"
+card = "#141F1CFF"
+ink = "#ECF3F0FF"
+muted = "#7D948BFF"
+border = "#1E2E2AFF"
+divider = "#1E2E2AFF"
+accent = "#4CC9A0FF"
+accent_btn = "#2F9675FF"
+accent_hover = "#37A983FF"
+accent_active = "#287F63FF"
+accent_focus = "#4CC9A0FF"
+accent_ink = "#071410FF"
+accent_soft = "#4CC9A01F"
+accent_border = "#4CC9A045"
+presence = "#E8A054FF"
+row_hover = "#192723FF"
+kbd_bg = "#192622FF"
+kbd_border = "#283C36FF"
+tag_bg = "#4CC9A01F"
+tag_text = "#4CC9A0FF"
+footer_bg = "#0F1614FF"
+danger = "#F47878FF"
+success = "#4CC9A0FF"
+warning = "#E8A054FF"
+
+[studio_dark]
+doc = "#4CC9A0FF"
+slides = "#E8A054FF"
+sheet = "#67D48CFF"
+design = "#8FA9E0FF"
+whiteboard = "#C9B08AFF"
+
+[radii]
+control = 5
+card = 8
+modal = 10
+pill = 999
 
 [glass]
-rim_fade_fraction = 0.40
-sheen_angle_deg = 135
-noise_opacity = 0.02
-shadow_outer = { y = 24, blur = 64, color = "#141E3340" }
-shadow_inner = { y = 2, blur = 8, color = "#141E3314" }
+rim_fade_fraction = 0.0
+sheen_angle_deg = 0.0
+noise_opacity = 0.0
+blur_px = 0.0
+shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
+shadow_inner = { y = 2, blur = 8, color = "#00000059" }
 
 [type]
-family = "Segoe UI Variable Text"
+family = "Archivo"
 family_fallback = "Segoe UI"
-family_mono = "Cascadia Code"
-search_input = { size = 18, weight = 400, color = "text_primary" }
+family_serif = "Newsreader"
+family_mono = "JetBrains Mono"
+search_input = { size = 17, weight = 500, color = "text_primary" }
 row_title = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle = { size = 13, weight = 400, color = "text_secondary" }
-section_header = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag = { size = 12.5, weight = 400, color = "text_tertiary" }
+row_subtitle = { size = 12.5, weight = 400, color = "text_secondary" }
+section_header = { size = 11.5, weight = 600, color = "text_tertiary" }
+type_tag = { size = 12, weight = 400, color = "text_tertiary" }
 placeholder = "Search for apps and commands…"
 
 [layout]
@@ -1074,7 +1329,7 @@ window_width = 750
 window_height = 474
 compact_height = 64
 favorites_strip = 44
-window_radius = 12
+window_radius = 10
 search_bar_height = 56
 logo_size = 20
 row_height = 40
@@ -1204,6 +1459,82 @@ mod tests {
             assert_eq!(other.motion, night.motion, "{} motion", other.name);
             assert_eq!(other.lint, night.lint, "{} lint", other.name);
             assert_eq!(other.type_, night.type_, "{} type", other.name);
+            assert_eq!(other.radii, night.radii, "{} radii", other.name);
+            assert_eq!(
+                other.color_dark, night.color_dark,
+                "{} dark palette",
+                other.name
+            );
         }
+    }
+
+    #[test]
+    fn repo_token_file_carries_both_palettes_and_the_radii() {
+        let repo = Theme::parse(REPO_TOKENS).expect("repo token file parses");
+        // Birch Paper (light, default) and its companion roles.
+        assert_eq!(repo.color.window_tint, "#F5F7F3FF");
+        assert_eq!(repo.color.accent, "#236F58FF");
+        assert_eq!(repo.color_light.rail, "#E9EFE9FF");
+        assert_eq!(repo.color_light.card, "#FFFFFFFF");
+        // Moonlit Pine and its category accents.
+        assert_eq!(repo.color_dark.bg, "#0B1110FF");
+        assert_eq!(repo.color_dark.card, "#141F1CFF");
+        assert_eq!(repo.color_dark.accent, "#4CC9A0FF");
+        assert_eq!(repo.studio_dark.doc, "#4CC9A0FF");
+        // Radii, typography and the no-blur rule.
+        assert_eq!(repo.radii.control, 5.0);
+        assert_eq!(repo.radii.card, 8.0);
+        assert_eq!(repo.radii.modal, 10.0);
+        assert_eq!(repo.radii.pill, 999.0);
+        assert_eq!(repo.layout.window_radius, repo.radii.modal);
+        assert_eq!(repo.layout.row_radius, repo.radii.card);
+        assert_eq!(repo.type_.family, "Archivo");
+        assert_eq!(repo.type_.family_serif, "Newsreader");
+        assert_eq!(repo.type_.family_mono, "JetBrains Mono");
+        assert_eq!(repo.glass.blur_px, 0.0);
+        // The repo file has no top-level `name` (it is the token source, not a
+        // saved theme), so validation may report only that one problem.
+        let errors = repo.validate().errors;
+        assert!(
+            errors.iter().all(|e| e.contains("theme name")),
+            "token tables must validate: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn validation_rejects_palette_radii_and_blur_drift() {
+        let mut theme = Theme::zug_night();
+        theme.color_dark.ink = "not-a-colour".to_owned();
+        theme.radii.modal = 4.0;
+        theme.glass.blur_px = 8.0;
+        theme.type_.family_serif = String::new();
+        let errors = theme.validate().errors;
+        assert!(
+            errors.iter().any(|e| e.contains("color_dark.ink")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("radii must grow")),
+            "{errors:?}"
+        );
+        assert!(errors.iter().any(|e| e.contains("blur_px")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("family_serif")),
+            "{errors:?}"
+        );
+
+        // The live-preview diff covers the new tables too.
+        let mut candidate = Theme::glacier();
+        candidate.radii.pill = 24.0;
+        candidate.color_dark.ink = "#FFFFFF".to_owned();
+        let changed = Theme::zug_night().diff(&candidate);
+        assert!(
+            changed.iter().any(|c| c.path == "radii.pill"),
+            "{changed:?}"
+        );
+        assert!(
+            changed.iter().any(|c| c.path == "color_dark.ink"),
+            "{changed:?}"
+        );
     }
 }

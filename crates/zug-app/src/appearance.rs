@@ -18,28 +18,25 @@
 //! report or a non-theme broadcast never repaints.
 //!
 //! [`resolve_palette`] turns an effective theme into concrete token
-//! colours: [`EffectiveTheme::Dark`] returns the token file's dark
-//! palette verbatim; [`EffectiveTheme::Light`] returns the light
-//! companion palette (the token file is dark-only, so light values
-//! live here as the single source for the light look). Every accessor
-//! reads the token file at call time, so the dark path can never drift.
+//! colours by delegating to [`Tokens::get().palette`](Tokens::palette):
+//! [`EffectiveTheme::Light`] is Birch Paper, [`EffectiveTheme::Dark`] is
+//! Moonlit Pine — the same [`zug_ui::ResolvedPalette`] every view paints, so
+//! there is exactly one place the look is defined (`design-tokens.toml`) and
+//! no second, drifting light companion table here.
+//!
+//! [`AppearanceController::apply_to_ui`] publishes the effective theme to
+//! [`zug_ui::set_active_theme`], which is what `active_palette()` reads,
+//! so a theme switch repaints the whole shell on the next frame.
 
-use zug_ui::{Rgba, Tokens};
+use zug_ui::{set_active_theme, Rgba, ThemeMode, Tokens};
 
-// ── Light companion palette (token file is dark-only) ──
-
-/// Light window tint: near-white glass over DWM acrylic.
-pub const LIGHT_WINDOW_TINT: Rgba = Rgba::new(0xF5, 0xF7, 0xFB, 0xF2);
-/// Light compact-bar tint: denser, matching the dark `window_tint_compact`.
-pub const LIGHT_WINDOW_TINT_COMPACT: Rgba = Rgba::new(0xF0, 0xF3, 0xF9, 0xF5);
-/// Light primary text: near-black navy.
-pub const LIGHT_TEXT_PRIMARY: Rgba = Rgba::new(0x10, 0x13, 0x1A, 0xFF);
-/// Light secondary text: slate.
-pub const LIGHT_TEXT_SECONDARY: Rgba = Rgba::new(0x4A, 0x55, 0x68, 0xFF);
-/// Light tertiary text: muted slate.
-pub const LIGHT_TEXT_TERTIARY: Rgba = Rgba::new(0x71, 0x80, 0x96, 0xFF);
-/// Light selected-row background: glacier blue at 18% over white.
-pub const LIGHT_ACCENT_SOFT: Rgba = Rgba::new(0xB8, 0xD0, 0xFF, 0xFF);
+/// The `zug_ui` theme mode for an effective theme.
+pub fn theme_mode(theme: EffectiveTheme) -> ThemeMode {
+    match theme {
+        EffectiveTheme::Dark => ThemeMode::Dark,
+        EffectiveTheme::Light => ThemeMode::Light,
+    }
+}
 
 // ── Preferences ──
 
@@ -168,21 +165,32 @@ pub fn is_effective(preference: ThemePreference, system_dark: bool, theme: Effec
 
 // ── Token resolver ──
 
-/// Concrete colours for one effective theme, resolved from the token
-/// file (dark) or the light companion palette (light).
+/// The full `zug_ui` palette for an effective theme.
+///
+/// This is the single resolver: Birch Paper (`#F5F7F3`) and Moonlit Pine
+/// (`#0B1110`) both arrive from `design-tokens.toml`, so the app can never
+/// paint a colour the design system does not own.
+pub fn resolved_palette_for(theme: EffectiveTheme) -> zug_ui::ResolvedPalette {
+    Tokens::get().palette(theme_mode(theme))
+}
+
+/// The concrete colours an appearance decision paints, for callers that only
+/// need the handful of roles the shell historically took from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedPalette {
     /// The effective theme this palette belongs to.
     pub theme: EffectiveTheme,
-    /// Window tint (navy-black in dark, near-white in light).
+    /// The full resolved palette (canvas, rail, accent, studio colours…).
+    pub palette: zug_ui::ResolvedPalette,
+    /// Window canvas (`palette.bg`).
     pub window_tint: Rgba,
-    /// Primary text.
+    /// Primary ink (`palette.ink`).
     pub text_primary: Rgba,
-    /// Secondary text.
+    /// Secondary ink (`palette.muted`).
     pub text_secondary: Rgba,
-    /// Tertiary text.
+    /// Tertiary ink (`palette.muted`: the tokens keep a single muted ink).
     pub text_tertiary: Rgba,
-    /// Selected-row background.
+    /// Selected-row fill (`palette.accent_soft`).
     pub accent_soft: Rgba,
 }
 
@@ -192,26 +200,17 @@ pub fn resolve_palette(preference: ThemePreference, system_dark: bool) -> Resolv
     palette_for(theme)
 }
 
-/// The palette for an already-effective theme.
+/// The palette for an already-effective theme (delegated to the token file).
 pub fn palette_for(theme: EffectiveTheme) -> ResolvedPalette {
-    let color = &Tokens::get().color;
-    match theme {
-        EffectiveTheme::Dark => ResolvedPalette {
-            theme,
-            window_tint: color.window_tint,
-            text_primary: color.text_primary,
-            text_secondary: color.text_secondary,
-            text_tertiary: color.text_tertiary,
-            accent_soft: color.accent_soft,
-        },
-        EffectiveTheme::Light => ResolvedPalette {
-            theme,
-            window_tint: LIGHT_WINDOW_TINT,
-            text_primary: LIGHT_TEXT_PRIMARY,
-            text_secondary: LIGHT_TEXT_SECONDARY,
-            text_tertiary: LIGHT_TEXT_TERTIARY,
-            accent_soft: LIGHT_ACCENT_SOFT,
-        },
+    let palette = resolved_palette_for(theme);
+    ResolvedPalette {
+        theme,
+        palette,
+        window_tint: palette.bg,
+        text_primary: palette.ink,
+        text_secondary: palette.muted,
+        text_tertiary: palette.muted,
+        accent_soft: palette.accent_soft,
     }
 }
 
@@ -285,6 +284,14 @@ impl AppearanceController {
     /// Palette for the current effective theme.
     pub fn palette(&self) -> ResolvedPalette {
         palette_for(self.effective)
+    }
+
+    /// Publishes the effective theme to `zug_ui` (the palette every view
+    /// reads) and returns it. Call after a transition, then repaint.
+    pub fn apply_to_ui(&self) -> ThemeMode {
+        let mode = theme_mode(self.effective);
+        set_active_theme(mode);
+        mode
     }
 
     /// Monotonic counter that moves only on real theme changes.
@@ -443,35 +450,45 @@ mod tests {
     }
 
     #[test]
-    fn dark_palette_is_the_token_file_verbatim() {
-        let color = &Tokens::get().color;
+    fn dark_palette_is_moonlit_pine() {
         let palette = palette_for(EffectiveTheme::Dark);
+        let tokens = Tokens::get();
+        let expected = tokens.palette(ThemeMode::Dark);
         assert_eq!(palette.theme, EffectiveTheme::Dark);
-        assert_eq!(palette.window_tint, color.window_tint);
-        assert_eq!(palette.window_tint.to_hex(), 0x1015_22B8);
-        assert_eq!(palette.text_primary, color.text_primary);
-        assert_eq!(palette.text_secondary, color.text_secondary);
-        assert_eq!(palette.text_tertiary, color.text_tertiary);
-        assert_eq!(palette.accent_soft, color.accent_soft);
+        assert_eq!(palette.palette, expected);
+        assert_eq!(palette.window_tint, expected.bg);
+        assert_eq!(palette.window_tint.to_hex(), 0x0B11_10FF);
+        assert_eq!(palette.text_primary, expected.ink);
+        assert_eq!(palette.text_secondary, expected.muted);
+        assert_eq!(palette.text_tertiary, expected.muted);
+        assert_eq!(palette.accent_soft, expected.accent_soft);
+        assert_eq!(palette.window_tint.to_hex(), 0x0B11_10FF);
+        assert_eq!(palette.text_primary.to_hex(), 0xECF3_F0FF);
         // Resolved from System + dark system agrees with the pin.
         assert_eq!(
             resolve_palette(ThemePreference::System, true),
             resolve_palette(ThemePreference::Dark, true)
         );
-        assert_eq!(window_tint(EffectiveTheme::Dark), color.window_tint);
-        assert_eq!(text_primary(EffectiveTheme::Dark), color.text_primary);
+        assert_eq!(window_tint(EffectiveTheme::Dark), expected.bg);
+        assert_eq!(text_primary(EffectiveTheme::Dark), expected.ink);
+        assert_eq!(theme_mode(EffectiveTheme::Dark), ThemeMode::Dark);
         assert!(prefers_dark_frame(EffectiveTheme::Dark));
         assert!(!prefers_dark_frame(EffectiveTheme::Light));
     }
 
     #[test]
-    fn light_palette_is_a_readable_companion() {
+    fn light_palette_is_birch_paper() {
         let palette = palette_for(EffectiveTheme::Light);
+        let expected = Tokens::get().palette(ThemeMode::Light);
         assert_eq!(palette.theme, EffectiveTheme::Light);
-        assert_eq!(palette.window_tint, LIGHT_WINDOW_TINT);
-        assert_eq!(palette.text_primary, LIGHT_TEXT_PRIMARY);
-        // Light primary text must be dark (readable on the light tint)
-        // and the light tint itself must be light — luminance check.
+        assert_eq!(palette.palette, expected);
+        assert_eq!(palette.window_tint, expected.bg);
+        assert_eq!(palette.text_primary, expected.ink);
+        assert_eq!(palette.window_tint.to_hex(), 0xF5F7_F3FF);
+        assert_eq!(palette.text_primary.to_hex(), 0x1821_1EFF);
+        assert_eq!(theme_mode(EffectiveTheme::Light), ThemeMode::Light);
+        // Light primary text must be dark (readable on the light canvas)
+        // and the light canvas itself must be light — luminance check.
         let luminance = |c: Rgba| {
             let f = |v: u8| {
                 let v = f32::from(v) / 255.0;
@@ -515,7 +532,10 @@ mod tests {
         assert_eq!(ctrl.effective(), EffectiveTheme::Light);
         assert_eq!(ctrl.version(), 1);
         assert_eq!(ctrl.transitions(), 1);
-        assert_eq!(ctrl.palette().window_tint, LIGHT_WINDOW_TINT);
+        assert_eq!(
+            ctrl.palette().window_tint,
+            palette_for(EffectiveTheme::Light).window_tint
+        );
 
         // Pinning dark while the system is light transitions back.
         assert!(ctrl.set_preference(ThemePreference::Dark));

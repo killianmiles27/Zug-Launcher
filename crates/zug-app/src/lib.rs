@@ -82,6 +82,34 @@ pub fn gpui_color(color: Rgba) -> gpui::Rgba {
     gpui::rgba(color.to_hex())
 }
 
+/// The look a launch starts in.
+///
+/// `ZUG_THEME` (`light` / `dark`) wins, so a lab capture can pin either
+/// palette regardless of the isolated lab `config.toml`. Otherwise the
+/// `config.toml` `theme` string decides: `dark` is Moonlit Pine, and
+/// `light`, `system` (no system read here: Birch Paper is the default look)
+/// and unknown values are Birch Paper.
+pub fn theme_for_startup(env_override: Option<&str>, config_theme: &str) -> zug_ui::ThemeMode {
+    if let Some(mode) = env_override.and_then(zug_ui::ThemeMode::parse) {
+        return mode;
+    }
+    if config_theme.trim().eq_ignore_ascii_case("dark") {
+        zug_ui::ThemeMode::Dark
+    } else {
+        zug_ui::ThemeMode::Light
+    }
+}
+
+/// Applies [`theme_for_startup`] to the process-wide palette and returns it.
+///
+/// Every view paints from [`zug_ui::active_palette`], so this is the whole
+/// theme switch: one call, then repaint.
+pub fn apply_startup_theme(env_override: Option<&str>, config_theme: &str) -> zug_ui::ThemeMode {
+    let mode = theme_for_startup(env_override, config_theme);
+    zug_ui::set_active_theme(mode);
+    mode
+}
+
 /// The bootstrap window: 750×474, centred, no resizing, transparent so the
 /// glass tint from the token file shows through.
 pub fn window_options(cx: &App) -> WindowOptions {
@@ -153,7 +181,8 @@ pub struct LauncherView {
     events_seen: usize,
     /// Snapshot toasts already mirrored into `toast_manager`.
     toasts_mirrored: usize,
-    /// Last mirrored toast text, the footer fallback after expiry.
+    /// Last mirrored toast text. Kept for diagnostics/tests (the footer
+    /// paints only the live [`hud::ToastManager`] toast, never this).
     last_toast_text: String,
     /// Footer toast source (HUD `ToastManager`, CORE-07).
     toast_manager: hud::ToastManager,
@@ -161,6 +190,13 @@ pub struct LauncherView {
     started: Instant,
     /// Window mode from `config.toml` (`compact_mode`).
     window_mode: window_mode::WindowModeConfig,
+    /// In-app `reduce_motion` setting from `config.toml` (CORE-09).
+    /// Read once at construction; a Settings change applies to the next
+    /// launcher window.
+    reduce_motion: bool,
+    /// Windows client-area animations flag at construction (CORE-09).
+    /// Cached so a paint never costs a `SystemParametersInfoW` call.
+    system_animations: bool,
     /// Non-lab desktop shell state (DESK-02). `None` for [`Self::new`]
     /// and lab windows, so lab layout dumps never track focus or
     /// handle keys.
@@ -177,12 +213,13 @@ pub struct LauncherView {
 
 impl Default for LauncherView {
     fn default() -> Self {
-        Self::with_window_mode(ConfigStore::from_env().snapshot().app.compact_mode)
+        let app = ConfigStore::from_env().snapshot().app;
+        Self::with_config(app.compact_mode, app.reduce_motion)
     }
 }
 
 impl LauncherView {
-    fn with_window_mode(compact_mode: bool) -> Self {
+    fn with_config(compact_mode: bool, reduce_motion: bool) -> Self {
         let window_mode = if compact_mode {
             window_mode::WindowModeConfig::compact_with_favorites()
         } else {
@@ -203,6 +240,8 @@ impl LauncherView {
             toast_manager: hud::ToastManager::new(),
             started: Instant::now(),
             window_mode,
+            reduce_motion,
+            system_animations: animations::system_animations_enabled(),
             desktop: None,
             opened_at: None,
             view_transition_at: None,
@@ -213,6 +252,16 @@ impl LauncherView {
             last_quick_ai_scroll_seq: 0,
         }
     }
+
+    /// Construction from the window mode alone: the motion setting comes
+    /// from the live `config.toml`.
+    fn with_window_mode(compact_mode: bool) -> Self {
+        Self::with_config(
+            compact_mode,
+            ConfigStore::from_env().snapshot().app.reduce_motion,
+        )
+    }
+
     /// Standalone window: the unified empty-query root shell.
     pub fn new() -> Self {
         Self::default()
@@ -258,6 +307,15 @@ impl LauncherView {
             }),
             ..Self::with_window_mode(compact_mode)
         }
+    }
+
+    /// Re-reads the motion settings for this window: the in-app
+    /// `reduce_motion` flag plus the live Windows client-area animation
+    /// query. Called from the poll loop after a `config.toml` reload so a
+    /// Settings change takes effect without a restart.
+    pub fn refresh_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+        self.system_animations = animations::system_animations_enabled();
     }
 
     /// Opens the Clipboard History sub-view on the desktop shell
@@ -533,6 +591,13 @@ impl LauncherView {
     /// `config.toml` — where `autostart_row` shows the current
     /// `Open at login` mode (CORE-12) from the platform read.
     fn open_settings_route(&mut self) {
+        // Settings is a full window over the shell: leave inline Quick AI and
+        // the Clipboard History / File Search sub-views so Settings can never
+        // be painted behind them (Ctrl+, works from every surface).
+        if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
+            desktop.sub_view = desktop_shell::ActiveSubView::Root;
+        }
         if let Some(view) = &self.settings {
             if !self.settings_open {
                 view.state().reload_ai();
@@ -621,8 +686,9 @@ impl LauncherView {
     /// Shows one footer toast from desktop dispatch (DESK-02).
     ///
     /// Mirrors [`Self::sync_shell_state`]'s mirror: the toast lands in
-    /// `toast_manager` (30 s TTL) and `last_toast_text` is the footer
-    /// fallback after expiry.
+    /// `toast_manager` (30 s TTL) and is recorded in `last_toast_text`.
+    /// The footer paints only the live toast, so an expired toast leaves
+    /// the footer idle instead of resurrecting stale text.
     fn show_desktop_toast(&mut self, message: String, kind: hud::ToastKind) {
         let now = self.toast_now_ms();
         self.toast_manager
@@ -706,6 +772,7 @@ impl LauncherView {
         // Quick AI row also opens the inline Quick AI shell
         // (Tab does the same from anywhere in root search).
         if row.id == "quick-ai" {
+            crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
             quick_ai
                 .lock()
                 .expect("quick ai lock poisoned")
@@ -734,6 +801,12 @@ impl LauncherView {
                 cx.notify();
             }
             desktop_exec::ExecOutcome::OpenSettings(page) => {
+                // Learned frecency: the surface rows below only switch a
+                // view, so `execute_desktop_row` (which records the
+                // `Executed` launches) never sees them. Record them here;
+                // the `Executed` arm is *not* recorded again, because one
+                // launch must teach the ranker exactly one pick.
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_settings_route();
                 if let Some(page) = page {
                     if let Some(view) = &self.settings {
@@ -743,10 +816,12 @@ impl LauncherView {
                 cx.notify();
             }
             desktop_exec::ExecOutcome::OpenClipboardHistory => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_clipboard_history();
                 cx.notify();
             }
             desktop_exec::ExecOutcome::OpenFileSearch => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_file_search(&snapshot.query);
                 cx.notify();
             }
@@ -1113,6 +1188,16 @@ impl LauncherView {
             cx.notify();
             return;
         }
+        // Settings is reachable from every surface (`Ctrl+,`), including
+        // inline Quick AI and the Clipboard History / File Search sub-views.
+        // Routing it before those surfaces own the key means Settings can
+        // never be painted behind the view the user was in, and
+        // `open_settings_route` leaves that view as part of the switch.
+        if matches!(action, DesktopKeyAction::OpenSettings) {
+            self.open_settings_route();
+            cx.notify();
+            return;
+        }
         // DESK-03: inline Quick AI owns keys while active. Typing edits
         // the prompt, Backspace deletes, Enter dispatches async, and
         // Esc/Tab returns to root search. Root-search keys are untouched.
@@ -1124,7 +1209,10 @@ impl LauncherView {
                 cx.notify();
                 return;
             }
-            if mods.control && (key_lc == "u" || key_lc == "a") {
+            // `Ctrl+U` clears the prompt. `Ctrl+A` deliberately does nothing:
+            // there is no selection model in the composer, and wiping a long
+            // prompt on a reflex chord is worse than a no-op.
+            if mods.control && key_lc == "u" {
                 quick_ai
                     .lock()
                     .expect("quick ai lock poisoned")
@@ -1213,6 +1301,21 @@ impl LauncherView {
         }
         if self.active_sub_view() == desktop_shell::ActiveSubView::FileSearch {
             self.handle_file_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
+        // `Ctrl+V` in root search (and Settings) pastes the clipboard's text
+        // into the query. `map_key_down` maps it to `Ignore`, and lab/dry-run
+        // never reads the real clipboard.
+        if desktop_shell::is_clipboard_paste(&event.keystroke) {
+            if let Some(text) = desktop_shell::clipboard_paste_text() {
+                if self.settings_open {
+                    self.push_settings_text(&text);
+                } else {
+                    let _ = state.type_text(&text);
+                    self.action_selection = 0;
+                }
+                cx.notify();
+            }
             return;
         }
         let snapshot = state.snapshot();
@@ -1346,8 +1449,7 @@ impl LauncherView {
                 cx.notify();
             }
             DesktopKeyAction::OpenSettings => {
-                self.open_settings_route();
-                cx.notify();
+                // Handled before the Quick AI / sub-view branches above.
             }
             DesktopKeyAction::ToggleFavorite => {
                 if !self.settings_open {
@@ -1459,15 +1561,28 @@ impl Render for LauncherView {
         // DESK-02: interactive keys attach only in desktop mode. Lab
         // (`with_app_state`) and standalone (`new`) keep the plain glass
         // root so layout dumps and ui-lint nodes never change.
-        let root = glass::glass_root();
+        let snapshot = self.snapshot_for_render();
+        // Compact mode paints only the bar: painting the expanded canvas
+        // here would leave a 474 px tinted box behind it, so the root is
+        // the transparent container in that mode.
+        let compact = window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
+            == window_mode::WindowMode::Compact;
+        let root = if compact {
+            glass::glass_root_compact()
+        } else {
+            glass::glass_root()
+        };
         let root = if let Some(desktop) = &self.desktop {
             let listener = cx.listener(Self::handle_desktop_key_down);
             root.track_focus(&desktop.focus).on_key_down(listener)
         } else {
             root
         };
-        let snapshot = self.snapshot_for_render();
-        let animate = self.desktop.is_some() && !animations::is_reduced_motion(false, true);
+        // CORE-09: motion needs BOTH the in-app setting off and Windows
+        // client-area animations on. Both are read at construction (and
+        // refreshed on a config reload), never hard-coded.
+        let animate = self.desktop.is_some()
+            && !animations::is_reduced_motion(self.reduce_motion, self.system_animations);
         if !snapshot.visible {
             // Closed launcher: the bare window (the dump does the same).
             // Closing also exits the Settings route, so the next open
@@ -1633,17 +1748,18 @@ impl Render for LauncherView {
         {
             window.request_animation_frame();
         }
-        if window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
-            == window_mode::WindowMode::Compact
-        {
+        if compact {
             return root.child(wrap_content(compact_shell(&snapshot).into_any_element()));
         }
+        // CORE-07: the footer shows the live toast only. An expired toast
+        // leaves the footer idle (no stale text lingering from a previous
+        // action), so `last_toast_text` is never painted.
         let toast_text = {
             self.toast_manager.tick(self.toast_now_ms());
             self.toast_manager
                 .current(self.toast_now_ms())
                 .map(|toast| toast.title.clone())
-                .unwrap_or_else(|| self.last_toast_text.clone())
+                .unwrap_or_default()
         };
         let desktop_state = self
             .desktop
@@ -1705,6 +1821,7 @@ mod tests {
     use crate::ui_root::primary_action_label;
     use gpui::{AppContext, TestAppContext};
     use zug_lab::state::Row;
+    use zug_ui::{active_palette, ThemeMode};
 
     #[test]
     fn window_options_use_the_token_geometry() {
@@ -1755,13 +1872,25 @@ mod tests {
 
     #[test]
     fn glass_colours_come_from_the_token_file() {
+        // Birch Paper is the default look: the light palette of the token file.
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Light);
         let view = LauncherView::new();
         let tokens = Tokens::get();
 
         assert_eq!(view.background(), tokens.color.window_tint);
         assert_eq!(view.border(), tokens.color.glass_border);
         assert_eq!(view.radius(), tokens.layout.window_radius);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0x1015_22B8));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF5F7_F3FF));
+        assert_eq!(gpui_color(view.border()), gpui::rgba(0xD5DF_D5FF));
+    }
+
+    #[test]
+    fn glass_colours_follow_the_active_theme() {
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Dark);
+        let view = LauncherView::new();
+        assert_eq!(view.background(), Tokens::get().color_dark.bg);
+        assert_eq!(view.border(), Tokens::get().color_dark.border);
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0x0B11_10FF));
     }
 
     #[test]
@@ -1889,6 +2018,7 @@ mod tests {
     struct DesktopHarness {
         cx: TestAppContext,
         handle: gpui::WindowHandle<LauncherView>,
+        state: Arc<LabAppState>,
         hide: Arc<AtomicBool>,
         quit: Arc<AtomicBool>,
     }
@@ -1925,9 +2055,192 @@ mod tests {
         DesktopHarness {
             cx,
             handle,
+            state,
             hide,
             quit,
         }
+    }
+
+    /// A `Ctrl` + `key` keystroke, as GPUI delivers it.
+    fn ctrl(key: &str) -> gpui::KeyDownEvent {
+        gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    control: true,
+                    ..gpui::Modifiers::none()
+                },
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+        }
+    }
+
+    /// Lab mode + an isolated `config.toml` dir for tests that open Settings.
+    ///
+    /// Holds the process-wide lab test lock for its whole lifetime, so the
+    /// `ZUG_*` env overrides cannot race another lab test, and restores
+    /// everything on drop (also on panic).
+    struct LabConfigGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior_flag: bool,
+        prior_config_dir: Option<std::ffi::OsString>,
+        dir: std::path::PathBuf,
+    }
+
+    impl LabConfigGuard {
+        fn new(tag: &str) -> Self {
+            let lock = crate::lab::lab_test_guard();
+            let prior_flag = zug_platform::lab_mode();
+            zug_platform::set_lab_mode(true);
+            let prior_config_dir = std::env::var_os(zug_config::paths::CONFIG_DIR_ENV);
+            let dir = std::env::temp_dir().join(format!("zug-app-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp config dir");
+            std::env::set_var(zug_config::paths::CONFIG_DIR_ENV, &dir);
+            Self {
+                _lock: lock,
+                prior_flag,
+                prior_config_dir,
+                dir,
+            }
+        }
+    }
+
+    impl Drop for LabConfigGuard {
+        fn drop(&mut self) {
+            match self.prior_config_dir.take() {
+                Some(value) => std::env::set_var(zug_config::paths::CONFIG_DIR_ENV, value),
+                None => std::env::remove_var(zug_config::paths::CONFIG_DIR_ENV),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+            zug_platform::set_lab_mode(self.prior_flag);
+        }
+    }
+
+    #[test]
+    fn theme_for_startup_prefers_the_env_then_the_config() {
+        // `ZUG_THEME` pins the palette: that is how a lab capture picks a
+        // theme, whatever the isolated lab config.toml says.
+        assert_eq!(theme_for_startup(Some("dark"), "light"), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(Some("dark"), "system"), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(Some("light"), "dark"), ThemeMode::Light);
+        // An unknown env value falls through to the config string.
+        assert_eq!(theme_for_startup(Some("sepia"), "dark"), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(None, "dark"), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(None, " DARK "), ThemeMode::Dark);
+        // Birch Paper (light) is the default for light, system and junk.
+        assert_eq!(theme_for_startup(None, "light"), ThemeMode::Light);
+        assert_eq!(theme_for_startup(None, "system"), ThemeMode::Light);
+        assert_eq!(theme_for_startup(None, ""), ThemeMode::Light);
+        assert_eq!(theme_for_startup(None, "nonsense"), ThemeMode::Light);
+    }
+
+    #[test]
+    fn apply_startup_theme_publishes_the_palette_every_view_reads() {
+        let _theme = zug_ui::ThemeTestGuard::lock();
+        assert_eq!(apply_startup_theme(Some("dark"), "light"), ThemeMode::Dark);
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Dark);
+        assert_eq!(active_palette(), Tokens::get().palette(ThemeMode::Dark));
+
+        assert_eq!(apply_startup_theme(None, "light"), ThemeMode::Light);
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
+        assert_eq!(active_palette(), Tokens::get().palette(ThemeMode::Light));
+    }
+
+    #[test]
+    fn settings_shortcut_reaches_settings_from_quick_ai_and_sub_views() {
+        let _env = LabConfigGuard::new("settings-shortcut");
+        let mut harness = desktop_harness();
+        harness
+            .handle
+            .update(&mut harness.cx, |view, window, cx| {
+                // Inline Quick AI: `Ctrl+,` opens Settings and leaves Quick AI,
+                // so Settings is never painted behind the prompt.
+                view.enter_quick_ai("");
+                assert!(view
+                    .desktop
+                    .as_ref()
+                    .expect("desktop")
+                    .quick_ai
+                    .lock()
+                    .expect("quick ai")
+                    .is_active());
+                view.handle_desktop_key_down(&ctrl(","), window, cx);
+                assert!(view.settings_open, "Ctrl+, opens Settings from Quick AI");
+                assert_eq!(view.active_sub_view(), desktop_shell::ActiveSubView::Root);
+                assert!(!view
+                    .desktop
+                    .as_ref()
+                    .expect("desktop")
+                    .quick_ai
+                    .lock()
+                    .expect("quick ai")
+                    .is_active());
+
+                // Clipboard History: same chord, same result.
+                view.settings_open = false;
+                view.open_clipboard_history();
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::ClipboardHistory
+                );
+                view.handle_desktop_key_down(&ctrl(","), window, cx);
+                assert!(view.settings_open, "Ctrl+, opens Settings from Clipboard");
+                assert_eq!(view.active_sub_view(), desktop_shell::ActiveSubView::Root);
+            })
+            .expect("Ctrl+, routes to Settings");
+    }
+
+    #[test]
+    fn quick_ai_ctrl_a_keeps_the_prompt_and_ctrl_u_clears_it() {
+        let mut harness = desktop_harness();
+        harness
+            .handle
+            .update(&mut harness.cx, |view, window, cx| {
+                view.enter_quick_ai("draft prompt");
+                view.handle_desktop_key_down(&ctrl("a"), window, cx);
+                assert_eq!(
+                    view.desktop
+                        .as_ref()
+                        .expect("desktop")
+                        .quick_ai
+                        .lock()
+                        .expect("quick ai")
+                        .prompt,
+                    "draft prompt",
+                    "Ctrl+A must never wipe the prompt"
+                );
+                view.handle_desktop_key_down(&ctrl("u"), window, cx);
+                assert!(
+                    view.desktop
+                        .as_ref()
+                        .expect("desktop")
+                        .quick_ai
+                        .lock()
+                        .expect("quick ai")
+                        .prompt
+                        .is_empty(),
+                    "Ctrl+U clears the prompt"
+                );
+            })
+            .expect("Ctrl+A / Ctrl+U in Quick AI");
+    }
+
+    #[test]
+    fn ctrl_v_in_root_never_pastes_the_real_clipboard_in_lab() {
+        let mut harness = desktop_harness();
+        harness
+            .handle
+            .update(&mut harness.cx, |view, window, cx| {
+                view.handle_desktop_key_down(&ctrl("v"), window, cx);
+                assert_eq!(
+                    harness.state.snapshot().query,
+                    "",
+                    "dry-run/lab never reads the host clipboard"
+                );
+            })
+            .expect("Ctrl+V in root");
     }
 
     #[test]

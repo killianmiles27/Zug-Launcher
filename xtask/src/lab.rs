@@ -944,7 +944,7 @@ fn single_instance(root: &Path, exe: &Path) -> Result<ScenarioResult, String> {
     );
     checks.expect(
         "log proves the token font is pinned",
-        log.contains("font family=\"Segoe UI Variable Text\""),
+        log.contains("font family=Archivo") && log.contains("bundled=true"),
     );
     checks.expect(
         "GPUI presented a frame in the lab window",

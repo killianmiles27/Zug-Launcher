@@ -45,7 +45,7 @@
 //! from the pixels the components paint.
 
 use gpui::{div, px, Div, ParentElement, Styled};
-use zug_ui::{Rgba, Tokens};
+use zug_ui::{active_palette, Rgba, Tokens};
 
 use crate::gpui_color;
 
@@ -114,9 +114,10 @@ pub fn row_radius() -> f32 {
     Tokens::get().layout.row_radius
 }
 
-/// Denser navy-black tint for the compact bar, from `[color]`.
+/// Compact card surface from the active palette (`palette.compact_bg`):
+/// white paper in Birch Paper, near-black pine in Moonlit Pine.
 pub fn window_tint_compact() -> Rgba {
-    Tokens::get().color.window_tint_compact
+    active_palette().compact_bg
 }
 
 /// `window_tint_compact` in the form GPUI accepts.
@@ -188,12 +189,13 @@ impl WindowModeConfig {
         self.mode == WindowMode::Expanded
     }
 
-    /// Window tint for this mode: `window_tint_compact` in `Compact`,
-    /// `window_tint` in `Expanded`.
+    /// Surface for this mode: `palette.compact_bg` in `Compact`,
+    /// `palette.bg` in `Expanded`.
     pub fn window_tint(&self) -> Rgba {
+        let palette = active_palette();
         match self.mode {
-            WindowMode::Compact => Tokens::get().color.window_tint_compact,
-            WindowMode::Expanded => Tokens::get().color.window_tint,
+            WindowMode::Compact => palette.compact_bg,
+            WindowMode::Expanded => palette.bg,
         }
     }
 }
@@ -507,6 +509,7 @@ fn spacing(index: usize) -> f32 {
 /// clicks and keys dispatch through [`favorite_for_shortcut`] at the
 /// coordinator's layer.
 pub fn favorites_strip(strip: &FavoritesStrip) -> Div {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let mut row = div()
         .flex_row()
@@ -518,9 +521,9 @@ pub fn favorites_strip(strip: &FavoritesStrip) -> Div {
         .gap(px(spacing(1)));
     for (index, favorite) in strip.favorites().iter().enumerate() {
         let icon_bg = if index == 0 {
-            gpui_color(tokens.color.accent_soft)
+            gpui_color(palette.accent_soft)
         } else {
-            gpui_color(tokens.color.row_hover)
+            gpui_color(palette.row_hover)
         };
         let initial = favorite
             .title
@@ -533,12 +536,12 @@ pub fn favorites_strip(strip: &FavoritesStrip) -> Div {
             .items_center()
             .justify_center()
             .size(px(row_icon()))
-            .rounded(px(row_radius()))
+            .rounded(px(tokens.radii.control))
             .bg(icon_bg)
             .text_size(px(tokens.type_.row_title.size))
             .font_family(tokens.type_.family.clone())
             .font_weight(gpui::FontWeight(f32::from(tokens.type_.row_title.weight)))
-            .text_color(gpui_color(tokens.color.text_primary))
+            .text_color(gpui_color(palette.ink))
             .child(initial);
         let shortcut =
             shortcut_digit(index).map_or_else(|| "?".to_owned(), |digit| format!("Ctrl+{digit}"));
@@ -547,13 +550,13 @@ pub fn favorites_strip(strip: &FavoritesStrip) -> Div {
             .items_center()
             .pl(px(spacing(1)))
             .pr(px(spacing(1)))
-            .rounded(px(row_radius()))
-            .bg(gpui_color(tokens.color.kbd_bg))
+            .rounded(px(tokens.radii.control))
+            .bg(gpui_color(palette.kbd_bg))
             .border(px(crate::glass::hairline_thickness()))
-            .border_color(gpui_color(tokens.color.kbd_border))
+            .border_color(gpui_color(palette.kbd_border))
             .text_size(px(tokens.type_.type_tag.size))
             .font_family(tokens.type_.family_mono.clone())
-            .text_color(gpui_color(tokens.color.text_secondary))
+            .text_color(gpui_color(palette.muted))
             .child(shortcut);
         let item = div()
             .flex_row()
@@ -574,6 +577,7 @@ pub fn favorites_strip(strip: &FavoritesStrip) -> Div {
 /// shell, not here. Height comes from [`target_height_for`], so callers
 /// pair it with [`HeightAnimator`] for the 64 → 474 transition.
 pub fn compact_shell(config: &WindowModeConfig, favorites: &FavoritesStrip) -> Div {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let height = compact_content_height(config);
     let mut shell = div()
@@ -582,8 +586,8 @@ pub fn compact_shell(config: &WindowModeConfig, favorites: &FavoritesStrip) -> D
         .h(px(height))
         .bg(window_tint_compact_gpui())
         .border(px(crate::glass::hairline_thickness()))
-        .border_color(gpui_color(tokens.color.glass_border))
-        .rounded(px(tokens.layout.window_radius))
+        .border_color(gpui_color(palette.border))
+        .rounded(px(tokens.radii.modal))
         .overflow_hidden();
     let search_bar = div()
         .flex_row()
@@ -593,8 +597,11 @@ pub fn compact_shell(config: &WindowModeConfig, favorites: &FavoritesStrip) -> D
         .pl(px(spacing(2)))
         .pr(px(spacing(2)))
         .text_size(px(tokens.type_.search_input.size))
+        .font_weight(gpui::FontWeight(f32::from(
+            tokens.type_.search_input.weight,
+        )))
         .font_family(tokens.type_.family.clone())
-        .text_color(gpui_color(tokens.color.text_tertiary))
+        .text_color(gpui_color(palette.muted))
         .child(tokens.type_.placeholder.clone());
     shell = shell.child(search_bar);
     if shows_favorites_strip(config) {
@@ -624,6 +631,7 @@ mod tests {
     #[test]
     fn heights_and_window_come_from_the_token_file() {
         let tokens = Tokens::get();
+        let _theme = zug_ui::ThemeTestGuard::set(zug_ui::ThemeMode::Light);
         assert_eq!(compact_height(), 64.0);
         assert_eq!(compact_height(), tokens.layout.compact_height);
         assert_eq!(expanded_height(), 474.0);
@@ -641,14 +649,18 @@ mod tests {
         assert_eq!(spring_damping(), 40.0);
         assert_eq!(row_icon(), 20.0);
         assert_eq!(row_radius(), 8.0);
-        assert_eq!(window_tint_compact(), tokens.color.window_tint_compact);
-        assert_eq!(window_tint_compact_gpui(), gpui::rgba(0x1015_22D9));
+        assert_eq!(
+            window_tint_compact(),
+            tokens.palette(zug_ui::ThemeMode::Light).compact_bg
+        );
+        assert_eq!(window_tint_compact_gpui(), gpui::rgba(0xFFFF_FFFF));
         assert_eq!(target_height(WindowMode::Compact), compact_height());
         assert_eq!(target_height(WindowMode::Expanded), expanded_height());
     }
 
     #[test]
     fn compact_shows_the_bar_until_you_type_and_expanded_never_collapses() {
+        let _theme = zug_ui::ThemeTestGuard::set(zug_ui::ThemeMode::Light);
         let compact = WindowModeConfig::compact();
         let compact_fav = WindowModeConfig::compact_with_favorites();
         let expanded = WindowModeConfig::expanded();
@@ -685,9 +697,10 @@ mod tests {
         assert!(!shows_favorites_strip(&expanded_with_toggle));
 
         assert!(
-            WindowModeConfig::compact().window_tint() == Tokens::get().color.window_tint_compact
+            WindowModeConfig::compact().window_tint()
+                == Tokens::get().palette(zug_ui::ThemeMode::Light).compact_bg
         );
-        assert!(expanded.window_tint() == Tokens::get().color.window_tint);
+        assert!(expanded.window_tint() == Tokens::get().palette(zug_ui::ThemeMode::Light).bg);
         assert!(!compact.is_expanded());
         assert!(expanded.is_expanded());
     }

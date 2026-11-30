@@ -18,7 +18,7 @@ pub use tokens::{
     active_palette, active_theme, set_active_theme, toggle_active_theme, ColorTokens,
     DarkColorTokens, GlassTokens, LayoutTokens, LightColorTokens, LintTokens, MotionTokens,
     RadiiTokens, ResolvedPalette, ShadowTokens, SpringTokens, StudioDarkTokens, ThemeMode,
-    TokenError, Tokens, TypeStyle, TypeTokens,
+    ThemeTestGuard, TokenError, Tokens, TypeStyle, TypeTokens,
 };
 
 /// The canonical design-token file, embedded at compile time.

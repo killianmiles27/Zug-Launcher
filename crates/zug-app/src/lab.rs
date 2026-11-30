@@ -93,10 +93,16 @@ impl LabRuntime {
         // user config. Lab isolation (AGENTS.md §2.3) depends on it.
         std::env::set_var("ZUG_LAB", instance.config().name.clone());
         let tokens = Tokens::get();
-        instance.set_font(LabFontPolicy::pinned(
-            tokens.type_.family.clone(),
-            tokens.type_.family_fallback.clone(),
-        ))?;
+        // W1: the binary embeds Archivo / Newsreader / JetBrains Mono
+        // (`assets/fonts/`) and registers them before the window opens, so the
+        // lab renders the repo's own faces, never an installed look-alike.
+        instance.set_font(
+            LabFontPolicy::pinned(
+                tokens.type_.family.clone(),
+                tokens.type_.family_fallback.clone(),
+            )
+            .with_bundled(true),
+        )?;
         instance.log().info(
             "layout",
             &[

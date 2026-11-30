@@ -579,7 +579,24 @@ fn stored_row(scored: &zug_search::ScoredItem) -> Row {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use super::*;
+
+    /// Serialises the tests that pin favorites.
+    ///
+    /// The favorite manager is process-wide and [`evaluate`] splits a
+    /// non-empty manager into a leading `Favorites` section, so a pin in one
+    /// test would otherwise reorder another test's sections (the `hdr` test
+    /// asserts `Commands` comes first while the favorites test pins
+    /// `toggle-hdr`).
+    static FAVORITES_MUTEX: Mutex<()> = Mutex::new(());
+
+    fn pin_lock() -> MutexGuard<'static, ()> {
+        FAVORITES_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn catalog_carries_the_root_shell_built_ins() {
@@ -617,6 +634,7 @@ mod tests {
 
     #[test]
     fn hdr_ranks_toggle_hdr_first_with_section_tags() {
+        let _pins = pin_lock();
         let evaluated = evaluate("hdr");
         assert_eq!(
             evaluated.rows.first().map(|row| row.title.as_str()),
@@ -768,10 +786,13 @@ mod tests {
 
     #[test]
     fn favorites_split_out_front_after_toggle() {
+        let _pins = pin_lock();
         // The process-wide manager is shared, so this test pins and then
         // unpins within itself; nothing else may observe the pin. It uses
         // `arc` — no other test queries `arc`, and `hdr` never ranks it,
-        // so a concurrent `hdr` evaluation is unaffected.
+        // so a concurrent `hdr` evaluation is unaffected. The one pin that
+        // *can* reorder another test (`toggle-hdr`, below) is why both
+        // tests hold `FAVORITES_MUTEX`.
         let manager = favorites();
         let had = manager
             .lock()
