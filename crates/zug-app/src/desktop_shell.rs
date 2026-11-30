@@ -123,6 +123,14 @@ pub struct QuickAiState {
     pub status: String,
     pub notice: Option<String>,
     pub pending: bool,
+    /// Monotonic request counter. Incremented by [`QuickAiState::reset_chat`]
+    /// (Ctrl+N); an in-flight stream compares it and drops its result when a
+    /// newer chat superseded it, so an old answer can never land in the
+    /// fresh conversation.
+    pub request_id: u64,
+    /// One-shot guard for an explicit screen capture: a request is made at
+    /// most once per prompt, so a failed capture cannot loop.
+    pub capture_attempted: bool,
     pub streaming_prompt: String,
     pub streaming_text: String,
     pub streaming_had_image: bool,
@@ -218,6 +226,8 @@ impl QuickAiState {
             status,
             notice: None,
             pending: false,
+            request_id: 0,
+            capture_attempted: false,
             streaming_prompt: String::new(),
             streaming_text: String::new(),
             streaming_had_image: false,
@@ -265,9 +275,18 @@ impl QuickAiState {
     }
 
     pub fn reset_chat(&mut self) {
+        // Ctrl+N starts a new chat: bump the request id first so any
+        // stream still in flight is stale and its callback/result is
+        // dropped instead of being pasted into the fresh conversation.
+        self.request_id = self.request_id.wrapping_add(1);
         self.turns = Arc::default();
         self.attachments.clear();
         self.prompt.clear();
+        self.pending = false;
+        self.streaming_prompt.clear();
+        self.streaming_text.clear();
+        self.streaming_had_image = false;
+        self.capture_attempted = false;
         self.session.reset();
         self.notice = Some("Started a fresh chat.".to_owned());
         self.status = quick_ai_initial_status(&self.session);
@@ -281,6 +300,9 @@ impl QuickAiState {
     pub fn push_text(&mut self, text: &str) {
         self.prompt.push_str(text);
         self.notice = None;
+        // A changed prompt is a new question: an explicit capture may be
+        // requested again for it.
+        self.capture_attempted = false;
         self.last_activity = Instant::now();
         self.session.touch();
     }
@@ -288,6 +310,7 @@ impl QuickAiState {
     pub fn pop_char(&mut self) -> bool {
         let deleted = self.prompt.pop().is_some();
         if deleted {
+            self.capture_attempted = false;
             self.last_activity = Instant::now();
             self.session.touch();
         }
@@ -305,6 +328,7 @@ impl QuickAiState {
         }
         let changed = self.prompt.len() != before;
         if changed {
+            self.capture_attempted = false;
             self.last_activity = Instant::now();
             self.session.touch();
         }
@@ -315,6 +339,7 @@ impl QuickAiState {
     pub fn clear_prompt(&mut self) {
         if !self.prompt.is_empty() {
             self.prompt.clear();
+            self.capture_attempted = false;
             self.last_activity = Instant::now();
             self.session.touch();
         }
@@ -352,6 +377,52 @@ impl QuickAiState {
             bytes,
         });
         self.notice = Some("Screen captured — ask anything about it.".to_owned());
+        self.last_activity = Instant::now();
+    }
+
+    /// Asks the launcher loop for an explicit screen capture.
+    ///
+    /// Natural-language prompt text never reaches this: a desktop grab is
+    /// only made when the user asks for one (the capture hotkey, a UI
+    /// button, or a future explicit command), so privacy decisions stay
+    /// with the user. The one-shot [`Self::capture_attempted`] guard means
+    /// a failed capture cannot re-request in a loop; typing a new prompt
+    /// re-arms it.
+    ///
+    /// Returns `true` when the request was latched (the caller hides the
+    /// launcher, captures, then delivers the PNG and submits).
+    pub fn request_screen_capture(&mut self) -> bool {
+        if self.pending || self.capture_attempted || self.prompt.trim().is_empty() {
+            return false;
+        }
+        self.capture_attempted = true;
+        self.status = "Capturing screen...".to_owned();
+        self.notice = None;
+        self.signals
+            .screen_capture_requested
+            .store(true, Ordering::Relaxed);
+        self.last_activity = Instant::now();
+        true
+    }
+
+    /// Records a failed explicit capture.
+    ///
+    /// The one-shot guard stays latched (no retry loop), `pending` is
+    /// cleared, and the prompt plus queued attachments are preserved so
+    /// the user can press Enter to ask without an image.
+    pub fn screen_capture_failed(&mut self) {
+        self.capture_attempted = true;
+        self.pending = false;
+        // Nothing is left to capture for this prompt: clear any unserviced
+        // signal so the launcher loop cannot grab the desktop instead.
+        self.signals
+            .screen_capture_requested
+            .store(false, Ordering::Relaxed);
+        self.streaming_prompt.clear();
+        self.streaming_text.clear();
+        self.streaming_had_image = false;
+        self.status = "Screen capture failed — press Enter to ask without it.".to_owned();
+        self.notice = Some("Screen capture failed. Prompt and attachments were kept.".to_owned());
         self.last_activity = Instant::now();
     }
 
@@ -615,7 +686,7 @@ pub fn run_quick_ai(
 }
 
 pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
-    let (prompt, session, attachments, web_mode, model) = {
+    let (prompt, session, attachments, web_mode, model, request_id) = {
         let mut guard = shared.lock().expect("quick ai lock poisoned");
         if guard.pending {
             return;
@@ -625,29 +696,20 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
             guard.status = "Type a question first, then press Enter.".to_owned();
             return;
         }
-        // If user asked about their screen and no screenshot is attached yet,
-        // signal `main.rs` to hide Zug briefly, capture the screen, and re-submit!
-        let has_image = guard
-            .attachments
-            .iter()
-            .any(|a| matches!(a, PendingAttachment::Image { .. }));
-        if !has_image
-            && !zug_platform::dry_run_enabled()
-            && zug_ai::screen_intent::wants_screen_capture(&prompt)
-        {
-            guard.status = "Capturing screen...".to_owned();
-            guard
-                .signals
-                .screen_capture_requested
-                .store(true, Ordering::Relaxed);
-            return;
-        }
+        // Privacy: prompt text never triggers a desktop capture. Asking
+        // "what's on my screen" is answered from what the user attached
+        // (or from their words); the desktop is only grabbed when the
+        // user explicitly requests it. Nothing here can set
+        // `screen_capture_requested`, so a failed capture can never
+        // bounce back into submit and re-request in a loop.
         let session = guard.session.clone();
         let attachments = std::mem::take(&mut guard.attachments);
         let web_mode = guard.web_mode;
         let model = guard.session.model().clone();
+        let request_id = guard.request_id;
         guard.prompt.clear();
         guard.pending = true;
+        guard.capture_attempted = false;
         guard.notice = None;
         guard.status = if matches!(web_mode, WebSearchMode::On)
             || (matches!(web_mode, WebSearchMode::Auto)
@@ -659,7 +721,7 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
         };
         guard.last_activity = Instant::now();
         guard.session.touch();
-        (prompt, session, attachments, web_mode, model)
+        (prompt, session, attachments, web_mode, model, request_id)
     };
     let had_image = attachments
         .iter()
@@ -677,6 +739,10 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
             run_quick_ai_streaming(&prompt, &session, &attachments, web_mode, move |chunk| {
                 if !chunk.is_empty() {
                     let mut guard = stream_shared.lock().expect("quick ai lock poisoned");
+                    // Ctrl+N started a newer chat: drop stale deltas.
+                    if guard.request_id != request_id {
+                        return;
+                    }
                     guard.streaming_text.push_str(chunk);
                     guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
                     guard.signals.stream_updated.store(true, Ordering::Relaxed);
@@ -687,6 +753,11 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
             (answer, citations, blocks)
         });
         let mut guard = shared.lock().expect("quick ai lock poisoned");
+        // A stream that was superseded by Ctrl+N must not clear the new
+        // chat's pending flag or append its answer to the fresh turns.
+        if guard.request_id != request_id {
+            return;
+        }
         guard.pending = false;
         guard.streaming_prompt.clear();
         guard.streaming_text.clear();
@@ -1055,7 +1126,10 @@ impl crate::LauncherView {
     fn root_accepts_input(&self) -> bool {
         !self.settings_open
             && self.desktop.as_ref().is_some_and(|desktop| {
+                // The Action Panel owns the keys while it is open: typing
+                // must never mutate the hidden root query behind it.
                 desktop.sub_view == ActiveSubView::Root
+                    && !desktop.state.snapshot().actions_open
                     && !desktop
                         .quick_ai
                         .lock()
@@ -1359,11 +1433,11 @@ fn run_file_search(
 
 /// File hits for `query`: the indexer named pipe
 /// (`\\.\pipe\zug-indexer`) first, and — when the service is
-/// unavailable or returns nothing — a clean search over the cached
+/// unavailable (an error or no pipe) — a clean search over the cached
 /// `%USERPROFILE%\Desktop`, `Documents` and `Downloads` snapshot via
-/// [`zug_index::walk_roots`] + [`zug_index::search_files`]. Under
-/// dry-run/lab the fallback is the fixture tree, so tests never scan the
-/// host.
+/// [`zug_index::walk_roots`] + [`zug_index::search_files`]. A successful
+/// response with zero hits is returned as-is. Under dry-run/lab the
+/// fallback is the fixture tree, so tests never scan the host.
 ///
 /// Blocking: callers on the UI thread must go through
 /// [`FileSearchState::refresh`], which runs this on a worker thread.
@@ -1378,30 +1452,62 @@ fn query_file_hits_cached(
     cache: &Mutex<SnapshotCache>,
     limit: usize,
 ) -> Vec<zug_index::entry::FileEntry> {
-    if !zug_platform::dry_run_enabled() {
-        let request = zug_index::protocol::IndexRequest::new(query, limit);
-        if let Ok(response) =
-            zug_index::protocol::pipe_client_query(zug_index::protocol::PIPE_NAME, &request)
-        {
-            if !response.hits.is_empty() {
-                return response
-                    .hits
-                    .into_iter()
-                    .map(|hit| {
-                        zug_index::entry::FileEntry::new(
-                            std::path::Path::new(&hit.path),
-                            if hit.is_dir {
-                                zug_index::entry::EntryKind::Folder
-                            } else {
-                                zug_index::entry::EntryKind::File
-                            },
-                            hit.size_bytes,
-                        )
-                    })
-                    .collect();
-            }
-        }
+    prefer_index_hits(pipe_index_hits(query, limit), || {
+        fallback_file_hits(query, cache, limit)
+    })
+}
+
+/// The indexer's answer, or `None` when the service is unavailable.
+///
+/// Dry-run/lab never opens the pipe (that is a host side effect), so a
+/// lab search goes straight to the fixture snapshot.
+fn pipe_index_hits(query: &str, limit: usize) -> Option<Vec<zug_index::entry::FileEntry>> {
+    if zug_platform::dry_run_enabled() {
+        return None;
     }
+    let request = zug_index::protocol::IndexRequest::new(query, limit);
+    let response =
+        zug_index::protocol::pipe_client_query(zug_index::protocol::PIPE_NAME, &request).ok()?;
+    Some(
+        response
+            .hits
+            .into_iter()
+            .map(|hit| {
+                zug_index::entry::FileEntry::new(
+                    std::path::Path::new(&hit.path),
+                    if hit.is_dir {
+                        zug_index::entry::EntryKind::Folder
+                    } else {
+                        zug_index::entry::EntryKind::File
+                    },
+                    hit.size_bytes,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Picks the indexer's answer over the disk fallback.
+///
+/// A successful answer is authoritative even when it is empty: walking
+/// the disk then would resurrect exactly the files the indexer just said
+/// do not match. Only an unavailable service (`None`) falls back.
+fn prefer_index_hits(
+    index: Option<Vec<zug_index::entry::FileEntry>>,
+    fallback: impl FnOnce() -> Vec<zug_index::entry::FileEntry>,
+) -> Vec<zug_index::entry::FileEntry> {
+    match index {
+        Some(hits) => hits,
+        None => fallback(),
+    }
+}
+
+/// The cached shell-folder walk used when the indexer is unavailable.
+fn fallback_file_hits(
+    query: &str,
+    cache: &Mutex<SnapshotCache>,
+    limit: usize,
+) -> Vec<zug_index::entry::FileEntry> {
     let snapshot = cache
         .lock()
         .unwrap_or_else(|mode| mode.into_inner())
@@ -1544,6 +1650,13 @@ pub enum DesktopKeyAction {
 /// layout's actual typed character wins) and falls back to a
 /// single-character `key`. Chords with Ctrl/Alt/Win that are not
 /// listed above are `Ignore`, never typed.
+///
+/// AltGr (Windows reports it as Ctrl+Alt) is the exception: when the
+/// chord carries printable `key_char` text it types that character
+/// (`ł`, `€`, `@`), so international layouts keep working. Chords that
+/// need a richer answer than this enum allows are detected by their own
+/// helpers before this call: [`is_secondary_activate`] (`Ctrl+Enter`)
+/// and [`is_clipboard_paste`] (`Ctrl+V`).
 pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
     let key = keystroke.key.to_ascii_lowercase();
     let modifiers = &keystroke.modifiers;
@@ -1561,6 +1674,19 @@ pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
             };
         }
         _ => {}
+    }
+    // AltGr: `Ctrl+Alt` plus printable `key_char` is a typed character,
+    // never a Ctrl shortcut. Checked before the Ctrl table below. Only
+    // the composed `key_char` counts here: a shortcut chord without one
+    // (Ctrl+Alt+K with no typed text) must stay ignored rather than
+    // typing the raw key name.
+    if modifiers.control && modifiers.alt && !modifiers.platform {
+        return match keystroke.key_char.as_deref() {
+            Some(ch) if !ch.is_empty() && ch.chars().all(is_printable) => {
+                DesktopKeyAction::Type(ch.to_owned())
+            }
+            _ => DesktopKeyAction::Ignore,
+        };
     }
     if modifiers.control {
         return match key.as_str() {
@@ -1583,6 +1709,38 @@ pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
         return DesktopKeyAction::Type(ch);
     }
     DesktopKeyAction::Ignore
+}
+
+/// `Ctrl+Enter`: secondary activation of the selected row (open without
+/// hiding the launcher / run in a second window).
+///
+/// [`map_key_down`] keeps returning [`DesktopKeyAction::Activate`] for it
+/// so the existing exhaustive matches in `lib.rs` stay valid; a view that
+/// supports the secondary action tests this helper **before** dispatching
+/// the plain `Activate`. AltGr+Enter is a typed character, not this.
+pub fn is_secondary_activate(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && matches!(
+            keystroke.key.to_ascii_lowercase().as_str(),
+            "enter" | "return"
+        )
+}
+
+/// `Ctrl+V`: paste from the clipboard into the focused input.
+///
+/// [`map_key_down`] returns [`DesktopKeyAction::Ignore`] for it (Ctrl
+/// chords are never typed), so the view asks this helper first when it
+/// wants a real paste. AltGr+V (Ctrl+Alt+V) is a typed character and is
+/// explicitly not a paste.
+pub fn is_clipboard_paste(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && keystroke.key.eq_ignore_ascii_case("v")
 }
 
 /// The printable text a modifier-clean keystroke types, if any.
@@ -2012,5 +2170,214 @@ mod tests {
         let mut ks = plain("space");
         ks.modifiers.alt = true;
         assert_eq!(map_key_down(&ks), DesktopKeyAction::CloseLauncher);
+    }
+
+    fn altgr(key: &str, ch: &str) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: key.to_owned(),
+            key_char: Some(ch.to_owned()),
+        }
+    }
+
+    #[test]
+    fn altgr_types_its_character_instead_of_running_a_ctrl_shortcut() {
+        // Windows reports AltGr as Ctrl+Alt; the composed character must
+        // win over the Ctrl shortcut table.
+        assert_eq!(
+            map_key_down(&altgr("l", "\u{0142}")),
+            DesktopKeyAction::Type("\u{0142}".to_owned())
+        );
+        assert_eq!(
+            map_key_down(&altgr("k", "\u{20ac}")),
+            DesktopKeyAction::Type("\u{20ac}".to_owned()),
+            "AltGr+K types, it does not open the Action Panel"
+        );
+        // Ctrl+Alt without printable text is still a shortcut-free chord.
+        let chord = Keystroke {
+            modifiers: Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: "k".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(map_key_down(&chord), DesktopKeyAction::Ignore);
+        // Plain Ctrl+K still toggles the Action Panel.
+        assert_eq!(map_key_down(&ctrl("k")), DesktopKeyAction::ToggleActions);
+    }
+
+    #[test]
+    fn ctrl_enter_is_secondary_activate_and_ctrl_v_is_paste() {
+        assert!(is_secondary_activate(&ctrl("enter")));
+        assert!(is_secondary_activate(&ctrl("return")));
+        assert!(!is_secondary_activate(&plain("enter")));
+        assert!(is_clipboard_paste(&ctrl("v")));
+        assert!(!is_clipboard_paste(&plain("v")));
+        assert!(
+            !is_clipboard_paste(&altgr("v", "v")),
+            "AltGr+V types, it does not paste"
+        );
+        assert!(!is_secondary_activate(&altgr("enter", "e")));
+        // `map_key_down` keeps its exhaustive-match contract: these chords
+        // are handled by the helpers, never typed.
+        assert_eq!(map_key_down(&ctrl("v")), DesktopKeyAction::Ignore);
+        assert_eq!(map_key_down(&ctrl("enter")), DesktopKeyAction::Activate);
+    }
+
+    #[test]
+    fn quick_ai_reset_invalidates_in_flight_streams() {
+        let mut state = QuickAiState::new();
+        state.pending = true;
+        state.streaming_prompt = "old question".to_owned();
+        state.streaming_text = "old delta".to_owned();
+        let before = state.request_id;
+        state.reset_chat();
+        assert!(state.request_id > before, "Ctrl+N bumps the request id");
+        assert!(!state.pending, "a fresh chat is never pending");
+        assert!(state.streaming_text.is_empty());
+        assert!(state.streaming_prompt.is_empty());
+        assert!(state.turns.is_empty());
+        // The counter is monotonic across resets.
+        let after_first = state.request_id;
+        state.reset_chat();
+        assert!(state.request_id > after_first);
+    }
+
+    #[test]
+    fn quick_ai_screen_capture_is_explicit_one_shot_and_failure_keeps_the_prompt() {
+        let mut state = QuickAiState::new();
+        state.prompt = "what's on my screen".to_owned();
+        state.attachments.push(PendingAttachment::File {
+            label: "notes.txt".to_owned(),
+            path: "notes.txt".to_owned(),
+            text: "hello".to_owned(),
+        });
+        assert!(state.request_screen_capture());
+        assert!(state
+            .signals
+            .screen_capture_requested
+            .load(Ordering::Relaxed));
+        // A second request while the first is unresolved is refused, so a
+        // failing capture cannot bounce back into an endless retry loop.
+        assert!(!state.request_screen_capture());
+        state.screen_capture_failed();
+        assert_eq!(state.prompt, "what's on my screen", "prompt preserved");
+        assert_eq!(state.attachments.len(), 1, "attachments preserved");
+        assert!(!state.pending, "a failed capture never leaves it pending");
+        assert!(
+            !state.request_screen_capture(),
+            "a failed capture does not re-request the same prompt"
+        );
+        // Editing the prompt re-arms exactly one explicit request.
+        state.push_text("?");
+        assert!(state.request_screen_capture());
+    }
+
+    #[test]
+    fn submit_quick_ai_never_captures_the_desktop_from_prompt_text() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let shared = Arc::new(Mutex::new(QuickAiState::new()));
+        {
+            let mut state = shared.lock().expect("quick ai lock poisoned");
+            state.prompt = "what's on my screen right now".to_owned();
+            state.web_mode = WebSearchMode::Off;
+        }
+        submit_quick_ai(Arc::clone(&shared));
+        {
+            let guard = shared.lock().expect("quick ai lock poisoned");
+            assert!(
+                !guard
+                    .signals
+                    .screen_capture_requested
+                    .load(Ordering::Relaxed),
+                "prompt text must never request a desktop capture"
+            );
+            assert!(guard.pending, "the prompt is submitted, not captured");
+            assert!(!guard.status.contains("Capturing screen"));
+        }
+        // Without a connected provider the request settles offline; the
+        // important part is that it went to the provider path at all.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let settled = !shared.lock().expect("quick ai lock poisoned").pending;
+            if settled {
+                break;
+            }
+            assert!(Instant::now() < deadline, "submit must settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let guard = shared.lock().expect("quick ai lock poisoned");
+        assert!(
+            guard.status.contains("Settings"),
+            "provider setup status instead of a capture: {}",
+            guard.status
+        );
+        assert!(guard.turns.is_empty());
+        drop(guard);
+        zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn a_successful_empty_index_answer_never_falls_back_to_disk() {
+        use zug_index::entry::{EntryKind, FileEntry};
+        let entry = FileEntry::new(r"C:\Lab\invoice.pdf", EntryKind::File, 0);
+        // A successful zero-hit answer is authoritative.
+        let empty = prefer_index_hits(Some(Vec::new()), || panic!("must not walk the disk"));
+        assert!(empty.is_empty());
+        // Non-empty indexer answers pass through untouched.
+        let hits = prefer_index_hits(Some(vec![entry.clone()]), || {
+            panic!("must not walk the disk")
+        });
+        assert_eq!(hits.len(), 1);
+        // Only an unavailable indexer falls back to the snapshot walk.
+        let fallback = prefer_index_hits(None, || vec![entry]);
+        assert_eq!(fallback.len(), 1);
+    }
+
+    #[test]
+    fn root_typing_is_blocked_while_the_action_panel_is_open() {
+        use gpui::{AppContext, TestAppContext};
+        let mut cx = TestAppContext::single();
+        let state = Arc::new(LabAppState::new());
+        state.open();
+        let catalog = Arc::new(crate::desktop_catalog::DesktopCatalog::empty_catalog_for_test());
+        let exec = Arc::new(Mutex::new(DesktopExecContext::new(catalog)));
+        let handle = cx.update(|cx| {
+            let options = crate::window_options(cx);
+            cx.open_window(options, |_, cx| {
+                cx.new(|cx| {
+                    crate::LauncherView::desktop(
+                        Arc::clone(&state),
+                        exec,
+                        Arc::default(),
+                        Arc::default(),
+                        false,
+                        cx,
+                    )
+                })
+            })
+            .unwrap()
+        });
+        handle
+            .update(&mut cx, |view, _, cx| {
+                let before = state.snapshot().query;
+                state.press_key("ctrl+k").expect("open the action panel");
+                assert!(state.snapshot().actions_open);
+                assert!(
+                    !view.handle_root_keystroke(&plain("x"), cx),
+                    "typing must not reach the root while the panel is open"
+                );
+                assert_eq!(state.snapshot().query, before);
+            })
+            .unwrap();
     }
 }

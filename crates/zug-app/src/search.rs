@@ -182,8 +182,11 @@ pub fn evaluate_for(catalog: &[SearchItem], query: &str) -> SearchResults {
 
 /// Process-wide ordered favorites (SRCH-04).
 ///
-/// One manager per process: lab instances are per-scenario processes and
-/// the real window is a single process, so no persistence is needed here.
+/// One manager per process: the real window is a single process, so the
+/// manager is loaded once from `%LOCALAPPDATA%\Zug\favorites.json`
+/// (live desktop mode) and written back on every change. Lab and
+/// dry-run runs never touch the file: they start empty and keep the
+/// process-local list, so scenarios stay deterministic on any host.
 /// `Ctrl+F` toggles the selected row through [`toggle_favorite`]
 /// (driven by [`crate::LauncherView`] from the lab event log) and the next
 /// evaluation splits them out front via `favorites_sections`.
@@ -191,17 +194,144 @@ static FAVORITES: OnceLock<Mutex<FavoriteManager>> = OnceLock::new();
 
 /// The shared favorites manager.
 pub fn favorites() -> &'static Mutex<FavoriteManager> {
-    FAVORITES.get_or_init(|| Mutex::new(FavoriteManager::new()))
+    FAVORITES.get_or_init(|| Mutex::new(load_favorites()))
 }
 
 /// Toggles `id` in the shared favorites (add when absent, remove when
-/// pinned). Returns the manager's verdict (`false` when the full list
-/// refuses a new pin or the id is blank).
+/// pinned) and persists the new order. Returns the manager's verdict
+/// (`false` for a removed pin or a refused new one).
 pub fn toggle_favorite(id: &str) -> bool {
-    favorites()
-        .lock()
-        .expect("favorites lock poisoned")
-        .toggle(id)
+    let mut guard = favorites().lock().expect("favorites lock poisoned");
+    let before = guard.clone();
+    let added = guard.toggle(id);
+    if *guard != before {
+        persist_favorites(&guard);
+    }
+    added
+}
+
+/// `%LOCALAPPDATA%\Zug\favorites.json`.
+fn favorites_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
+    Some(
+        std::path::PathBuf::from(local)
+            .join("Zug")
+            .join("favorites.json"),
+    )
+}
+
+/// Where favorites are saved, or `None` when this run must not persist
+/// (dry-run/lab, unit tests, or no `LOCALAPPDATA`).
+fn favorites_write_path() -> Option<std::path::PathBuf> {
+    // Unit tests stay hermetic: they must never read or write the real
+    // user's favorites file (AGENTS §2.4), and loading it would make
+    // process-wide favorites assertions depend on the host.
+    if cfg!(test) || zug_platform::dry_run_enabled() {
+        return None;
+    }
+    favorites_path()
+}
+
+fn load_favorites() -> FavoriteManager {
+    let Some(path) = favorites_write_path() else {
+        return FavoriteManager::new();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => FavoriteManager::from_ids(parse_favorites(&text)),
+        Err(_) => FavoriteManager::new(),
+    }
+}
+
+fn persist_favorites(manager: &FavoriteManager) {
+    let Some(path) = favorites_write_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(err) = std::fs::write(&path, encode_favorites(manager.ids())) {
+        tracing::warn!("favorites were not saved to {}: {err}", path.display());
+    }
+}
+
+/// Serializes favorite ids as a JSON string array.
+///
+/// Hand-rolled so this crate needs no `serde_json` dependency for four
+/// lines of output (`serde_json` is only a dev-dependency here).
+fn encode_favorites(ids: &[String]) -> String {
+    let mut out = String::with_capacity(2 + ids.iter().map(String::len).sum::<usize>() + ids.len());
+    out.push('[');
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in id.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+/// Parses a JSON string array of favorite ids.
+///
+/// Lenient on purpose: a corrupt/partial file yields the ids it can read
+/// instead of failing the launcher, and dedup/cap/trim happen in
+/// [`FavoriteManager::from_ids`].
+fn parse_favorites(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut chars = text.chars().peekable();
+    while chars.next().is_some_and(|c| c != '[') {}
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        match chars.next() {
+            Some('"') => {}
+            _ => break,
+        }
+        let mut id = String::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('n') => id.push('\n'),
+                    Some('r') => id.push('\r'),
+                    Some('t') => id.push('\t'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Some(ch) =
+                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                        {
+                            id.push(ch);
+                        }
+                    }
+                    Some(other) => id.push(other),
+                    None => break,
+                },
+                c => id.push(c),
+            }
+        }
+        if !closed {
+            break;
+        }
+        ids.push(id);
+    }
+    ids
 }
 
 /// Ordered favorite ids, for the compact favorites strip (SRCH-04).
@@ -604,6 +734,36 @@ mod tests {
         assert_eq!(kind_for_tag("Folder"), ItemKind::Folder);
         assert_eq!(kind_for_tag("Calculator"), ItemKind::Calculator);
         assert_eq!(kind_for_tag("settings"), ItemKind::Command);
+    }
+
+    #[test]
+    fn favorites_json_round_trips_without_serde() {
+        let ids = vec![
+            "arc".to_owned(),
+            "quick-ai".to_owned(),
+            "settings:about".to_owned(),
+            "quote\"and\\slash".to_owned(),
+            "tab\tnewline\n".to_owned(),
+        ];
+        let encoded = encode_favorites(&ids);
+        assert!(encoded.starts_with('[') && encoded.ends_with(']'));
+        assert_eq!(parse_favorites(&encoded), ids);
+        // Empty and malformed files degrade to what can be read.
+        assert!(parse_favorites("").is_empty());
+        assert!(parse_favorites("not json").is_empty());
+        assert_eq!(
+            parse_favorites("[\n  \"arc\",\n  \"arc\",\n  \"quick-ai\"\n]"),
+            vec!["arc".to_owned(), "arc".to_owned(), "quick-ai".to_owned()]
+        );
+        assert!(parse_favorites("[\"truncated").is_empty());
+        // The manager dedupes, trims and caps on load.
+        let loaded = FavoriteManager::from_ids(parse_favorites("[\" arc \",\"arc\",\"\"]"));
+        assert_eq!(loaded.ids(), ["arc"]);
+        // Test runs never touch the user's real favorites file.
+        assert!(
+            favorites_write_path().is_none(),
+            "unit tests must not persist favorites"
+        );
     }
 
     #[test]

@@ -27,7 +27,8 @@
 //! the same name as a preset replaces the preset (user wins).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use zug_apps::index::{discover, App};
 use zug_lab::state::{
@@ -35,15 +36,103 @@ use zug_lab::state::{
 };
 use zug_links::{preset_quicklinks, ExtendedQuicklink};
 use zug_search::{
-    group_into_sections, rank, split_favorites, ItemKind, PreparedCatalog, ScoredItem, SearchItem,
+    group_into_sections, rank, rank_with, split_favorites, ItemKind, PreparedCatalog, RankConfig,
+    ScoredItem, SearchItem, Store,
 };
 use zug_sys::catalog::{catalog as sys_catalog, search_item as sys_search_item, SystemCommand};
 use zug_wm::{all_wm_commands, WmCommand};
 
-/// Rows the desktop window shows. The 474 px window (`376px` list area)
-/// fills cleanly with 8 rows; the lab budget (`MAX_DISPLAY_ROWS`, 6)
-/// stays untouched so lab/search tests remain identical.
-pub const DESKTOP_DISPLAY_ROWS: usize = 8;
+/// Rows the desktop window can show. The 474 px window paints 8 at a
+/// time; the rest are reached by scrolling, so a deep match (or a large
+/// learned-frecency tail) is never silently dropped. The lab budget
+/// (`MAX_DISPLAY_ROWS`, 6) stays untouched so lab/search tests remain
+/// identical.
+pub const DESKTOP_DISPLAY_ROWS: usize = 30;
+
+/// Persistent learned-signal store for the desktop ranker.
+///
+/// Opened lazily on the first evaluation or launch: `%LOCALAPPDATA%\Zug\
+/// search.db` in live desktop mode, an in-memory store under dry-run/lab
+/// (which never writes host state) and as the fallback when the file
+/// cannot be opened. The ranker reads it through
+/// [`RankConfig::with_store`]; [`record_desktop_pick`] writes launches back
+/// so frecency and per-query picks teach the list.
+///
+/// Unit tests never share this store: it is process-wide and would make
+/// empty-query order depend on which other test launched a row. The
+/// learning path is covered by ranking through [`desktop_evaluate_with`]
+/// with a local in-memory store.
+static DESKTOP_STORE: OnceLock<Option<Store>> = OnceLock::new();
+
+fn desktop_store() -> Option<&'static Store> {
+    if cfg!(test) {
+        return None;
+    }
+    DESKTOP_STORE
+        .get_or_init(|| {
+            if zug_platform::dry_run_enabled() {
+                return Store::open_in_memory().ok();
+            }
+            open_desktop_store().or_else(|| Store::open_in_memory().ok())
+        })
+        .as_ref()
+}
+
+fn open_desktop_store() -> Option<Store> {
+    let path = desktop_store_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    match Store::open_on_disk(&path) {
+        Ok(store) => Some(store),
+        Err(err) => {
+            tracing::warn!(
+                "search store unavailable at {}: {err}; using in-memory",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// `%LOCALAPPDATA%\Zug\search.db` — the desktop learned-signal store.
+pub(crate) fn desktop_store_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(local).join("Zug").join("search.db"))
+}
+
+/// Records a launched row under the query that found it.
+///
+/// One frecency use plus one query pick per prefix, exactly as the lab
+/// ranker expects, so launching an item teaches the next ranking. Never
+/// panics: a store error only loses the signal.
+pub fn record_desktop_pick(query: &str, item_id: &str) {
+    let Some(store) = desktop_store() else {
+        return;
+    };
+    if item_id.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = store.record_pick(query, item_id, now_unix_secs()) {
+        tracing::warn!("desktop pick was not recorded: {err}");
+    }
+}
+
+/// UNIX epoch seconds (learned-frecency decay clock).
+pub(crate) fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// UNIX epoch milliseconds (quicklink `{date}`/`{time}` templates).
+pub(crate) fn now_unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// Unified live row list plus the launch maps the executor needs.
 #[derive(Clone, Debug)]
@@ -97,12 +186,11 @@ impl DesktopCatalog {
 
     /// Evaluator for [`zug_lab::state::SearchEvaluator`] consumers.
     ///
-    /// Ranks `query` over [`Self::items`] via [`crate::search::evaluate_for`]'s
-    /// ranking — calculator queries short-circuit exactly as in the lab
-    /// evaluator, and favorites/recent logic is shared — but truncates to
-    /// [`DESKTOP_DISPLAY_ROWS`] (8) instead of the lab `MAX_DISPLAY_ROWS`
-    /// (6) so the 474 px window fills. This never mutates
-    /// [`crate::search`]'s process-wide catalog.
+    /// Ranks `query` over [`Self::items`] with the desktop learned-signal
+    /// store and the shared favorites/recent logic, truncating to
+    /// [`DESKTOP_DISPLAY_ROWS`] (30) instead of the lab `MAX_DISPLAY_ROWS`
+    /// (6) so scrollable desktop lists can reach deep matches. This never
+    /// mutates [`crate::search`]'s process-wide catalog.
     pub fn evaluator(catalog: Arc<Self>) -> zug_lab::state::SearchEvaluator {
         Arc::new(move |query: &str| desktop_evaluate(&catalog.search, query))
     }
@@ -275,20 +363,44 @@ fn is_volume_or_media(command: SystemCommand) -> bool {
     )
 }
 
-/// Desktop evaluation: [`crate::search::evaluate_for`] ranking with the
-/// [`DESKTOP_DISPLAY_ROWS`] budget instead of the lab 6.
+/// Desktop evaluation: the shared ranking with the
+/// [`DESKTOP_DISPLAY_ROWS`] budget instead of the lab 6, plus the
+/// persistent learned-signal store (frecency + query picks).
 ///
 /// Calculator queries delegate (single row, budget-independent).
 /// Otherwise the shared favorites inject + split runs exactly as in
-/// `search::evaluate_for`, with `room = 8 - favorites`.
+/// `search::evaluate_for`, with `room = 30 - favorites`.
 fn desktop_evaluate(catalog: &PreparedCatalog, query: &str) -> SearchResults {
+    desktop_evaluate_with(catalog, query, desktop_store())
+}
+
+/// [`desktop_evaluate`] with an explicit learned-signal store.
+///
+/// Split out so the learning path is unit-testable against a local store
+/// without touching the process-wide one.
+fn desktop_evaluate_with(
+    catalog: &PreparedCatalog,
+    query: &str,
+    store: Option<&Store>,
+) -> SearchResults {
     if crate::search::is_calculator_query(query) {
         return crate::search::evaluate_for(catalog.items(), query);
     }
     // Snapshot the short favorites list before ranking so input never holds
     // the shared favorites lock across matching and sorting.
     let favorites = crate::search::favorite_ids();
-    let ranked = catalog.rank(query, DESKTOP_DISPLAY_ROWS + favorites.len());
+    let budget = DESKTOP_DISPLAY_ROWS + favorites.len();
+    let ranked = match store {
+        Some(store) => rank_with(
+            query,
+            catalog.items(),
+            RankConfig::with_store(store, now_unix_secs()),
+        )
+        .into_iter()
+        .take(budget)
+        .collect(),
+        None => catalog.rank(query, budget),
+    };
     let mut sections = Vec::new();
     let (favorite_rows, rest) = if favorites.is_empty() {
         (Vec::new(), ranked)
@@ -691,9 +803,10 @@ mod tests {
     }
 
     #[test]
-    fn desktop_evaluator_shows_eight_rows() {
-        // DESK-03: the desktop window fills with 8 rows (lab stays 6).
-        assert_eq!(DESKTOP_DISPLAY_ROWS, 8);
+    fn desktop_evaluator_scrolls_up_to_thirty_rows() {
+        // DESK-03: the desktop window shows up to 30 rows (lab stays 6) so
+        // scrollable lists reach deep matches.
+        assert_eq!(DESKTOP_DISPLAY_ROWS, 30);
         assert_eq!(zug_search::MAX_DISPLAY_ROWS, 6, "lab budget untouched");
         let catalog = Arc::new(DesktopCatalog::assemble(
             vec![],
@@ -703,12 +816,13 @@ mod tests {
             builtin_items(),
             vec![],
         ));
+        let expected = DESKTOP_DISPLAY_ROWS.min(catalog.items().len());
         let evaluator = DesktopCatalog::evaluator(Arc::clone(&catalog));
         let empty = evaluator("");
         assert_eq!(
             empty.rows.len(),
-            DESKTOP_DISPLAY_ROWS,
-            "empty query fills the 474px window with 8 rows: {:?}",
+            expected,
+            "empty query fills the desktop budget: {:?}",
             empty
                 .rows
                 .iter()
@@ -764,14 +878,62 @@ mod tests {
         );
         let evaluator = DesktopCatalog::evaluator(Arc::clone(&catalog));
         let empty = evaluator("");
-        let titles: Vec<&str> = empty.rows.iter().map(|row| row.title.as_str()).collect();
+        let titles: Vec<&str> = empty
+            .rows
+            .iter()
+            .take(8)
+            .map(|row| row.title.as_str())
+            .collect();
         assert!(
             titles.contains(&"Search Files"),
             "Search Files opens the empty query: {titles:?}"
         );
         assert!(
             !titles.contains(&"Raise Volume"),
-            "volume commands must not crowd the top-8: {titles:?}"
+            "volume commands must not crowd the first eight: {titles:?}"
         );
+    }
+
+    #[test]
+    fn recorded_desktop_picks_teach_the_ranker() {
+        // A local store keeps this test independent of the shared
+        // process-wide one (which is disabled under `cfg!(test)`), while
+        // exercising the same store-aware ranking path `desktop_evaluate`
+        // runs in production.
+        let store = Store::open_in_memory().expect("in-memory store");
+        let item = SearchItem::new("w1-safety-learned", "W1 Safety Learned", ItemKind::Command)
+            .keywords(["w1".to_owned(), "safety".to_owned(), "learned".to_owned()]);
+        let catalog = DesktopCatalog::assemble(vec![], vec![], vec![], vec![], vec![item], vec![]);
+        let score = |results: &SearchResults| {
+            results
+                .rows
+                .iter()
+                .find(|row| row.id == "w1-safety-learned")
+                .expect("the row ranks")
+                .score
+                .total
+        };
+        // A typo query starts below the 1.0 display clamp, so the learned
+        // contribution is observable.
+        let before = score(&desktop_evaluate_with(
+            &catalog.search,
+            "safetyy",
+            Some(&store),
+        ));
+        store
+            .record_pick("safetyy", "w1-safety-learned", now_unix_secs())
+            .expect("record the pick");
+        let after = score(&desktop_evaluate_with(
+            &catalog.search,
+            "safetyy",
+            Some(&store),
+        ));
+        assert!(
+            after > before,
+            "a recorded pick raises the learned score ({before} -> {after})"
+        );
+        // Without a store the ranking is exactly the plain catalog rank.
+        let plain = desktop_evaluate_with(&catalog.search, "safetyy", None);
+        assert_eq!(score(&plain), before, "no store, no learned signals");
     }
 }

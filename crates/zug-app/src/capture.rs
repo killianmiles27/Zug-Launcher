@@ -51,6 +51,7 @@ mod windows_capture {
     use super::*;
     use image::{imageops::FilterType, RgbaImage};
     use std::{
+        cell::RefCell,
         ffi::c_void,
         mem,
         sync::{
@@ -81,6 +82,27 @@ mod windows_capture {
         generation: u64,
     }
     static FRAME: OnceLock<(Mutex<Frame>, Condvar)> = OnceLock::new();
+
+    /// One reusable CPU-readable staging texture: same device and size as
+    /// the swapchain buffer it copies, so a steady-size window allocates
+    /// nothing per frame. Thread-local because the COM interface is not
+    /// `Send`; the readback always runs on the presenting thread.
+    struct Staging {
+        device: *mut c_void,
+        width: u32,
+        height: u32,
+        texture: ID3D11Texture2D,
+    }
+
+    impl Staging {
+        fn matches(&self, device: *mut c_void, width: u32, height: u32) -> bool {
+            self.device == device && self.width == width && self.height == height
+        }
+    }
+
+    thread_local! {
+        static STAGING: RefCell<Option<Staging>> = const { RefCell::new(None) };
+    }
 
     fn frame() -> &'static (Mutex<Frame>, Condvar) {
         FRAME.get_or_init(|| (Mutex::new(Frame::default()), Condvar::new()))
@@ -183,6 +205,35 @@ mod windows_capture {
         unsafe { original(this, sync, flags) }
     }
 
+    /// The staging texture for `desc`, reused while the device and the
+    /// buffer size stay the same (a resize creates a new one).
+    unsafe fn staging_texture(
+        device: &ID3D11Device,
+        desc: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<ID3D11Texture2D, String> {
+        let device_ptr = device.as_raw();
+        STAGING.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some(staging) = slot.as_ref() {
+                if staging.matches(device_ptr, desc.Width, desc.Height) {
+                    return Ok(staging.texture.clone());
+                }
+            }
+            let mut created = None;
+            device
+                .CreateTexture2D(desc, None, Some(&mut created))
+                .map_err(|e| e.to_string())?;
+            let texture = created.ok_or("no staging texture")?;
+            *slot = Some(Staging {
+                device: device_ptr,
+                width: desc.Width,
+                height: desc.Height,
+                texture: texture.clone(),
+            });
+            Ok(texture)
+        })
+    }
+
     unsafe fn readback(chain: &IDXGISwapChain, identity: *mut c_void) -> Result<RgbaImage, String> {
         unsafe {
             let texture: ID3D11Texture2D = chain.GetBuffer(0).map_err(|e| e.to_string())?;
@@ -220,11 +271,7 @@ mod windows_capture {
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             desc.MiscFlags = 0;
-            let mut staging = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(|e| e.to_string())?;
-            let staging = staging.ok_or("no staging texture")?;
+            let staging = staging_texture(&device, &desc)?;
             context.CopyResource(&staging, &texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context
@@ -268,12 +315,31 @@ mod windows_capture {
             })
             .map_err(|_| "capture cache poisoned")?;
         let requested_generation = DIRTY_GEN.load(Ordering::Acquire);
-        let (cache, _) = frame()
+        let (mut cache, waited) = frame()
             .1
             .wait_timeout_while(cache, std::time::Duration::from_millis(250), |frame| {
                 frame.generation < requested_generation
             })
             .map_err(|_| "capture cache poisoned")?;
+        if waited.timed_out() {
+            // A Present can land just after the first deadline: give the
+            // render loop one more short window before settling for the
+            // previous frame.
+            let (next, still_stale) = frame()
+                .1
+                .wait_timeout_while(cache, std::time::Duration::from_millis(150), |frame| {
+                    frame.generation < requested_generation
+                })
+                .map_err(|_| "capture cache poisoned")?;
+            cache = next;
+            if still_stale.timed_out() {
+                tracing::warn!(
+                    "lab capture is stale: frame generation {} < requested {}",
+                    cache.generation,
+                    requested_generation
+                );
+            }
+        }
         let image = cache.image.clone().ok_or("no presented frame available")?;
         let filter = if width >= image.width() && height >= image.height() {
             FilterType::Nearest

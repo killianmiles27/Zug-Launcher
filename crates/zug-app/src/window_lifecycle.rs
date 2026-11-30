@@ -272,6 +272,33 @@ impl PreWarmWindow {
             state: self.state,
         }
     }
+
+    /// Hides the window now **without** restoring the previous foreground.
+    ///
+    /// Used when another window is deliberately taking focus (a Settings
+    /// dialog, a tray/menu surface, a paste target that a worker already
+    /// restored): restoring the app the user came from would steal focus
+    /// straight back. The recorded target is discarded as part of the
+    /// hide, so a later plain [`Self::hide_now`] cannot restore a stale
+    /// app either. Evidence is the same single `ShowWindow(SW_HIDE)` call
+    /// as a normal hide; [`Self::hide_now`] keeps its restore behaviour.
+    pub fn hide_without_restoring_focus(&mut self) -> ShowReport {
+        let started = Instant::now();
+        let hide = zug_platform::window_lifecycle::hide_window(self.hwnd);
+        // Drop the previous-focus record: nothing may restore it later.
+        self.previous_focus.record(None);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.stats.hides += 1;
+        self.state = WarmState::Hidden;
+        self.focus_controller.set_visible(false);
+        ShowReport {
+            visible: false,
+            elapsed_ms,
+            within_budget: elapsed_ms <= INSTANT_SHOW_BUDGET_MS,
+            evidence: vec![hide],
+            state: self.state,
+        }
+    }
 }
 
 impl std::fmt::Debug for PreWarmWindow {
@@ -540,6 +567,47 @@ mod tests {
             zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_HIDE")
         );
         assert!(warm.previous_focus().previous().is_none());
+        restore_lab(prior);
+        zug_platform::log().clear();
+    }
+
+    #[test]
+    fn hiding_without_restoring_focus_discards_the_record() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut warm = PreWarmWindow::new(0x1234);
+        warm.mark_painted();
+        warm.show_now();
+        // Pretend the user came from app 0x4321.
+        warm.previous_focus.record(Some(0x4321));
+        assert_eq!(warm.previous_focus().previous(), Some(0x4321));
+        let report = warm.hide_without_restoring_focus();
+        assert!(!report.visible);
+        assert_eq!(report.state, WarmState::Hidden);
+        assert_eq!(warm.stats().hides, 1);
+        assert_eq!(report.evidence.len(), 1, "only the hide is recorded");
+        assert_eq!(
+            report.evidence[0].effect,
+            zug_platform::SideEffect::new("ShowWindow", "hwnd=0x1234 cmd=SW_HIDE")
+        );
+        assert_eq!(
+            warm.previous_focus().previous(),
+            None,
+            "the previous target is discarded, never restored"
+        );
+        assert!(
+            !zug_platform::log()
+                .entries()
+                .iter()
+                .any(|entry| entry.api == "SetForegroundWindow" && entry.detail.contains("0x4321")),
+            "no SetForegroundWindow(previous) call may happen"
+        );
+        // A later plain hide has nothing left to restore.
+        let hidden = warm.hide_now();
+        assert!(hidden
+            .evidence
+            .iter()
+            .all(|call| call.effect.api != "SetForegroundWindow"));
         restore_lab(prior);
         zug_platform::log().clear();
     }
