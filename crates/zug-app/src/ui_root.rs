@@ -61,7 +61,7 @@ pub fn root_shell(
         .child(search_bar(snapshot))
         .child(divider())
         .child(result_list(snapshot, desktop_state))
-        .child(footer(toast_text, selected_row));
+        .child(footer(toast_text, selected_row, snapshot.actions_open));
     if snapshot.actions_open {
         shell = shell.child(ui_actions::action_panel(snapshot));
     }
@@ -890,6 +890,17 @@ fn toast_dot(tone: ToastTone, palette: &ResolvedPalette) -> impl IntoElement {
         .bg(gpui_color(tone.color(palette)))
 }
 
+/// One footer hint label: the `type_tag` size, a fixed weight and a caller
+/// colour. Primary and secondary hints share it so they can never drift in
+/// size or baseline.
+fn footer_label(text: &'static str, weight: f32, color: zug_ui::Rgba) -> impl IntoElement {
+    div()
+        .text_size(px(Tokens::get().type_.type_tag.size))
+        .font_weight(FontWeight(weight))
+        .text_color(gpui_color(color))
+        .child(text)
+}
+
 /// The 40 px footer: `palette.rail` under a 1 px `palette.divider`, Saturn
 /// mark + toast on the left, crisp keycaps on the right.
 ///
@@ -897,14 +908,20 @@ fn toast_dot(tone: ToastTone, palette: &ResolvedPalette) -> impl IntoElement {
 /// noise, never rendered); a real toast gets a semantic dot (green success,
 /// red error, accent info) and its humanised text. Right is the primary
 /// label + `[Enter]` (readable mono text, not a 6 px return glyph), a
-/// `1×12` hairline, then `Actions` + `[Ctrl]` `[K]`. With no rows, the whole
+/// `1×12` hairline, then `Actions` + `[Ctrl]` `[K]`. While the action panel
+/// is open (`actions_open`), the right side reads `Run [Enter] | Close [Esc]`
+/// instead: Enter belongs to the focused panel row and `Actions` must not
+/// advertise opening a panel that is already open. With no rows, the whole
 /// right side dims: there is nothing to open and nothing to act on.
-pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement {
+pub fn footer(
+    toast_text: &str,
+    selected_row: Option<&Row>,
+    actions_open: bool,
+) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
-    let tag = &tokens.type_.type_tag;
     let enabled = selected_row.is_some();
     let label = primary_action_label(selected_row);
     let mut left = div()
@@ -930,28 +947,29 @@ pub fn footer(toast_text: &str, selected_row: Option<&Row>) -> impl IntoElement 
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .gap(px(layout.spacing[1]))
-        .child(
-            div()
-                .text_size(px(tag.size))
-                .font_weight(FontWeight(600.0))
-                .text_color(gpui_color(if enabled {
-                    palette.ink
-                } else {
-                    palette.muted
-                }))
-                .child(label),
-        )
-        .child(kbd_chip("Enter"))
-        .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
-        .child(
-            div()
-                .text_size(px(tag.size))
-                .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(palette.muted))
-                .child("Actions"),
-        )
-        .child(kbd_combo("Ctrl+K"));
+        .gap(px(layout.spacing[1]));
+    right = if actions_open {
+        // The panel owns Enter (`Run`) and Esc (`Close`) while it is open;
+        // advertising `Open Command` / `Actions` here would claim Enter
+        // twice and offer to open a panel that is already open.
+        right
+            .child(footer_label("Run", 600.0, palette.ink))
+            .child(kbd_chip("Enter"))
+            .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
+            .child(footer_label("Close", 500.0, palette.ink))
+            .child(kbd_chip("Esc"))
+    } else {
+        right
+            .child(footer_label(
+                label,
+                600.0,
+                if enabled { palette.ink } else { palette.muted },
+            ))
+            .child(kbd_chip("Enter"))
+            .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
+            .child(footer_label("Actions", 500.0, palette.ink))
+            .child(kbd_combo("Ctrl+K"))
+    };
     if !enabled {
         right = right.opacity(0.45);
     }
@@ -1110,12 +1128,18 @@ mod tests {
     fn empty_footer_dims_the_primary_affordances() {
         // Pure construction smoke for both states; the disabled opacity is
         // the only branch and it must not panic headlessly.
-        let _ = footer("Ready", None);
+        let _ = footer("Ready", None, false);
         let _ = footer(
             "Launched: Toggle HDR",
             Some(&test_row("toggle-hdr", "Command")),
+            false,
         );
-        let _ = footer("Action no-such-action-id invoked", None);
+        let _ = footer("Action no-such-action-id invoked", None, false);
+        let _ = footer(
+            "Actions open",
+            Some(&test_row("toggle-hdr", "Command")),
+            true,
+        );
     }
 
     #[test]

@@ -206,34 +206,52 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         .border_color(gpui_color(palette.border))
         .overflow_hidden();
     // Crisp header: item title (Archivo 13/600 ink) + quiet `Actions` meta.
+    // The header repeats the list/row gutter exactly — 8 px list inset plus
+    // the 8 px pad and 1 px border every action row carries — so the title
+    // sits on the row labels' left edge and `Actions` ends on the keycap
+    // column's right edge. The border is transparent: it only reserves the
+    // same 1 px the rows use.
+    let clear: gpui::Hsla = gpui_color(palette.accent_border).into();
     panel = panel.child(
         div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(layout.spacing[2]))
-            .px(px(layout.spacing[2]))
+            .gap(px(layout.spacing[1]))
+            .px(px(layout.spacing[1]))
             .py(px(layout.spacing[1]))
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(layout.spacing[2]))
                     .flex_1()
                     .min_w(px(0.0))
-                    .font_family(tokens.type_.family.clone())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight(600.0))
-                    .text_color(gpui_color(palette.ink))
-                    .truncate()
-                    .child(row.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_family(tokens.type_.family.clone())
-                    .text_size(px(header_style.size))
-                    .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(palette.muted))
-                    .child("Actions"),
+                    .px(px(layout.spacing[1]))
+                    .border(px(glass::hairline_thickness()))
+                    .border_color(clear.opacity(0.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(gpui_color(palette.ink))
+                            .truncate()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(header_style.size))
+                            .font_weight(FontWeight(500.0))
+                            .text_color(gpui_color(palette.muted))
+                            .child("Actions"),
+                    ),
             ),
     );
     panel = panel.child(hairline());
@@ -261,25 +279,32 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
                 chips = chips.child(mono_keycap(part));
             }
         }
-        let mut trailing = div()
+        // Sub-menu marker: the shared arrow rotated to a real chevron (the
+        // `›` glyph sits tiny and low in Archivo at 13 px). It rides beside
+        // the label, never between a shortcut and its keycaps — a chevron
+        // jammed against `Ctrl` reads as part of the chord.
+        let mut label = div()
             .flex()
             .flex_row()
             .items_center()
-            .flex_shrink_0()
-            .gap(px(layout.spacing[0]));
+            .gap(px(layout.spacing[0]))
+            .flex_1()
+            .min_w(px(0.0))
+            .font_family(tokens.type_.family.clone())
+            .text_size(px(13.0))
+            .font_weight(FontWeight(600.0))
+            .text_color(gpui_color(palette.ink))
+            .child(div().min_w(px(0.0)).truncate().child(action.title.clone()));
         if !action.children.is_empty() {
-            // Sub-menu marker: the shared arrow rotated to a real chevron
-            // (the `›` glyph sits tiny and low in Archivo at 13 px).
-            trailing = trailing.child(
+            label = label.child(
                 svg()
                     .path(icons::ui_icon_path(crate::icons::UiIcon::ArrowLeft))
                     .size(px(12.0))
-                    .flex_shrink()
+                    .flex_shrink_0()
                     .text_color(gpui_color(palette.muted))
                     .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
             );
         }
-        trailing = trailing.child(chips);
         // Constant 600 weight on selection: no width jitter when moving.
         let mut entry = div()
             .flex()
@@ -291,18 +316,8 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .px(px(layout.spacing[1]))
             .rounded(px(tokens.radii.card))
             .border(px(glass::hairline_thickness()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .font_family(tokens.type_.family.clone())
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight(600.0))
-                    .text_color(gpui_color(palette.ink))
-                    .truncate()
-                    .child(action.title.clone()),
-            )
-            .child(trailing);
+            .child(label)
+            .child(chips);
         if selected {
             entry = entry
                 .bg(gpui_color(palette.accent_soft))

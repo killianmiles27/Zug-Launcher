@@ -716,7 +716,9 @@ fn sidebar_header() -> impl IntoElement {
 ///
 /// The pane is wrapped so a soft `palette.bg` fade sits over its bottom
 /// edge: content that continues below the fold reads as scrollable instead
-/// of sliced.
+/// of sliced. The last 8 px of the gap are solid `palette.bg`, so a heading
+/// or row that lands there is fully masked instead of ghosting through the
+/// fade (Moonlit Pine's dark bg made text survive a transparent fade).
 fn pane_column(state: &SettingsState) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
@@ -742,14 +744,21 @@ fn pane_column(state: &SettingsState) -> impl IntoElement {
                         .left_0()
                         .right_0()
                         .h(px(tokens.layout.spacing[4]))
-                        .bg(gpui::linear_gradient(
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().bg(gpui::linear_gradient(
                             0.0,
                             gpui::linear_color_stop(
                                 gpui::Hsla::from(gpui_color(palette.bg)).opacity(0.0),
                                 0.0,
                             ),
                             gpui::linear_color_stop(gpui_color(palette.bg), 1.0),
-                        )),
+                        )))
+                        .child(
+                            div()
+                                .h(px(tokens.layout.spacing[1]))
+                                .bg(gpui_color(palette.bg)),
+                        ),
                 ),
         )
 }
@@ -1001,8 +1010,7 @@ fn page_header(title: &str, lead: Option<&str>) -> impl IntoElement {
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap(px(layout.spacing[1]))
-        .pb(px(layout.spacing[1]))
+        .gap(px(layout.spacing[0]))
         .child(page_heading(title));
     if let Some(lead) = lead {
         block = block.child(
@@ -1149,7 +1157,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         .min_h(px(0.0))
         .gap(px(layout.spacing[2]))
         .px(px(20.0))
-        .pt(px(layout.spacing[1]))
+        .pt(px(layout.spacing[0]))
         .pb(px(PANE_BOTTOM_INSET))
         .overflow_y_scroll();
     if searching {
