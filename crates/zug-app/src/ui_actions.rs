@@ -2,14 +2,12 @@
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use gpui::{div, px, Div, FontWeight, InteractiveElement, ParentElement, Styled};
+use gpui::{div, px, svg, Div, FontWeight, InteractiveElement, ParentElement, Styled};
 use zug_lab::state::{Row, StateSnapshot};
 use zug_search::actions::ActionItem;
-use zug_ui::Tokens;
+use zug_ui::{active_palette, Tokens};
 
-use crate::glass;
-use crate::ui_root::{divider, kbd_chip};
-use crate::{gpui_color, search};
+use crate::{glass, gpui_color, icons, search};
 
 /// The desktop Action Panel selection currently being painted.
 ///
@@ -122,6 +120,41 @@ pub fn copy_text_for_action(snapshot: &StateSnapshot, action_id: &str) -> Option
     Some(text)
 }
 
+/// 1 px horizontal rule in the active palette's `divider` colour.
+///
+/// `ui_root::divider` paints from `Tokens::color`, which is the light
+/// table only; this helper follows [`active_palette`] so Moonlit Pine
+/// gets its own hairline instead of a Birch Paper one.
+fn hairline() -> Div {
+    div()
+        .h(px(glass::hairline_thickness()))
+        .bg(gpui_color(active_palette().divider))
+}
+
+/// Crisp JetBrains Mono keycap (`radii.control`, `kbd_bg`/`kbd_border`).
+fn mono_keycap(label: &str) -> Div {
+    let tokens = Tokens::get();
+    let palette = active_palette();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .min_w(px(20.0))
+        .h(px(20.0))
+        .px(px(tokens.layout.spacing[0]))
+        .rounded(px(tokens.radii.control))
+        .bg(gpui_color(palette.kbd_bg))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(palette.kbd_border))
+        .font_family(tokens.type_.family_mono.clone())
+        .text_size(px(11.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(palette.muted))
+        .child(label.to_owned())
+}
+
 /// The `Ctrl+K` action panel overlay, highlighting the selection the
 /// desktop view published via [`set_selected_index`] (lab: `0`).
 ///
@@ -142,18 +175,23 @@ pub fn action_panel(snapshot: &StateSnapshot) -> Div {
 /// `0` is the primary action, matching the historical panel.
 pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) -> Div {
     let tokens = Tokens::get();
+    let palette = active_palette();
     let layout = &tokens.layout;
     let header_style = &tokens.type_.section_header;
-    let title_style = &tokens.type_.row_title;
     let Some(row) = snapshot.rows.get(snapshot.selection) else {
         return div();
     };
     let item = item_for_row(row);
     let actions = zug_search::actions::actions_for_item(&item);
     let ranked = zug_search::rank_actions(&actions, "");
+    // Never paint an empty popover: no actions means no panel at all.
+    if ranked.is_empty() {
+        return div();
+    }
     let highlighted = clamp_action_selection(selected_index, ranked.len());
     let progress = current_open_progress();
     let glide_offset = (1.0 - progress) * 6.0;
+    // Elevated card: opaque `palette.card`, 1 px token hairline, modal radius.
     let mut panel = div()
         .absolute()
         .bottom(px(layout.footer_height + layout.spacing[1] - glide_offset))
@@ -162,21 +200,12 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         .opacity(progress)
         .flex()
         .flex_col()
-        .rounded(px(layout.window_radius))
-        .bg(gpui_color(tokens.color.window_tint_compact))
+        .rounded(px(tokens.radii.modal))
+        .bg(gpui_color(palette.card))
         .border(px(glass::hairline_thickness()))
-        .border_color(gpui_color(tokens.color.glass_border))
-        .shadow(vec![glass::outer_shadow()])
+        .border_color(gpui_color(palette.border))
         .overflow_hidden();
-    // Second tint layer, filling the card under the content: 80% over
-    // 80% ≈ 96% opacity, so list text stops bleeding through.
-    panel = panel.child(
-        div()
-            .absolute()
-            .size_full()
-            .rounded(px(layout.window_radius))
-            .bg(gpui_color(tokens.color.window_tint_compact)),
-    );
+    // Crisp header: item title (Archivo 13/600 ink) + quiet `Actions` meta.
     panel = panel.child(
         div()
             .flex()
@@ -189,36 +218,37 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(tokens.type_.row_subtitle.size))
-                    .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.text_secondary))
+                    .min_w(px(0.0))
+                    .font_family(tokens.type_.family.clone())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight(600.0))
+                    .text_color(gpui_color(palette.ink))
                     .truncate()
                     .child(row.title.clone()),
             )
             .child(
                 div()
                     .flex_shrink_0()
+                    .font_family(tokens.type_.family.clone())
                     .text_size(px(header_style.size))
                     .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .text_color(gpui_color(palette.muted))
                     .child("Actions"),
             ),
     );
-    panel = panel.child(divider());
+    panel = panel.child(hairline());
+    // 2 px between rows so a selected row and its hovered neighbour never
+    // merge into one visually continuous block.
     let mut list = div()
         .flex()
         .flex_col()
-        .gap(px(0.0))
+        .gap(px(2.0))
         .px(px(layout.spacing[1]))
-        .py(px(layout.spacing[0]))
+        .py(px(layout.spacing[1]))
         .overflow_hidden();
     for (index, ranked_action) in ranked.iter().take(12).enumerate() {
         let action = &ranked_action.action;
-        let title = if action.children.is_empty() {
-            action.title.clone()
-        } else {
-            format!("{}  ›", action.title)
-        };
+        let selected = index == highlighted;
         let mut chips = div()
             .flex()
             .flex_row()
@@ -226,9 +256,31 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .flex_shrink_0()
             .gap(px(layout.spacing[0]));
         for part in action.shortcut_label().split('+') {
-            chips = chips.child(kbd_chip(part));
+            let part = part.trim();
+            if !part.is_empty() {
+                chips = chips.child(mono_keycap(part));
+            }
         }
-        let weight = if index == highlighted { 600.0 } else { 500.0 };
+        let mut trailing = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(layout.spacing[0]));
+        if !action.children.is_empty() {
+            // Sub-menu marker: the shared arrow rotated to a real chevron
+            // (the `›` glyph sits tiny and low in Archivo at 13 px).
+            trailing = trailing.child(
+                svg()
+                    .path(icons::ui_icon_path(crate::icons::UiIcon::ArrowLeft))
+                    .size(px(12.0))
+                    .flex_shrink()
+                    .text_color(gpui_color(palette.muted))
+                    .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
+            );
+        }
+        trailing = trailing.child(chips);
+        // Constant 600 weight on selection: no width jitter when moving.
         let mut entry = div()
             .flex()
             .flex_row()
@@ -237,26 +289,33 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .gap(px(layout.spacing[1]))
             .h(px(32.0))
             .px(px(layout.spacing[1]))
-            .rounded(px(6.0))
+            .rounded(px(tokens.radii.card))
+            .border(px(glass::hairline_thickness()))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
+                    .font_family(tokens.type_.family.clone())
                     .text_size(px(13.0))
-                    .font_weight(FontWeight(weight))
-                    .text_color(gpui_color(tokens.color.text_primary))
+                    .font_weight(FontWeight(600.0))
+                    .text_color(gpui_color(palette.ink))
                     .truncate()
-                    .child(title),
+                    .child(action.title.clone()),
             )
-            .child(chips);
-        if index == highlighted {
-            let hl: gpui::Hsla = gpui_color(tokens.color.text_primary).into();
-            entry = entry.bg(hl.opacity(0.10));
+            .child(trailing);
+        if selected {
+            entry = entry
+                .bg(gpui_color(palette.accent_soft))
+                .border_color(gpui_color(palette.accent_border));
         } else {
-            entry = entry.hover(|s| s.bg(gpui_color(tokens.color.row_hover)));
+            // Invisible accent border keeps every row the same box size.
+            let clear: gpui::Hsla = gpui_color(palette.accent_border).into();
+            entry = entry
+                .border_color(clear.opacity(0.0))
+                .hover(|s| s.bg(gpui_color(palette.row_hover)));
         }
         list = list.child(entry);
     }
-    let _ = title_style;
     panel.child(list)
 }
 
