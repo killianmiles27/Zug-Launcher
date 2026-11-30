@@ -1,5 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor">
-  <!-- Zugspitze from the north: long Wetterstein ridge rising left→right to the
-       twin summit, steep north face dropping to the right. -->
-  <path transform="translate(0 -1.5)" d="M1 20.5 L5.2 15.4 L6.6 16.3 L9.4 12.2 L10.6 13 L13.2 8.6 L14.3 9.4 L15.6 6.9 L16.4 7.6 L17.1 6.6 L19.3 11.2 L20.6 12.4 L23 20.5 Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="butt" stroke-linejoin="miter">
+  <!-- Saturn: a planet sphere with a tilted orbital ring. The ring is one
+       ellipse (10.6 x 3, tilted -18 degrees). Its back half stops just past
+       the sphere's edge so it reads as passing behind; its front half crosses
+       the sphere so it reads as passing in front. The back arcs tuck 1.5
+       degrees under the front arc at the extremes to keep the joins seamless,
+       and the 2.1 planet stroke carries the silhouette at 16–20 px.
+       Monochrome currentColor so GPUI can tint it. -->
+  <path d="M1.95 15.55A10.6 3 -18 0 1 4.85 12.09"/>
+  <path d="M17.72 7.91A10.6 3 -18 0 1 22.1 9"/>
+  <circle cx="12" cy="12.2" r="5.7" stroke-width="2.1"/>
+  <path d="M22.05 8.85A10.6 3 -18 1 1 1.9 15.4"/>
 </svg>

@@ -1,6 +1,6 @@
-//! Embedded SVG assets (DESK-03, UI-POLISH).
+//! Embedded assets (DESK-03, UI-POLISH, BIRCH-PINE).
 //!
-//! The Zugspitze glyph ships verbatim from `assets/zug-glyph.svg` and the
+//! The Saturn glyph ships verbatim from `assets/zug-glyph.svg` and the
 //! UI icon set ships from `assets/icons/*.svg` (24×24 `currentColor` line
 //! icons). Both are embedded at compile time and served to GPUI via this
 //! [`gpui::AssetSource`], so `gpui::svg().path("zug-glyph.svg")` and
@@ -8,6 +8,12 @@
 //! file at runtime. Headless unit tests use GPUI's empty `()` source,
 //! where the SVG element sizes to its box and paints nothing — still no
 //! `"Z"` letter anywhere.
+//!
+//! The three design-system typefaces (Archivo, Newsreader, JetBrains Mono)
+//! are embedded from `assets/fonts/` and registered with the platform text
+//! system by [`register_bundled_fonts`]. Embedding keeps the launcher's
+//! typography identical on machines that do not have those fonts installed
+//! (and keeps the hot path free of font-file I/O).
 
 use std::borrow::Cow;
 
@@ -171,6 +177,71 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// Bundled typefaces: (file name, TTF bytes) from `assets/fonts/`.
+///
+/// Static faces (not variable fonts) so DirectWrite matches each requested
+/// weight to the face the design system names: Archivo 400/500/600/700,
+/// Newsreader 400/500/600 plus italic, JetBrains Mono 400/500. Newsreader is
+/// instanced at its 16 pt optical size (the UI uses 20–28 px).
+pub const FONTS: &[(&str, &[u8])] = &[
+    (
+        "Archivo-Regular.ttf",
+        include_bytes!("../../../assets/fonts/Archivo-Regular.ttf"),
+    ),
+    (
+        "Archivo-Medium.ttf",
+        include_bytes!("../../../assets/fonts/Archivo-Medium.ttf"),
+    ),
+    (
+        "Archivo-SemiBold.ttf",
+        include_bytes!("../../../assets/fonts/Archivo-SemiBold.ttf"),
+    ),
+    (
+        "Archivo-Bold.ttf",
+        include_bytes!("../../../assets/fonts/Archivo-Bold.ttf"),
+    ),
+    (
+        "Newsreader-Regular.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader-Regular.ttf"),
+    ),
+    (
+        "Newsreader-Medium.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader-Medium.ttf"),
+    ),
+    (
+        "Newsreader-SemiBold.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader-SemiBold.ttf"),
+    ),
+    (
+        "Newsreader-Italic.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader-Italic.ttf"),
+    ),
+    (
+        "JetBrainsMono-Regular.ttf",
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ),
+    (
+        "JetBrainsMono-Medium.ttf",
+        include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf"),
+    ),
+];
+
+/// Register the embedded typefaces with GPUI's platform text system.
+///
+/// Call once after `Application::run` starts and before the first window is
+/// created. A registration failure is logged instead of fatal: GPUI then
+/// falls back to the system UI font, which keeps the launcher usable even if
+/// DirectWrite rejects a bundled face.
+pub fn register_bundled_fonts(cx: &mut gpui::App) {
+    let fonts: Vec<Cow<'static, [u8]>> = FONTS
+        .iter()
+        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+        .collect();
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        tracing::warn!("bundled fonts failed to register: {error:#}");
+    }
+}
+
 /// GPUI asset source serving the embedded Zug glyph and icon set.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ZugAssets;
@@ -262,5 +333,24 @@ mod tests {
             );
         }
         assert_eq!(ICONS.len(), 37, "the full icon set must ship");
+    }
+
+    #[test]
+    fn bundled_fonts_are_real_ttf_files() {
+        assert_eq!(FONTS.len(), 10, "four Archivo, four Newsreader, two mono");
+        let mut seen = std::collections::HashSet::new();
+        for (name, bytes) in FONTS {
+            assert!(seen.insert(*name), "duplicate font file {name}");
+            assert!(
+                bytes.len() > 10 * 1024,
+                "{name} is only {} bytes — an HTML error page, not a font",
+                bytes.len()
+            );
+            let magic: [u8; 4] = bytes[..4].try_into().expect("4-byte sfnt magic");
+            assert!(
+                matches!(&magic, b"\0\x01\0\0" | b"OTTO" | b"true" | b"ttcf"),
+                "{name} does not start with a TrueType/OpenType magic: {magic:?}"
+            );
+        }
     }
 }
