@@ -333,7 +333,7 @@ mod tests {
         assert_eq!(palette.card.a, 0xFF);
         assert_eq!(tokens.radii.card, 8.0);
         assert_eq!(glass::hairline_thickness(), 1.0);
-        assert_eq!(tokens.type_.family_serif, "Newsreader");
+        assert_eq!(tokens.type_.family_serif, "Archivo");
         assert_eq!(tokens.type_.family_mono, "JetBrains Mono");
     }
 }

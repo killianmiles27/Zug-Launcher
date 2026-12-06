@@ -1,6 +1,12 @@
 //! Action Panel (`Ctrl+K`) overlay (SRCH-10, UI-POLISH).
+//!
+//! Raycast parity (`docs/reference/raycast-hq/05-action-panel.png`): a
+//! floating card with the row's actions (glyph + label + shortcut chips),
+//! subtle dividers between slot groups, semantic red for destructive rows,
+//! and the inline `Search for actions…` filter bar pinned to the bottom.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use gpui::{div, px, svg, Div, FontWeight, InteractiveElement, ParentElement, Styled};
 use zug_lab::state::{Row, StateSnapshot};
@@ -18,6 +24,23 @@ use crate::{glass, gpui_color, icons, search};
 /// highlights that row. Lab / standalone callers never set it, so it
 /// stays at the historical `0` (primary first).
 static CURRENT_ACTION_SELECTION: AtomicUsize = AtomicUsize::new(0);
+
+static CURRENT_ACTION_QUERY: Mutex<String> = Mutex::new(String::new());
+
+/// Publishes the desktop Action Panel's inline filter query (`Search for actions…`).
+pub fn set_action_query(query: &str) {
+    if let Ok(mut guard) = CURRENT_ACTION_QUERY.lock() {
+        guard.clear();
+        guard.push_str(query);
+    }
+}
+
+fn current_action_query() -> String {
+    CURRENT_ACTION_QUERY
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Pop-in progress (`0.0..=1.0`, stored as `f32::to_bits`) for the Action Panel.
 /// Lab/standalone keep `1.0` (fully settled); desktop animates smoothly over 90 ms.
@@ -85,15 +108,82 @@ fn item_for_row(row: &Row) -> zug_search::SearchItem {
 /// `action_selection` on Up/Down and to execute the highlighted
 /// action on Enter.
 pub fn actions_for_snapshot(snapshot: &StateSnapshot) -> Vec<ActionItem> {
+    actions_for_snapshot_filtered(snapshot, "")
+}
+
+/// [`actions_for_snapshot`] with the Action Panel's inline
+/// `Search for actions…` filter applied (SRCH-10).
+///
+/// An empty `query` returns the panel in definition order (primary
+/// first, so `Enter` works before anything is typed); anything else
+/// fuzzy-matches through [`zug_search::rank_actions`], the same ranker
+/// root search uses.
+pub fn actions_for_snapshot_filtered(snapshot: &StateSnapshot, query: &str) -> Vec<ActionItem> {
     let Some(row) = snapshot.rows.get(snapshot.selection) else {
         return Vec::new();
     };
     let item = item_for_row(row);
     let actions = zug_search::actions::actions_for_item(&item);
-    zug_search::rank_actions(&actions, "")
+    zug_search::rank_actions(&actions, query)
         .into_iter()
         .map(|ranked| ranked.action)
         .collect()
+}
+
+/// Whether an Action Panel row is destructive and must paint in
+/// `palette.danger` (Raycast renders `Close`, `Delete`, `Quit` in red).
+///
+/// Pure so the styling rule is unit-testable headlessly and cannot drift
+/// from the dispatch ids in `zug_search::actions`.
+pub fn is_destructive_action(action: &ActionItem) -> bool {
+    let id = action.id.to_ascii_lowercase();
+    let title = action.title.to_ascii_lowercase();
+    const DESTRUCTIVE_IDS: [&str; 8] = [
+        "quit",
+        "quit-zug",
+        "close",
+        "close-window",
+        "delete",
+        "move-to-bin",
+        "clear",
+        "clear-clipboard",
+    ];
+    if DESTRUCTIVE_IDS.contains(&id.as_str()) {
+        return true;
+    }
+    const DESTRUCTIVE_WORDS: [&str; 6] = ["close", "delete", "clear", "quit", "trash", "bin"];
+    DESTRUCTIVE_WORDS
+        .iter()
+        .any(|word| title.split_whitespace().any(|part| part == *word))
+}
+
+/// The glyph painted in the Action Panel row's leading icon slot.
+///
+/// Every action gets a visual mark (Raycast parity, `05-action-panel.png`);
+/// the mapping is by action id first and falls back to a title/keyword
+/// scan, so a new action id still gets something sensible.
+pub fn action_icon(action: &ActionItem) -> icons::UiIcon {
+    use icons::UiIcon;
+    let id = action.id.to_ascii_lowercase();
+    match id.as_str() {
+        "open" | "run" | "open-new-window" | "open-with" => UiIcon::Search,
+        "reveal" | "reveal-in-explorer" => UiIcon::Folder,
+        "open-setting" | "open-settings" | "reset-setting" | "edit-command" => UiIcon::Settings,
+        "quit" | "quit-zug" | "close-window" => UiIcon::Power,
+        "move-to-bin" | "delete" | "clear-clipboard" => UiIcon::File,
+        _ if id.starts_with("copy-") => UiIcon::Clipboard,
+        _ if id.starts_with("window-") => UiIcon::WindowSplit,
+        _ if id.contains("link") => UiIcon::Link,
+        _ if id.contains("emoji") => UiIcon::Emoji,
+        _ if id.contains("display") || id.contains("hdr") => UiIcon::Display,
+        _ if id.contains("audio") || id.contains("volume") => UiIcon::Audio,
+        _ if id.contains("favorite") => UiIcon::Target,
+        _ if id.contains("calculator") => UiIcon::Calculator,
+        _ if id.contains("game") => UiIcon::Gamepad,
+        _ if id.contains("clipboard") || id.contains("paste") => UiIcon::Clipboard,
+        _ if id.contains("snippet") => UiIcon::Snippet,
+        _ => UiIcon::Command,
+    }
 }
 
 /// The text a `copy-*` action copies for the snapshot's selected row,
@@ -160,20 +250,19 @@ fn mono_keycap(label: &str) -> Div {
 ///
 /// Kept for `ui_root::root_shell`, which paints the panel without
 /// knowing the view's selection; see [`CURRENT_ACTION_SELECTION`].
-pub fn action_panel(snapshot: &StateSnapshot) -> Div {
-    action_panel_selected(snapshot, current_selected_index())
+pub fn action_panel(snapshot: &StateSnapshot, query: &str) -> Div {
+    let effective_query = if query.is_empty() {
+        current_action_query()
+    } else {
+        query.to_owned()
+    };
+    action_panel_selected(snapshot, current_selected_index(), &effective_query)
 }
 
 /// The `Ctrl+K` action panel overlay (SRCH-10): the selected row's
-/// contextual actions in definition order (primary first, so `Enter`
-/// works before anything is typed), each with its shortcut chips.
-/// Sub-menus carry a `›` marker. The item comes from the unified
-/// catalog by row id; fixture rows (legacy labs) fall back to a
-/// `SearchItem` built from the row itself.
-///
-/// `selected_index` is the highlighted row (clamped into the panel);
-/// `0` is the primary action, matching the historical panel.
-pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) -> Div {
+/// contextual actions with per-action glyphs, section dividers, red
+/// destructive styling, shortcut chips, and inline `Search for actions…`.
+pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, query: &str) -> Div {
     let tokens = Tokens::get();
     let palette = active_palette();
     let layout = &tokens.layout;
@@ -183,9 +272,10 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
     };
     let item = item_for_row(row);
     let actions = zug_search::actions::actions_for_item(&item);
-    let ranked = zug_search::rank_actions(&actions, "");
-    // Never paint an empty popover: no actions means no panel at all.
-    if ranked.is_empty() {
+    let ranked = zug_search::rank_actions(&actions, query);
+    // Keep the panel visible even if a filter query has 0 matches so the user
+    // can backspace; only hide when the underlying item has no actions at all.
+    if actions.is_empty() {
         return div();
     }
     let highlighted = clamp_action_selection(selected_index, ranked.len());
@@ -264,9 +354,15 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
         .overflow_hidden();
+    let mut prev_destructive = false;
     for (index, ranked_action) in ranked.iter().take(12).enumerate() {
         let action = &ranked_action.action;
         let selected = index == highlighted;
+        let destructive = is_destructive_action(action);
+        if index > 0 && destructive && !prev_destructive {
+            list = list.child(div().py(px(2.0)).child(hairline()));
+        }
+        prev_destructive = destructive;
         let mut chips = div()
             .flex()
             .flex_row()
@@ -279,21 +375,36 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
                 chips = chips.child(mono_keycap(part));
             }
         }
-        // Sub-menu marker: the shared arrow rotated to a real chevron (the
-        // `›` glyph sits tiny and low in Archivo at 13 px). It rides beside
-        // the label, never between a shortcut and its keycaps — a chevron
-        // jammed against `Ctrl` reads as part of the chord.
+        let text_col = if destructive {
+            gpui_color(palette.danger)
+        } else {
+            gpui_color(palette.ink)
+        };
+        let icon_col = if destructive {
+            gpui_color(palette.danger)
+        } else if selected {
+            gpui_color(palette.accent)
+        } else {
+            gpui_color(palette.muted)
+        };
         let mut label = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(layout.spacing[0]))
+            .gap(px(layout.spacing[1]))
             .flex_1()
             .min_w(px(0.0))
             .font_family(tokens.type_.family.clone())
             .text_size(px(13.0))
             .font_weight(FontWeight(600.0))
-            .text_color(gpui_color(palette.ink))
+            .text_color(text_col)
+            .child(
+                svg()
+                    .path(icons::ui_icon_path(action_icon(action)))
+                    .size(px(14.0))
+                    .flex_shrink_0()
+                    .text_color(icon_col),
+            )
             .child(div().min_w(px(0.0)).truncate().child(action.title.clone()));
         if !action.children.is_empty() {
             label = label.child(
@@ -305,7 +416,6 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
                     .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
             );
         }
-        // Constant 600 weight on selection: no width jitter when moving.
         let mut entry = div()
             .flex()
             .flex_row()
@@ -315,23 +425,62 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize) ->
             .h(px(32.0))
             .px(px(layout.spacing[1]))
             .rounded(px(tokens.radii.card))
-            .border(px(glass::hairline_thickness()))
             .child(label)
             .child(chips);
         if selected {
-            entry = entry
-                .bg(gpui_color(palette.accent_soft))
-                .border_color(gpui_color(palette.accent_border));
+            entry = entry.bg(gpui_color(palette.accent_soft));
         } else {
-            // Invisible accent border keeps every row the same box size.
-            let clear: gpui::Hsla = gpui_color(palette.accent_border).into();
-            entry = entry
-                .border_color(clear.opacity(0.0))
-                .hover(|s| s.bg(gpui_color(palette.row_hover)));
+            entry = entry.hover(|s| s.bg(gpui_color(palette.row_hover)));
         }
         list = list.child(entry);
     }
-    panel.child(list)
+    if ranked.is_empty() {
+        list = list.child(
+            div()
+                .h(px(32.0))
+                .px(px(layout.spacing[1]))
+                .flex()
+                .items_center()
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(12.5))
+                .text_color(gpui_color(palette.muted))
+                .child("No matching actions"),
+        );
+    }
+    let search_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .h(px(36.0))
+        .px(px(layout.spacing[2]))
+        .bg(gpui_color(palette.rail))
+        .child(
+            svg()
+                .path(icons::ui_icon_path(icons::UiIcon::Search))
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(gpui_color(palette.muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(12.5))
+                .text_color(if query.is_empty() {
+                    gpui_color(palette.muted)
+                } else {
+                    gpui_color(palette.ink)
+                })
+                .truncate()
+                .child(if query.is_empty() {
+                    "Search for actions…".to_owned()
+                } else {
+                    query.to_owned()
+                }),
+        );
+    panel.child(list).child(hairline()).child(search_bar)
 }
 
 #[cfg(test)]

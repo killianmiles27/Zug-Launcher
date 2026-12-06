@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(favorites_strip_height(false), 0.0);
         assert_eq!(expand_duration_ms(), 180);
         assert_eq!(expand_duration_ms(), tokens.motion.compact_expand_ms);
-        assert_eq!(list_fade_delay_ms(), 60);
+        assert_eq!(list_fade_delay_ms(), 50);
         assert_eq!(list_fade_delay_ms(), tokens.motion.list_fade_delay_ms);
         assert_eq!(spring_stiffness(), 500.0);
         assert_eq!(spring_damping(), 40.0);

@@ -270,7 +270,8 @@ fn subview_footer(icon: UiIcon, left_text: String, primary_label: &str) -> impl 
         )
 }
 
-/// Editorial empty state: Newsreader headline + Newsreader guidance.
+/// Empty state: Archivo headline + Archivo guidance (crisp UI sans, no
+/// editorial serif anywhere in the launcher chrome).
 fn empty_guidance(title: &str, body: &str) -> impl IntoElement {
     let tokens = Tokens::get();
     let palette = active_palette();
@@ -282,20 +283,111 @@ fn empty_guidance(title: &str, body: &str) -> impl IntoElement {
         .text_center()
         .child(
             div()
-                .font_family(tokens.type_.family_serif.clone())
-                .text_size(px(20.0))
-                .font_weight(FontWeight(500.0))
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(16.0))
+                .font_weight(FontWeight(600.0))
                 .text_color(gpui_color(palette.ink))
                 .child(title.to_owned()),
         )
         .child(
             div()
-                .font_family(tokens.type_.family_serif.clone())
-                .text_size(px(14.0))
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(400.0))
                 .text_color(gpui_color(palette.muted))
                 .child(body.to_owned()),
         )
+}
+
+/// Clipboard history type filters, `(label, kind)` in pill order.
+const CLIPBOARD_FILTERS: [(&str, &str); 4] = [
+    ("All", "all"),
+    ("Text", "text"),
+    ("Links", "links"),
+    ("Images", "images"),
+];
+
+/// Index of the active clipboard filter in [`CLIPBOARD_FILTERS`].
+fn clipboard_filter_index(query: &str) -> usize {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return 0;
+    }
+    CLIPBOARD_FILTERS
+        .iter()
+        .position(|(_, kind)| *kind != "all" && needle == *kind)
+        .unwrap_or(0)
+}
+
+/// Whether a clipboard row kind (`Text`, `Links`, …) survives `kind`.
+/// `Images` also covers `Files` copies of pictures, and `Links` covers
+/// email addresses so nothing disappears from a filtered list.
+fn clipboard_filter_matches(row_kind: &str, kind: &str) -> bool {
+    let row_kind = row_kind.trim().to_ascii_lowercase();
+    match kind {
+        "all" => true,
+        "text" => row_kind != "images",
+        "links" => row_kind == "links" || row_kind == "emails",
+        "images" => row_kind == "images" || row_kind == "files",
+        _ => true,
+    }
+}
+
+/// One type-filter pill: `accent_soft` + `accent_border` when active.
+fn filter_pill(label: &str, active: bool) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let bg = if active {
+        gpui_color(palette.accent_soft)
+    } else {
+        gpui_color(palette.tag_bg)
+    };
+    let border = if active {
+        gpui_color(palette.accent_border)
+    } else {
+        gpui_color(palette.accent_soft)
+    };
+    let ink = if active {
+        gpui_color(palette.ink)
+    } else {
+        gpui_color(palette.muted)
+    };
+    div()
+        .flex_shrink_0()
+        .h(px(22.0))
+        .px(px(layout.spacing[2]))
+        .flex()
+        .items_center()
+        .rounded(px(tokens.radii.control))
+        .bg(bg)
+        .border(px(hairline_px()))
+        .border_color(border)
+        .font_family(tokens.type_.family.clone())
+        .text_size(px(tokens.type_.type_tag.size))
+        .font_weight(FontWeight(500.0))
+        .text_color(ink)
+        .child(label.to_owned())
+}
+
+/// Clipboard top type-filter pills (`All`, `Text`, `Links`, `Images`).
+fn clipboard_filter_bar(query: &str) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let active = clipboard_filter_index(query);
+    let mut bar = div()
+        .id("clipboard-type-filters")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]))
+        .px(px(layout.spacing[2]))
+        .py(px(layout.spacing[1]))
+        .flex_shrink_0();
+    for (index, (label, _)) in CLIPBOARD_FILTERS.iter().enumerate() {
+        bar = bar.child(filter_pill(label, index == active));
+    }
+    bar
 }
 
 /// One metadata row: quiet Archivo label left, value right.
@@ -460,6 +552,14 @@ pub fn clipboard_shell(
     let layout = &tokens.layout;
     let palette = active_palette();
     let header_style = &tokens.type_.section_header;
+    let filter_bar = clipboard_filter_bar(query);
+    let active_kind = CLIPBOARD_FILTERS[clipboard_filter_index(query)].1;
+    let rows: Vec<desktop_shell::ClipboardRow> = rows
+        .into_iter()
+        .filter(|row| {
+            clipboard_filter_matches(&clipboard_source_and_kind(&row.subtitle).1, active_kind)
+        })
+        .collect();
     let count = rows.len();
     let clamped = if rows.is_empty() {
         0
@@ -510,6 +610,14 @@ pub fn clipboard_shell(
         let selected = &rows[clamped];
         let (source, kind) = clipboard_source_and_kind(&selected.subtitle);
         let characters = selected.title.chars().count().to_string();
+        let copied = if selected.captured_at_ms <= 0 {
+            "—".to_owned()
+        } else {
+            zug_index::format_relative_time(
+                selected.captured_at_ms / 1000,
+                crate::desktop_catalog::now_unix_secs(),
+            )
+        };
         // `palette.card` preview: 8 px radius, 1 px border, body wraps and
         // scrolls (no `.truncate()` anywhere in the pane).
         let preview = div()
@@ -551,7 +659,7 @@ pub fn clipboard_shell(
                             .text_size(px(11.0))
                             .font_weight(FontWeight(500.0))
                             .text_color(gpui_color(palette.tag_text))
-                            .child(kind),
+                            .child(kind.clone()),
                     ),
             )
             .child(hairline())
@@ -579,8 +687,18 @@ pub fn clipboard_shell(
                     .gap(px(layout.spacing[0]))
                     .px(px(layout.spacing[2]))
                     .py(px(layout.spacing[1]))
+                    .child(
+                        div()
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(header_style.size))
+                            .font_weight(FontWeight(500.0))
+                            .text_color(gpui_color(palette.muted))
+                            .child("Information"),
+                    )
+                    .child(metadata_row("Type", kind.clone(), false))
                     .child(metadata_row("Source", source, false))
-                    .child(metadata_row("Characters", characters, true)),
+                    .child(metadata_row("Characters", characters, true))
+                    .child(metadata_row("Copied", copied, false)),
             );
         let right_pane = div()
             .flex()
@@ -614,6 +732,7 @@ pub fn clipboard_shell(
         .size_full()
         .child(top_bar)
         .child(hairline())
+        .child(filter_bar)
         .child(body)
         .child(hairline())
         .child(footer)
@@ -697,6 +816,10 @@ fn file_list_row(entry: &zug_index::entry::FileEntry, selected: bool) -> impl In
 /// the selected file, `Esc` returns to root search. `pending` says
 /// whether the background search for this query is still running, so an
 /// empty list reads `Searching…` instead of `No results`.
+///
+/// The body is a 42/58 split (matching Raycast 07-file-search-dark):
+/// hits on the left, a preview/metadata card (File Name, Path, Kind,
+/// Size) on the right.
 pub fn file_shell(
     hits: Vec<zug_index::entry::FileEntry>,
     query: &str,
@@ -754,6 +877,47 @@ pub fn file_shell(
     for (index, entry) in hits.iter().enumerate() {
         list = list.child(file_list_row(entry, index == selection));
     }
+    let preview = hits
+        .get(selection)
+        .or_else(|| hits.first())
+        .map(file_preview);
+    let mut body = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .w(px(layout.window_width * 0.42))
+                .min_h(px(0.0))
+                .child(list),
+        );
+    if let Some(preview) = preview {
+        body = body
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(hairline_px()))
+                    .h_full()
+                    .bg(gpui_color(active_palette().divider)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .px(px(layout.spacing[1]))
+                    .py(px(layout.spacing[1]))
+                    .overflow_hidden()
+                    .child(preview),
+            );
+    }
     div()
         .relative()
         .flex()
@@ -761,9 +925,87 @@ pub fn file_shell(
         .size_full()
         .child(top_bar)
         .child(hairline())
-        .child(list)
+        .child(body)
         .child(hairline())
         .child(footer)
+}
+
+/// Right-hand file preview card: File Name, Path, Kind, Size (Raycast
+/// 07-file-search-dark).
+fn file_preview(entry: &zug_index::entry::FileEntry) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let header_style = &tokens.type_.section_header;
+    let icon = if entry.is_dir() {
+        UiIcon::Folder
+    } else {
+        UiIcon::File
+    };
+    let kind = if entry.is_dir() {
+        "Folder".to_owned()
+    } else {
+        let extension = entry.extension();
+        if extension.is_empty() {
+            "File".to_owned()
+        } else {
+            format!("{} file", extension.to_uppercase())
+        }
+    };
+    let size = if entry.is_dir() {
+        "—".to_owned()
+    } else {
+        zug_index::format_bytes(entry.size_bytes)
+    };
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .rounded(px(tokens.radii.card))
+        .bg(gpui_color(palette.card))
+        .border(px(hairline_px()))
+        .border_color(gpui_color(palette.border))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .px(px(layout.spacing[2]))
+                .py(px(layout.spacing[1]))
+                .child(palette_icon(icon, 16.0, palette.studio_design))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(header_style.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.muted))
+                        .child("Preview"),
+                ),
+        )
+        .child(hairline())
+        .child(
+            div()
+                .id("file-preview-meta")
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(layout.spacing[1]))
+                .px(px(layout.spacing[2]))
+                .py(px(layout.spacing[1]))
+                .overflow_y_scroll()
+                .child(metadata_row("File Name", entry.file_name(), false))
+                .child(metadata_row("Path", entry.parent_dir(), true))
+                .child(metadata_row("Kind", kind, false))
+                .child(metadata_row("Size", size, true)),
+        )
 }
 
 /// Emoji & Symbols picker sub-view (WINT-09).
@@ -913,7 +1155,7 @@ pub fn notes_shell(
                 } else {
                     "No matching notes"
                 },
-                "Add .md files to %LOCALAPPDATA%\\Zug\\notes to browse and copy them here.",
+                "Press Ctrl+N to create a new note.",
             ))
     } else {
         let mut list = div()
@@ -1044,7 +1286,7 @@ pub fn snippets_shell(
                 } else {
                     "No matching snippets"
                 },
-                "Add snippets to %LOCALAPPDATA%\\Zug\\snippets.db or import from Raycast.",
+                "Press Ctrl+N to create a new snippet.",
             ))
     } else {
         let mut list = div()
@@ -1263,11 +1505,13 @@ mod render_tests {
                 title: "fn main() {\n    println!(\"hello from a wrapped clipboard preview\");\n}"
                     .to_owned(),
                 subtitle: "Code | Text".to_owned(),
+                captured_at_ms: 0,
             },
             desktop_shell::ClipboardRow {
                 id: "clip-2".to_owned(),
                 title: "https://example.com/a/long/link/that/wraps/in/the/preview".to_owned(),
                 subtitle: "Chrome | Link".to_owned(),
+                captured_at_ms: 0,
             },
         ]
     }

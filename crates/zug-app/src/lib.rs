@@ -95,10 +95,10 @@ pub fn theme_for_startup(env_override: Option<&str>, config_theme: &str) -> zug_
     if let Some(mode) = env_override.and_then(zug_ui::ThemeMode::parse) {
         return mode;
     }
-    if config_theme.trim().eq_ignore_ascii_case("dark") {
-        zug_ui::ThemeMode::Dark
-    } else {
+    if config_theme.trim().eq_ignore_ascii_case("light") {
         zug_ui::ThemeMode::Light
+    } else {
+        zug_ui::ThemeMode::Dark
     }
 }
 
@@ -211,6 +211,8 @@ pub struct LauncherView {
     last_actions_open: bool,
     last_view_tag: u8,
     last_quick_ai_scroll_seq: u64,
+    /// Inline filter query for the `Ctrl+K` Action Panel (`Search for actions…`).
+    action_query: String,
 }
 
 impl Default for LauncherView {
@@ -252,6 +254,7 @@ impl LauncherView {
             last_actions_open: false,
             last_view_tag: 0,
             last_quick_ai_scroll_seq: 0,
+            action_query: String::new(),
         }
     }
 
@@ -954,7 +957,7 @@ impl LauncherView {
         quick_ai: &Arc<Mutex<desktop_shell::QuickAiState>>,
         cx: &mut Context<Self>,
     ) {
-        let actions = ui_actions::actions_for_snapshot(snapshot);
+        let actions = ui_actions::actions_for_snapshot_filtered(snapshot, &self.action_query);
         if actions.is_empty() {
             self.close_action_panel(snapshot, state);
             cx.notify();
@@ -966,6 +969,30 @@ impl LauncherView {
         // panel still overlaying the root list.
         self.close_action_panel(snapshot, state);
         match action.id.as_str() {
+            "copy" => {
+                // Sub-menu parent ("Copy ›"): execute its primary child so Enter
+                // copies immediately instead of hitting a dead-end toast.
+                let child_id = action
+                    .children
+                    .first()
+                    .map(|c| c.id.as_str())
+                    .unwrap_or("copy-name");
+                let text = ui_actions::copy_text_for_action(snapshot, child_id)
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        snapshot
+                            .rows
+                            .get(snapshot.selection)
+                            .map(|row| row.title.clone())
+                    })
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    self.show_desktop_toast("Nothing to copy".to_owned(), hud::ToastKind::Info);
+                } else {
+                    self.copy_action_text(&text, exec);
+                }
+                cx.notify();
+            }
             "toggle-favorite" => {
                 if let Some(row) = snapshot.rows.get(snapshot.selection) {
                     let pinned = search::toggle_favorite(&row.id);
@@ -1656,6 +1683,7 @@ impl LauncherView {
                     }
                     cx.notify();
                 } else if snapshot.actions_open {
+                    self.action_query.clear();
                     self.close_action_panel(&snapshot, &state);
                     cx.notify();
                 } else {
@@ -1697,6 +1725,9 @@ impl LauncherView {
                     // Settings owns typing: pop its search box, never
                     // the hidden root query behind it.
                     self.pop_settings_char();
+                } else if snapshot.actions_open {
+                    self.action_query.pop();
+                    self.action_selection = 0;
                 } else if event.keystroke.modifiers.control {
                     let mut q = snapshot.query.clone();
                     let before_chars = q.chars().count();
@@ -1736,7 +1767,9 @@ impl LauncherView {
                         DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => -1,
                         _ => 1,
                     };
-                    let count = ui_actions::actions_for_snapshot(&snapshot).len();
+                    let count =
+                        ui_actions::actions_for_snapshot_filtered(&snapshot, &self.action_query)
+                            .len();
                     self.action_selection =
                         ui_actions::move_action_selection(self.action_selection, delta, count);
                     cx.notify();
@@ -1757,8 +1790,9 @@ impl LauncherView {
             DesktopKeyAction::ToggleActions => {
                 let _ = state.press_key("ctrl+k");
                 // Opening or closing the panel always restarts the
-                // highlight on the primary action.
+                // highlight on the primary action and clears any prior filter.
                 self.action_selection = 0;
+                self.action_query.clear();
                 cx.notify();
             }
             DesktopKeyAction::OpenSettings => {
@@ -1791,6 +1825,9 @@ impl LauncherView {
                     // Settings owns typing: append to its search
                     // box, never the hidden root query behind it.
                     self.push_settings_text(&text);
+                } else if snapshot.actions_open {
+                    self.action_query.push_str(&text);
+                    self.action_selection = 0;
                 } else {
                     let _ = state.type_text(&text);
                     self.action_selection = 0;
@@ -2088,7 +2125,7 @@ impl Render for LauncherView {
         {
             window.request_animation_frame();
         }
-        if compact {
+        if compact && !snapshot.actions_open {
             return root.child(wrap_content(compact_shell(&snapshot).into_any_element()));
         }
         // CORE-07: the footer shows the live toast only. An expired toast
@@ -2114,11 +2151,15 @@ impl Render for LauncherView {
             if animate && !self.last_actions_open {
                 self.actions_opened_at = Some(Instant::now());
             }
-            let count = ui_actions::actions_for_snapshot(&snapshot).len();
+            let count =
+                ui_actions::actions_for_snapshot_filtered(&snapshot, &self.action_query).len();
             self.action_selection =
                 ui_actions::clamp_action_selection(self.action_selection, count);
         } else {
             self.actions_opened_at = None;
+            if !self.action_query.is_empty() {
+                self.action_query.clear();
+            }
         }
         self.last_actions_open = snapshot.actions_open;
         let action_progress = if animate && snapshot.actions_open {
@@ -2138,6 +2179,7 @@ impl Render for LauncherView {
         };
         ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
+        ui_actions::set_action_query(&self.action_query);
         root.child(wrap_content(
             root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
         ))
@@ -2220,8 +2262,8 @@ mod tests {
         assert_eq!(view.background(), tokens.color.window_tint);
         assert_eq!(view.border(), tokens.color.glass_border);
         assert_eq!(view.radius(), tokens.layout.window_radius);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF5F7_F3FF));
-        assert_eq!(gpui_color(view.border()), gpui::rgba(0xD5DF_D5FF));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF4F7_FCFF));
+        assert_eq!(gpui_color(view.border()), gpui::rgba(0xD3DF_EEFF));
     }
 
     #[test]
@@ -2230,7 +2272,7 @@ mod tests {
         let view = LauncherView::new();
         assert_eq!(view.background(), Tokens::get().color_dark.bg);
         assert_eq!(view.border(), Tokens::get().color_dark.border);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0x0B11_10FF));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0x0B12_20FF));
     }
 
     #[test]
@@ -2469,11 +2511,11 @@ mod tests {
         assert_eq!(theme_for_startup(Some("sepia"), "dark"), ThemeMode::Dark);
         assert_eq!(theme_for_startup(None, "dark"), ThemeMode::Dark);
         assert_eq!(theme_for_startup(None, " DARK "), ThemeMode::Dark);
-        // Birch Paper (light) is the default for light, system and junk.
+        // Zug Midnight Blue (dark) is the default for dark, system and junk; light selects Crisp Ice.
         assert_eq!(theme_for_startup(None, "light"), ThemeMode::Light);
-        assert_eq!(theme_for_startup(None, "system"), ThemeMode::Light);
-        assert_eq!(theme_for_startup(None, ""), ThemeMode::Light);
-        assert_eq!(theme_for_startup(None, "nonsense"), ThemeMode::Light);
+        assert_eq!(theme_for_startup(None, "system"), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(None, ""), ThemeMode::Dark);
+        assert_eq!(theme_for_startup(None, "nonsense"), ThemeMode::Dark);
     }
 
     #[test]

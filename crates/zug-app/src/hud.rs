@@ -475,6 +475,7 @@ mod tests {
 
     #[test]
     fn toast_kinds_map_to_token_colours() {
+        let _theme = zug_ui::ThemeTestGuard::set(zug_ui::ThemeMode::Dark);
         let palette = active_palette();
         assert_eq!(ToastKind::Success.as_str(), "success");
         assert_eq!(ToastKind::Failure.as_str(), "failure");
@@ -484,11 +485,10 @@ mod tests {
         assert_eq!(ToastKind::Info.color(), palette.ink);
         assert_eq!(ToastKind::Info.glyph_color(), palette.muted);
         assert_eq!(ToastKind::Pending.glyph_color(), palette.accent);
-        // Exact Birch Paper token literals, so a token-file drift breaks
-        // this test.
-        assert_eq!(ToastKind::Success.color().to_hex(), 0x1E7A_4CFF);
-        assert_eq!(ToastKind::Failure.color().to_hex(), 0xC432_32FF);
-        assert_eq!(ToastKind::Pending.color().to_hex(), 0xB866_22FF);
+        // Exact Zug Midnight Blue token literals, so a token-file drift breaks this test.
+        assert_eq!(ToastKind::Success.color().to_hex(), 0x34D3_99FF);
+        assert_eq!(ToastKind::Failure.color().to_hex(), 0xF871_71FF);
+        assert_eq!(ToastKind::Pending.color().to_hex(), 0xFBBF_24FF);
     }
 
     #[test]

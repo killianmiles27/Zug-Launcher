@@ -79,10 +79,9 @@ pub fn hairline_thickness() -> f32 {
         / tokens.lint.grid
 }
 
-/// Whether the one-time specular sweep on open runs. Always `false` in the
-/// flat design: there is no specular highlight to sweep.
+/// Whether the one-time specular sweep on open runs. Enabled when `rim_fade_fraction > 0`.
 pub fn rim_sweep_enabled() -> bool {
-    false
+    Tokens::get().glass.rim_fade_fraction > 0.0
 }
 
 // ── Surface description ──
@@ -239,30 +238,29 @@ mod tests {
 
     #[test]
     fn surface_colours_come_from_the_active_palette() {
-        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Light);
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Dark);
         let palette = active_palette();
         assert_eq!(window_tint(), palette.bg);
         assert_eq!(glass_border(), palette.border);
         assert_eq!(window_radius(), Tokens::get().radii.modal);
-        // Birch Paper is the default theme: paper canvas, sage hairline, 10 px.
-        assert_eq!(gpui_color(window_tint()), gpui::rgba(0xF5F7_F3FF));
-        assert_eq!(gpui_color(glass_border()), gpui::rgba(0xD5DF_D5FF));
-        assert_eq!(window_radius(), 10.0);
+        // Zug Midnight Blue is the default theme: deep obsidian-navy canvas, blue hairline, 12 px.
+        assert_eq!(gpui_color(window_tint()), gpui::rgba(0x0B12_20FF));
+        assert_eq!(gpui_color(glass_border()), gpui::rgba(0x2233_52FF));
+        assert_eq!(window_radius(), 12.0);
     }
 
     #[test]
     fn surface_is_pinned_for_both_themes() {
         let light_surface = glass_surface_for(&light());
-        assert_eq!(light_surface.bg, Rgba::new(0xF5, 0xF7, 0xF3, 0xFF));
-        assert_eq!(light_surface.border, Rgba::new(0xD5, 0xDF, 0xD5, 0xFF));
-        assert_eq!(light_surface.radius, 10.0);
+        assert_eq!(light_surface.bg, Rgba::new(0xF4, 0xF7, 0xFC, 0xFF));
+        assert_eq!(light_surface.border, Rgba::new(0xD3, 0xDF, 0xEE, 0xFF));
+        assert_eq!(light_surface.radius, 12.0);
         assert_eq!(light_surface.border_width, 1.0);
 
         let dark_surface = glass_surface_for(&dark());
-        assert_eq!(dark_surface.bg, Rgba::new(0x0B, 0x11, 0x10, 0xFF));
-        assert_eq!(dark_surface.border, Rgba::new(0x1E, 0x2E, 0x2A, 0xFF));
-        assert_eq!(dark_surface.radius, 10.0);
-        // Both canvases are opaque: no desktop pixels show through.
+        assert_eq!(dark_surface.bg, Rgba::new(0x0B, 0x12, 0x20, 0xFF));
+        assert_eq!(dark_surface.border, Rgba::new(0x22, 0x33, 0x52, 0xFF));
+        assert_eq!(dark_surface.radius, 12.0);
         assert_eq!(light_surface.bg.a, 0xFF);
         assert_eq!(dark_surface.bg.a, 0xFF);
     }
@@ -270,8 +268,6 @@ mod tests {
     #[test]
     fn hairline_is_token_derived_not_a_bare_literal() {
         let tokens = Tokens::get();
-        // `spacing[0] / lint.grid` = 4 / 4 = 1.0: the crisp 1 px rim,
-        // following the grid if it ever changes.
         assert_eq!(
             hairline_thickness(),
             tokens.layout.spacing[0] / tokens.lint.grid
@@ -281,38 +277,35 @@ mod tests {
     }
 
     #[test]
-    fn flat_design_has_no_sheen_noise_or_rim_gradient() {
-        assert_eq!(rim_fade_fraction(), 0.0);
-        assert_eq!(sheen_angle_deg(), 0.0);
-        assert_eq!(noise_opacity(), 0.0);
-        // Off by default and structurally: there is no sweep layer at all.
-        assert!(!rim_sweep_enabled());
-        // The token file itself carries the flat values.
+    fn blue_glass_tokens_enable_backdrop_and_specular_rim() {
+        assert_eq!(rim_fade_fraction(), 0.25);
+        assert_eq!(sheen_angle_deg(), 135.0);
+        assert_eq!(noise_opacity(), 0.02);
+        assert!(rim_sweep_enabled());
         let glass = &Tokens::get().glass;
-        assert_eq!(glass.blur_px, 0.0);
-        assert_eq!(glass.rim_fade_fraction, 0.0);
-        assert_eq!(glass.sheen_angle_deg, 0.0);
-        assert_eq!(glass.noise_opacity, 0.0);
+        assert_eq!(glass.blur_px, 24.0);
+        assert_eq!(glass.rim_fade_fraction, 0.25);
+        assert_eq!(glass.sheen_angle_deg, 135.0);
+        assert_eq!(glass.noise_opacity, 0.02);
     }
 
     #[test]
     fn no_glass_window_headlessly() {
-        // The test binary owns no `Zug` window, so both probes are `None`;
-        // `LauncherView` must keep retrying while this is the case.
         assert!(find_glass_window().is_none());
         assert!(try_apply_glass().is_none());
     }
 
     #[test]
     fn glass_config_converts_the_token_canvas_to_win32() {
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Dark);
         let config = glass_config();
         // DWMWA_COLOR_NONE suppresses the opaque Win11 OS border;
-        // light canvas #F5F7F3FF → ABGR 0xFFF3F7F5.
+        // dark canvas #0B1220FF → ABGR 0xFF20120B.
         assert_eq!(config.border_color, platform_glass::DWMWA_COLOR_NONE);
-        assert_eq!(config.gradient_color, 0xFFF3_F7F5);
+        assert_eq!(config.gradient_color, 0xFF20_120B);
         assert_eq!(
             config.gradient_color,
-            platform_glass::abgr_from_rgba(0xF5, 0xF7, 0xF3, 0xFF)
+            platform_glass::abgr_from_rgba(0x0B, 0x12, 0x20, 0xFF)
         );
     }
 

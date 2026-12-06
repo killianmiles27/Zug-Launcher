@@ -668,11 +668,9 @@ impl Theme {
                 self.layout.row_radius, self.radii.card
             ));
         }
-        // DESIGN.md: solid surfaces, `backdrop = none`. A non-zero blur is a
-        // look change, not a tweak, so it has to come with a design decision.
-        if self.glass.blur_px != 0.0 {
+        if self.glass.blur_px < 0.0 {
             errors.push(format!(
-                "glass.blur_px must be 0 (got {}); DESIGN.md forbids backdrop blur",
+                "glass.blur_px must be >= 0 (got {})",
                 self.glass.blur_px
             ));
         }
@@ -1142,29 +1140,29 @@ impl Theme {
 // top-level `name` here); the others change the `[color]` palette only,
 // keeping every other table identical so only the look differs.
 
-/// `'Zug Night'` `[color]` — Birch Paper, the repo default.
+/// `'Zug Night'` `[color]` — Zug Crisp Ice light table mirroring `design-tokens.toml`.
 const NIGHT_COLOR: &str = r##"
 [color]
-window_tint = "#F5F7F3FF"
+window_tint = "#F4F7FCFF"
 window_tint_compact = "#FFFFFFFF"
-glass_border = "#D5DFD5FF"
-glass_rim_top = "#D5DFD5FF"
-glass_sheen = "#00000000"
-accent = "#236F58FF"
-accent_strong = "#1B5946FF"
-accent_soft = "#236F581A"
-row_hover = "#EDF2ECFF"
-text_primary = "#18211EFF"
-text_secondary = "#5E7169FF"
-text_tertiary = "#5E7169FF"
-divider = "#D5DFD5FF"
-kbd_bg = "#E3EBE3FF"
-kbd_border = "#C9D6C9FF"
-tag_bg = "#E9EFE9FF"
-tag_text = "#236F58FF"
-danger = "#C43232FF"
-success = "#1E7A4CFF"
-warning = "#B86622FF"
+glass_border = "#D3DFEEFF"
+glass_rim_top = "#FFFFFFCC"
+glass_sheen = "#3B82F614"
+accent = "#1D4ED8FF"
+accent_strong = "#1E40AFFF"
+accent_soft = "#2563EB18"
+row_hover = "#E6EDF7FF"
+text_primary = "#0F172AFF"
+text_secondary = "#475569FF"
+text_tertiary = "#475569FF"
+divider = "#D3DFEEFF"
+kbd_bg = "#E4ECF7FF"
+kbd_border = "#C4D4EAFF"
+tag_bg = "#E4ECF7FF"
+tag_text = "#1D4ED8FF"
+danger = "#C81E1EFF"
+success = "#15803DFF"
+warning = "#B45309FF"
 "##;
 
 /// `'Glacier'` `[color]` — cool paper, steel-blue accent.
@@ -1246,76 +1244,76 @@ warning = "#B97A0FFF"
 /// studio accents, radii, glass, type, layout, motion and lint.
 const SHARED_TABLES: &str = r##"
 [color_light]
-rail = "#E9EFE9FF"
-surface = "#EDF2ECFF"
+rail = "#EBF0F8FF"
+surface = "#E6EDF7FF"
 card = "#FFFFFFFF"
-accent_hover = "#1B5946FF"
-accent_active = "#144738FF"
-accent_focus = "#2A8C6EFF"
+accent_hover = "#1E40AFFF"
+accent_active = "#1E3A8AFF"
+accent_focus = "#2563EBFF"
 accent_ink = "#FFFFFFFF"
-accent_border = "#236F5840"
-presence = "#D4843EFF"
-footer_bg = "#E9EFE9FF"
-studio_doc = "#236F58FF"
-studio_slides = "#B86622FF"
-studio_sheet = "#2F7D4AFF"
-studio_design = "#495E8AFF"
-studio_whiteboard = "#6E5B43FF"
+accent_border = "#2563EB33"
+presence = "#0284C7FF"
+footer_bg = "#EBF0F8FF"
+studio_doc = "#1D4ED8FF"
+studio_slides = "#B45309FF"
+studio_sheet = "#15803DFF"
+studio_design = "#4F46E5FF"
+studio_whiteboard = "#7C3AEDFF"
 
 [color_dark]
-bg = "#0B1110FF"
-compact_bg = "#0F1614FF"
-rail = "#0F1614FF"
-surface = "#141F1CFF"
-card = "#141F1CFF"
-ink = "#ECF3F0FF"
-muted = "#7D948BFF"
-border = "#1E2E2AFF"
-divider = "#1E2E2AFF"
-accent = "#4CC9A0FF"
-accent_btn = "#2F9675FF"
-accent_hover = "#37A983FF"
-accent_active = "#287F63FF"
-accent_focus = "#4CC9A0FF"
-accent_ink = "#071410FF"
-accent_soft = "#4CC9A01F"
-accent_border = "#4CC9A045"
-presence = "#E8A054FF"
-row_hover = "#192723FF"
-kbd_bg = "#192622FF"
-kbd_border = "#283C36FF"
-tag_bg = "#4CC9A01F"
-tag_text = "#4CC9A0FF"
-footer_bg = "#0F1614FF"
-danger = "#F47878FF"
-success = "#4CC9A0FF"
-warning = "#E8A054FF"
+bg = "#0B1220FF"
+compact_bg = "#0E172AFF"
+rail = "#0E172AFF"
+surface = "#131E33FF"
+card = "#131E33FF"
+ink = "#F1F5F9FF"
+muted = "#94A3B8FF"
+border = "#223352FF"
+divider = "#1E2E4AFF"
+accent = "#60A5FAFF"
+accent_btn = "#2563EBFF"
+accent_hover = "#5294F8FF"
+accent_active = "#4686F0FF"
+accent_focus = "#60A5FAFF"
+accent_ink = "#061022FF"
+accent_soft = "#60A5FA24"
+accent_border = "#60A5FA38"
+presence = "#38BDF8FF"
+row_hover = "#18253DFF"
+kbd_bg = "#18253DFF"
+kbd_border = "#2B3F63FF"
+tag_bg = "#60A5FA1F"
+tag_text = "#60A5FAFF"
+footer_bg = "#0E172AFF"
+danger = "#F87171FF"
+success = "#34D399FF"
+warning = "#FBBF24FF"
 
 [studio_dark]
-doc = "#4CC9A0FF"
-slides = "#E8A054FF"
-sheet = "#67D48CFF"
-design = "#8FA9E0FF"
-whiteboard = "#C9B08AFF"
+doc = "#60A5FAFF"
+slides = "#FBBF24FF"
+sheet = "#34D399FF"
+design = "#818CF8FF"
+whiteboard = "#C084FCFF"
 
 [radii]
 control = 5
 card = 8
-modal = 10
+modal = 12
 pill = 999
 
 [glass]
-rim_fade_fraction = 0.0
-sheen_angle_deg = 0.0
-noise_opacity = 0.0
-blur_px = 0.0
-shadow_outer = { y = 24, blur = 64, color = "#0000008C" }
-shadow_inner = { y = 2, blur = 8, color = "#00000059" }
+rim_fade_fraction = 0.25
+sheen_angle_deg = 135.0
+noise_opacity = 0.02
+blur_px = 24.0
+shadow_outer = { y = 24, blur = 64, color = "#00000099" }
+shadow_inner = { y = 2, blur = 8, color = "#00000066" }
 
 [type]
 family = "Archivo"
 family_fallback = "Segoe UI"
-family_serif = "Newsreader"
+family_serif = "Archivo"
 family_mono = "JetBrains Mono"
 search_input = { size = 17, weight = 500, color = "text_primary" }
 row_title = { size = 14, weight = 600, color = "text_primary" }
@@ -1329,7 +1327,7 @@ window_width = 750
 window_height = 474
 compact_height = 64
 favorites_strip = 44
-window_radius = 10
+window_radius = 12
 search_bar_height = 56
 logo_size = 20
 row_height = 40
@@ -1342,13 +1340,13 @@ top_offset_fraction = 0.22
 
 [motion]
 open_ms = 110
-open_scale_from = 0.98
+open_scale_from = 0.97
 close_ms = 80
 compact_expand_ms = 180
-list_fade_delay_ms = 60
+list_fade_delay_ms = 50
 selection_spring = { stiffness = 500, damping = 40 }
 rim_sweep_ms = 450
-rim_sweep_opacity = 0.06
+rim_sweep_opacity = 0.08
 
 [lint]
 min_contrast_text = 4.5
@@ -1471,27 +1469,27 @@ mod tests {
     #[test]
     fn repo_token_file_carries_both_palettes_and_the_radii() {
         let repo = Theme::parse(REPO_TOKENS).expect("repo token file parses");
-        // Birch Paper (light, default) and its companion roles.
-        assert_eq!(repo.color.window_tint, "#F5F7F3FF");
-        assert_eq!(repo.color.accent, "#236F58FF");
-        assert_eq!(repo.color_light.rail, "#E9EFE9FF");
+        // Zug Crisp Ice (light) and its companion roles.
+        assert_eq!(repo.color.window_tint, "#F4F7FCFF");
+        assert_eq!(repo.color.accent, "#1D4ED8FF");
+        assert_eq!(repo.color_light.rail, "#EBF0F8FF");
         assert_eq!(repo.color_light.card, "#FFFFFFFF");
-        // Moonlit Pine and its category accents.
-        assert_eq!(repo.color_dark.bg, "#0B1110FF");
-        assert_eq!(repo.color_dark.card, "#141F1CFF");
-        assert_eq!(repo.color_dark.accent, "#4CC9A0FF");
-        assert_eq!(repo.studio_dark.doc, "#4CC9A0FF");
-        // Radii, typography and the no-blur rule.
+        // Zug Midnight Blue (dark default) and its category accents.
+        assert_eq!(repo.color_dark.bg, "#0B1220FF");
+        assert_eq!(repo.color_dark.card, "#131E33FF");
+        assert_eq!(repo.color_dark.accent, "#60A5FAFF");
+        assert_eq!(repo.studio_dark.doc, "#60A5FAFF");
+        // Radii, typography and glass blur.
         assert_eq!(repo.radii.control, 5.0);
         assert_eq!(repo.radii.card, 8.0);
-        assert_eq!(repo.radii.modal, 10.0);
+        assert_eq!(repo.radii.modal, 12.0);
         assert_eq!(repo.radii.pill, 999.0);
         assert_eq!(repo.layout.window_radius, repo.radii.modal);
         assert_eq!(repo.layout.row_radius, repo.radii.card);
         assert_eq!(repo.type_.family, "Archivo");
-        assert_eq!(repo.type_.family_serif, "Newsreader");
+        assert_eq!(repo.type_.family_serif, "Archivo");
         assert_eq!(repo.type_.family_mono, "JetBrains Mono");
-        assert_eq!(repo.glass.blur_px, 0.0);
+        assert_eq!(repo.glass.blur_px, 24.0);
         // The repo file has no top-level `name` (it is the token source, not a
         // saved theme), so validation may report only that one problem.
         let errors = repo.validate().errors;
@@ -1506,7 +1504,7 @@ mod tests {
         let mut theme = Theme::zug_night();
         theme.color_dark.ink = "not-a-colour".to_owned();
         theme.radii.modal = 4.0;
-        theme.glass.blur_px = 8.0;
+        theme.glass.blur_px = -4.0;
         theme.type_.family_serif = String::new();
         let errors = theme.validate().errors;
         assert!(

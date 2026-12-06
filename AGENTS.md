@@ -300,9 +300,9 @@ Spec issues / follow-ups: <or "none">
 ## 8. Design quick rules (full list in `DESIGN.md` & `docs/spec/design-tokens.toml`)
 
 - Colours and sizes come only from `zug-ui`, which loads `docs/spec/design-tokens.toml` and exposes `active_palette()`. Never hard-code a value.
-- Two solid, zero-blur themes (`glassBlur = 0px`, `backdrop = none`): **Birch Paper** (light default: `#F5F7F3` canvas, `#236F58` pine-green accent) and **Moonlit Pine** (dark: `#0B1110` canvas, `#4CC9A0` mint-emerald accent). Selected rows use `accent_soft` + a crisp 1 px `accent_border`.
-- Typography (bundled in `assets/fonts/`): **Archivo** for UI lists/controls, **Newsreader** for page H1s, Quick AI prose, calculator answers, and empty states, **JetBrains Mono** for keycaps, expressions, paths, and code. Brand mark is the geometric Saturn emblem (`assets/zug-glyph.svg`).
-- The expanded window is 750×474. Search bar 56 px, rows 40 px, footer 40 px, radii 5/8/10 px, spacing in steps of 4/8/12/16/24.
+- Two Raycast-inspired blue themes (`blur_px = 24px`, subtle top specular rim): **Zug Midnight Blue** (dark default: `#0B1220` obsidian-navy canvas, `#60A5FA` / `#2563EB` electric blue accent) and **Zug Crisp Ice** (light: `#F4F7FC` frosted alabaster canvas, `#1D4ED8` royal blue accent). Selected rows use soft borderless translucent blue `accent_soft`.
+- Typography (bundled in `assets/fonts/`): **Archivo** / **Segoe UI Variable** for all UI lists, headings, and controls (no editorial serifs in launcher chrome), **JetBrains Mono** for keycaps, expressions, paths, and code.
+- The expanded window is 750×474. Search bar 56 px, rows 40 px, footer 40 px, radii 5/8/12 px, spacing in steps of 4/8/12/16/24.
 - Footer layout: the left side shows context or a toast. The right side shows the primary action `Enter` | `Actions Ctrl K`. The search bar shows a `Quick AI  Tab` hint on the right.
 - Motion: open 110 ms fade+scale, selection slides, compact→expanded height spring 180 ms. All motion is off under reduced motion and in lab (fake clock).
 - Name commands as Verb + Object ("Toggle HDR", "Search Files"). Every command gets keywords and synonyms in its row.

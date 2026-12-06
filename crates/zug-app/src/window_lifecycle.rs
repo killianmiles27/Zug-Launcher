@@ -22,13 +22,15 @@
 
 use std::time::Instant;
 
-use gpui::{App, WindowOptions};
+use gpui::{point, px, size, App, Bounds, WindowBounds, WindowOptions};
 
+use zug_platform::monitor::{self, MonitorTarget};
 use zug_platform::window_lifecycle::LifecycleCall;
 
 use crate::focus::{
     apply_decision_to_warm, FocusLossController, FocusLossPolicy, PlatformFocusEvent,
 };
+use crate::placement;
 use crate::restore_focus::PreviousFocusTracker;
 
 /// Hotkey → visible budget in milliseconds (perf-budgets.toml).
@@ -315,13 +317,21 @@ impl std::fmt::Debug for PreWarmWindow {
 
 /// Finds the HWND of the launcher window (title [`crate::WINDOW_TITLE`])
 /// owned by this process, or `None` when there is none (headless tests).
+///
+/// The title lookup is the precise answer; when GPUI has not set the title
+/// yet (or a future window kind drops it) the first top-level window owned by
+/// this process is the launcher — there is only one — so it is used as the
+/// fallback rather than leaving every Win32 call below with a `0` handle.
 pub fn discover_main_hwnd() -> Option<isize> {
     #[cfg(windows)]
     {
         let pid = std::process::id();
-        zug_platform::process_windows(pid)
-            .into_iter()
+        let windows = zug_platform::process_windows(pid);
+        windows
+            .iter()
+            .copied()
             .find(|hwnd| zug_platform::window_title(*hwnd).as_deref() == Some(crate::WINDOW_TITLE))
+            .or_else(|| windows.first().copied())
     }
     #[cfg(not(windows))]
     {
@@ -337,8 +347,16 @@ pub fn discover_main_hwnd() -> Option<isize> {
 /// `WS_CAPTION`/`WS_SYSMENU`, no taskbar entry), non-resizable and
 /// non-minimizable, with a transparent titlebar so the OS titlebar never
 /// shows over the 750×474 glass.
+///
+/// CORE-04: the *initial* bounds are the real token placement (centered on the
+/// work area, top at 22%), not `Bounds::centered(None, …)` which parks the
+/// popup in the middle of the screen. GPUI skips its own placement call when
+/// `show: false`, so these bounds are what a cold first launch and the first
+/// painted frame use; `place_and_resize` re-pins the exact DPI-scaled physical
+/// rect on every show afterwards. A host without a live monitor query (lab on
+/// CI, headless tests) falls back to the centered default.
 pub fn prewarm_window_options(cx: &App) -> WindowOptions {
-    WindowOptions {
+    let mut options = WindowOptions {
         show: false,
         focus: false,
         kind: gpui::WindowKind::PopUp,
@@ -352,7 +370,41 @@ pub fn prewarm_window_options(cx: &App) -> WindowOptions {
             traffic_light_position: None,
         }),
         ..crate::window_options(cx)
+    };
+    if let Some(bounds) = prewarm_bounds(MonitorTarget::Cursor, 100, cx) {
+        options.window_bounds = Some(WindowBounds::Windowed(bounds));
     }
+    options
+}
+
+/// Converts the token placement on `target` into GPUI bounds for the pre-warm
+/// window, or `None` when no monitor is available.
+///
+/// `placement_for_target_scaled` returns **physical** pixels while GPUI window
+/// bounds are logical points, so the rect is divided by the monitor scale
+/// factor, which is derived from the same work area + DPI the placement used
+/// (DPI / 96, matching [`placement::physical_size`]).
+fn prewarm_bounds(
+    target: MonitorTarget,
+    scale_pct: u32,
+    _cx: &App,
+) -> Option<Bounds<gpui::Pixels>> {
+    let monitors = monitor::all_monitors();
+    let (work_area, dpi) = crate::placement::resolve_target_monitor(
+        target,
+        monitor::cursor_position(),
+        monitor::foreground_origin(),
+        &monitors,
+    )?;
+    let placed = placement::placement_for_work_area_scaled(work_area, dpi, scale_pct);
+    let factor = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    Some(Bounds::new(
+        point(px(placed.x as f32 / factor), px(placed.y as f32 / factor)),
+        size(
+            px(placed.width as f32 / factor),
+            px(placed.height as f32 / factor),
+        ),
+    ))
 }
 
 #[cfg(test)]

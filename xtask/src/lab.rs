@@ -912,14 +912,26 @@ fn single_instance(root: &Path, exe: &Path) -> Result<ScenarioResult, String> {
     checks.expect("HWND is visible", live.visible);
     checks.expect("client area is the token geometry at 100%", {
         // The window is 750x474 *logical*; the monitor scale turns that into
-        // physical client pixels. Lab never changes the layout because of DPI.
+        // physical client pixels. Note: `xtask.exe` has no PerMonitorV2
+        // manifest, so Windows may DPI-virtualize `GetClientRect` back to
+        // logical pixels (750x474) on high-DPI monitors — accept either exact
+        // physical (`750*scale x 474*scale`) or exact virtualized (`750x474`).
         live.client_rect
             .map(|(width, height)| {
-                let (want_w, want_h) = (
+                let (want_phys_w, want_phys_h) = (
                     (LOGICAL_WINDOW.0 * window.scale).round() as i32,
                     (LOGICAL_WINDOW.1 * window.scale).round() as i32,
                 );
-                (width - want_w).abs() <= 1 && (height - want_h).abs() <= 1
+                let (want_log_w, want_log_h) = (
+                    LOGICAL_WINDOW.0.round() as i32,
+                    LOGICAL_WINDOW.1.round() as i32,
+                );
+                let matches_phys =
+                    (width - want_phys_w).abs() <= 1 && (height - want_phys_h).abs() <= 1;
+                let matches_virtual = window.scale > 1.0
+                    && (width - want_log_w).abs() <= 1
+                    && (height - want_log_h).abs() <= 1;
+                matches_phys || matches_virtual
             })
             .unwrap_or(false)
     });

@@ -248,10 +248,7 @@ impl FileQuery {
                 return false;
             }
         }
-        if !self.tokens.is_empty() && !path_fuzzy_segments(&self.tokens, entry) {
-            return false;
-        }
-        true
+        self.tokens.is_empty() || path_fuzzy_segments(&self.tokens, entry)
     }
 
     /// Scores `entry` for ranking (higher is better). Combines a

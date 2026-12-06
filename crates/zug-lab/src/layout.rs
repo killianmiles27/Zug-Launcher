@@ -182,16 +182,16 @@ pub const TOKEN_ROW_ICON: f32 = 20.0;
 pub const TOKEN_MIN_HIT_TARGET: f32 = 24.0;
 pub const TOKEN_FONT_FAMILY: &str = "Archivo";
 pub const TOKEN_PLACEHOLDER: &str = "Search for apps and commands…";
-// Birch Paper (light) is the default theme, so the dump mirrors `[color]`.
-pub const TOKEN_COLOR_WINDOW_TINT: &str = "#F5F7F3FF";
-pub const TOKEN_COLOR_ACCENT: &str = "#236F58FF";
-pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#236F581A";
-pub const TOKEN_COLOR_ROW_HOVER: &str = "#EDF2ECFF";
-pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#18211EFF";
-pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#5E7169FF";
-pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#5E7169FF";
-pub const TOKEN_COLOR_TAG_BG: &str = "#E9EFE9FF";
-pub const TOKEN_COLOR_TAG_TEXT: &str = "#236F58FF";
+// Mirrors `[color]` in `docs/spec/design-tokens.toml` (Zug Crisp Ice / Midnight Blue tokens).
+pub const TOKEN_COLOR_WINDOW_TINT: &str = "#F4F7FCFF";
+pub const TOKEN_COLOR_ACCENT: &str = "#1D4ED8FF";
+pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#2563EB18";
+pub const TOKEN_COLOR_ROW_HOVER: &str = "#E6EDF7FF";
+pub const TOKEN_COLOR_TEXT_PRIMARY: &str = "#0F172AFF";
+pub const TOKEN_COLOR_TEXT_SECONDARY: &str = "#475569FF";
+pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#475569FF";
+pub const TOKEN_COLOR_TAG_BG: &str = "#E4ECF7FF";
+pub const TOKEN_COLOR_TAG_TEXT: &str = "#1D4ED8FF";
 
 // Geometry inside the window (logical px). Window padding and every gap
 // take `layout.spacing` values (4/8/12/16/24), so the dump stays on the

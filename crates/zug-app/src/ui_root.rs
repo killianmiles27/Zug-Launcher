@@ -9,15 +9,16 @@
 //!   can never collide with the `Quick AI  Tab` chip (which dims while the
 //!   query is non-empty).
 //! * **Result list** — scrollable, 40 px rows on `radii.card`; the selected
-//!   row is `palette.accent_soft` + a full 1 px `palette.accent_border`,
-//!   hover is `palette.row_hover`, and the title weight is constant (no
-//!   width jitter when the selection moves). A row whose type tag merely
-//!   repeats its section header (`Application` under `Applications`) drops
-//!   the tag.
+//!   row is a borderless soft `palette.accent_soft` pill (Raycast parity,
+//!   `docs/reference/raycast-hq/01-root-search-dark.png`), hover is the
+//!   separate `palette.row_hover` wash, and the title weight is constant
+//!   (no width jitter when the selection moves). Every row keeps its
+//!   right-aligned type tag (`Application`, `Command`, `Files`) exactly
+//!   like Raycast — it is the row's type column, not a section echo.
 //! * **Empty state** — no section header is invented for an empty list.
-//!   A calm Newsreader line says what failed and what to try instead, and
-//!   the footer's `Open`/`Actions` affordances dim because there is nothing
-//!   to open.
+//!   A calm Archivo line (`tokens.type_.family`, never the serif slot)
+//!   says what failed and what to try instead, and the footer's
+//!   `Open`/`Actions` affordances dim because there is nothing to open.
 //! * **Footer** — `palette.rail` under a 1 px `palette.divider`, Saturn mark
 //!   plus the toast with a semantic dot on the left, crisp JetBrains Mono
 //!   keycaps (`Enter`, `Ctrl`, `K`) on the right. Raw internal ids never
@@ -29,8 +30,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    div, img, px, svg, Div, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled,
+    div, img, px, svg, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled,
 };
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
@@ -63,7 +64,7 @@ pub fn root_shell(
         .child(result_list(snapshot, desktop_state))
         .child(footer(toast_text, selected_row, snapshot.actions_open));
     if snapshot.actions_open {
-        shell = shell.child(ui_actions::action_panel(snapshot));
+        shell = shell.child(ui_actions::action_panel(snapshot, ""));
     }
     shell
 }
@@ -394,7 +395,6 @@ pub fn result_list(
                 index,
                 index == snapshot.selection,
                 &snapshot.query,
-                title,
                 desktop_state.clone(),
             ));
             index += 1;
@@ -426,7 +426,6 @@ pub fn result_list(
             index,
             index == snapshot.selection,
             &snapshot.query,
-            title,
             desktop_state.clone(),
         ));
         index += 1;
@@ -434,7 +433,7 @@ pub fn result_list(
     list
 }
 
-/// Calm Newsreader empty state: what missed, and the two ways forward.
+/// Calm Archivo empty state: what missed, and the two ways forward.
 fn empty_results(query: &str) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
@@ -456,7 +455,7 @@ fn empty_results(query: &str) -> impl IntoElement {
             div()
                 .max_w_full()
                 .truncate()
-                .font_family(tokens.type_.family_serif.clone())
+                .font_family(tokens.type_.family.clone())
                 .text_size(px(20.0))
                 .font_weight(FontWeight(500.0))
                 .text_color(gpui_color(palette.ink))
@@ -577,7 +576,12 @@ pub fn fit_text(text: &str, ceiling_px: f32, font_size: f32) -> String {
 /// Whether `tag` merely repeats `section`: equal after trimming/case, or the
 /// singular of a plural section (`Command` under `Commands`,
 /// `Application` under `Applications`, `Windows Settings` under
-/// `Windows Settings`). Such a tag is noise and is not painted.
+/// `Windows Settings`).
+///
+/// Kept as the pure predicate the shell used to strip tags with. The root
+/// list no longer strips anything: Raycast paints a right-aligned type tag
+/// on every row (`docs/reference/raycast-hq/01-root-search-dark.png`), and
+/// that type column is exactly what the redundant-tag rule removed.
 pub fn redundant_tag(tag: &str, section: &str) -> bool {
     let tag = tag.trim().to_lowercase();
     let section = section.trim().to_lowercase();
@@ -592,7 +596,8 @@ pub fn redundant_tag(tag: &str, section: &str) -> bool {
         .is_some_and(|singular| singular == tag)
 }
 
-/// Desktop-only click: selects the row in the shared state.
+/// Desktop-only click: an unselected row selects itself, and clicking the
+/// already-selected row runs its primary action.
 ///
 /// `None` in lab/standalone (handler never attached), so lab layout
 /// dumps and ui-lint keep the rows non-interactive.
@@ -600,16 +605,21 @@ fn with_desktop_click(
     row_div: Div,
     desktop_state: &Option<Arc<LabAppState>>,
     index: usize,
+    selected: bool,
 ) -> gpui::Stateful<Div> {
-    if let Some(state) = desktop_state.as_ref() {
-        let state = Arc::clone(state);
-        row_div
-            .id(("zug-row", index))
-            .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                let _ = state.select(index);
-            })
+    let Some(state) = desktop_state.as_ref() else {
+        return row_div.id(("zug-row", index));
+    };
+    let state = Arc::clone(state);
+    let row_div = row_div.id(("zug-row", index));
+    if selected {
+        row_div.on_click(move |_, _, _| {
+            let _ = state.press_key("enter");
+        })
     } else {
-        row_div.id(("zug-row", index))
+        row_div.on_click(move |_, _, _| {
+            let _ = state.select(index);
+        })
     }
 }
 
@@ -620,7 +630,6 @@ fn list_row(
     index: usize,
     selected: bool,
     query: &str,
-    section_title: &str,
     desktop_state: Option<Arc<LabAppState>>,
 ) -> gpui::Stateful<Div> {
     if row.tag == "Calculator" {
@@ -628,23 +637,27 @@ fn list_row(
             ui_calc::calculator_card(row, selected, query),
             &desktop_state,
             index,
+            selected,
         )
     } else {
         with_desktop_click(
-            result_row(row, selected, query, section_title),
+            result_row(row, selected, query),
             &desktop_state,
             index,
+            selected,
         )
     }
 }
 
 /// One 40 px result row: single horizontal line (DESK-03, Raycast
-/// parity) — icon, `Title` + inline `Subtitle`, unboxed type label.
+/// parity) — icon, `Title` + inline `Subtitle`, right-aligned type tag.
 ///
-/// Selection is a full `radii.card` pill: `palette.accent_soft` fill plus a
-/// complete 1 px `palette.accent_border`; hover is the separate
-/// `palette.row_hover` wash, so the two states can never be confused.
-fn result_row(row: &Row, selected: bool, query: &str, section_title: &str) -> Div {
+/// Selection is a clean borderless `radii.card` pill: `palette.accent_soft`
+/// fill only, no 1 px neon rim (Raycast draws a soft translucent highlight,
+/// never an outline). Hover is the separate `palette.row_hover` wash, so the
+/// two states can never be confused, and both boxes stay exactly the same
+/// size because neither adds a border.
+fn result_row(row: &Row, selected: bool, query: &str) -> Div {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -659,10 +672,8 @@ fn result_row(row: &Row, selected: bool, query: &str, section_title: &str) -> Di
         .px(px(layout.spacing[2]))
         .rounded(px(tokens.radii.card));
     if selected {
-        row_div = row_div
-            .bg(gpui_color(palette.accent_soft))
-            .border(px(glass::hairline_thickness()))
-            .border_color(gpui_color(palette.accent_border));
+        // Soft translucent blue pill, no border: the highlight is the fill.
+        row_div = row_div.bg(gpui_color(palette.accent_soft));
     } else {
         row_div = row_div.hover(|s| s.bg(gpui_color(palette.row_hover)));
     }
@@ -690,17 +701,24 @@ fn result_row(row: &Row, selected: bool, query: &str, section_title: &str) -> Di
     } else {
         icons::row_icon_tile(row)
     };
-    // The type column is user-facing: a row's internal kind slug (`files`,
-    // `apps`, `ai`) is shown as its human label, and a label that just
-    // repeats the section header is dropped.
+    // The type column is user-facing (`files` → `Files`, `apps` →
+    // `Applications`). Every row keeps it, right-aligned, like Raycast: the
+    // tag is the row's type, not an echo of the section header.
     let tag = tag_label(&row.tag);
-    let show_tag = !tag.is_empty() && !redundant_tag(&tag, section_title);
     let mut row_div = row_div
         .child(icon)
         .child(result_middle(row, selected, query));
-    if show_tag {
+    if !tag.is_empty() {
+        // `flex_1` + `justify_end` pins the tag to the row's right edge, so
+        // the type column is a true column across every section.
         row_div = row_div.child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex_shrink_0()
                 .text_size(px(tag_style.size))
                 .font_weight(FontWeight(tag_style.weight as f32))
@@ -709,6 +727,7 @@ fn result_row(row: &Row, selected: bool, query: &str, section_title: &str) -> Di
                 } else {
                     palette.muted
                 }))
+                .truncate()
                 .child(tag),
         );
     }
@@ -1041,12 +1060,16 @@ mod tests {
         assert_eq!(tag_label("Windows Settings"), "Windows Settings");
         // A lower-case kind slug is title-cased, never leaked verbatim.
         assert_eq!(tag_label("whatever"), "Whatever");
-        // `apps` displays as `Applications`, so it hides under that section.
+        // `apps` displays as `Applications` — the predicate still reports
+        // the echo even though the list now keeps the tag on every row.
         assert!(redundant_tag(&tag_label("apps"), "Applications"));
     }
 
     #[test]
-    fn redundant_tags_are_hidden_under_their_own_section() {
+    fn redundant_tags_are_detected_but_never_stripped_from_the_list() {
+        // The predicate still answers "does this tag echo its section?",
+        // but the root list paints the tag on every row (Raycast parity:
+        // `Application` / `Command` are the right-aligned type column).
         assert!(redundant_tag("Application", "Applications"));
         assert!(redundant_tag("Command", "Commands"));
         assert!(redundant_tag("Windows Settings", "Windows Settings"));
@@ -1055,6 +1078,12 @@ mod tests {
         assert!(!redundant_tag("Calculator", "Commands"));
         assert!(!redundant_tag("", "Commands"));
         assert!(!redundant_tag("Command", ""));
+        // Every row keeps a type tag, so `tag_label` must never return an
+        // empty string for a row that has a tag at all.
+        let row = test_row("glaze", "Application");
+        assert_eq!(tag_label(&row.tag), "Application");
+        let _ = result_row(&row, true, "");
+        let _ = result_row(&row, false, "");
     }
 
     #[test]

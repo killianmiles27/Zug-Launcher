@@ -11,6 +11,94 @@ pub use zug_platform::hotkey::{
     describe_conflict, HotkeyDef, HotkeyError, HotkeyHandle, HotkeyTrigger, RegistrationKind,
 };
 
+/// Virtual key for the Space bar (`VK_SPACE`), the default launcher chord's key.
+const VK_SPACE: u32 = 0x0020;
+
+/// Parses a config chord such as `"Alt+Space"` into a [`HotkeyDef`].
+///
+/// Accepts the same segment spellings as the settings UI and the command
+/// hotkey parser (`Ctrl`/`Control`, `Alt`, `Shift`, `Win`/`Super`/`Meta`),
+/// case-insensitively, in any order. Only the key names a launcher chord
+/// realistically uses are understood; anything unknown returns `None` so the
+/// caller can fall back to `Alt+Space` rather than install a dead chord.
+pub fn parse_launcher_chord(chord: &str) -> Option<HotkeyDef> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    let mut key: Option<u32> = None;
+    for part in chord.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" | "meta" => win = true,
+            other => {
+                if key.is_some() {
+                    return None;
+                }
+                key = Some(vk_for_key_name(other)?);
+            }
+        }
+    }
+    let vk = key?;
+    // A chord with no modifier would swallow a bare key system-wide.
+    if !(ctrl || alt || shift || win) {
+        return None;
+    }
+    Some(HotkeyDef {
+        ctrl,
+        alt,
+        shift,
+        win,
+        vk,
+        no_repeat: true,
+    })
+}
+
+/// Virtual key for the key segment of a launcher chord (lowercase input).
+fn vk_for_key_name(name: &str) -> Option<u32> {
+    let named = match name {
+        "space" | "spacebar" => Some(VK_SPACE),
+        "tab" => Some(0x09),
+        "enter" | "return" => Some(0x0D),
+        "backspace" => Some(0x08),
+        "escape" | "esc" => Some(0x1B),
+        "grave" | "backtick" => Some(0xC0),
+        "semicolon" => Some(0xBA),
+        "quote" => Some(0xDE),
+        "comma" => Some(0xBC),
+        "period" => Some(0xBE),
+        "slash" => Some(0xBF),
+        "minus" => Some(0xBD),
+        "equals" => Some(0xBB),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    // A single alphanumeric is its own virtual key (`A` = 0x41, `1` = 0x31).
+    if name.len() == 1 {
+        let byte = name.as_bytes()[0].to_ascii_uppercase();
+        return byte.is_ascii_alphanumeric().then_some(u32::from(byte));
+    }
+    // F1..=F24.
+    let digits = name.strip_prefix('f')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse::<u32>().ok()?;
+    (1..=24).contains(&n).then_some(0x70 + n - 1)
+}
+
 /// Live state of the app-level hotkey slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HotkeyStatus {
@@ -34,13 +122,48 @@ impl AppHotkey {
     /// delegates to `zug_platform::hotkey::register_launcher_hotkey` and maps
     /// the outcome.
     pub fn try_install() -> Self {
+        Self::try_install_def(HotkeyDef::launcher_default())
+    }
+
+    /// Installs the launcher hotkey the user configured in `config.toml`.
+    ///
+    /// Reads `snapshot.app.hotkey` (CORE-22's "Open Zug hotkey" setting) and
+    /// falls back to the default `Alt+Space` when it is empty, `"none"`, or
+    /// not a launcher chord we can parse — a bad edit should never leave the
+    /// launcher unreachable. Lab mode short-circuits exactly like
+    /// [`AppHotkey::try_install`].
+    pub fn try_install_from_config(snapshot: &zug_config::ConfigSnapshot) -> Self {
+        let configured = snapshot.app.hotkey.trim();
+        let def = if configured.is_empty()
+            || configured.eq_ignore_ascii_case("none")
+            || configured.eq_ignore_ascii_case("off")
+        {
+            HotkeyDef::launcher_default()
+        } else {
+            match parse_launcher_chord(configured) {
+                Some(def) => def,
+                None => {
+                    eprintln!(
+                        "zug: hotkey `{configured}` is not a supported chord; \
+                         falling back to {}",
+                        HotkeyDef::launcher_default().display_name()
+                    );
+                    HotkeyDef::launcher_default()
+                }
+            }
+        };
+        Self::try_install_def(def)
+    }
+
+    /// Installs `def`, mapping the platform outcome to a [`HotkeyStatus`].
+    fn try_install_def(def: HotkeyDef) -> Self {
         if is_lab_suppressed() {
             return Self {
                 handle: None,
                 status: HotkeyStatus::SuppressedInLab,
             };
         }
-        match zug_platform::hotkey::register_launcher_hotkey() {
+        match zug_platform::hotkey::register_hotkey(def) {
             Ok(handle) => {
                 let kind = handle.kind();
                 Self {
@@ -110,6 +233,11 @@ pub fn paused_by_game_mode(
 /// Convenience alias for install call sites.
 pub fn install_launcher_hotkey() -> AppHotkey {
     AppHotkey::try_install()
+}
+
+/// Convenience alias for install call sites that have a config snapshot.
+pub fn install_configured_hotkey(snapshot: &zug_config::ConfigSnapshot) -> AppHotkey {
+    AppHotkey::try_install_from_config(snapshot)
 }
 
 /// The default `Alt+Space` definition this wiring installs.

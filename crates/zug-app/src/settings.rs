@@ -68,6 +68,12 @@ impl SettingsDestination {
 /// per the Settings parity spec — old entries are dropped first.
 const SETTINGS_HISTORY_MAX: usize = 50;
 
+/// Theme labels written to `config.toml` (`light_theme` / `dark_theme`).
+/// These are the names the design system uses for the two Zug palettes:
+/// `Zug Midnight Blue` (dark, default) and `Zug Crisp Ice` (light).
+const LIGHT_THEME_LABEL: &str = "Zug Crisp Ice";
+const DARK_THEME_LABEL: &str = "Zug Midnight Blue";
+
 /// Browser-style history cursor over visited destinations.
 #[derive(Clone, Debug)]
 struct SettingsHistory {
@@ -92,6 +98,10 @@ pub struct SettingsState {
     sidebar_scroll: ScrollHandle,
     pane_scroll: ScrollHandle,
     ai: crate::ai_settings::AiSettingsState,
+    /// Set by the header `×` (and the footer `Esc` hint). The window's
+    /// root view reads it and latches `settings_open` off, using the same
+    /// escape path the keyboard already takes.
+    close_requested: Arc<Mutex<bool>>,
 }
 
 /// Pages that carry real, actionable controls in the Settings sidebar.
@@ -143,7 +153,27 @@ impl SettingsState {
             sidebar_scroll: ScrollHandle::new(),
             pane_scroll: ScrollHandle::new(),
             ai: crate::ai_settings::AiSettingsState::new(),
+            close_requested: Arc::new(Mutex::new(false)),
         }
+    }
+
+    /// Asks the window to close (the `×` in the header). The request is
+    /// latched, never dropped, so a click on a frame where the root view
+    /// is mid-render still closes on the next loop.
+    pub fn request_close(&self) {
+        *self.close_requested.lock().expect("settings close lock") = true;
+    }
+
+    /// Consumes the pending close request (false when nothing was asked).
+    /// Called by the root view on every key/frame tick.
+    pub fn take_close_request(&self) -> bool {
+        let mut requested = self.close_requested.lock().expect("settings close lock");
+        std::mem::replace(&mut *requested, false)
+    }
+
+    /// Whether a close is pending (used by tests and the root render loop).
+    pub fn close_requested(&self) -> bool {
+        *self.close_requested.lock().expect("settings close lock")
     }
 
     /// A snapshot of the view-model (what the components render).
@@ -294,7 +324,8 @@ impl SettingsState {
         *self.error.lock().expect("settings error lock") = None;
     }
 
-    /// The look the window is painted in right now (Birch Paper / Moonlit Pine).
+    /// The look the window is painted in right now (Zug Midnight Blue dark
+    /// / Zug Crisp Ice light).
     pub fn appearance(&self) -> ThemeMode {
         zug_ui::active_theme()
     }
@@ -305,8 +336,8 @@ impl SettingsState {
     pub fn set_appearance(&self, mode: ThemeMode) {
         set_active_theme(mode);
         let (entry, label) = match mode {
-            ThemeMode::Light => ("light-theme", "Birch Paper"),
-            ThemeMode::Dark => ("dark-theme", "Moonlit Pine"),
+            ThemeMode::Light => ("light-theme", LIGHT_THEME_LABEL),
+            ThemeMode::Dark => ("dark-theme", DARK_THEME_LABEL),
         };
         let _ = self.apply(entry, SettingValue::Text(label.to_owned()));
         self.set_notice(format!("Appearance: {label}"));
@@ -520,9 +551,11 @@ fn ui_font(tokens: &Tokens) -> String {
     tokens.type_.family.clone()
 }
 
-/// The editorial face (Newsreader) page titles, prose and empty states use.
-fn serif_font(tokens: &Tokens) -> String {
-    tokens.type_.family_serif.clone()
+/// Page H1 face: the crisp UI sans ([`Tokens::type_.family`], Archivo).
+/// Raycast sets its Settings titles in the UI face at a heavy weight, never
+/// in an editorial serif, so the header reads as launcher chrome.
+fn heading_font(tokens: &Tokens) -> String {
+    ui_font(tokens)
 }
 
 /// The mono face (JetBrains Mono) keycaps, paths and diagnostics use.
@@ -539,6 +572,10 @@ const ROW_PADDING_X: f32 = 12.0;
 
 /// Bottom inset inside the scrollable pane: no card, row or section heading
 /// is ever sliced by the footer, even at the end of the list.
+///
+/// This is deliberately generous (`32 px`, four 8 px steps): the last card on
+/// AI / Launcher / Applications / General carries pills and toggles that a
+/// 16 px inset let the footer's fade sit on top of.
 const PANE_BOTTOM_INSET: f32 = 32.0;
 
 /// The full Settings window: a rail (sidebar) beside the content pane, then
@@ -632,8 +669,41 @@ fn history_button(
     button
 }
 
-/// Navigation row above the page title: back/forward only. The page name is
-/// printed once, as the H1 in [`settings_pane`], never twice.
+/// The `×` that closes Settings. 24 px hit target with a visible button
+/// shape, matching [`history_button`] so the header row reads as one strip.
+fn close_button(state: &SettingsState) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let click_state = state.clone();
+    div()
+        .id("settings-close")
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(24.0))
+        .rounded(px(tokens.radii.control))
+        .border(px(hairline(tokens)))
+        .border_color(gpui_color(palette.border))
+        .bg(gpui_color(palette.card))
+        .text_size(px(15.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(palette.ink))
+        .hover(|style| {
+            style
+                .bg(gpui_color(palette.surface))
+                .border_color(gpui_color(palette.accent_border))
+        })
+        .child("\u{00D7}")
+        .on_click(move |_, window, _| {
+            click_state.request_close();
+            window.refresh();
+        })
+}
+
+/// Navigation row above the page title: back/forward on the left, the
+/// `×` close on the right. The page name is printed once, as the H1 in
+/// [`settings_pane`], never twice.
 fn settings_top_bar(state: &SettingsState) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -668,6 +738,7 @@ fn settings_top_bar(state: &SettingsState) -> impl IntoElement {
                     true,
                 )),
         )
+        .child(close_button(state))
 }
 
 /// Left rail: wordmark, search well and the keyboard-scrollable page list.
@@ -718,7 +789,7 @@ fn sidebar_header() -> impl IntoElement {
 /// edge: content that continues below the fold reads as scrollable instead
 /// of sliced. The last 8 px of the gap are solid `palette.bg`, so a heading
 /// or row that lands there is fully masked instead of ghosting through the
-/// fade (Moonlit Pine's dark bg made text survive a transparent fade).
+/// fade (Zug Midnight Blue's dark bg made text survive a transparent fade).
 fn pane_column(state: &SettingsState) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
@@ -986,15 +1057,15 @@ fn section_label(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
-/// Newsreader page title: the same 22 px / 600 H1 on every Settings page.
+/// Crisp sans page title: the same 22 px / 700 H1 on every Settings page.
 fn page_heading(title: &str) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     div().flex().flex_col().flex_shrink_0().child(
         div()
-            .font_family(serif_font(tokens))
+            .font_family(heading_font(tokens))
             .text_size(px(22.0))
-            .font_weight(FontWeight(600.0))
+            .font_weight(FontWeight(700.0))
             .text_color(gpui_color(palette.ink))
             .child(title.to_string()),
     )
@@ -1040,7 +1111,7 @@ fn grouped_card() -> gpui::Div {
         .overflow_hidden()
 }
 
-/// Neutral card for a page that has no editable rows: a glyph, a Newsreader
+/// Neutral card for a page that has no editable rows: a glyph, a sans
 /// title and body copy, plus a real way out of the dead end.
 fn notice_card(
     icon_path: &'static str,
@@ -1075,7 +1146,7 @@ fn notice_card(
         )
         .child(
             div()
-                .font_family(serif_font(tokens))
+                .font_family(heading_font(tokens))
                 .text_size(px(17.0))
                 .font_weight(FontWeight(600.0))
                 .text_color(gpui_color(palette.ink))
@@ -1115,8 +1186,154 @@ fn notice_card(
     card
 }
 
-/// The one-sentence lead under each page H1. Every page has one, so the
-/// header block (and the rule under it) sits at the same height everywhere.
+/// One built-in command pack on the Extensions page: the embedded glyph,
+/// the pack name and the honest one-line description of what it does.
+struct BuiltinPack {
+    icon: &'static str,
+    name: &'static str,
+    detail: &'static str,
+}
+
+/// The built-in packs that ship inside `zug.exe`. Every row here is real:
+/// these are the source families the launcher already searches and runs, so
+/// the page states what is active instead of pointing at a settings surface
+/// that does not exist.
+const BUILTIN_PACKS: &[BuiltinPack] = &[
+    BuiltinPack {
+        icon: "icons/app-grid.svg",
+        name: "Applications",
+        detail: "Launch every installed app, with frecency-ranked results",
+    },
+    BuiltinPack {
+        icon: "icons/window-split.svg",
+        name: "Window Management",
+        detail: "Move, resize, snap and center the focused window",
+    },
+    BuiltinPack {
+        icon: "icons/clipboard.svg",
+        name: "Clipboard History",
+        detail: "Search recent clips and paste them back",
+    },
+    BuiltinPack {
+        icon: "icons/snippet.svg",
+        name: "Snippets",
+        detail: "Expand saved text with keywords and placeholders",
+    },
+    BuiltinPack {
+        icon: "icons/emoji.svg",
+        name: "Emoji & Symbols",
+        detail: "Find and copy emoji, arrows and symbols",
+    },
+    BuiltinPack {
+        icon: "icons/file.svg",
+        name: "File Search",
+        detail: "Search file names across your indexed drives",
+    },
+    BuiltinPack {
+        icon: "icons/calculator.svg",
+        name: "Calculator",
+        detail: "Evaluate expressions and convert units inline",
+    },
+    BuiltinPack {
+        icon: "icons/sparkles.svg",
+        name: "Quick AI",
+        detail: "Ask your own AI providers from the launcher",
+    },
+];
+
+/// `Extensions` page: the honest overview of what Zug already ships.
+///
+/// Built-in packs are compiled into the binary, so there is nothing to
+/// install or toggle here; the card lists each active pack with its glyph,
+/// and the note under it says exactly that.
+fn extensions_pane(pane: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut packs = grouped_card();
+    let mut first = true;
+    for pack in BUILTIN_PACKS {
+        packs = card_push(
+            packs,
+            &mut first,
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .min_h(px(44.0))
+                .px(px(ROW_PADDING_X))
+                .py(px(layout.spacing[1]))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .size(px(layout.row_icon))
+                        .rounded(px(tokens.radii.control))
+                        .bg(gpui_color(palette.surface))
+                        .child(
+                            svg()
+                                .path(pack.icon)
+                                .size(px(14.0))
+                                .text_color(gpui_color(palette.accent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .gap(px(2.0))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .text_size(px(tokens.type_.row_title.size))
+                                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                                .text_color(gpui_color(palette.ink))
+                                .truncate()
+                                .child(pack.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(tokens.type_.row_subtitle.size))
+                                .text_color(gpui_color(palette.muted))
+                                .truncate()
+                                .child(pack.detail),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .h(px(20.0))
+                        .px(px(layout.spacing[1]))
+                        .rounded(px(tokens.radii.control))
+                        .bg(gpui_color(palette.accent_soft))
+                        .border(px(hairline(tokens)))
+                        .border_color(gpui_color(palette.accent_border))
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.accent))
+                        .child("Built in"),
+                ),
+        );
+    }
+    pane.child(packs).child(
+        div()
+            .px(px(ROW_PADDING_X))
+            .text_size(px(tokens.type_.row_subtitle.size))
+            .text_color(gpui_color(palette.muted))
+            .child(format!(
+                "All {} packs ship inside Zug \u{2014} no installs, no background add-ons.",
+                BUILTIN_PACKS.len()
+            )),
+    )
+}
+
 fn page_lead(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "Startup, the global hotkey, and how Zug looks.",
@@ -1133,7 +1350,7 @@ fn page_lead(page: SettingsPage) -> &'static str {
         SettingsPage::CloudSync => "Keep your Zug settings in step across machines.",
         SettingsPage::Advanced => "Low-level window and search knobs for power users.",
         SettingsPage::Browser => "How Zug hands links to your browser.",
-        SettingsPage::Extensions => "Built-in tools that extend what Zug can do.",
+        SettingsPage::Extensions => "The command packs that ship inside Zug.",
     }
 }
 
@@ -1229,17 +1446,26 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         SettingsPage::Launcher => launcher_pane(state, &model, pane),
         SettingsPage::Applications => applications_pane(state, &model, pane),
         SettingsPage::Ai => ai_pane(state, &model, pane),
+        SettingsPage::Extensions => {
+            let pane = pane
+                .child(page_header(
+                    SettingsPage::Extensions.title(),
+                    Some(page_lead(SettingsPage::Extensions)),
+                ))
+                .child(crate::ui_root::divider());
+            extensions_pane(pane)
+        }
         SettingsPage::About => about_pane(state, pane),
         page => {
             let pane = pane
                 .child(page_header(page.title(), Some(page_lead(page))))
                 .child(crate::ui_root::divider());
             if !VISIBLE_SETTINGS_PAGES.contains(&page) {
-                // Browser / Extensions are deep-linkable but have no rail row;
+                // Browser stays deep-linkable from search but has no rail row;
                 // never leave the user on a blank page with nothing to do.
                 return pane.child(notice_card(
                     page_icon_path(page),
-                    "Managed outside this window",
+                    "Opens in your default browser",
                     page_info(page).unwrap_or("This page has no settings of its own yet."),
                     ("Back to General", state.clone(), SettingsPage::General),
                 ));
@@ -1305,9 +1531,10 @@ fn row_shell(title: &str, description: &str, control: impl IntoElement) -> impl 
         .child(control)
 }
 
-/// Appearance picker: Birch Paper (light) / Moonlit Pine (dark). Clicking a
-/// side switches the process-wide theme immediately — every view repaints
-/// from [`active_palette`] — and persists the choice in `config.toml`.
+/// Appearance picker: Zug Crisp Ice (light) / Zug Midnight Blue (dark).
+/// Clicking a side switches the process-wide theme immediately — every view
+/// repaints from [`active_palette`] — and persists the choice in
+/// `config.toml`.
 fn appearance_row(state: &SettingsState) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
@@ -1324,18 +1551,18 @@ fn appearance_row(state: &SettingsState) -> impl IntoElement {
         .border(px(hairline(tokens)))
         .border_color(gpui_color(palette.border))
         .bg(gpui_color(palette.surface));
-    for (mode, label) in [
-        (ThemeMode::Light, "Birch Paper"),
-        (ThemeMode::Dark, "Moonlit Pine"),
+    for (mode, label, id) in [
+        (ThemeMode::Light, LIGHT_THEME_LABEL, "appearance-crisp-ice"),
+        (
+            ThemeMode::Dark,
+            DARK_THEME_LABEL,
+            "appearance-midnight-blue",
+        ),
     ] {
         let selected = current == mode;
         let click_state = state.clone();
         let mut option = div()
-            .id(if mode == ThemeMode::Dark {
-                "appearance-moonlit-pine"
-            } else {
-                "appearance-birch-paper"
-            })
+            .id(id)
             .flex()
             .items_center()
             .justify_center()
@@ -1371,7 +1598,7 @@ fn appearance_row(state: &SettingsState) -> impl IntoElement {
     }
     row_shell(
         "Appearance",
-        "Birch Paper for daylight, Moonlit Pine after dark",
+        "Zug Crisp Ice for daylight, Zug Midnight Blue after dark",
         picker,
     )
 }
@@ -2063,7 +2290,7 @@ fn page_info(page: SettingsPage) -> Option<&'static str> {
             "Browser behaviour is managed by the system. Zug only opens links in your default browser.",
         ),
         SettingsPage::Extensions => Some(
-            "Extensions are managed by the extensions catalog, not by this window.",
+            "Every pack below is compiled into Zug and always on. Custom extensions are not supported yet.",
         ),
         _ => None,
     }
@@ -2081,8 +2308,8 @@ fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
     match entry_id {
         // The Appearance picker in General owns these two; the row pills stay
         // honest when a deep link opens them from search.
-        "dark-theme" => Some(cycle_text(&["Moonlit Pine"])),
-        "light-theme" => Some(cycle_text(&["Birch Paper"])),
+        "dark-theme" => Some(cycle_text(&[DARK_THEME_LABEL])),
+        "light-theme" => Some(cycle_text(&[LIGHT_THEME_LABEL])),
         "show-on-screen" => Some(cycle_text(&["Cursor", "Primary", "Active"])),
         "root-search-sensitivity" => Some(cycle_text(&["Low", "Medium", "High"])),
         "app-hotkey-action" => Some(cycle_text(&["Toggle Visibility", "Focus Window"])),
@@ -2334,7 +2561,7 @@ mod tests {
         let options = cx.update(|cx| settings_window_options(cx));
         let view = SettingsView::new(store);
         assert_eq!(view.background(), active_palette().bg);
-        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF5F7_F3FF));
+        assert_eq!(gpui_color(view.background()), gpui::rgba(0xF4F7_FCFF));
         let handle = cx
             .update(|cx| cx.open_window(options, |_, cx| cx.new(move |_| view)))
             .expect("open the Settings window headlessly");
@@ -2351,10 +2578,10 @@ mod tests {
         let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Light);
         let (state, dir) = state_in("appearance");
 
-        // Birch Paper is the default look.
+        // Zug Crisp Ice is the light look; the process starts on it here.
         assert_eq!(state.appearance(), ThemeMode::Light);
 
-        // Clicking Moonlit Pine switches the process-wide theme immediately.
+        // Clicking Zug Midnight Blue switches the process-wide theme immediately.
         state.set_appearance(ThemeMode::Dark);
         assert_eq!(zug_ui::active_theme(), ThemeMode::Dark);
         assert_eq!(state.appearance(), ThemeMode::Dark);
@@ -2364,7 +2591,10 @@ mod tests {
             "every view repaints from the active palette"
         );
         assert!(
-            state.notice().unwrap_or_default().contains("Moonlit Pine"),
+            state
+                .notice()
+                .unwrap_or_default()
+                .contains(DARK_THEME_LABEL),
             "footer confirms the switch: {:?}",
             state.notice()
         );
@@ -2375,12 +2605,12 @@ mod tests {
 
         // The choice survives a restart (it is written to config.toml).
         let reopened = ConfigStore::new(&dir);
-        assert_eq!(reopened.snapshot().app.dark_theme, "Moonlit Pine");
+        assert_eq!(reopened.snapshot().app.dark_theme, DARK_THEME_LABEL);
 
         state.set_appearance(ThemeMode::Light);
         assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
         let reopened = ConfigStore::new(&dir);
-        assert_eq!(reopened.snapshot().app.light_theme, "Birch Paper");
+        assert_eq!(reopened.snapshot().app.light_theme, LIGHT_THEME_LABEL);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

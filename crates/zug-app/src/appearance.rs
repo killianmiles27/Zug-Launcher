@@ -457,13 +457,13 @@ mod tests {
         assert_eq!(palette.theme, EffectiveTheme::Dark);
         assert_eq!(palette.palette, expected);
         assert_eq!(palette.window_tint, expected.bg);
-        assert_eq!(palette.window_tint.to_hex(), 0x0B11_10FF);
+        assert_eq!(palette.window_tint.to_hex(), 0x0B12_20FF);
         assert_eq!(palette.text_primary, expected.ink);
         assert_eq!(palette.text_secondary, expected.muted);
         assert_eq!(palette.text_tertiary, expected.muted);
         assert_eq!(palette.accent_soft, expected.accent_soft);
-        assert_eq!(palette.window_tint.to_hex(), 0x0B11_10FF);
-        assert_eq!(palette.text_primary.to_hex(), 0xECF3_F0FF);
+        assert_eq!(palette.window_tint.to_hex(), 0x0B12_20FF);
+        assert_eq!(palette.text_primary.to_hex(), 0xF1F5_F9FF);
         // Resolved from System + dark system agrees with the pin.
         assert_eq!(
             resolve_palette(ThemePreference::System, true),
@@ -484,8 +484,8 @@ mod tests {
         assert_eq!(palette.palette, expected);
         assert_eq!(palette.window_tint, expected.bg);
         assert_eq!(palette.text_primary, expected.ink);
-        assert_eq!(palette.window_tint.to_hex(), 0xF5F7_F3FF);
-        assert_eq!(palette.text_primary.to_hex(), 0x1821_1EFF);
+        assert_eq!(palette.window_tint.to_hex(), 0xF4F7_FCFF);
+        assert_eq!(palette.text_primary.to_hex(), 0x0F17_2AFF);
         assert_eq!(theme_mode(EffectiveTheme::Light), ThemeMode::Light);
         // Light primary text must be dark (readable on the light canvas)
         // and the light canvas itself must be light — luminance check.

@@ -147,6 +147,90 @@ pub fn placement_for(work_area: WorkArea, dpi: u32) -> PlacedRect {
     placement_for_size(work_area, dpi, logical_w, logical_h, top_fraction())
 }
 
+/// User scale factor clamped to the supported 50%..=200% range.
+pub fn clamp_scale_pct(scale_pct: u32) -> u32 {
+    scale_pct.clamp(50, 200)
+}
+
+/// Token placement at monitor `dpi` with a user size scale (`100` = token
+/// size). The scale multiplies the logical size before the DPI conversion,
+/// so it composes with per-monitor DPI instead of replacing it.
+pub fn placement_for_work_area_scaled(work_area: WorkArea, dpi: u32, scale_pct: u32) -> PlacedRect {
+    let factor = clamp_scale_pct(scale_pct) as f32 / 100.0;
+    let (logical_w, logical_h) = logical_size();
+    placement_for_size(
+        work_area,
+        dpi,
+        logical_w * factor,
+        logical_h * factor,
+        top_fraction(),
+    )
+}
+
+/// Resolve a [`MonitorTarget`] against an explicit monitor set.
+///
+/// Split out from [`placement_for_target_scaled`] so the scale math can be
+/// unit-tested with fake monitors on any host. Returns the work area and its
+/// monitor DPI.
+pub fn resolve_target_monitor(
+    target: MonitorTarget,
+    cursor: Option<monitor::Point>,
+    foreground: Option<monitor::Point>,
+    monitors: &[monitor::MonitorInfo],
+) -> Option<(WorkArea, u32)> {
+    let work_area =
+        monitor::resolve_work_area(target, cursor, foreground, monitors).or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())
+                .map(|m| m.work_area)
+        })?;
+    let dpi = monitors
+        .iter()
+        .find(|m| m.work_area == work_area)
+        .map(|m| m.dpi)
+        .unwrap_or(96);
+    Some((work_area, dpi))
+}
+
+/// Placement on `target`'s screen with an explicit monitor set (testable).
+pub fn placement_for_target_scaled_with(
+    target: MonitorTarget,
+    scale_pct: u32,
+    cursor: Option<monitor::Point>,
+    foreground: Option<monitor::Point>,
+    monitors: &[monitor::MonitorInfo],
+) -> io::Result<PlacedRect> {
+    let (work_area, dpi) = resolve_target_monitor(target, cursor, foreground, monitors)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no monitor available"))?;
+    Ok(placement_for_work_area_scaled(work_area, dpi, scale_pct))
+}
+
+/// Placement on the [`MonitorTarget`] screen at the user scale percentage.
+///
+/// `scale_pct` is clamped to `50..=200`. Errors with [`io::ErrorKind::NotFound`]
+/// when no monitor exists at all (non-Windows hosts without a live query).
+pub fn placement_for_target_scaled(
+    target: MonitorTarget,
+    scale_pct: u32,
+) -> io::Result<PlacedRect> {
+    let monitors = monitor::all_monitors();
+    if monitors.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no monitor available",
+        ));
+    }
+    placement_for_target_scaled_with(
+        target,
+        scale_pct,
+        monitor::cursor_position(),
+        monitor::foreground_origin(),
+        &monitors,
+    )
+}
+
 /// Re-layout after `WM_DPICHANGED`: same rule, new DPI.
 ///
 /// `suggested` is the rect Windows supplied with the message; when it still
@@ -200,33 +284,29 @@ pub fn place_window_on_monitor(
 
 /// Moves `hwnd` onto the [`MonitorTarget`] screen and returns the placement.
 ///
-/// Queries the live monitors in order cursor -> foreground -> primary
-/// (see [`monitor::live_work_area`]) and falls back to the token placement
-/// on the primary work area if the handle lookup fails. `None` when no
-/// monitor exists at all (non-Windows hosts without a live query).
+/// Delegates to [`place_on_target_scaled`] at 100% (token size). `Ok(None)`
+/// replaces that function's `NotFound` so non-Windows hosts keep working.
 pub fn place_on_target(hwnd: isize, target: MonitorTarget) -> io::Result<Option<PlacedRect>> {
-    let monitors = monitor::all_monitors();
-    if monitors.is_empty() {
-        return Ok(None);
+    match place_on_target_scaled(hwnd, target, 100) {
+        Ok(rect) => Ok(Some(rect)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let cursor = monitor::cursor_position();
-    let foreground = monitor::foreground_origin();
-    let fallback = monitors
-        .iter()
-        .find(|m| m.is_primary)
-        .map(|m| m.work_area)
-        .or_else(|| monitors.first().map(|m| m.work_area));
-    let work_area =
-        match monitor::resolve_work_area(target, cursor, foreground, &monitors).or(fallback) {
-            Some(area) => area,
-            None => return Ok(None),
-        };
-    let dpi = monitors
-        .iter()
-        .find(|m| m.work_area == work_area)
-        .map(|m| m.dpi)
-        .unwrap_or(96);
-    place_window_on_monitor(hwnd, work_area, dpi).map(Some)
+}
+
+/// Moves `hwnd` onto `target`'s screen at `scale_pct` and returns the rect.
+///
+/// `scale_pct` is clamped to `50..=200`; the rect is computed with the same
+/// centering/clamping rule as [`placement_for`], then moved through
+/// [`zug_platform::monitor::move_window_physical`] (dry-run aware).
+pub fn place_on_target_scaled(
+    hwnd: isize,
+    target: MonitorTarget,
+    scale_pct: u32,
+) -> io::Result<PlacedRect> {
+    let rect = placement_for_target_scaled(target, scale_pct)?;
+    monitor::move_window_physical(hwnd, rect.x, rect.y, rect.width, rect.height)?;
+    Ok(rect)
 }
 
 #[cfg(test)]
@@ -525,6 +605,154 @@ mod tests {
                 && e.detail.contains("y=229")),
             "dry-run log must show the placement: {entries:?}"
         );
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(false);
+    }
+
+    #[test]
+    fn scale_percent_clamps_and_scales_token_size() {
+        let work = primary_96();
+        // 100% is exactly the token placement.
+        assert_eq!(
+            placement_for_work_area_scaled(work, 96, 100),
+            placement_for(work, 96)
+        );
+        // 150%: 750x474 -> 1125x711, still centered at 22%.
+        let at_150 = placement_for_work_area_scaled(work, 96, 150);
+        assert_eq!((at_150.width, at_150.height), (1125, 711));
+        assert_eq!(at_150.x, (1920 - 1125) / 2);
+        assert!(at_150.is_inside(work));
+        // Clamp: 10% -> 50%, 400% -> 200%.
+        assert_eq!(clamp_scale_pct(10), 50);
+        assert_eq!(clamp_scale_pct(400), 200);
+        assert_eq!(clamp_scale_pct(125), 125);
+        let at_50 = placement_for_work_area_scaled(work, 96, 10);
+        assert_eq!((at_50.width, at_50.height), (375, 237));
+        let at_200 = placement_for_work_area_scaled(work, 96, 400);
+        assert_eq!((at_200.width, at_200.height), (1500, 948));
+        // Scale composes with DPI: 150% scale on a 150% monitor means
+        // 750*1.5 = 1125 logical -> 1688 physical, 474*1.5 = 711 -> 1067.
+        let mixed = placement_for_work_area_scaled(WorkArea::new(1920, 0, 3360, 900), 144, 150);
+        assert_eq!((mixed.width, mixed.height), (1688, 1067));
+        assert_eq!(mixed.x, 1920, "wider than work area pins to left");
+        assert_eq!(mixed.y, 0, "taller than work area pins to top");
+    }
+
+    #[test]
+    fn target_scaled_placement_uses_target_monitor_and_scale() {
+        let monitors = [
+            monitor::MonitorInfo::fake(WorkArea::new(0, 0, 1920, 1040), true, 96),
+            monitor::MonitorInfo::fake(WorkArea::new(1920, 0, 3360, 900), false, 96),
+        ];
+        // Cursor on the secondary, 120%: 750 -> 900 wide, 474 -> 569 tall.
+        let rect = placement_for_target_scaled_with(
+            MonitorTarget::Cursor,
+            120,
+            Some(Point::new(2500, 300)),
+            None,
+            &monitors,
+        )
+        .expect("secondary target resolves");
+        assert_eq!((rect.width, rect.height), (900, 569));
+        assert_eq!(rect.x, 1920 + (1440 - 900) / 2);
+        assert!(rect.is_inside(WorkArea::new(1920, 0, 3360, 900)));
+        // Primary target at 100% matches the plain token placement.
+        let rect = placement_for_target_scaled_with(
+            MonitorTarget::Primary,
+            100,
+            Some(Point::new(2500, 300)),
+            None,
+            &monitors,
+        )
+        .expect("primary target resolves");
+        assert_eq!(rect, placement_for(primary_96(), 96));
+        // No monitors at all is NotFound.
+        let error = placement_for_target_scaled_with(MonitorTarget::Primary, 100, None, None, &[])
+            .expect_err("no monitors is an error");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn place_on_target_delegates_at_100_percent() {
+        let _guard = crate::lab::lab_test_guard();
+        struct RestoreLab(bool);
+        impl Drop for RestoreLab {
+            fn drop(&mut self) {
+                zug_platform::set_lab_mode(self.0);
+            }
+        }
+        let _restore = RestoreLab(false);
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        // `place_on_target` delegates to `place_on_target_scaled(…, 100)` and
+        // keeps its old contract: `Ok(None)` (never `NotFound`) when the host
+        // has no monitors, otherwise the 100%-scale placement of the primary
+        // work area. Lab mode keeps the fake hwnd away from Win32.
+        let primary = {
+            let monitors = monitor::all_monitors();
+            monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())
+                .copied()
+        };
+        let result = place_on_target(0xDEAD, MonitorTarget::Primary);
+        match (result, primary) {
+            (Ok(Some(rect)), Some(primary)) => assert_eq!(
+                rect,
+                placement_for_work_area_scaled(primary.work_area, primary.dpi, 100),
+                "place_on_target must equal the 100% scaled placement"
+            ),
+            (Ok(None), None) => {}
+            (other, primary) => {
+                panic!("unexpected place_on_target result {other:?} for {primary:?}")
+            }
+        }
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(false);
+    }
+
+    #[test]
+    fn place_on_target_scaled_moves_at_the_scaled_size() {
+        let _guard = crate::lab::lab_test_guard();
+        struct RestoreLab(bool);
+        impl Drop for RestoreLab {
+            fn drop(&mut self) {
+                zug_platform::set_lab_mode(self.0);
+            }
+        }
+        let _restore = RestoreLab(false);
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        // Lab mode records SetWindowPos and never calls Win32, so the fake
+        // hwnd is safe. `place_on_target_scaled` queries live monitors, so
+        // assert the rect against whatever this host reports.
+        let result = place_on_target_scaled(0xC0DE, MonitorTarget::Primary, 150);
+        match result {
+            Ok(rect) => {
+                let primary = {
+                    let monitors = monitor::all_monitors();
+                    monitors
+                        .iter()
+                        .find(|m| m.is_primary)
+                        .or_else(|| monitors.first())
+                        .copied()
+                }
+                .expect("a resolved rect means a monitor exists");
+                assert_eq!(
+                    rect,
+                    placement_for_work_area_scaled(primary.work_area, primary.dpi, 150)
+                );
+                let entries = zug_platform::log().entries();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| e.api == "SetWindowPos" && e.detail.contains("0xC0DE")),
+                    "dry-run log must show the scaled move: {entries:?}"
+                );
+            }
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        }
         zug_platform::log().clear();
         zug_platform::set_lab_mode(false);
     }

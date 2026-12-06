@@ -475,9 +475,19 @@ fn desktop_stored_row(scored: ScoredItem) -> LabRow {
 }
 
 fn wm_search_item(command: WmCommand) -> SearchItem {
+    let mut keywords: Vec<String> = command
+        .keywords
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
+    for word in wm_extra_keywords(&command) {
+        if !keywords.iter().any(|existing| existing == word) {
+            keywords.push((*word).to_owned());
+        }
+    }
     SearchItem::new(command.id, command.title, ItemKind::Command)
         .subtitle(command.subtitle)
-        .keywords(command.keywords.iter().map(|word| (*word).to_owned()))
+        .keywords(keywords)
         .aliases(command.aliases.iter().map(|word| (*word).to_owned()))
         .frecency(0.45)
         .popularity_prior(0.03)
@@ -552,7 +562,19 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
         SearchItem::new("search-files", "Search Files", ItemKind::Command)
             .subtitle("Find files by name")
             .keywords(
-                ["search files", "find files", "file search", "files"]
+                [
+                    "search files",
+                    "find files",
+                    "file search",
+                    "files",
+                    "file",
+                    "open file",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["find a file", "open a file", "locate file"]
                     .iter()
                     .map(|word| (*word).to_owned()),
             )
@@ -660,6 +682,28 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
         )
         .frecency(0.60)
         .popularity_prior(0.04),
+        // WIN-17: the fuzzy window switcher is also a built-in so the
+        // row survives catalogs assembled without the full WM list.
+        // (`DesktopCatalog::assemble` dedupes by id, keeping the WM row.)
+        SearchItem::new("switch-windows", "Switch Windows", ItemKind::Command)
+            .subtitle("Window Management")
+            .keywords(
+                ["switch", "windows", "alt tab", "focus"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                [
+                    "switch windows",
+                    "window switcher",
+                    "alt tab",
+                    "focus window",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.04),
         SearchItem::new("quit-zug", "Quit Zug", ItemKind::Command)
             .subtitle("Exit Zug Launcher")
             .keywords(
@@ -670,6 +714,31 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
             .frecency(0.50)
             .popularity_prior(0.05),
     ]
+}
+
+/// Window-management keywords added on top of each [`WmCommand`]'s own
+/// keyword list, so `window left`, `left half` and `snap left` all reach
+/// their row even when the WM command only carries single words.
+fn wm_extra_keywords(command: &WmCommand) -> &'static [&'static str] {
+    match command.id {
+        "window-left-half" => &["window left", "left half", "snap left", "move left"],
+        "window-right-half" => &["window right", "right half", "snap right", "move right"],
+        "maximize-window" => &["maximize window", "make full", "full screen window"],
+        "center-window" => &[
+            "center window",
+            "window center",
+            "centre window",
+            "move to center",
+        ],
+        "switch-windows" => &[
+            "switch windows",
+            "switch window",
+            "alt tab",
+            "focus",
+            "window switcher",
+        ],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]

@@ -1017,6 +1017,10 @@ impl NotesViewState {
     }
 
     /// Loads `.md` notes from `%LOCALAPPDATA%\Zug\notes` (no-op in dry-run).
+    ///
+    /// On a fresh install the folder and a `Welcome.md` starter note are
+    /// created first, so the Notes view is never dead: an empty notes
+    /// directory gets one note explaining what the view does.
     pub fn reload(&mut self) {
         self.notes.clear();
         if zug_platform::dry_run_enabled() {
@@ -1025,6 +1029,7 @@ impl NotesViewState {
         let Some(dir) = notes_dir() else {
             return;
         };
+        seed_notes_dir(&dir);
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return;
         };
@@ -1085,6 +1090,34 @@ impl NotesViewState {
 fn notes_dir() -> Option<std::path::PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
     Some(std::path::PathBuf::from(local).join("Zug").join("notes"))
+}
+
+/// Body of the `Welcome.md` note seeded into an empty notes folder.
+const WELCOME_NOTE: &str = "# Welcome to Zug Notes\n\n\
+This file lives in `%LOCALAPPDATA%\\Zug\\notes`. Every `.md` file in that \
+folder shows up in Zug's Notes browser, searchable by title and body.\n\n\
+- Drop more `.md` files in the folder to add notes.\n\
+- Press `Ctrl+N` in Zug to create a new note.\n\
+- `Enter` copies the selected note to the clipboard.\n";
+
+/// Creates `dir` when missing and writes a `Welcome.md` starter note when
+/// the folder holds no markdown yet. Never panics: an unwritable folder
+/// just leaves the view empty.
+pub(crate) fn seed_notes_dir(dir: &std::path::Path) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let has_markdown = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("md"))
+        })
+        .unwrap_or(false);
+    if has_markdown {
+        return;
+    }
+    let _ = std::fs::write(dir.join("Welcome.md"), WELCOME_NOTE);
 }
 
 /// Snippets sub-view state (SNIP-03).
@@ -1172,6 +1205,8 @@ pub struct ClipboardRow {
     pub title: String,
     /// `Source App · Kind` subtitle.
     pub subtitle: String,
+    /// Capture time (Unix ms); 0 when the store did not report one.
+    pub captured_at_ms: i64,
 }
 
 /// Clipboard History sub-view state (CLIP-04/05): the filter query
@@ -1242,6 +1277,7 @@ pub fn clipboard_rows(store: &zug_clip::ClipboardStore, query: &str) -> Vec<Clip
             id: item.id.clone(),
             title: item.display_title(),
             subtitle: format!("{} | {}", item.source_app, item.kind.label()),
+            captured_at_ms: item.captured_at_ms,
         })
         .collect()
 }
@@ -2048,6 +2084,35 @@ fn is_printable(c: char) -> bool {
 mod tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[test]
+    fn notes_seed_creates_folder_and_welcome_note_once() {
+        // WINT-13: a fresh install is never a dead Notes view.
+        let root = std::env::temp_dir().join(format!(
+            "zug-notes-seed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let dir = root.join("Zug").join("notes");
+        let _ = std::fs::remove_dir_all(&root);
+        seed_notes_dir(&dir);
+        assert!(dir.is_dir(), "the notes folder is created");
+        let welcome = dir.join("Welcome.md");
+        let body = std::fs::read_to_string(&welcome).expect("Welcome.md is written");
+        assert!(body.contains("Zug Notes"), "{body}");
+        assert!(
+            zug_win::notes::analyze_markdown("Welcome.md", &body).title == "Welcome to Zug Notes"
+        );
+        // User content is never overwritten, and the seed stops at one note.
+        std::fs::write(&welcome, "# Mine\n").expect("rewrite");
+        seed_notes_dir(&dir);
+        assert_eq!(
+            std::fs::read_to_string(&welcome).expect("read"),
+            "# Mine\n",
+            "an existing note is left alone"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn plain(key: &str) -> Keystroke {
         Keystroke {

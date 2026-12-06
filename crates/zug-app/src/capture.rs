@@ -305,6 +305,14 @@ mod windows_capture {
         }
     }
 
+    /// How long one repaint-and-wait round asks the render loop to answer
+    /// before the caller gets to poke it again.
+    const STALE_RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(120);
+    /// Bounded retry count for a stale frame: five rounds of 120 ms stay
+    /// inside the 1 s a `zugctl shot` may reasonably block, and a frozen
+    /// window fails loudly instead of writing the same PNG forever.
+    const STALE_RETRY_ROUNDS: usize = 5;
+
     pub fn shot(params: &ShotParams) -> Result<ShotResult, String> {
         let (width, height) = capture::output_size(params.scale).ok_or("invalid scale")?;
         let cache = frame().0.lock().map_err(|_| "capture cache poisoned")?;
@@ -315,29 +323,30 @@ mod windows_capture {
             })
             .map_err(|_| "capture cache poisoned")?;
         let requested_generation = DIRTY_GEN.load(Ordering::Acquire);
-        let (mut cache, waited) = frame()
-            .1
-            .wait_timeout_while(cache, std::time::Duration::from_millis(250), |frame| {
-                frame.generation < requested_generation
-            })
-            .map_err(|_| "capture cache poisoned")?;
-        if waited.timed_out() {
-            // A Present can land just after the first deadline: give the
-            // render loop one more short window before settling for the
-            // previous frame.
-            let (next, still_stale) = frame()
+        let mut cache = cache;
+        let mut rounds = 0;
+        while cache.generation < requested_generation {
+            if rounds >= STALE_RETRY_ROUNDS {
+                return Err(format!(
+                    "lab capture is stale: frame generation {} < requested {} after {rounds} ",
+                    cache.generation, requested_generation
+                ) + "repaint retries (the window is not presenting new frames)");
+            }
+            rounds += 1;
+            // Poke the render loop: the generation only advances when the
+            // window presents, so a paused/parked window needs its own
+            // `mark_dirty` + repaint to answer a capture at all.
+            mark_dirty();
+            let generation = DIRTY_GEN.load(Ordering::Acquire);
+            let (next, _) = frame()
                 .1
-                .wait_timeout_while(cache, std::time::Duration::from_millis(150), |frame| {
-                    frame.generation < requested_generation
+                .wait_timeout_while(cache, STALE_RETRY_WAIT, |frame| {
+                    frame.generation < generation
                 })
                 .map_err(|_| "capture cache poisoned")?;
             cache = next;
-            if still_stale.timed_out() {
-                tracing::warn!(
-                    "lab capture is stale: frame generation {} < requested {}",
-                    cache.generation,
-                    requested_generation
-                );
+            if cache.generation > requested_generation {
+                break;
             }
         }
         let image = cache.image.clone().ok_or("no presented frame available")?;
