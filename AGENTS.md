@@ -297,11 +297,13 @@ Spec issues / follow-ups: <or "none">
 
 ---
 
-## 8. Design quick rules (full list in `docs/spec/design-tokens.toml`)
+## 8. Design quick rules (full list in `DESIGN.md` & `docs/spec/design-tokens.toml`)
 
-- Colours and sizes come only from `zug-ui`, which loads `docs/spec/design-tokens.toml`. Never hard-code a value. Window tint is navy-black `rgba(6,10,22,.72)` over DWM acrylic. Accent is glacier blue `#4C8DFF`. Selected row uses `accent.soft`.
-- The expanded window is 750×474. Search bar 56 px, rows 40 px, footer 40 px, radius 12, spacing in steps of 4/8/12/16/24.
-- Footer layout: the left side shows context or a toast. The right side shows the primary action `↵` | `Actions Ctrl K`. The search bar shows a `Quick AI  Tab` hint on the right.
+- Colours and sizes come only from `zug-ui`, which loads `docs/spec/design-tokens.toml` and exposes `active_palette()`. Never hard-code a value.
+- Two solid, zero-blur themes (`glassBlur = 0px`, `backdrop = none`): **Birch Paper** (light default: `#F5F7F3` canvas, `#236F58` pine-green accent) and **Moonlit Pine** (dark: `#0B1110` canvas, `#4CC9A0` mint-emerald accent). Selected rows use `accent_soft` + a crisp 1 px `accent_border`.
+- Typography (bundled in `assets/fonts/`): **Archivo** for UI lists/controls, **Newsreader** for page H1s, Quick AI prose, calculator answers, and empty states, **JetBrains Mono** for keycaps, expressions, paths, and code. Brand mark is the geometric Saturn emblem (`assets/zug-glyph.svg`).
+- The expanded window is 750×474. Search bar 56 px, rows 40 px, footer 40 px, radii 5/8/10 px, spacing in steps of 4/8/12/16/24.
+- Footer layout: the left side shows context or a toast. The right side shows the primary action `Enter` | `Actions Ctrl K`. The search bar shows a `Quick AI  Tab` hint on the right.
 - Motion: open 110 ms fade+scale, selection slides, compact→expanded height spring 180 ms. All motion is off under reduced motion and in lab (fake clock).
 - Name commands as Verb + Object ("Toggle HDR", "Search Files"). Every command gets keywords and synonyms in its row.
 

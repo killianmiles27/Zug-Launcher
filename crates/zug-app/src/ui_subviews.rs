@@ -766,6 +766,396 @@ pub fn file_shell(
         .child(footer)
 }
 
+/// Emoji & Symbols picker sub-view (WINT-09).
+pub fn emoji_shell(
+    rows: &[desktop_shell::EmojiRow],
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let count = rows.len();
+    let badge = match_badge_label(count, "symbol");
+    let top_bar = subview_top_bar("Search emoji & symbols\u{2026}", query, &badge);
+    let left_text = format!("Emoji & Symbols · {}", match_badge_label(count, "item"));
+    let footer = subview_footer(UiIcon::Sparkles, left_text, "Copy");
+
+    let mut list = div()
+        .id("emoji-picker-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap(px(2.0))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_y_scroll();
+
+    if rows.is_empty() {
+        list = list.child(
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .px(px(layout.spacing[4]))
+                .child(empty_guidance(
+                    "No matching emoji or symbols",
+                    "Try a short keyword like fire, arrow, check, or heart.",
+                )),
+        );
+    }
+
+    for (index, row) in rows.iter().enumerate() {
+        let selected = index == selection;
+        let bg = if selected {
+            gpui_color(palette.accent_soft)
+        } else {
+            gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        };
+        let border = if selected {
+            gpui_color(palette.accent_border)
+        } else {
+            gpui::Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        };
+        list = list.child(
+            div()
+                .id(("emoji-row", index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(layout.spacing[2]))
+                .h(px(layout.row_height))
+                .px(px(layout.spacing[2]))
+                .rounded(px(tokens.radii.card))
+                .bg(bg)
+                .border(px(hairline_px()))
+                .border_color(border)
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(18.0))
+                        .child(row.glyph.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.ink))
+                        .child(row.name.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .text_color(gpui_color(palette.muted))
+                        .child(row.subtitle.clone()),
+                ),
+        );
+    }
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar)
+        .child(hairline())
+        .child(list)
+        .child(hairline())
+        .child(footer)
+}
+
+/// Markdown Notes browser sub-view (WINT-13).
+pub fn notes_shell(
+    notes: &[&zug_win::notes::Note],
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let count = notes.len();
+    let badge = match_badge_label(count, "note");
+    let top_bar = subview_top_bar("Search markdown notes\u{2026}", query, &badge);
+    let left_text = format!("Notes · {}", match_badge_label(count, "note"));
+    let footer = subview_footer(UiIcon::Command, left_text, "Copy Note");
+
+    let body = if notes.is_empty() {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px(px(layout.spacing[4]))
+            .child(empty_guidance(
+                if query.is_empty() {
+                    "No notes yet"
+                } else {
+                    "No matching notes"
+                },
+                "Add .md files to %LOCALAPPDATA%\\Zug\\notes to browse and copy them here.",
+            ))
+    } else {
+        let mut list = div()
+            .id("notes-list")
+            .flex()
+            .flex_col()
+            .w(px(280.0))
+            .gap(px(2.0))
+            .px(px(layout.spacing[1]))
+            .py(px(layout.spacing[1]))
+            .overflow_y_scroll();
+
+        for (index, note) in notes.iter().enumerate() {
+            let selected = index == selection;
+            let bg = if selected {
+                gpui_color(palette.accent_soft)
+            } else {
+                gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            };
+            let border = if selected {
+                gpui_color(palette.accent_border)
+            } else {
+                gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            };
+            let title = if note.title.is_empty() {
+                note.file_name.clone()
+            } else {
+                note.title.clone()
+            };
+            list = list.child(
+                div()
+                    .id(("note-row", index))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .h(px(layout.row_height))
+                    .px(px(layout.spacing[2]))
+                    .rounded(px(tokens.radii.card))
+                    .bg(bg)
+                    .border(px(hairline_px()))
+                    .border_color(border)
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(tokens.type_.row_title.size))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(gpui_color(palette.ink))
+                            .child(title),
+                    ),
+            );
+        }
+
+        let preview_note = notes.get(selection).or_else(|| notes.first());
+        let preview_text = preview_note.map(|n| n.body.clone()).unwrap_or_default();
+        let preview = div()
+            .id("notes-preview")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .p(px(layout.spacing[3]))
+            .overflow_y_scroll()
+            .font_family(tokens.type_.family.clone())
+            .text_size(px(13.0))
+            .text_color(gpui_color(palette.ink))
+            .child(preview_text);
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(vertical_hairline(376.0))
+            .child(preview)
+    };
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar)
+        .child(hairline())
+        .child(body)
+        .child(hairline())
+        .child(footer)
+}
+
+/// Snippets browser sub-view (SNIP-03).
+pub fn snippets_shell(
+    snippets: &[zug_snip::Snippet],
+    query: &str,
+    selection: usize,
+) -> impl IntoElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let count = snippets.len();
+    let badge = match_badge_label(count, "snippet");
+    let top_bar = subview_top_bar("Search snippets by name or keyword\u{2026}", query, &badge);
+    let left_text = format!("Snippets · {}", match_badge_label(count, "snippet"));
+    let footer = subview_footer(UiIcon::Command, left_text, "Copy Expanded");
+
+    let body = if snippets.is_empty() {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px(px(layout.spacing[4]))
+            .child(empty_guidance(
+                if query.is_empty() {
+                    "No snippets saved"
+                } else {
+                    "No matching snippets"
+                },
+                "Add snippets to %LOCALAPPDATA%\\Zug\\snippets.db or import from Raycast.",
+            ))
+    } else {
+        let mut list = div()
+            .id("snippets-list")
+            .flex()
+            .flex_col()
+            .w(px(280.0))
+            .gap(px(2.0))
+            .px(px(layout.spacing[1]))
+            .py(px(layout.spacing[1]))
+            .overflow_y_scroll();
+
+        for (index, snippet) in snippets.iter().enumerate() {
+            let selected = index == selection;
+            let bg = if selected {
+                gpui_color(palette.accent_soft)
+            } else {
+                gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            };
+            let border = if selected {
+                gpui_color(palette.accent_border)
+            } else {
+                gpui::Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            };
+            list = list.child(
+                div()
+                    .id(("snippet-row", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(layout.spacing[1]))
+                    .h(px(layout.row_height))
+                    .px(px(layout.spacing[2]))
+                    .rounded(px(tokens.radii.card))
+                    .bg(bg)
+                    .border(px(hairline_px()))
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(tokens.type_.row_title.size))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(gpui_color(palette.ink))
+                            .child(snippet.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(tokens.type_.family_mono.clone())
+                            .text_size(px(11.0))
+                            .text_color(gpui_color(palette.muted))
+                            .child(snippet.keyword.clone()),
+                    ),
+            );
+        }
+
+        let preview_body = snippets
+            .get(selection)
+            .or_else(|| snippets.first())
+            .map(|s| s.body.clone())
+            .unwrap_or_default();
+        let preview = div()
+            .id("snippets-preview")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .p(px(layout.spacing[3]))
+            .overflow_y_scroll()
+            .font_family(tokens.type_.family_mono.clone())
+            .text_size(px(12.5))
+            .text_color(gpui_color(palette.ink))
+            .child(preview_body);
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(vertical_hairline(376.0))
+            .child(preview)
+    };
+
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar)
+        .child(hairline())
+        .child(body)
+        .child(hairline())
+        .child(footer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

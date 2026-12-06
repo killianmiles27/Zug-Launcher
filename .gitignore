@@ -1,5 +1,8 @@
 target/
 /lab-runs/
 .orca/
+qa/
 
 dist/
+
+.herdr-evidence/

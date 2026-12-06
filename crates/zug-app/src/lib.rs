@@ -72,7 +72,9 @@ use zug_ui::{Rgba, Tokens};
 pub use desktop_shell::{map_key_down, DesktopKeyAction};
 use ui_quick_ai::quick_ai_shell;
 use ui_root::{compact_shell, root_shell};
-use ui_subviews::{clipboard_rows_for, clipboard_shell, file_shell};
+use ui_subviews::{
+    clipboard_rows_for, clipboard_shell, emoji_shell, file_shell, notes_shell, snippets_shell,
+};
 
 /// Window title, also used by the lab layout dump in LAB-02.
 pub const WINDOW_TITLE: &str = "Zug";
@@ -304,6 +306,9 @@ impl LauncherView {
                 sub_view: desktop_shell::ActiveSubView::Root,
                 clipboard: desktop_shell::ClipboardHistoryState::new(),
                 files: desktop_shell::FileSearchState::new(),
+                emoji: desktop_shell::EmojiPickerState::new(),
+                notes: desktop_shell::NotesViewState::new(),
+                snippets: desktop_shell::SnippetsViewState::new(),
             }),
             ..Self::with_window_mode(compact_mode)
         }
@@ -339,6 +344,33 @@ impl LauncherView {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::FileSearch;
             desktop.files.enter(prefill);
+        }
+    }
+
+    /// Opens the inline Emoji & Symbols picker (WINT-09).
+    pub fn open_emoji_picker(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
+            desktop.sub_view = desktop_shell::ActiveSubView::EmojiPicker;
+            desktop.emoji.enter();
+        }
+    }
+
+    /// Opens the inline Markdown Notes browser (WINT-13).
+    pub fn open_notes(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
+            desktop.sub_view = desktop_shell::ActiveSubView::Notes;
+            desktop.notes.enter();
+        }
+    }
+
+    /// Opens the inline Snippets browser (SNIP-03).
+    pub fn open_snippets(&mut self) {
+        if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
+            desktop.sub_view = desktop_shell::ActiveSubView::Snippets;
+            desktop.snippets.enter();
         }
     }
 
@@ -500,6 +532,22 @@ impl LauncherView {
                 self.open_file_search("");
                 (true, None)
             }
+            ExecOutcome::OpenQuickAi => {
+                self.enter_quick_ai("");
+                (true, None)
+            }
+            ExecOutcome::OpenEmojiPicker => {
+                self.open_emoji_picker();
+                (true, None)
+            }
+            ExecOutcome::OpenNotes => {
+                self.open_notes();
+                (true, None)
+            }
+            ExecOutcome::OpenSnippets => {
+                self.open_snippets();
+                (true, None)
+            }
             ExecOutcome::Quit => {
                 quit_requested.store(true, Ordering::Relaxed);
                 (false, None)
@@ -521,6 +569,39 @@ impl LauncherView {
     pub fn focus_desktop(&self, window: &mut Window) {
         if let Some(desktop) = &self.desktop {
             window.focus(&desktop.focus);
+        }
+    }
+
+    /// Updates `compact_mode` live from `config.toml`.
+    pub fn refresh_window_mode(&mut self, compact_mode: bool) {
+        self.window_mode = if compact_mode {
+            window_mode::WindowModeConfig::compact_with_favorites()
+        } else {
+            window_mode::WindowModeConfig::expanded()
+        };
+    }
+
+    /// Logical height (in DIPs) to clip the OS window to for click-through in
+    /// Compact mode, or `None` when the full `750×474` window is active.
+    pub fn visible_clip_height(&self) -> Option<f32> {
+        if self.settings_open {
+            return None;
+        }
+        if let Some(desktop) = &self.desktop {
+            if desktop.sub_view != desktop_shell::ActiveSubView::Root {
+                return None;
+            }
+        }
+        let snapshot = self.app_state.as_ref().map(|s| s.snapshot())?;
+        if snapshot.view != "root" {
+            return None;
+        }
+        if window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
+            == window_mode::WindowMode::Compact
+        {
+            Some(window_mode::target_height(window_mode::WindowMode::Compact))
+        } else {
+            None
         }
     }
 
@@ -823,6 +904,26 @@ impl LauncherView {
             desktop_exec::ExecOutcome::OpenFileSearch => {
                 crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_file_search(&snapshot.query);
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenQuickAi => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                self.enter_quick_ai("");
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenEmojiPicker => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                self.open_emoji_picker();
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenNotes => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                self.open_notes();
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenSnippets => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                self.open_snippets();
                 cx.notify();
             }
             desktop_exec::ExecOutcome::Quit => {
@@ -1142,6 +1243,206 @@ impl LauncherView {
         cx.notify();
     }
 
+    /// Emoji & Symbols sub-view keys (WINT-09).
+    fn handle_emoji_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match action {
+            DesktopKeyAction::Escape => self.enter_root(),
+            DesktopKeyAction::Activate => {
+                let picked = self.desktop.as_mut().and_then(|desktop| {
+                    let rows = desktop.emoji.rows();
+                    let row = rows.get(desktop.emoji.selection)?.clone();
+                    desktop.emoji.record_pick(&row.glyph);
+                    Some(row)
+                });
+                if let Some(row) = picked {
+                    let outcome = {
+                        let guard = exec.lock().expect("desktop exec lock poisoned");
+                        desktop_exec::copy_text_to_clipboard(
+                            &row.glyph,
+                            &format!("{} {}", row.glyph, row.name),
+                            &guard,
+                        )
+                    };
+                    if let desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } = outcome
+                    {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.emoji.pop_char();
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.emoji.rows().len();
+                    desktop.emoji.move_selection(-1, len);
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.emoji.rows().len();
+                    desktop.emoji.move_selection(1, len);
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.emoji.push_text(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Markdown Notes sub-view keys (WINT-13).
+    fn handle_notes_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match action {
+            DesktopKeyAction::Escape => self.enter_root(),
+            DesktopKeyAction::Activate => {
+                let picked = self.desktop.as_ref().and_then(|desktop| {
+                    let filtered = desktop.notes.filtered();
+                    filtered.get(desktop.notes.selection).map(|n| (*n).clone())
+                });
+                if let Some(note) = picked {
+                    let title = if note.title.is_empty() {
+                        note.file_name.clone()
+                    } else {
+                        note.title.clone()
+                    };
+                    let outcome = {
+                        let guard = exec.lock().expect("desktop exec lock poisoned");
+                        desktop_exec::copy_text_to_clipboard(&note.body, &title, &guard)
+                    };
+                    if let desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } = outcome
+                    {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.notes.pop_char();
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.notes.filtered().len();
+                    desktop.notes.move_selection(-1, len);
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.notes.filtered().len();
+                    desktop.notes.move_selection(1, len);
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.notes.push_text(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Snippets sub-view keys (SNIP-03).
+    fn handle_snippets_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match action {
+            DesktopKeyAction::Escape => self.enter_root(),
+            DesktopKeyAction::Activate => {
+                let picked = self.desktop.as_ref().and_then(|desktop| {
+                    let filtered = desktop.snippets.filtered();
+                    filtered.get(desktop.snippets.selection).cloned()
+                });
+                if let Some(snippet) = picked {
+                    let mut ctx = zug_snip::PlaceholderContext::default();
+                    let expanded = zug_snip::expand_text(&snippet.body, &mut ctx)
+                        .unwrap_or_else(|_| snippet.body.clone());
+                    let outcome = {
+                        let guard = exec.lock().expect("desktop exec lock poisoned");
+                        desktop_exec::copy_text_to_clipboard(&expanded, &snippet.name, &guard)
+                    };
+                    if let desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } = outcome
+                    {
+                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if hide_launcher {
+                            state.close();
+                            hide_requested.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.snippets.pop_char();
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.snippets.filtered().len();
+                    desktop.snippets.move_selection(-1, len);
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(desktop) = &mut self.desktop {
+                    let len = desktop.snippets.filtered().len();
+                    desktop.snippets.move_selection(1, len);
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.snippets.push_text(text);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     /// Desktop keyboard handling (DESK-02).
     ///
     /// Only attached when `desktop` is `Some` ([`Self::desktop`]), via
@@ -1301,6 +1602,18 @@ impl LauncherView {
         }
         if self.active_sub_view() == desktop_shell::ActiveSubView::FileSearch {
             self.handle_file_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
+        if self.active_sub_view() == desktop_shell::ActiveSubView::EmojiPicker {
+            self.handle_emoji_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
+        if self.active_sub_view() == desktop_shell::ActiveSubView::Notes {
+            self.handle_notes_key(&action, &state, &exec, &hide_requested, cx);
+            return;
+        }
+        if self.active_sub_view() == desktop_shell::ActiveSubView::Snippets {
+            self.handle_snippets_key(&action, &state, &exec, &hide_requested, cx);
             return;
         }
         // `Ctrl+V` in root search (and Settings) pastes the clipboard's text
@@ -1613,6 +1926,9 @@ impl Render for LauncherView {
                 match desktop.sub_view {
                     desktop_shell::ActiveSubView::ClipboardHistory => 2,
                     desktop_shell::ActiveSubView::FileSearch => 3,
+                    desktop_shell::ActiveSubView::EmojiPicker => 5,
+                    desktop_shell::ActiveSubView::Notes => 6,
+                    desktop_shell::ActiveSubView::Snippets => 7,
                     _ if self.settings_open => 4,
                     _ => 0,
                 }
@@ -1728,6 +2044,30 @@ impl Render for LauncherView {
                     let pending = desktop.files.pending();
                     return root.child(wrap_content(
                         file_shell(hits, &query, selection, pending).into_any_element(),
+                    ));
+                }
+                desktop_shell::ActiveSubView::EmojiPicker => {
+                    let rows = desktop.emoji.rows();
+                    let query = desktop.emoji.query.clone();
+                    let selection = desktop.emoji.selection;
+                    return root.child(wrap_content(
+                        emoji_shell(&rows, &query, selection).into_any_element(),
+                    ));
+                }
+                desktop_shell::ActiveSubView::Notes => {
+                    let filtered = desktop.notes.filtered();
+                    let query = desktop.notes.query.clone();
+                    let selection = desktop.notes.selection;
+                    return root.child(wrap_content(
+                        notes_shell(&filtered, &query, selection).into_any_element(),
+                    ));
+                }
+                desktop_shell::ActiveSubView::Snippets => {
+                    let filtered = desktop.snippets.filtered();
+                    let query = desktop.snippets.query.clone();
+                    let selection = desktop.snippets.selection;
+                    return root.child(wrap_content(
+                        snippets_shell(&filtered, &query, selection).into_any_element(),
                     ));
                 }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}

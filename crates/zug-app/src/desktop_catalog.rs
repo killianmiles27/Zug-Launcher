@@ -165,10 +165,14 @@ impl DesktopCatalog {
             quicklinks.push(ExtendedQuicklink::from_config(entry));
         }
         let builtins = builtin_items();
-        let settings_pages: Vec<SearchItem> = crate::settings::settings_search_items()
+        let mut settings_pages: Vec<SearchItem> = crate::settings::settings_search_items()
             .into_iter()
             .filter(|item| item.id.starts_with("settings:") && !item.id.contains('/'))
             .collect();
+        // WINT-01: include the curated Windows Settings + Control Panel catalog
+        // (`win-setting:<slug>`, ItemKind::Setting, popularity_prior 0.02 so it
+        // never crowds empty-query top rows).
+        settings_pages.extend(zug_win::settings::search_items());
         Self::assemble(
             apps,
             system_commands,
@@ -554,6 +558,33 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
             )
             .frecency(0.85)
             .popularity_prior(0.06),
+        SearchItem::new("emoji-picker", "Search Emoji & Symbols", ItemKind::Command)
+            .subtitle("Insert emoji and unicode symbols")
+            .keywords(
+                ["emoji", "symbols", "emoticons", "unicode", "kaomoji"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.75)
+            .popularity_prior(0.05),
+        SearchItem::new("notes", "Search Notes", ItemKind::Command)
+            .subtitle("Browse and copy markdown notes")
+            .keywords(
+                ["notes", "markdown", "scratchpad", "memo", "todo"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.75)
+            .popularity_prior(0.05),
+        SearchItem::new("snippets", "Search Snippets", ItemKind::Command)
+            .subtitle("Search and insert text snippets")
+            .keywords(
+                ["snippets", "text expansion", "templates", "macros"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.75)
+            .popularity_prior(0.05),
         SearchItem::new("check-updates", "Check for Updates", ItemKind::Command)
             .subtitle("Update Zug via Velopack")
             .keywords(

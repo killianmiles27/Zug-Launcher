@@ -1,7 +1,16 @@
 # Current Progress State
 
-- **Updated:** 2026-11-20
-- **Current phase:** Complete — all 180 / 180 spec features are `done`, Raycast-parity UI overhaul + performance hillclimb + topmost/focus lock + release binary (`target/release/zug.exe`) verified on `main`.
+- **Updated:** 2026-12-01
+- **Current phase:** Complete + Birch Paper / Moonlit Pine redesign (`DESIGN.md`) + desktop wiring & UX fixes on `feat/redesign-birch-pine-qa`.
+- **Recent work on `feat/redesign-birch-pine-qa`:**
+  - **Birch Paper / Moonlit Pine Redesign (`c10554d`..`5c7c452`)**: Zero-blur opaque paper & pine themes, bundled Archivo / Newsreader / JetBrains Mono fonts, Saturn mark, Action Panel + sub-views + Settings visual QA.
+  - **Desktop UX & Wiring Pass (2026-12-01)**:
+    - Routed root `"quick-ai"` row directly to Quick AI (`ExecOutcome::OpenQuickAi`) instead of an error toast.
+    - Added Win32 `SetWindowRgn` click-through clipping (`set_window_clip_rect`) + DPI scaling + live `compact_mode` reload so Compact mode never intercepts clicks below the bar.
+    - Switched `check-updates` (`CORE-19`) from hardcoded `VelopackTransport::dry_run()` to real `VelopackTransport::new(...)` (still dry-run gated in lab/tests).
+    - Wired **Windows Settings search (`WINT-01`)** into `DesktopCatalog` + `DesktopExecContext`.
+    - Wired **Emoji & Symbols (`WINT-09`)**, **Markdown Notes (`WINT-13`)**, and **Snippets (`SNIP-03`)** as inline Birch Paper / Moonlit Pine sub-views in `zug.exe`.
+    - Added `qa/` to `.gitignore` and synced `AGENTS.md` §8 with `DESIGN.md`.
 - **Feature totals (180 / 180):** `done: 180`, `in-review: 0`, `blocked: 0`, `in-progress: 0`, `not started: 0`, `ready now: 0`.
 - **Merged on main:**
   - Prior Option A integration (`cd1c6ca`, `31c74c5`, `b2f10c0`, `dbd6762`).

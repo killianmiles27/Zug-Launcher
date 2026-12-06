@@ -410,6 +410,7 @@ fn main() -> ExitCode {
                 async move {
                     let mut root_files = RootFileSearch::default();
                     let mut last_quick_ai_repaint = Instant::now();
+                    let mut last_clip_height: Option<Option<i32>> = None;
                     loop {
                         let interval = if warm.state().is_visible() {
                             VISIBLE_POLL_INTERVAL
@@ -554,8 +555,10 @@ fn main() -> ExitCode {
                                     let theme_changed = theme != applied_theme;
                                     applied_theme = theme;
                                     let motion = snapshot.app.reduce_motion;
+                                    let compact_mode = snapshot.app.compact_mode;
                                     let _ = handle.update(&mut cx, |view, _, cx| {
                                         view.refresh_motion(motion);
+                                        view.refresh_window_mode(compact_mode);
                                         if theme_changed {
                                             cx.notify();
                                         }
@@ -743,6 +746,7 @@ fn main() -> ExitCode {
                             if repaint_stream {
                                 last_quick_ai_repaint = Instant::now();
                             }
+                            let mut desired_clip_dip: Option<f32> = None;
                             let _ = handle.update(&mut cx, |view, _, cx| {
                                 // Async AI work (OAuth, model discovery, key
                                 // storage) finishes on a worker thread; this
@@ -755,8 +759,21 @@ fn main() -> ExitCode {
                                 if ai_dirty {
                                     cx.notify();
                                 }
+                                desired_clip_dip = view.visible_clip_height();
                             });
+                            let dpi_scale = zug_platform::window_lifecycle::window_dpi_scale(hwnd);
+                            let clip_px =
+                                desired_clip_dip.map(|dip| (dip * dpi_scale).round() as i32);
+                            if last_clip_height != Some(clip_px) {
+                                last_clip_height = Some(clip_px);
+                                let width_px = (zug_app::window_mode::container_width() * dpi_scale)
+                                    .round() as i32;
+                                let _ = zug_platform::window_lifecycle::set_window_clip_rect(
+                                    hwnd, width_px, clip_px,
+                                );
+                            }
                         } else {
+                            last_clip_height = None;
                             root_files.cancel();
                         }
                     }

@@ -913,6 +913,253 @@ pub enum ActiveSubView {
     ClipboardHistory,
     /// File Search (Enter on `Search Files`).
     FileSearch,
+    /// Emoji & Symbols picker (WINT-09).
+    EmojiPicker,
+    /// Markdown Notes browser (WINT-13).
+    Notes,
+    /// Snippets browser (SNIP-03).
+    Snippets,
+}
+
+/// One rendered Emoji & Symbols row (WINT-09).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmojiRow {
+    /// The glyph to copy (`🔥`, `→`, `∑`).
+    pub glyph: String,
+    /// Display name (`fire`, `rightwards arrow`).
+    pub name: String,
+    /// Category / shortcode subtitle.
+    pub subtitle: String,
+}
+
+/// Emoji & Symbols sub-view state (WINT-09).
+#[derive(Clone, Debug, Default)]
+pub struct EmojiPickerState {
+    pub query: String,
+    pub selection: usize,
+    pub picker: zug_win::emoji::EmojiPicker,
+}
+
+impl EmojiPickerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enter(&mut self) {
+        self.query.clear();
+        self.selection = 0;
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize, row_count: usize) {
+        if row_count == 0 {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, row_count.saturating_sub(1) as isize) as usize;
+    }
+
+    /// Ranked emoji & symbol rows (up to 40) with skin tone applied.
+    pub fn rows(&self) -> Vec<EmojiRow> {
+        zug_win::emoji::search_with_recents(&self.query, &self.picker)
+            .into_iter()
+            .take(40)
+            .map(|item| {
+                // `SearchItem.title` is `"<glyph> <name>"` or `<glyph>`.
+                let mut parts = item.title.splitn(2, ' ');
+                let raw_glyph = parts.next().unwrap_or("").to_owned();
+                let name = parts.next().unwrap_or(&item.title).to_owned();
+                let glyph = self.picker.apply_skin_tone(&raw_glyph);
+                EmojiRow {
+                    glyph,
+                    name,
+                    subtitle: item.subtitle,
+                }
+            })
+            .collect()
+    }
+
+    pub fn record_pick(&mut self, glyph: &str) {
+        self.picker.record_pick(glyph.to_owned());
+    }
+}
+
+/// Markdown Notes sub-view state (WINT-13).
+#[derive(Clone, Debug, Default)]
+pub struct NotesViewState {
+    pub query: String,
+    pub selection: usize,
+    pub notes: Vec<zug_win::notes::Note>,
+}
+
+impl NotesViewState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enter(&mut self) {
+        self.query.clear();
+        self.selection = 0;
+        self.reload();
+    }
+
+    /// Loads `.md` notes from `%LOCALAPPDATA%\Zug\notes` (no-op in dry-run).
+    pub fn reload(&mut self) {
+        self.notes.clear();
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        let Some(dir) = notes_dir() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut loaded = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let (Some(name), Ok(body)) = (
+                    path.file_name().and_then(|n| n.to_str()),
+                    std::fs::read_to_string(&path),
+                ) {
+                    loaded.push(zug_win::notes::analyze_markdown(name, &body));
+                }
+            }
+        }
+        loaded.sort_by_key(|a| a.title.to_lowercase());
+        self.notes = loaded;
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize, row_count: usize) {
+        if row_count == 0 {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, row_count.saturating_sub(1) as isize) as usize;
+    }
+
+    pub fn filtered(&self) -> Vec<&zug_win::notes::Note> {
+        let needle = self.query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return self.notes.iter().collect();
+        }
+        self.notes
+            .iter()
+            .filter(|note| {
+                note.title.to_ascii_lowercase().contains(&needle)
+                    || note.file_name.to_ascii_lowercase().contains(&needle)
+                    || note.body.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+}
+
+fn notes_dir() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(std::path::PathBuf::from(local).join("Zug").join("notes"))
+}
+
+/// Snippets sub-view state (SNIP-03).
+#[derive(Clone, Debug, Default)]
+pub struct SnippetsViewState {
+    pub query: String,
+    pub selection: usize,
+    pub snippets: Vec<zug_snip::Snippet>,
+}
+
+impl SnippetsViewState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enter(&mut self) {
+        self.query.clear();
+        self.selection = 0;
+        self.reload();
+    }
+
+    /// Loads snippets from `%LOCALAPPDATA%\Zug\snippets.db` (no-op in dry-run).
+    pub fn reload(&mut self) {
+        self.snippets.clear();
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        let Some(path) = snippets_db_path() else {
+            return;
+        };
+        if let Ok(store) = zug_snip::SnippetStore::open(&path) {
+            self.snippets = store.list().unwrap_or_default();
+        }
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize, row_count: usize) {
+        if row_count == 0 {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, row_count.saturating_sub(1) as isize) as usize;
+    }
+
+    pub fn filtered(&self) -> Vec<zug_snip::Snippet> {
+        if self.query.trim().is_empty() {
+            return self.snippets.clone();
+        }
+        zug_snip::search_snippets(&self.query, &self.snippets)
+            .into_iter()
+            .map(|hit| hit.snippet)
+            .collect()
+    }
+}
+
+fn snippets_db_path() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(
+        std::path::PathBuf::from(local)
+            .join("Zug")
+            .join("snippets.db"),
+    )
 }
 
 /// One rendered Clipboard History row (CLIP-04): the preview title
@@ -1584,6 +1831,12 @@ pub struct DesktopShell {
     pub clipboard: ClipboardHistoryState,
     /// File Search sub-view state (FILE-01..10).
     pub files: FileSearchState,
+    /// Emoji & Symbols picker state (WINT-09).
+    pub emoji: EmojiPickerState,
+    /// Markdown Notes state (WINT-13).
+    pub notes: NotesViewState,
+    /// Snippets browser state (SNIP-03).
+    pub snippets: SnippetsViewState,
 }
 
 impl std::fmt::Debug for DesktopShell {

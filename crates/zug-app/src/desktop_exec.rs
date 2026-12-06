@@ -64,6 +64,14 @@ pub enum ExecOutcome {
     OpenClipboardHistory,
     /// Open the inline File Search sub-view (FILE-01..10).
     OpenFileSearch,
+    /// Open the inline Quick AI view (AI-01).
+    OpenQuickAi,
+    /// Open the inline Emoji & Symbols picker (WINT-09).
+    OpenEmojiPicker,
+    /// Open the inline Notes sub-view (WINT-13).
+    OpenNotes,
+    /// Open the inline Snippets sub-view (SNIP-03).
+    OpenSnippets,
     /// The row could not run; `0` shows why in the footer.
     Failed(String),
 }
@@ -193,11 +201,11 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
         }
         "check-updates" => execute_check_updates(),
         "clipboard-history" => ExecOutcome::OpenClipboardHistory,
-        "quick-ai" => ExecOutcome::Executed {
-            toast: "Quick AI: no selection to send".to_owned(),
-            hide_launcher: false,
-        },
+        "quick-ai" => ExecOutcome::OpenQuickAi,
         "search-files" => ExecOutcome::OpenFileSearch,
+        "emoji-picker" => ExecOutcome::OpenEmojiPicker,
+        "notes" => ExecOutcome::OpenNotes,
+        "snippets" => ExecOutcome::OpenSnippets,
         "toggle-start-menu" => {
             execute_hook_toggle(ctx, "Replace Start Menu", |hooks| hooks.toggle_start_menu())
         }
@@ -214,6 +222,9 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
                     Some(page) => ExecOutcome::OpenSettings(Some(page)),
                     None => ExecOutcome::Failed(format!("unknown settings page: {id:?}")),
                 };
+            }
+            if let Some(slug) = id.strip_prefix("win-setting:") {
+                return execute_win_setting(slug);
             }
             if let Some(command) = ctx.catalog.system_command_by_id(id) {
                 execute_system(command, ctx)
@@ -254,6 +265,46 @@ fn execute_hook_toggle(
             toast: format!("{label}: hooks unavailable in {} mode", mode_label()),
             hide_launcher: false,
         },
+    }
+}
+
+/// Copies `text` to the host clipboard (or test sink) in a dry-run safe way,
+/// recording a self-write so clipboard capture ignores it.
+pub fn copy_text_to_clipboard(text: &str, label: &str, ctx: &DesktopExecContext) -> ExecOutcome {
+    if let Some(sink) = &ctx.clipboard_sink {
+        if let Ok(mut guard) = sink.lock() {
+            guard.push(text.to_owned());
+        }
+    }
+    if zug_platform::skip_if_dry_run("SetClipboardText", format!("copy {label}")) {
+        return ExecOutcome::Executed {
+            toast: format!("Copied {label}"),
+            hide_launcher: true,
+        };
+    }
+    #[cfg(windows)]
+    {
+        match clipboard_win::set_clipboard_string(text) {
+            Ok(()) => {
+                // SAFETY: `GetClipboardSequenceNumber` is a stateless Win32 query.
+                let seq =
+                    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+                ctx.self_writes.record(seq);
+                ExecOutcome::Executed {
+                    toast: format!("Copied {label}"),
+                    hide_launcher: true,
+                }
+            }
+            Err(err) => ExecOutcome::Failed(format!("clipboard copy failed: {err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+        ExecOutcome::Executed {
+            toast: format!("Copied {label}"),
+            hide_launcher: true,
+        }
     }
 }
 
@@ -1235,10 +1286,32 @@ fn execute_quicklink(quicklink: &ExtendedQuicklink, query: &str) -> ExecOutcome 
     }
 }
 
+fn execute_win_setting(slug: &str) -> ExecOutcome {
+    let Some(entry) = zug_win::settings::entry_by_id(slug) else {
+        return ExecOutcome::Failed(format!("unknown Windows setting: {slug:?}"));
+    };
+    match zug_win::settings::open_entry(entry) {
+        Ok(()) => ExecOutcome::Executed {
+            toast: format!("Opened {}", entry.title),
+            hide_launcher: true,
+        },
+        Err(err) => ExecOutcome::Failed(format!("open {} failed: {err}", entry.title)),
+    }
+}
+
+const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/zug-launcher/zug-launcher";
+
 fn execute_check_updates() -> ExecOutcome {
-    use crate::update::{UpdateManager, UpdateState, VelopackTransport};
+    use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
     let mut manager = UpdateManager::default();
-    let mut transport = VelopackTransport::dry_run();
+    let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
+    // `VelopackTransport::check` gates every live network call behind
+    // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network
+    // while desktop runs query the real GitHub Releases feed.
+    let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
     manager.check(&mut transport);
     match manager.state {
         UpdateState::UpToDate => ExecOutcome::Executed {
@@ -1521,13 +1594,10 @@ mod tests {
             execute_desktop_row("search-files", "", &mut ctx),
             ExecOutcome::OpenFileSearch
         );
-        match execute_desktop_row("quick-ai", "", &mut ctx) {
-            ExecOutcome::Executed {
-                hide_launcher: false,
-                ..
-            } => {}
-            other => panic!("quick-ai: expected info toast, got {other:?}"),
-        }
+        assert_eq!(
+            execute_desktop_row("quick-ai", "", &mut ctx),
+            ExecOutcome::OpenQuickAi
+        );
         // DESK-04B: hook toggles without a controller report dry-run
         // toasts and install nothing.
         for id in [
