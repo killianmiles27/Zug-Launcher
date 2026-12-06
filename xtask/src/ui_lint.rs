@@ -19,13 +19,11 @@
 //! over the opaque window RGB (see `zug_lab::contrast_ratio`).
 //!
 //! Small *tertiary chrome* (`section-header`, `type-tag`) is linted at the
-//! 3.0:1 icon threshold rather than 4.5:1: the token colour
-//! `text_tertiary #66728A` is only 4.1:1 against the window and 4.4:1 even
-//! against pure black, so no such label could ever reach 4.5:1. Body text
-//! (`row-title`, `row-subtitle`, `search-input`, …) stays at 4.5:1. This is
-//! recorded as a spec/token issue in `docs/spec/features/LAB-04.md` — the
-//! coordinator can lighten `text_tertiary` and this exemption becomes
-//! unnecessary.
+//! 3.0:1 icon threshold rather than 4.5:1, because an 11.5 px label reads as
+//! chrome. Both themes currently clear 4.5:1 with `text_tertiary` (4.82:1 on
+//! Birch Paper, 5.22:1 on Moonlit Pine), so the exemption guards future chrome
+//! tokens rather than excusing today's. Body text (`row-title`, `row-subtitle`,
+//! `search-input`, …) always stays at 4.5:1.
 //!
 //! CLI:
 //!
@@ -62,28 +60,31 @@ pub struct TokenPolicy {
 }
 
 impl TokenPolicy {
-    /// Small policy for unit tests: mirrors the real tokens without reading
-    /// the file.
+    /// Small policy for unit tests: mirrors the real tokens (Birch Paper,
+    /// the default light theme) without reading the file.
     #[cfg(test)]
     pub fn test_policy() -> Self {
         let mut palette = HashMap::new();
         for (name, hex) in [
-            ("window_tint", "#060A16B8"),
-            ("accent", "#4C8DFFFF"),
-            ("accent_soft", "#4C8DFF2E"),
-            ("row_hover", "#FFFFFF0D"),
-            ("text_primary", "#E9EEF8FF"),
-            ("text_secondary", "#9AA6BCFF"),
-            ("text_tertiary", "#66728AFF"),
-            ("tag_bg", "#4C8DFF29"),
-            ("tag_text", "#8FB5FFFF"),
+            ("window_tint", "#F5F7F3FF"),
+            ("accent", "#236F58FF"),
+            ("accent_soft", "#236F581A"),
+            ("row_hover", "#EDF2ECFF"),
+            ("text_primary", "#18211EFF"),
+            ("text_secondary", "#5E7169FF"),
+            ("text_tertiary", "#5E7169FF"),
+            ("kbd_border", "#C9D6C9FF"),
+            ("tag_bg", "#E9EFE9FF"),
+            ("tag_text", "#236F58FF"),
         ] {
             palette.insert(name.to_owned(), parse_hex(hex).expect("test hex"));
         }
         Self {
             palette,
-            allowed_sizes: vec![18.0, 14.0, 13.0, 12.5, 12.0, 40.0, 56.0, 20.0, 24.0],
-            families: vec!["Segoe UI Variable Text".to_owned()],
+            allowed_sizes: vec![
+                17.0, 14.0, 12.5, 11.5, 12.0, 10.0, 8.0, 40.0, 56.0, 20.0, 24.0,
+            ],
+            families: vec!["Archivo".to_owned()],
             window_width: 750.0,
             window_height: 474.0,
             min_contrast_text: 4.5,
@@ -809,7 +810,7 @@ mod tests {
 
     fn window() -> LayoutNode {
         let mut node = LayoutNode::leaf("window", Bounds::new(0.0, 0.0, 750.0, 474.0));
-        node.background = Some("#060A16B8".to_owned());
+        node.background = Some("#F5F7F3FF".to_owned());
         node.background_token_source = Some("color.window_tint".to_owned());
         node
     }
@@ -931,23 +932,23 @@ mod tests {
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#E9EEF8FF".to_owned());
+        child.color = Some("#18211EFF".to_owned());
         child.token_source = Some("color.text_primary".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(!has_rule(&root, "contrast"));
     }
 
     #[test]
     fn contrast_fails_for_tertiary_body_text() {
-        // `text_tertiary` at 4.1:1 passes the 3.0 icon threshold but must
-        // fail 4.5:1 for body text.
+        // 3.88:1 clears the 3.0 icon threshold but must fail 4.5:1 for body
+        // text; the icon/chrome test below reuses this exact hex.
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#66728AFF".to_owned());
+        child.color = Some("#6E8078FF".to_owned());
         child.token_source = Some("color.text_tertiary".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(has_rule(&root, "contrast"));
     }
@@ -958,19 +959,19 @@ mod tests {
         let mut icon = leaf("row-icon", Bounds::new(12.0, 12.0, 20.0, 20.0));
         icon.icon_slot = true;
         icon.icon = Some("app:toggle-hdr".to_owned());
-        icon.color = Some("#66728AFF".to_owned());
+        icon.color = Some("#6E8078FF".to_owned());
         icon.token_source = Some("color.text_tertiary".to_owned());
-        // 4.1:1 clears the 3.0 icon bar that would fail body text.
-        assert!(contrast_ratio([0x66, 0x72, 0x8A, 0xFF], WINDOW_RGB) > 3.0);
+        // 3.88:1 clears the 3.0 icon bar that would fail body text.
+        assert!(contrast_ratio([0x6E, 0x80, 0x78, 0xFF], WINDOW_RGB) > 3.0);
         root.children = vec![icon];
         assert!(!has_rule(&root, "contrast"));
 
         let mut root = window();
         let mut header = leaf("section-header", Bounds::new(16.0, 12.0, 200.0, 20.0));
         header.text = Some("Commands".to_owned());
-        header.color = Some("#66728AFF".to_owned());
+        header.color = Some("#6E8078FF".to_owned());
         header.token_source = Some("color.text_tertiary".to_owned());
-        header.font = Some(Font::new("Segoe UI Variable Text", 12.0, 600));
+        header.font = Some(Font::new("Archivo", 11.5, 600));
         root.children = vec![header];
         assert!(!has_rule(&root, "contrast"));
     }
@@ -981,8 +982,8 @@ mod tests {
         let mut icon = leaf("row-icon", Bounds::new(12.0, 12.0, 20.0, 20.0));
         icon.icon_slot = true;
         icon.icon = Some("app:toggle-hdr".to_owned());
-        icon.color = Some("#2A2F3DFF".to_owned());
-        icon.token_source = Some("color.text_primary".to_owned());
+        icon.color = Some("#C9D6C9FF".to_owned());
+        icon.token_source = Some("color.kbd_border".to_owned());
         root.children = vec![icon];
         assert!(has_rule(&root, "contrast"));
     }
@@ -1094,9 +1095,9 @@ mod tests {
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#E9EEF8FF".to_owned());
+        child.color = Some("#18211EFF".to_owned());
         child.token_source = Some("color.text_primary".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(!has_rule(&root, "token"));
     }
@@ -1106,8 +1107,8 @@ mod tests {
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#E9EEF8FF".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.color = Some("#18211EFF".to_owned());
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(has_rule(&root, "token"));
     }
@@ -1117,18 +1118,18 @@ mod tests {
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#9AA6BCFF".to_owned());
+        child.color = Some("#5E7169FF".to_owned());
         child.token_source = Some("color.text_primary".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(has_rule(&root, "token"));
 
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#E9EEF8FF".to_owned());
+        child.color = Some("#18211EFF".to_owned());
         child.token_source = Some("color.text_vapor".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 14.0, 600));
+        child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
         assert!(has_rule(&root, "token"));
     }
@@ -1138,14 +1139,14 @@ mod tests {
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
-        child.color = Some("#E9EEF8FF".to_owned());
+        child.color = Some("#18211EFF".to_owned());
         child.token_source = Some("color.text_primary".to_owned());
-        child.font = Some(Font::new("Segoe UI Variable Text", 15.0, 600));
+        child.font = Some(Font::new("Archivo", 15.0, 600));
         root.children = vec![child];
         assert!(has_rule(&root, "token"));
 
         let mut root = LayoutNode::leaf("window", Bounds::new(0.0, 0.0, 800.0, 474.0));
-        root.background = Some("#060A16B8".to_owned());
+        root.background = Some("#F5F7F3FF".to_owned());
         root.background_token_source = Some("color.window_tint".to_owned());
         assert!(has_rule(&root, "token"));
     }

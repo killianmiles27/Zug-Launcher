@@ -25,9 +25,7 @@ use zug_app::{
     game_mode,
     hotkey::{AppHotkey, HotkeyStatus},
     lab::LabRuntime,
-    placement,
-    restore_focus::PreviousFocusTracker,
-    taskbar,
+    placement, taskbar,
     tray_host::{TrayAction, TrayHost},
     update, window_lifecycle, LauncherView,
 };
@@ -97,32 +95,157 @@ fn apply_command_hotkeys(hooks: &Arc<Mutex<DesktopHooks>>, snapshot: &zug_config
     }
 }
 
-/// Places the pre-warmed popup on the cursor screen at exact physical token
-/// size (DPI-scaled) via `SetWindowPos`.
+/// Maps `config.toml`'s `show_on_screen` (CORE-22 "Show on screen") to the
+/// [`MonitorTarget`] placement uses.
 ///
-/// We intentionally do NOT call `window.resize(target)` on every show:
-/// `place_on_target` already pins the exact DPI-scaled `750×474` physical
-/// rect before `ShowWindow(SW_SHOW)`. Calling GPUI's `window.resize` right
-/// after fought `SetWindowPos` by the client/frame inset and caused a
-/// visible slight resize jump on every open.
-fn place_and_resize(hwnd: isize, _handle: &gpui::WindowHandle<LauncherView>, _cx: &mut App) {
-    let _ = placement::place_on_target(hwnd, zug_platform::monitor::MonitorTarget::Cursor);
-    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+/// Raycast's setting is `mouse` | `focused window` | `primary`. Anything
+/// unrecognised keeps the mouse (`Cursor`) behaviour, which is the setting's
+/// own default.
+fn monitor_target_for(setting: &str) -> zug_platform::monitor::MonitorTarget {
+    use zug_platform::monitor::MonitorTarget;
+    match setting
+        .trim()
+        .to_ascii_lowercase()
+        .replace(' ', "_")
+        .as_str()
+    {
+        "primary" | "main" => MonitorTarget::Primary,
+        "active" | "active_window" | "focused" | "focused_window" | "window" => {
+            MonitorTarget::ActiveWindow
+        }
+        _ => MonitorTarget::Cursor,
+    }
 }
 
-/// Hides a visible launcher: close the view state, hide the warm window,
-/// restore the previous focus and put the taskbar back. This is the one
-/// hide path the Toggle trigger and a hold-to-show release both use.
+/// The user's interface scale in whole percent, clamped to the token range
+/// `50..=200` by `placement::clamp_scale_pct`. A zero/garbage value means
+/// "default", i.e. 100%.
+fn interface_scale_pct(snapshot: &zug_config::ConfigSnapshot) -> u32 {
+    match snapshot.app.interface_scale_pct {
+        0 => 100,
+        pct => pct,
+    }
+}
+
+/// Places the pre-warmed popup on the configured screen at the configured
+/// interface scale (CORE-04 + CORE-22).
+///
+/// This is the one placement call every show path runs — boot (`--show` and
+/// the conflict fallback), the `Alt+Space` toggle, tray shows and the
+/// Quick AI screen-capture re-show. `target` and `scale_pct` come from the
+/// config snapshot; a host without a live monitor query (headless tests)
+/// reports `NotFound` and leaves the window alone.
+fn place_and_resize(hwnd: isize, target: zug_platform::monitor::MonitorTarget, scale_pct: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    // DESK-03: pin exact DPI-scaled bounds before showing (no redundant GPUI
+    // `window.resize`, which caused a visible jump on launch).
+    if let Err(err) = placement::place_on_target_scaled(hwnd, target, scale_pct) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("zug: could not place launcher on {:?}: {err}", target);
+        }
+    }
+    let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+    if !topmost.ok {
+        eprintln!(
+            "zug: could not keep launcher topmost: {}",
+            topmost.effect.detail
+        );
+    }
+}
+
+/// Sets (or clears) the window's clip region to `clip_px` of content height.
+///
+/// Returns whether the Win32 call actually succeeded, so the caller only
+/// caches a height it really applied — caching a failed one would skip the
+/// retry on the next poll tick and leave the window unclipped.
+fn apply_clip_region(hwnd: isize, clip_px: Option<i32>) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let dpi_scale = zug_platform::window_lifecycle::window_dpi_scale(hwnd);
+    let width_px = (zug_app::window_mode::container_width() * dpi_scale).round() as i32;
+    let call = zug_platform::window_lifecycle::set_window_clip_rect(hwnd, width_px, clip_px);
+    if !call.ok {
+        eprintln!(
+            "zug: could not apply window clip region ({}): {:?}",
+            call.effect.detail, call.mode
+        );
+    }
+    call.ok
+}
+
+/// The clip region a show is about to land on, so it can be applied *before*
+/// `ShowWindow` instead of one frame late (the user saw the full 474 px glass
+/// collapse to the compact bar after it was already on screen).
+///
+/// Only a root landing in compact mode clips; Quick AI, Settings, Clipboard
+/// History and command surfaces all need the full window. The launcher's
+/// query is empty on every open, which is exactly when compact mode collapses.
+fn pre_show_clip_px(hwnd: isize, compact_mode: bool, event: &LauncherEvent) -> Option<i32> {
+    let lands_on_root = matches!(event, LauncherEvent::Toggle | LauncherEvent::TrayOpen);
+    if hwnd == 0 || !lands_on_root || !compact_mode {
+        return None;
+    }
+    let dip = zug_app::window_mode::target_height(zug_app::window_mode::WindowMode::Compact);
+    let dpi_scale = zug_platform::window_lifecycle::window_dpi_scale(hwnd);
+    Some((dip * dpi_scale).round() as i32)
+}
+
+/// Hides a visible launcher: close the view state, hide the warm window
+/// (which restores the app the user came from, CORE-06) and put the
+/// taskbar back. This is the one hide path the Toggle trigger and a
+/// hold-to-show release both use.
+///
+/// The focus restore lives in [`window_lifecycle::PreWarmWindow`] alone:
+/// `show_now` captures the previous foreground and `hide_now` restores it,
+/// so the shell must not run a second tracker over the same hide (that
+/// restored the target twice).
+///
+/// The compact clip region is cleared **before** the hide: a hidden window
+/// keeps its region, and a stale compact clip would crop the next full-size
+/// show for a frame.
 fn hide_visible_launcher(
     desktop_state: &LabAppState,
     warm: &mut window_lifecycle::PreWarmWindow,
-    previous_focus: &mut PreviousFocusTracker,
     taskbar_controller: &mut taskbar::TaskbarController,
+    hwnd: isize,
 ) {
     desktop_state.close();
+    apply_clip_region(hwnd, None);
     let _ = warm.toggle();
-    let _ = previous_focus.restore_on_hide();
     let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Hides a visible launcher after focus loss (the user clicked another
+/// window, e.g. a tray menu, a Settings dialog or a paste target).
+///
+/// Restoring the app the user came from would steal focus back from the
+/// window they just picked, so this path hides **without** a restore and
+/// discards the recorded target as part of the hide.
+fn hide_after_focus_loss(
+    desktop_state: &LabAppState,
+    warm: &mut window_lifecycle::PreWarmWindow,
+    taskbar_controller: &mut taskbar::TaskbarController,
+    hwnd: isize,
+) {
+    desktop_state.close();
+    apply_clip_region(hwnd, None);
+    let _ = warm.hide_without_restoring_focus();
+    let _ = taskbar_controller.on_launcher_close();
+}
+
+/// Copies the paste target `warm` captured on the last show (the app the
+/// user came from) into the exec context, so a paste action knows where to
+/// send `Ctrl+V`.
+fn sync_paste_target(
+    warm: &window_lifecycle::PreWarmWindow,
+    exec_ctx: &Arc<Mutex<DesktopExecContext>>,
+) {
+    if let Ok(mut guard) = exec_ctx.lock() {
+        guard.target_hwnd = warm.previous_focus().previous();
+    }
 }
 
 /// Whether a poll tick's hold-to-show release hides the launcher: only a
@@ -175,6 +298,23 @@ fn main() -> ExitCode {
     Application::new()
         .with_assets(ZugAssets)
         .run(move |cx: &mut App| {
+            // W1: the bundled faces (Archivo, Newsreader, JetBrains Mono) must
+            // be registered before the first window exists, in lab and in the
+            // desktop launcher alike, or GPUI's text system falls back to the
+            // system UI font for the whole first paint.
+            zug_app::assets::register_bundled_fonts(cx);
+
+            // Theme: Birch Paper is the default. `ZUG_THEME` (`light`/`dark`)
+            // pins the palette — that is how a lab capture exercises both
+            // themes — and otherwise `config.toml`'s `theme` decides. Applied
+            // before any window paints.
+            let theme_env = std::env::var("ZUG_THEME").ok();
+            let startup_config = ConfigStore::from_env();
+            let mut applied_theme = zug_app::apply_startup_theme(
+                theme_env.as_deref(),
+                &startup_config.snapshot().app.theme,
+            );
+
             if let Some(lab) = runner.as_ref() {
                 if !lab.open_window(cx) {
                     eprintln!(
@@ -192,7 +332,9 @@ fn main() -> ExitCode {
             // dispatched from the view. Lab mode returned above, so none of
             // this ever runs in lab.
             let show_requested = std::env::args().any(|arg| arg == "--show");
-            let hotkey_config = ConfigStore::from_env();
+            // One config store for hotkeys, tray, root files and the theme
+            // re-read on reload.
+            let hotkey_config = startup_config;
             let initial_config = hotkey_config.snapshot();
             let catalog = Arc::new(DesktopCatalog::build(&initial_config.quicklinks));
             let desktop_state = Arc::new(LabAppState::new());
@@ -266,11 +408,16 @@ fn main() -> ExitCode {
             }
             apply_command_hotkeys(&desktop_hooks, &initial_config);
             let mut include_root_files = root_files_enabled(&hotkey_config, true);
+            // CORE-22: the settings that pick the screen and the zoom level.
+            // Read once here and refreshed whenever the config re-loads below,
+            // so every show path (boot, hotkey, tray) uses the current values.
+            let mut monitor_target = monitor_target_for(&initial_config.app.show_on_screen);
+            let mut scale_pct = interface_scale_pct(&initial_config);
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
-            place_and_resize(hwnd, &handle, cx);
-            let hotkey = AppHotkey::try_install();
-            // Global Alt+PrintScreen hotkey: capture screen & jump straight to Quick AI.
-            // Dry-run / lab gated inside `zug_platform::hotkey::register_hotkey`.
+            place_and_resize(hwnd, monitor_target, scale_pct);
+            let hotkey = AppHotkey::try_install_from_config(&initial_config);
+            // Lab mode already returned; registration is dry-run gated inside
+            // `zug_platform::hotkey::register_hotkey`.
             let alt_prtsc_hotkey =
                 zug_platform::hotkey::register_hotkey(zug_platform::hotkey::HotkeyDef {
                     ctrl: false,
@@ -294,7 +441,6 @@ fn main() -> ExitCode {
             // and the controller's queries are dry-run-aware regardless.
             let mut taskbar_controller = taskbar::TaskbarController::new(true);
             let mut warm = window_lifecycle::PreWarmWindow::new(hwnd);
-            let mut previous_focus = PreviousFocusTracker::new(hwnd);
             // GPUI already drew one frame inside `open_window`, so the swapchain
             // is warm before the window is parked hidden.
             warm.mark_painted();
@@ -312,11 +458,11 @@ fn main() -> ExitCode {
             // without a window, so they force an immediate show below.
             let hotkey_conflict: Option<String> = match hotkey.status() {
                 HotkeyStatus::Conflict(detail) => Some(format!(
-                    "zug: Alt+Space conflict ({detail}) — showing launcher"
+                    "zug: launcher hotkey conflict ({detail}) — showing launcher"
                 )),
-                HotkeyStatus::Failed(msg) => {
-                    Some(format!("zug: Alt+Space failed ({msg}) — showing launcher"))
-                }
+                HotkeyStatus::Failed(msg) => Some(format!(
+                    "zug: launcher hotkey failed ({msg}) — showing launcher"
+                )),
                 _ => None,
             };
             if let Some(message) = &hotkey_conflict {
@@ -324,13 +470,12 @@ fn main() -> ExitCode {
             }
             let show_immediately = show_requested || hotkey_conflict.is_some();
             if show_immediately {
-                previous_focus.capture_before_show();
-                if let Ok(mut guard) = exec_ctx.lock() {
-                    guard.target_hwnd = previous_focus.previous();
-                }
                 desktop_state.open();
-                place_and_resize(hwnd, &handle, cx);
+                place_and_resize(hwnd, monitor_target, scale_pct);
+                // `show_now` captures the previous foreground itself (CORE-06),
+                // so the paste target is read after the show.
                 let _ = warm.toggle();
+                sync_paste_target(&warm, &exec_ctx);
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
                     window.activate_window();
@@ -353,6 +498,10 @@ fn main() -> ExitCode {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
                 let mut cx = cx.clone();
+                // CORE-22: the show-path settings this loop reads (compact
+                // landing pre-clip) plus the CORE-04/CORE-22 placement pair,
+                // refreshed whenever the config reloads.
+                let mut compact_mode = initial_config.app.compact_mode;
                 // SRCH-07: when the per-command hotkeys were last checked
                 // against `config.toml` (only re-parses when mtime changes).
                 let mut last_hotkey_refresh = Instant::now();
@@ -363,6 +512,7 @@ fn main() -> ExitCode {
                 async move {
                     let mut root_files = RootFileSearch::default();
                     let mut last_quick_ai_repaint = Instant::now();
+                    let mut last_clip_height: Option<Option<i32>> = None;
                     loop {
                         let interval = if warm.state().is_visible() {
                             VISIBLE_POLL_INTERVAL
@@ -397,10 +547,11 @@ fn main() -> ExitCode {
                         if hide_requested.swap(false, Ordering::Relaxed)
                             && warm.state().is_visible()
                         {
+                            apply_clip_region(hwnd, None);
                             let _ = warm.toggle();
-                            let _ = previous_focus.restore_on_hide();
                             let _ = taskbar_controller.on_launcher_close();
                             last_hide_at = Some(Instant::now());
+                            last_clip_height = None;
                         }
                         // Tray (Hidden Icons host): one action per tick.
                         // Show-type actions win the tick so the hotkey
@@ -430,6 +581,12 @@ fn main() -> ExitCode {
                             }
                             None => {}
                         }
+                        // A queued `Alt+Space` must not steal the tick the tray
+                        // just claimed: `TraySettings` / `TrayAiChat` have to
+                        // reach the view or the user's click looks ignored and
+                        // a stale toggle eats it. The trigger is dropped for
+                        // this tick only (the next poll picks up a fresh one).
+                        let tray_won_the_tick = event.is_some();
                         let manual_paused =
                             || exec_ctx.lock().is_ok_and(|guard| guard.game_mode_paused);
                         // One trigger per tick, in priority order: the
@@ -442,7 +599,8 @@ fn main() -> ExitCode {
                         // `Hide` from the same ordered queue as its `Show`,
                         // so it is only ever taken after that show.
                         let mut hold_released = false;
-                        if hotkey.try_recv().is_some()
+                        if !tray_won_the_tick
+                            && hotkey.try_recv().is_some()
                             && !manual_paused()
                             && !game_monitor.should_pause_hotkey(true)
                         {
@@ -452,7 +610,8 @@ fn main() -> ExitCode {
                                 event = Some(LauncherEvent::Toggle);
                             }
                         }
-                        if event.is_none()
+                        if !tray_won_the_tick
+                            && event.is_none()
                             && alt_prtsc_hotkey
                                 .as_ref()
                                 .is_some_and(|h| h.try_recv().is_ok())
@@ -460,7 +619,7 @@ fn main() -> ExitCode {
                         {
                             event = Some(LauncherEvent::AltPrintScreen);
                         }
-                        if event.is_none() {
+                        if !tray_won_the_tick && event.is_none() {
                             if let Ok(hooks) = desktop_hooks.lock() {
                                 if hooks.poll_start_menu_tap() {
                                     event = Some(LauncherEvent::Toggle);
@@ -498,6 +657,30 @@ fn main() -> ExitCode {
                                     if let Some(host) = tray_host.as_ref() {
                                         host.set_visible(snapshot.app.show_in_system_tray);
                                     }
+                                    // A `theme` edit switches the palette live;
+                                    // `reduce_motion` re-arms the animation gate
+                                    // (the Windows flag is re-queried with it).
+                                    let theme = zug_app::apply_startup_theme(
+                                        theme_env.as_deref(),
+                                        &snapshot.app.theme,
+                                    );
+                                    let theme_changed = theme != applied_theme;
+                                    applied_theme = theme;
+                                    let motion = snapshot.app.reduce_motion;
+                                    compact_mode = snapshot.app.compact_mode;
+                                    // CORE-22: a settings edit that only moves
+                                    // the window or changes the zoom takes
+                                    // effect on the next show, not mid-frame.
+                                    monitor_target =
+                                        monitor_target_for(&snapshot.app.show_on_screen);
+                                    scale_pct = interface_scale_pct(&snapshot);
+                                    let _ = handle.update(&mut cx, |view, _, cx| {
+                                        view.refresh_motion(motion);
+                                        view.refresh_window_mode(compact_mode);
+                                        if theme_changed {
+                                            cx.notify();
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -510,8 +693,8 @@ fn main() -> ExitCode {
                                 hide_visible_launcher(
                                     &desktop_state,
                                     &mut warm,
-                                    &mut previous_focus,
                                     &mut taskbar_controller,
+                                    hwnd,
                                 );
                             }
                             Some(event) => {
@@ -531,20 +714,44 @@ fn main() -> ExitCode {
                                         None
                                     };
                                 if !warm.state().is_visible() {
-                                    previous_focus.capture_before_show();
-                                    if let Ok(mut guard) = exec_ctx.lock() {
-                                        guard.target_hwnd = previous_focus.previous();
-                                    }
                                     desktop_state.open();
-                                    // DESK-03: pin exact DPI-scaled bounds before
-                                    // showing (no redundant GPUI `window.resize`,
-                                    // which caused a visible jump on launch).
-                                    let _ = placement::place_on_target(
-                                        hwnd,
-                                        zug_platform::monitor::MonitorTarget::Cursor,
-                                    );
+                                    if let Some(clip_px) =
+                                        pre_show_clip_px(hwnd, compact_mode, &event)
+                                    {
+                                        // Compact landing: crop to the bar
+                                        // BEFORE the window becomes visible.
+                                        if apply_clip_region(hwnd, Some(clip_px)) {
+                                            last_clip_height = Some(Some(clip_px));
+                                        } else {
+                                            last_clip_height = None;
+                                        }
+                                    } else {
+                                        // Full-height landing: drop any stale
+                                        // compact clip from an earlier show.
+                                        // `last_clip_height = None` is the
+                                        // "full window" cache entry, so a
+                                        // failed clear costs one retry, never
+                                        // a stuck crop.
+                                        apply_clip_region(hwnd, None);
+                                        last_clip_height = None;
+                                    }
+                                    // DESK-03 + CORE-22: pin the configured
+                                    // screen at the configured scale before
+                                    // showing (no redundant GPUI
+                                    // `window.resize`, which caused a visible
+                                    // jump on launch).
+                                    place_and_resize(hwnd, monitor_target, scale_pct);
+                                    // `show_now` captures the previous foreground
+                                    // (CORE-06), so the paste target comes after.
                                     let _ = warm.toggle();
-                                    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                    sync_paste_target(&warm, &exec_ctx);
+                                    let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                    if !topmost.ok {
+                                        eprintln!(
+                                            "zug: could not keep launcher topmost: {}",
+                                            topmost.effect.detail
+                                        );
+                                    }
                                     let _ = taskbar_controller.on_launcher_open();
                                     last_shown_at = Instant::now();
                                 }
@@ -598,7 +805,13 @@ fn main() -> ExitCode {
                                     cx.notify();
                                 });
                                 if is_tray_show {
-                                    let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                    let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                    if !topmost.ok {
+                                        eprintln!(
+                                            "zug: could not keep launcher topmost: {}",
+                                            topmost.effect.detail
+                                        );
+                                    }
                                     last_shown_at = Instant::now();
                                 }
                             }
@@ -611,8 +824,8 @@ fn main() -> ExitCode {
                             hide_visible_launcher(
                                 &desktop_state,
                                 &mut warm,
-                                &mut previous_focus,
                                 &mut taskbar_controller,
+                                hwnd,
                             );
                         }
                         // Focus-loss jank fix (Raycast parity): clicking
@@ -644,11 +857,13 @@ fn main() -> ExitCode {
                                 hwnd,
                             )
                         {
-                            hide_visible_launcher(
+                            // The user clicked another window: never steal
+                            // focus back from it (CORE-06).
+                            hide_after_focus_loss(
                                 &desktop_state,
                                 &mut warm,
-                                &mut previous_focus,
                                 &mut taskbar_controller,
+                                hwnd,
                             );
                         }
                         if warm.state().is_visible() {
@@ -666,7 +881,13 @@ fn main() -> ExitCode {
                                 let captured =
                                     zug_ai::context::capture_active_monitor_png(1280).ok();
                                 let _ = warm.toggle();
-                                let _ = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+                                if !topmost.ok {
+                                    eprintln!(
+                                        "zug: could not keep launcher topmost: {}",
+                                        topmost.effect.detail
+                                    );
+                                }
                                 last_shown_at = Instant::now();
                                 let _ = handle.update(&mut cx, move |view, window, cx| {
                                     view.deliver_screen_capture_and_submit(captured, cx);
@@ -683,13 +904,35 @@ fn main() -> ExitCode {
                             if repaint_stream {
                                 last_quick_ai_repaint = Instant::now();
                             }
+                            let mut desired_clip_dip: Option<f32> = None;
                             let _ = handle.update(&mut cx, |view, _, cx| {
+                                // Async AI work (OAuth, model discovery, key
+                                // storage) finishes on a worker thread; this
+                                // flag is the only thing that repaints for it.
+                                let ai_dirty = zug_app::ai_settings::take_dirty();
                                 root_files.poll(view, include_root_files, cx);
                                 if repaint_stream {
                                     view.refresh_quick_ai_stream(cx);
                                 }
+                                if ai_dirty {
+                                    cx.notify();
+                                }
+                                desired_clip_dip = view.visible_clip_height();
                             });
+                            let dpi_scale = zug_platform::window_lifecycle::window_dpi_scale(hwnd);
+                            let clip_px =
+                                desired_clip_dip.map(|dip| (dip * dpi_scale).round() as i32);
+                            if last_clip_height != Some(clip_px) {
+                                // Only claim the height once Win32 accepted it:
+                                // a failed call retries on the next tick.
+                                if apply_clip_region(hwnd, clip_px) {
+                                    last_clip_height = Some(clip_px);
+                                } else {
+                                    last_clip_height = None;
+                                }
+                            }
                         } else {
+                            last_clip_height = None;
                             root_files.cancel();
                         }
                     }

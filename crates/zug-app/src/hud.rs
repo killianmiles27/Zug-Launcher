@@ -24,9 +24,9 @@
 //! produce identical frames (AGENTS.md §8).
 
 use gpui::{div, px, FontWeight, IntoElement, ParentElement, Styled};
-use zug_ui::{Rgba, Tokens};
+use zug_ui::{active_palette, Rgba, Tokens};
 
-use crate::gpui_color;
+use crate::{glass, gpui_color};
 
 // ── Toast kinds ──
 
@@ -59,24 +59,24 @@ impl ToastKind {
     /// on the toast ledger: `text_primary`, `success`, `danger`, `warning`,
     /// `accent`, plus `text_secondary` for the footer glyph).
     pub fn color(self) -> Rgba {
-        let color = &Tokens::get().color;
+        let palette = active_palette();
         match self {
-            Self::Info => color.text_primary,
-            Self::Success => color.success,
-            Self::Pending => color.warning,
-            Self::Failure => color.danger,
+            Self::Info => palette.ink,
+            Self::Success => palette.success,
+            Self::Pending => palette.warning,
+            Self::Failure => palette.danger,
         }
     }
 
     /// The spinner glyph colour: `accent` for `Pending`, the kind colour
     /// otherwise. Pending work is accent-hued while the toast waits.
     pub fn glyph_color(self) -> Rgba {
-        let color = &Tokens::get().color;
+        let palette = active_palette();
         match self {
-            Self::Pending => color.accent,
-            Self::Info => color.text_secondary,
-            Self::Success => color.success,
-            Self::Failure => color.danger,
+            Self::Pending => palette.accent,
+            Self::Info => palette.muted,
+            Self::Success => palette.success,
+            Self::Failure => palette.danger,
         }
     }
 
@@ -352,6 +352,7 @@ pub fn pill_logical_size() -> (f32, f32) {
 /// percent and (when dismissable) a dim `×`. Built for the footer left
 /// slot; the coordinator wires it into `LauncherView` after merge.
 pub fn footer_toast(toast: &Toast) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
@@ -371,7 +372,7 @@ pub fn footer_toast(toast: &Toast) -> impl IntoElement {
             div()
                 .text_size(px(style.size))
                 .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .text_color(gpui_color(palette.ink))
                 .truncate()
                 .child(toast.title.clone()),
         );
@@ -380,7 +381,7 @@ pub fn footer_toast(toast: &Toast) -> impl IntoElement {
             div()
                 .text_size(px(style.size))
                 .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_color(gpui_color(palette.muted))
                 .child(format!("{percent}%")),
         );
     }
@@ -389,7 +390,7 @@ pub fn footer_toast(toast: &Toast) -> impl IntoElement {
             div()
                 .text_size(px(style.size))
                 .font_weight(FontWeight(style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_tertiary))
+                .text_color(gpui_color(palette.muted))
                 .child("×"),
         );
     }
@@ -412,6 +413,7 @@ pub fn spinner_dots(phase: u64) -> &'static str {
 /// hairline, `row_radius` corners. Height is `row_height` (40 px), width
 /// `window_width/2` (375 px) — both from tokens.
 pub fn hud_pill(pill: &HudPill) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let title_style = &tokens.type_.row_title;
@@ -435,7 +437,7 @@ pub fn hud_pill(pill: &HudPill) -> impl IntoElement {
                 .flex_1()
                 .text_size(px(title_style.size))
                 .font_weight(FontWeight(title_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .text_color(gpui_color(palette.ink))
                 .truncate()
                 .child(pill.title.clone()),
         );
@@ -444,7 +446,7 @@ pub fn hud_pill(pill: &HudPill) -> impl IntoElement {
             div()
                 .text_size(px(detail_style.size))
                 .font_weight(FontWeight(detail_style.weight as f32))
-                .text_color(gpui_color(tokens.color.text_secondary))
+                .text_color(gpui_color(palette.muted))
                 .truncate()
                 .child(detail.clone()),
         );
@@ -457,9 +459,9 @@ pub fn hud_pill(pill: &HudPill) -> impl IntoElement {
         .h(px(height))
         .px(px(layout.spacing[2]))
         .rounded(px(layout.row_radius))
-        .bg(gpui_color(tokens.color.window_tint))
-        .border(px(layout.spacing[0] / tokens.lint.grid))
-        .border_color(gpui_color(tokens.color.glass_border))
+        .bg(gpui_color(palette.card))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(palette.border))
         .child(inner)
 }
 
@@ -473,17 +475,20 @@ mod tests {
 
     #[test]
     fn toast_kinds_map_to_token_colours() {
-        let tokens = Tokens::get();
+        let _theme = zug_ui::ThemeTestGuard::set(zug_ui::ThemeMode::Dark);
+        let palette = active_palette();
         assert_eq!(ToastKind::Success.as_str(), "success");
         assert_eq!(ToastKind::Failure.as_str(), "failure");
-        assert_eq!(ToastKind::Success.color(), tokens.color.success);
-        assert_eq!(ToastKind::Failure.color(), tokens.color.danger);
-        assert_eq!(ToastKind::Pending.color(), tokens.color.warning);
-        assert_eq!(ToastKind::Info.color(), tokens.color.text_primary);
-        // Exact token literals, so a token-file drift breaks this test.
-        assert_eq!(ToastKind::Success.color().to_hex(), 0x3DDC_97FF);
-        assert_eq!(ToastKind::Failure.color().to_hex(), 0xFF5C_6CFF);
-        assert_eq!(ToastKind::Pending.color().to_hex(), 0xFFB5_47FF);
+        assert_eq!(ToastKind::Success.color(), palette.success);
+        assert_eq!(ToastKind::Failure.color(), palette.danger);
+        assert_eq!(ToastKind::Pending.color(), palette.warning);
+        assert_eq!(ToastKind::Info.color(), palette.ink);
+        assert_eq!(ToastKind::Info.glyph_color(), palette.muted);
+        assert_eq!(ToastKind::Pending.glyph_color(), palette.accent);
+        // Exact Zug Midnight Blue token literals, so a token-file drift breaks this test.
+        assert_eq!(ToastKind::Success.color().to_hex(), 0x34D3_99FF);
+        assert_eq!(ToastKind::Failure.color().to_hex(), 0xF871_71FF);
+        assert_eq!(ToastKind::Pending.color().to_hex(), 0xFBBF_24FF);
     }
 
     #[test]

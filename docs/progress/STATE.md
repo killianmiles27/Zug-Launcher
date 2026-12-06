@@ -1,7 +1,12 @@
 # Current Progress State
 
-- **Updated:** 2026-11-20
-- **Current phase:** Complete — all 180 / 180 spec features are `done`, Raycast-parity UI overhaul + performance hillclimb + topmost/focus lock + release binary (`target/release/zug.exe`) verified on `main`.
+- **Updated:** 2026-12-06
+- **Current phase:** Blue Raycast Overhaul (`feat/blue-raycast-overhaul` merged to `main`) — Zug Midnight Blue (dark default) + Zug Crisp Ice (light), first-launch placement & DPI fixes, Action Panel inline search, Settings overhaul, sub-views upgrade, and 29 official Raycast HQ reference screenshots (`OVERHAUL.md`).
+- **Recent work (2026-12-06):**
+  - **Zug Midnight Blue + Crisp Ice Design System**: Replaced Birch Paper / Moonlit Pine with dark obsidian-navy translucent blue glass (`#0B1220`, `#60A5FA`/`#2563EB` accents, `blur_px = 24.0`, `window_radius = 12`, zero WCAG AA contrast gaps), removed editorial Newsreader serifs, restored right-aligned row tags (`Application`, `Command`, `Windows Settings`), and borderless soft-blue row selection pills.
+  - **First-Launch Placement, Mixed-DPI & Live Settings**: Fixed secondary-taskbar monitor selection (`rcMonitor` fallback), wired configured `Show Zug on` monitor + `Interface Size` scale into `prewarm_window_options` & `place_and_resize`, fixed HWND fallback, pre-show compact `SetWindowRgn` timing + hide clear, live configured `Zug Hotkey` (`try_install_from_config`), TraySettings/TrayAiChat priority, and 200% DPI lab client sizing (`lab-selftest` 170/170 PASS).
+  - **Action Panel, Settings & Sub-views Overhaul**: Added inline `Search for actions…` filter bar, per-action SVG icons, destructive red styling, fixed `"Copy ›"` submenu & Compact `Ctrl+K` auto-expand; added Settings bottom scroll padding, Appearance section in General, top-right `×` close button, honest Extensions overview; upgraded Clipboard History (type filters + metadata), File Search (42/58 split pane), auto-initialized Notes (`Welcome.md`), and `Switch Windows` + WM keywords in `desktop_catalog.rs`.
+  - **Verified (`2026-12-06`):** `RUST_TEST_THREADS=1 cargo xtask check` (exit 0: `fmt`, `clippy -D warnings`, all workspace tests, `spec check`, `perf`, 170/170 `lab-selftest`, `ui-lint` 9 rules clean), `cargo build --release -p zug-app` (exit 0), and cross-family visual QA critic (`oracle-opus`) **8/8 PASS** on `qa/overhaul-after-dark.png` + `qa/overhaul-after-light.png`.
 - **Feature totals (180 / 180):** `done: 180`, `in-review: 0`, `blocked: 0`, `in-progress: 0`, `not started: 0`, `ready now: 0`.
 - **Merged on main:**
   - Prior Option A integration (`cd1c6ca`, `31c74c5`, `b2f10c0`, `dbd6762`).

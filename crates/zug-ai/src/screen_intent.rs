@@ -76,12 +76,65 @@ const HOW_TO_PHRASES: &[&str] = &[
     "how would i",
 ];
 
+/// Negated capture requests: the user explicitly says **not** to look at
+/// or capture the screen. These win over every positive phrase, because
+/// silently capturing a desktop the user just vetoed is a privacy bug,
+/// not a nice-to-have.
+///
+/// Matched against the lowercased, apostrophe-stripped, whitespace-
+/// collapsed prompt on word boundaries (`dont` never matches inside
+/// another word). `no screenshot` / `not take a screenshot` are kept as
+/// phrases so a bare "no" does not veto an unrelated screen question.
+const NEGATED_CAPTURE_PHRASES: &[&str] = &[
+    "dont",
+    "do not",
+    "without",
+    "never",
+    "no screenshot",
+    "no screen shot",
+    "no screen capture",
+    "no capture",
+    "not screenshot",
+    "not take a screenshot",
+    "not take screenshot",
+    "cant take a screenshot",
+    "wont take a screenshot",
+    "shouldnt take a screenshot",
+];
+
+/// Whether `haystack` contains `phrase` delimited by non-word characters
+/// on both sides, so `dont` matches "dont screenshot" but not "dontpanic"
+/// and `never` matches "never" but not "nevertheless".
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut from = 0;
+    while let Some(index) = haystack[from..].find(phrase) {
+        let start = from + index;
+        let end = start + phrase.len();
+        let before_clean = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_clean = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_clean && after_clean {
+            return true;
+        }
+        from = start + phrase.len().max(1);
+    }
+    false
+}
+
 /// Whether `prompt` asks about what is currently on the user's screen
 /// (so a capture should be attached before asking the model).
 ///
 /// Pure and offline. Normalizes case, apostrophes (`what's` ≡ `whats`),
 /// and whitespace, then matches [`SCREEN_PHRASES`] / [`DEICTIC_PHRASES`].
-/// Two guard rules keep general questions offline:
+/// Three guard rules keep general questions offline:
+/// - a negated capture request ("don't screenshot this", "without
+///   looking at my screen", "never capture my screen", "no screenshot")
+///   is `false` even when a positive phrase also matches;
 /// - how-to questions about screenshots ("how do I take a screenshot on
 ///   mac") are `false` even though they mention "screenshot";
 /// - deictic phrases require the literal "this" right after the verb
@@ -95,6 +148,14 @@ pub fn wants_screen_capture(prompt: &str) -> bool {
         .collect::<Vec<_>>()
         .join(" ");
     if normalized.trim().is_empty() {
+        return false;
+    }
+    // Guard: an explicit "don't / do not / without / never / no screenshot"
+    // wins over every positive phrase below.
+    if NEGATED_CAPTURE_PHRASES
+        .iter()
+        .any(|phrase| contains_word_phrase(&normalized, phrase))
+    {
         return false;
     }
     // Guard: "how do i / how to … screenshot" is a how-to question.
@@ -205,6 +266,34 @@ mod tests {
                 "should not capture: {prompt}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_negated_capture_requests() {
+        for prompt in [
+            "don't screenshot this",
+            "dont take a screenshot",
+            "do not screenshot my screen",
+            "do not look at my screen",
+            "what's on my screen? don't screenshot it",
+            "without looking at my screen, tell me what this is",
+            "never screenshot my desktop",
+            "no screenshot please",
+            "no screen capture, just answer from what I typed",
+            "I said not take a screenshot",
+            "can't take a screenshot right now, what is this?",
+            "do not read this receipt",
+            "don't look at my screen and tell me what's wrong",
+        ] {
+            assert!(
+                !wants_screen_capture(prompt),
+                "should not capture (negated): {prompt}"
+            );
+        }
+        // The negation matcher respects word boundaries: "nevertheless"
+        // and "dontpanic" are not negations.
+        assert!(wants_screen_capture("nevertheless, what is this"));
+        assert!(wants_screen_capture("dontpanic, what is this"));
     }
 
     #[test]

@@ -1,45 +1,104 @@
 # Zug design tokens — the ONLY place colours, sizes and motion are defined.
 # Loaded by crates/zug-ui (include_str! + serde) and by `cargo xtask ui-lint` (token rule).
+# Source of truth for the look: DESIGN.md — "Zug Midnight Blue" (dark, default) and "Zug Crisp Ice" (light).
 # Colours: "#RRGGBB" or "#RRGGBBAA". Sizes: logical px at 100% scale. Durations: ms.
+#
+# [color_dark] is the default theme (Zug Midnight Blue, dark translucent Raycast-grade glass).
+# [color] and [color_light] define the optional Zug Crisp Ice light theme.
 
 [color]
-window_tint          = "#101522B8"   # luminous obsidian-navy, 72% over DWM acrylic
-window_tint_compact  = "#101522D9"   # 85%, bar-only mode & overlays read denser
-glass_border         = "#FFFFFF1C"   # outer 1px hairline, neutral-cool 11%
-glass_rim_top        = "#FFFFFF22"   # 1px inner rim, top-lit, 13% → fades to 0 at glass_rim_fade
-glass_sheen          = "#4C8DFF0C"   # 135° sheen in upper-left, 4.7% → transparent
-accent               = "#4C8DFF"     # glacier blue (replaces Raycast red)
-accent_strong        = "#2F6BFF"     # pressed / focus ring
-accent_soft          = "#4C8DFF2E"   # selected row background, 18%
-row_hover            = "#FFFFFF0E"
-text_primary         = "#F1F5FC"
-text_secondary       = "#A3AFC4"
-text_tertiary        = "#7E8AA0"
-divider              = "#FFFFFF18"
-kbd_bg               = "#FFFFFF18"
-kbd_border           = "#FFFFFF14"
-tag_bg               = "#4C8DFF29"
-tag_text             = "#8FB5FF"
-danger               = "#FF5C6C"
-success              = "#3DDC97"
-warning              = "#FFB547"
+window_tint          = "#F4F7FCFF"   # Zug Crisp Ice light canvas
+window_tint_compact  = "#FFFFFFFF"   # compact bar surface & overlays (light)
+glass_border         = "#D3DFEEFF"   # outer 1px hairline (light)
+glass_rim_top        = "#FFFFFFCC"   # subtle top specular edge (light)
+glass_sheen          = "#3B82F614"   # subtle blue sheen
+accent               = "#1D4ED8FF"   # royal blue accent (light)
+accent_strong        = "#1E40AFFF"   # hovered / pressed solid accent fill (light)
+accent_soft          = "#2563EB18"   # selected row fill (light)
+row_hover            = "#E6EDF7FF"   # hover wash / subtle input wells (light)
+text_primary         = "#0F172AFF"   # crisp slate ink (light)
+text_secondary       = "#475569FF"   # muted slate (light, >= 6.4:1 on bg/rail)
+text_tertiary        = "#475569FF"   # secondary metadata (light)
+divider              = "#D3DFEEFF"
+kbd_bg               = "#E4ECF7FF"
+kbd_border           = "#C4D4EAFF"
+tag_bg               = "#E4ECF7FF"
+tag_text             = "#1D4ED8FF"
+danger               = "#C81E1EFF"
+success              = "#15803DFF"
+warning              = "#B45309FF"
+
+[color_light]        # Zug Crisp Ice light-specific roles
+rail                 = "#EBF0F8FF"   # settings sidebar, footer bar, secondary chrome
+surface              = "#E6EDF7FF"   # surface-2: hover wash, inset chips
+card                 = "#FFFFFFFF"   # settings cards, action panel, previews
+accent_hover         = "#1E40AFFF"
+accent_active        = "#1E3A8AFF"
+accent_focus         = "#2563EBFF"   # focus rings, caret
+accent_ink           = "#FFFFFFFF"   # ink/icons on solid accent fills
+accent_border        = "#2563EB33"   # subtle selected-row rim (light)
+presence             = "#0284C7FF"   # sky-blue presence dot & Quick AI highlight
+footer_bg            = "#EBF0F8FF"
+studio_doc           = "#1D4ED8FF"   # commands, docs, core actions
+studio_slides        = "#B45309FF"   # presentations, media, display
+studio_sheet         = "#15803DFF"   # calculator, data, utilities
+studio_design        = "#4F46E5FF"   # apps, files, window management
+studio_whiteboard    = "#7C3AEDFF"   # notes, snippets, clipboard
+
+[color_dark]         # Zug Midnight Blue (default Raycast-grade dark-blue glass)
+bg                   = "#0B1220FF"   # deep obsidian-navy canvas
+compact_bg           = "#0E172AFF"   # compact bar surface
+rail                 = "#0E172AFF"   # settings sidebar, secondary chrome
+surface              = "#131E33FF"   # elevated wells, hover surfaces
+card                 = "#131E33FF"   # settings cards, action panel, preview panes
+ink                  = "#F1F5F9FF"   # crisp slate-white text
+muted                = "#94A3B8FF"   # cool blue-slate muted text
+border               = "#223352FF"   # crisp 1px outer blue-glass hairline
+divider              = "#1E2E4AFF"   # subtle 1px section dividers
+accent               = "#60A5FAFF"   # luminous electric azure brand accent, caret, focus
+accent_btn           = "#2563EBFF"   # solid cobalt primary buttons & active toggles
+accent_hover         = "#5294F8FF"   # hovered accent fill
+accent_active        = "#4686F0FF"   # pressed accent fill
+accent_focus         = "#60A5FAFF"   # focus rings & active caret
+accent_ink           = "#061022FF"   # deep navy ink on luminous azure fills
+accent_soft          = "#60A5FA24"   # soft borderless translucent blue row highlight
+accent_border        = "#60A5FA38"   # subtle blue row rim
+presence             = "#38BDF8FF"   # cyan-blue presence dot & Quick AI accent
+row_hover            = "#18253DFF"   # subtle blue hover wash
+kbd_bg               = "#18253DFF"   # keycap background
+kbd_border           = "#2B3F63FF"   # keycap border
+tag_bg               = "#60A5FA1F"   # subtle blue tag chip
+tag_text             = "#60A5FAFF"   # tag text
+footer_bg            = "#0E172AFF"   # footer bar background
+danger               = "#F87171FF"   # semantic red for destructive actions
+success              = "#34D399FF"   # semantic emerald for success toasts
+warning              = "#FBBF24FF"   # semantic amber for warnings
+
+[studio_dark]        # Zug Midnight Blue category accents
+doc                  = "#60A5FAFF"   # cobalt/azure commands
+slides               = "#FBBF24FF"   # display/media
+sheet                = "#34D399FF"   # calculator/utilities
+design               = "#818CF8FF"   # indigo apps/windows/files
+whiteboard           = "#C084FCFF"   # violet notes/snippets/clipboard
 
 [glass]
-rim_fade_fraction    = 0.18          # rim highlight fades over top 18% of height
-sheen_angle_deg      = 135
-noise_opacity        = 0.02          # kills gradient banding
-shadow_outer         = { y = 24, blur = 64, color = "#0000008C" }
-shadow_inner         = { y = 2,  blur = 8,  color = "#00000059" }
+rim_fade_fraction    = 0.25          # subtle top specular blue rim highlight
+sheen_angle_deg      = 135.0
+noise_opacity        = 0.02          # faint anti-banding grain
+blur_px              = 24.0          # Win11 DWM Acrylic/Mica translucent blue glass
+shadow_outer         = { y = 24, blur = 64, color = "#00000099" }
+shadow_inner         = { y = 2,  blur = 8,  color = "#00000066" }
 
 [type]
-family               = "Segoe UI Variable Text"
+family               = "Archivo"
 family_fallback      = "Segoe UI"
-family_mono          = "Cascadia Code"
-search_input         = { size = 18, weight = 400, color = "text_primary" }
+family_serif         = "Archivo"     # crisp UI sans everywhere (no editorial serif in launcher)
+family_mono          = "JetBrains Mono"
+search_input         = { size = 17, weight = 500, color = "text_primary" }
 row_title            = { size = 14, weight = 600, color = "text_primary" }
-row_subtitle         = { size = 13, weight = 400, color = "text_secondary" }
-section_header       = { size = 12, weight = 600, color = "text_tertiary" }
-type_tag             = { size = 12.5, weight = 400, color = "text_tertiary" }
+row_subtitle         = { size = 12.5, weight = 400, color = "text_secondary" }
+section_header       = { size = 11.5, weight = 600, color = "text_tertiary" }
+type_tag             = { size = 12, weight = 400, color = "text_tertiary" }
 placeholder          = "Search for apps and commands…"
 
 [layout]
@@ -47,26 +106,32 @@ window_width         = 750
 window_height        = 474
 compact_height       = 64
 favorites_strip      = 44
-window_radius        = 12
+window_radius        = 12            # == radii.modal (matches Raycast Windows glass frame)
 search_bar_height    = 56
 logo_size            = 20
 row_height           = 40
 row_icon             = 20
-row_radius           = 8
+row_radius           = 8             # == radii.card
 footer_height        = 40
 spacing              = [4, 8, 12, 16, 24]
 min_hit_target       = 24
 top_offset_fraction  = 0.22          # window top at 22% of work area height
 
+[radii]
+control              = 5             # inputs, buttons, keycaps, chips, icon tiles
+card                 = 8             # list rows, settings cards, preview panes
+modal                = 12            # outer window, action panel popover, modals
+pill                 = 999           # toggles, status dots, presence pills
+
 [motion]
 open_ms              = 110
-open_scale_from      = 0.98
+open_scale_from      = 0.97
 close_ms             = 80
 compact_expand_ms    = 180
-list_fade_delay_ms   = 60
+list_fade_delay_ms   = 50
 selection_spring     = { stiffness = 500, damping = 40 }
-rim_sweep_ms         = 450           # one-time specular sweep on open; off by default
-rim_sweep_opacity    = 0.06
+rim_sweep_ms         = 450           # subtle specular rim sweep on open
+rim_sweep_opacity    = 0.08
 
 [lint]
 min_contrast_text    = 4.5

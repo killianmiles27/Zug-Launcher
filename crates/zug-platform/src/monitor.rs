@@ -144,12 +144,27 @@ pub fn physical_to_logical(physical: i32, dpi: u32) -> f32 {
     physical as f32 / dpi_scale(dpi)
 }
 
+/// Monitor a point belongs to: `rcWork` first, then the full `rcMonitor`.
+///
+/// The second tier matters for taskbars and auto-hide strips: a point over a
+/// secondary monitor's taskbar is outside that monitor's `rcWork` but still
+/// inside its `rcMonitor`, so it must select that secondary monitor instead
+/// of falling back to the primary one.
+fn monitor_at(point: Point, monitors: &[MonitorInfo]) -> Option<&MonitorInfo> {
+    monitors
+        .iter()
+        .find(|m| m.work_area.contains(point))
+        .or_else(|| monitors.iter().find(|m| m.monitor_rect.contains(point)))
+}
+
 /// Pure monitor selection: pick the monitor `target` points at.
 ///
 /// `cursor` is the cursor position, `foreground` the foreground-window
 /// origin (if any), `monitors` all known monitors and `primary` the primary
-/// monitor (if known). Falls back to the primary/first monitor when the
-/// requested source is unavailable, so callers always get a place to open.
+/// monitor (if known). Points over a taskbar (inside `rcMonitor`, outside
+/// `rcWork`) select that monitor. Falls back to the primary/first monitor
+/// when the requested source is unavailable, so callers always get a place
+/// to open.
 pub fn pick_monitor(
     target: MonitorTarget,
     cursor: Option<Point>,
@@ -166,13 +181,11 @@ pub fn pick_monitor(
     match target {
         MonitorTarget::Primary => Some(primary_pick),
         MonitorTarget::Cursor => cursor
-            .and_then(|point| monitors.iter().find(|m| m.work_area.contains(point)))
+            .and_then(|point| monitor_at(point, monitors))
             .or(Some(primary_pick)),
         MonitorTarget::ActiveWindow => foreground
-            .and_then(|point| monitors.iter().find(|m| m.work_area.contains(point)))
-            .or_else(|| {
-                cursor.and_then(|point| monitors.iter().find(|m| m.work_area.contains(point)))
-            })
+            .and_then(|point| monitor_at(point, monitors))
+            .or_else(|| cursor.and_then(|point| monitor_at(point, monitors)))
             .or(Some(primary_pick)),
     }
 }
@@ -475,6 +488,18 @@ mod tests {
         MonitorInfo::fake(WorkArea::new(-1440, 0, 0, 900), false, 96)
     }
 
+    /// Secondary 1920x1080 at x=1920..3840 with a bottom taskbar, so
+    /// `rcWork` (height 1040) is smaller than `rcMonitor` (height 1080).
+    fn secondary_with_bottom_taskbar() -> MonitorInfo {
+        MonitorInfo {
+            work_area: WorkArea::new(1920, 0, 3840, 1040),
+            monitor_rect: WorkArea::new(1920, 0, 3840, 1080),
+            is_primary: false,
+            dpi: 96,
+            handle: 0,
+        }
+    }
+
     #[test]
     fn work_area_size_and_contains() {
         let area = WorkArea::new(0, 0, 1920, 1040);
@@ -535,6 +560,45 @@ mod tests {
         )
         .expect("primary target resolves");
         assert_eq!(area.left, 0);
+    }
+
+    #[test]
+    fn secondary_taskbar_point_selects_secondary_monitor() {
+        let monitors = [primary(), secondary_with_bottom_taskbar()];
+        // Inside the secondary's taskbar strip: below rcWork.bottom (1040),
+        // still inside rcMonitor.bottom (1080).
+        let taskbar = Point::new(3000, 1060);
+        assert!(!monitors[1].work_area.contains(taskbar));
+        assert!(monitors[1].monitor_rect.contains(taskbar));
+        let picked = pick_monitor(MonitorTarget::Cursor, Some(taskbar), None, &monitors)
+            .expect("taskbar point picks a monitor");
+        assert!(
+            !picked.is_primary,
+            "secondary taskbar must not fall back to primary"
+        );
+        assert_eq!(picked.work_area, monitors[1].work_area);
+        // The window still opens on rcWork, never on the taskbar strip.
+        let area = resolve_work_area(MonitorTarget::Cursor, Some(taskbar), None, &monitors)
+            .expect("taskbar point resolves");
+        assert_eq!(area, WorkArea::new(1920, 0, 3840, 1040));
+        // Active-window target with the foreground window on that taskbar.
+        let area = resolve_work_area(
+            MonitorTarget::ActiveWindow,
+            Some(Point::new(100, 100)),
+            Some(taskbar),
+            &monitors,
+        )
+        .expect("foreground on taskbar resolves");
+        assert_eq!(area.left, 1920);
+        // A point outside every monitor still falls back to primary.
+        let area = resolve_work_area(
+            MonitorTarget::Cursor,
+            Some(Point::new(9000, 9000)),
+            None,
+            &monitors,
+        )
+        .expect("off-monitor falls back");
+        assert_eq!(area, WorkArea::new(0, 0, 1920, 1040));
     }
 
     #[test]

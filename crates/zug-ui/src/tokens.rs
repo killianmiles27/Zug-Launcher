@@ -1,4 +1,10 @@
-use std::{fmt, sync::OnceLock};
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Mutex, MutexGuard, OnceLock,
+    },
+};
 
 use serde::Deserialize;
 
@@ -41,11 +47,19 @@ impl From<toml::de::Error> for TokenError {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tokens {
+    /// Default theme colours: Birch Paper (light).
     pub color: ColorTokens,
+    /// Light-only roles that have no value in the default table.
+    pub color_light: LightColorTokens,
+    /// Moonlit Pine (dark) palette.
+    pub color_dark: DarkColorTokens,
+    /// Moonlit Pine category accents.
+    pub studio_dark: StudioDarkTokens,
     pub glass: GlassTokens,
     #[serde(rename = "type")]
     pub type_: TypeTokens,
     pub layout: LayoutTokens,
+    pub radii: RadiiTokens,
     pub motion: MotionTokens,
     pub lint: LintTokens,
 }
@@ -73,6 +87,91 @@ impl Tokens {
         TOKENS.get_or_init(|| {
             Self::load().unwrap_or_else(|err| panic!("embedded design tokens are invalid: {err}"))
         })
+    }
+
+    /// Resolves every semantic colour for `mode`.
+    ///
+    /// This is the single source of concrete colours for views: call it with
+    /// [`active_theme`] (or [`active_palette`]) instead of reading
+    /// [`Tokens::color`] directly, so swapping themes repaints everything.
+    pub fn palette(&self, mode: ThemeMode) -> ResolvedPalette {
+        let color = &self.color;
+        match mode {
+            ThemeMode::Light => ResolvedPalette {
+                mode,
+                bg: color.window_tint,
+                compact_bg: color.window_tint_compact,
+                rail: self.color_light.rail,
+                surface: self.color_light.surface,
+                card: self.color_light.card,
+                ink: color.text_primary,
+                muted: color.text_secondary,
+                border: color.glass_border,
+                divider: color.divider,
+                accent: color.accent,
+                accent_btn: color.accent,
+                accent_hover: self.color_light.accent_hover,
+                accent_active: self.color_light.accent_active,
+                accent_focus: self.color_light.accent_focus,
+                accent_ink: self.color_light.accent_ink,
+                accent_soft: color.accent_soft,
+                accent_border: self.color_light.accent_border,
+                row_hover: color.row_hover,
+                presence: self.color_light.presence,
+                kbd_bg: color.kbd_bg,
+                kbd_border: color.kbd_border,
+                tag_bg: color.tag_bg,
+                tag_text: color.tag_text,
+                studio_doc: self.color_light.studio_doc,
+                studio_slides: self.color_light.studio_slides,
+                studio_sheet: self.color_light.studio_sheet,
+                studio_design: self.color_light.studio_design,
+                studio_whiteboard: self.color_light.studio_whiteboard,
+                danger: color.danger,
+                success: color.success,
+                warning: color.warning,
+                footer_bg: self.color_light.footer_bg,
+            },
+            ThemeMode::Dark => {
+                let dark = &self.color_dark;
+                let studio = &self.studio_dark;
+                ResolvedPalette {
+                    mode,
+                    bg: dark.bg,
+                    compact_bg: dark.compact_bg,
+                    rail: dark.rail,
+                    surface: dark.surface,
+                    card: dark.card,
+                    ink: dark.ink,
+                    muted: dark.muted,
+                    border: dark.border,
+                    divider: dark.divider,
+                    accent: dark.accent,
+                    accent_btn: dark.accent_btn,
+                    accent_hover: dark.accent_hover,
+                    accent_active: dark.accent_active,
+                    accent_focus: dark.accent_focus,
+                    accent_ink: dark.accent_ink,
+                    accent_soft: dark.accent_soft,
+                    accent_border: dark.accent_border,
+                    row_hover: dark.row_hover,
+                    presence: dark.presence,
+                    kbd_bg: dark.kbd_bg,
+                    kbd_border: dark.kbd_border,
+                    tag_bg: dark.tag_bg,
+                    tag_text: dark.tag_text,
+                    studio_doc: studio.doc,
+                    studio_slides: studio.slides,
+                    studio_sheet: studio.sheet,
+                    studio_design: studio.design,
+                    studio_whiteboard: studio.whiteboard,
+                    danger: dark.danger,
+                    success: dark.success,
+                    warning: dark.warning,
+                    footer_bg: dark.footer_bg,
+                }
+            }
+        }
     }
 
     fn validate(&self) -> Result<(), TokenError> {
@@ -103,6 +202,55 @@ impl Tokens {
             }
         }
 
+        for (name, value) in [
+            ("control", self.radii.control),
+            ("card", self.radii.card),
+            ("modal", self.radii.modal),
+            ("pill", self.radii.pill),
+        ] {
+            if value < 0.0 {
+                return Err(TokenError::new(format!(
+                    "radii.{name} must be >= 0 (got {value})"
+                )));
+            }
+        }
+        if self.radii.control > self.radii.card || self.radii.card > self.radii.modal {
+            return Err(TokenError::new(format!(
+                "radii must grow control ({}) <= card ({}) <= modal ({})",
+                self.radii.control, self.radii.card, self.radii.modal
+            )));
+        }
+        if (self.layout.window_radius - self.radii.modal).abs() > f32::EPSILON {
+            return Err(TokenError::new(format!(
+                "layout.window_radius ({}) must equal radii.modal ({})",
+                self.layout.window_radius, self.radii.modal
+            )));
+        }
+        if (self.layout.row_radius - self.radii.card).abs() > f32::EPSILON {
+            return Err(TokenError::new(format!(
+                "layout.row_radius ({}) must equal radii.card ({})",
+                self.layout.row_radius, self.radii.card
+            )));
+        }
+
+        // Blur must be non-negative (0 = solid fallback, > 0 = translucent glass).
+        if self.glass.blur_px < 0.0 {
+            return Err(TokenError::new(format!(
+                "glass.blur_px must be >= 0 (got {})",
+                self.glass.blur_px
+            )));
+        }
+
+        for (name, family) in [
+            ("family", &self.type_.family),
+            ("family_serif", &self.type_.family_serif),
+            ("family_mono", &self.type_.family_mono),
+        ] {
+            if family.trim().is_empty() {
+                return Err(TokenError::new(format!("type.{name} must not be empty")));
+            }
+        }
+
         for (name, style) in self.type_.styles() {
             if style.size <= 0.0 {
                 return Err(TokenError::new(format!(
@@ -122,7 +270,203 @@ impl Tokens {
     }
 }
 
-/// The `[color]` table. Every value is a validated `#RRGGBBAA` colour.
+/// The two shipped themes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThemeMode {
+    /// Zug Crisp Ice — cool frosted light option.
+    Light,
+    /// Zug Midnight Blue — luminous dark-blue Raycast-grade glass. The default.
+    #[default]
+    Dark,
+}
+
+impl ThemeMode {
+    const LIGHT_CODE: u8 = 0;
+    const DARK_CODE: u8 = 1;
+
+    /// `light` / `dark`, the strings `config.toml` stores.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Parses `light` / `dark` (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        self == Self::Dark
+    }
+
+    /// The other theme.
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Light => Self::LIGHT_CODE,
+            Self::Dark => Self::DARK_CODE,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        if code == Self::DARK_CODE {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+/// Every semantic colour a view paints, resolved for one [`ThemeMode`].
+///
+/// Views read this instead of [`Tokens::color`], so a theme switch is a single
+/// [`set_active_theme`] call plus a repaint — no per-view colour branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedPalette {
+    /// The theme this palette was resolved for.
+    pub mode: ThemeMode,
+    /// Window canvas (opaque, no backdrop).
+    pub bg: Rgba,
+    /// Compact search-bar surface.
+    pub compact_bg: Rgba,
+    /// Sidebar / footer bar / secondary chrome.
+    pub rail: Rgba,
+    /// Surface-2: hover wash, inset wells.
+    pub surface: Rgba,
+    /// Elevated cards, action panel, previews.
+    pub card: Rgba,
+    /// Primary text.
+    pub ink: Rgba,
+    /// Subtitles, descriptions, section headers, hints.
+    pub muted: Rgba,
+    /// 1px window rim and card borders.
+    pub border: Rgba,
+    /// Horizontal rules.
+    pub divider: Rgba,
+    /// Brand accent (caret, mark, active toggle).
+    pub accent: Rgba,
+    /// Solid primary-button fill.
+    pub accent_btn: Rgba,
+    /// Hovered primary button / primary accent.
+    pub accent_hover: Rgba,
+    /// Pressed primary button / primary accent.
+    pub accent_active: Rgba,
+    /// Focus rings and caret.
+    pub accent_focus: Rgba,
+    /// Text/icons drawn on a solid accent fill.
+    pub accent_ink: Rgba,
+    /// Selected row fill.
+    pub accent_soft: Rgba,
+    /// 1px border around a selected row (pairs with [`Self::accent_soft`]).
+    pub accent_border: Rgba,
+    /// Row hover wash.
+    pub row_hover: Rgba,
+    /// Presence dot / warm highlight.
+    pub presence: Rgba,
+    /// Keycap background.
+    pub kbd_bg: Rgba,
+    /// Keycap border.
+    pub kbd_border: Rgba,
+    /// Tag chip background.
+    pub tag_bg: Rgba,
+    /// Tag chip text.
+    pub tag_text: Rgba,
+    /// Studio category: commands / docs / core actions.
+    pub studio_doc: Rgba,
+    /// Studio category: presentations / media / display.
+    pub studio_slides: Rgba,
+    /// Studio category: calculator / data / utilities.
+    pub studio_sheet: Rgba,
+    /// Studio category: apps / files / window management.
+    pub studio_design: Rgba,
+    /// Studio category: notes / snippets / clipboard.
+    pub studio_whiteboard: Rgba,
+    pub danger: Rgba,
+    pub success: Rgba,
+    pub warning: Rgba,
+    /// Footer bar background (usually the rail colour).
+    pub footer_bg: Rgba,
+}
+
+/// Process-wide active theme. Views render dark (Zug Midnight Blue) until a
+/// preference or the system theme says otherwise.
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemeMode::Dark.code());
+
+/// The theme every view should render right now.
+pub fn active_theme() -> ThemeMode {
+    ThemeMode::from_code(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+/// Sets the process-wide theme. Repaint after calling this.
+pub fn set_active_theme(mode: ThemeMode) {
+    ACTIVE_THEME.store(mode.code(), Ordering::Relaxed);
+}
+
+/// Convenience: `set_active_theme` + `repaint`.
+pub fn toggle_active_theme() -> ThemeMode {
+    let next = active_theme().toggled();
+    set_active_theme(next);
+    next
+}
+
+/// Serialises tests that read or move the process-wide theme.
+///
+/// [`set_active_theme`] is global to the test binary, so a test that asserts
+/// an absolute palette colour and a test that switches themes can otherwise
+/// run at the same time and see each other's writes. Every test that touches
+/// the theme takes this guard first, which makes palette assertions
+/// deterministic; [`ThemeTestGuard::set`] also restores the previous theme on
+/// drop so a panicking assertion cannot leak a theme into the next test.
+#[must_use = "hold the guard for as long as the theme must stay put"]
+pub struct ThemeTestGuard {
+    previous: ThemeMode,
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl ThemeTestGuard {
+    /// Locks the theme without changing it.
+    pub fn lock() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self {
+            previous: active_theme(),
+            _lock: lock,
+        }
+    }
+
+    /// Locks the theme and switches the process to `mode`.
+    pub fn set(mode: ThemeMode) -> Self {
+        let guard = Self::lock();
+        set_active_theme(mode);
+        guard
+    }
+}
+
+impl Drop for ThemeTestGuard {
+    fn drop(&mut self) {
+        set_active_theme(self.previous);
+    }
+}
+
+/// The palette for [`active_theme`] from the embedded token file.
+pub fn active_palette() -> ResolvedPalette {
+    Tokens::get().palette(active_theme())
+}
+
+/// The `[color]` table: the Birch Paper (light) palette, and the default
+/// theme. Every value is a validated `#RRGGBB(AA)` colour.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColorTokens {
@@ -177,13 +521,80 @@ impl ColorTokens {
     }
 }
 
-/// The `[glass]` table: rim/sheen/noise and the two shadows.
+/// The `[color_light]` table: Birch Paper roles the default table lacks.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightColorTokens {
+    pub rail: Rgba,
+    pub surface: Rgba,
+    pub card: Rgba,
+    pub accent_hover: Rgba,
+    pub accent_active: Rgba,
+    pub accent_focus: Rgba,
+    pub accent_ink: Rgba,
+    pub accent_border: Rgba,
+    pub presence: Rgba,
+    pub footer_bg: Rgba,
+    pub studio_doc: Rgba,
+    pub studio_slides: Rgba,
+    pub studio_sheet: Rgba,
+    pub studio_design: Rgba,
+    pub studio_whiteboard: Rgba,
+}
+
+/// The `[color_dark]` table: Moonlit Pine.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DarkColorTokens {
+    pub bg: Rgba,
+    pub compact_bg: Rgba,
+    pub rail: Rgba,
+    pub surface: Rgba,
+    pub card: Rgba,
+    pub ink: Rgba,
+    pub muted: Rgba,
+    pub border: Rgba,
+    pub divider: Rgba,
+    pub accent: Rgba,
+    pub accent_btn: Rgba,
+    pub accent_hover: Rgba,
+    pub accent_active: Rgba,
+    pub accent_focus: Rgba,
+    pub accent_ink: Rgba,
+    pub accent_soft: Rgba,
+    pub accent_border: Rgba,
+    pub presence: Rgba,
+    pub row_hover: Rgba,
+    pub kbd_bg: Rgba,
+    pub kbd_border: Rgba,
+    pub tag_bg: Rgba,
+    pub tag_text: Rgba,
+    pub footer_bg: Rgba,
+    pub danger: Rgba,
+    pub success: Rgba,
+    pub warning: Rgba,
+}
+
+/// The `[studio_dark]` table: Moonlit Pine category accents.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudioDarkTokens {
+    pub doc: Rgba,
+    pub slides: Rgba,
+    pub sheet: Rgba,
+    pub design: Rgba,
+    pub whiteboard: Rgba,
+}
+
+/// The `[glass]` table: rim/sheen/noise, blur and the two shadows.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlassTokens {
     pub rim_fade_fraction: f32,
     pub sheen_angle_deg: f32,
     pub noise_opacity: f32,
+    /// Backdrop blur in logical px. Always `0.0` (DESIGN.md: no blur).
+    pub blur_px: f32,
     pub shadow_outer: ShadowTokens,
     pub shadow_inner: ShadowTokens,
 }
@@ -204,6 +615,7 @@ pub struct ShadowTokens {
 pub struct TypeTokens {
     pub family: String,
     pub family_fallback: String,
+    pub family_serif: String,
     pub family_mono: String,
     pub search_input: TypeStyle,
     pub row_title: TypeStyle,
@@ -262,6 +674,20 @@ pub struct LayoutTokens {
     pub top_offset_fraction: f32,
 }
 
+/// The `[radii]` table: the four corner radii the design system allows.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RadiiTokens {
+    /// Inputs, buttons, keycaps, chips, icon tiles.
+    pub control: f32,
+    /// List rows, settings cards, preview panes.
+    pub card: f32,
+    /// Outer window, popovers, modals.
+    pub modal: f32,
+    /// Toggles, status dots, presence pills.
+    pub pill: f32,
+}
+
 /// The `[motion]` table. Durations are milliseconds.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +723,10 @@ pub struct LintTokens {
 mod tests {
     use super::*;
 
+    fn tokens() -> &'static Tokens {
+        Tokens::get()
+    }
+
     #[test]
     fn loads_the_repo_token_file() {
         let tokens = Tokens::load().expect("docs/spec/design-tokens.toml must parse");
@@ -304,15 +734,99 @@ mod tests {
         assert_eq!(tokens.layout.window_width, 750.0);
         assert_eq!(tokens.layout.window_height, 474.0);
         assert_eq!(tokens.layout.window_radius, 12.0);
+        assert_eq!(tokens.layout.row_radius, 8.0);
         assert_eq!(tokens.layout.row_height, 40.0);
         assert_eq!(tokens.layout.spacing, vec![4.0, 8.0, 12.0, 16.0, 24.0]);
-        assert_eq!(tokens.color.accent.to_hex(), 0x4C8D_FFFF);
-        assert_eq!(tokens.color.window_tint.a, 0xB8);
-        assert_eq!(tokens.type_.family, "Segoe UI Variable Text");
+        assert_eq!(tokens.radii.control, 5.0);
+        assert_eq!(tokens.radii.card, 8.0);
+        assert_eq!(tokens.radii.modal, 12.0);
+        assert_eq!(tokens.radii.pill, 999.0);
+        assert_eq!(tokens.type_.family, "Archivo");
+        assert_eq!(tokens.type_.family_fallback, "Segoe UI");
+        assert_eq!(tokens.type_.family_serif, "Archivo");
+        assert_eq!(tokens.type_.family_mono, "JetBrains Mono");
+        assert_eq!(tokens.type_.search_input.size, 17.0);
+        assert_eq!(tokens.type_.search_input.weight, 500);
         assert_eq!(tokens.type_.row_title.size, 14.0);
         assert_eq!(tokens.type_.row_title.weight, 600);
+        assert_eq!(tokens.type_.row_subtitle.size, 12.5);
+        assert_eq!(tokens.type_.section_header.size, 11.5);
+        assert_eq!(tokens.type_.type_tag.size, 12.0);
         assert_eq!(tokens.motion.open_ms, 110);
         assert_eq!(tokens.lint.grid, 4.0);
+        assert_eq!(tokens.glass.blur_px, 24.0);
+        assert_eq!(tokens.glass.rim_fade_fraction, 0.25);
+        assert_eq!(tokens.glass.sheen_angle_deg, 135.0);
+        assert_eq!(tokens.glass.noise_opacity, 0.02);
+    }
+
+    #[test]
+    fn crisp_ice_is_the_light_palette() {
+        let palette = tokens().palette(ThemeMode::Light);
+        assert_eq!(palette.mode, ThemeMode::Light);
+        assert_eq!(palette.bg, Rgba::new(0xF4, 0xF7, 0xFC, 0xFF));
+        assert_eq!(palette.compact_bg, Rgba::new(0xFF, 0xFF, 0xFF, 0xFF));
+        assert_eq!(palette.rail, Rgba::new(0xEB, 0xF0, 0xF8, 0xFF));
+        assert_eq!(palette.surface, Rgba::new(0xE6, 0xED, 0xF7, 0xFF));
+        assert_eq!(palette.card, Rgba::new(0xFF, 0xFF, 0xFF, 0xFF));
+        assert_eq!(palette.ink, Rgba::new(0x0F, 0x17, 0x2A, 0xFF));
+        assert_eq!(palette.muted, Rgba::new(0x47, 0x55, 0x69, 0xFF));
+        assert_eq!(palette.accent, Rgba::new(0x1D, 0x4E, 0xD8, 0xFF));
+        assert!(palette.accent.b > palette.accent.r && palette.accent.b > palette.accent.g);
+        assert_eq!(palette.footer_bg, palette.rail);
+    }
+
+    #[test]
+    fn midnight_blue_is_the_default_dark_palette() {
+        let palette = tokens().palette(ThemeMode::default());
+        assert_eq!(palette.mode, ThemeMode::Dark);
+        assert_eq!(palette.bg, Rgba::new(0x0B, 0x12, 0x20, 0xFF));
+        assert_eq!(palette.compact_bg, Rgba::new(0x0E, 0x17, 0x2A, 0xFF));
+        assert_eq!(palette.rail, Rgba::new(0x0E, 0x17, 0x2A, 0xFF));
+        assert_eq!(palette.surface, Rgba::new(0x13, 0x1E, 0x33, 0xFF));
+        assert_eq!(palette.card, Rgba::new(0x13, 0x1E, 0x33, 0xFF));
+        assert_eq!(palette.ink, Rgba::new(0xF1, 0xF5, 0xF9, 0xFF));
+        assert_eq!(palette.muted, Rgba::new(0x94, 0xA3, 0xB8, 0xFF));
+        assert_eq!(palette.border, Rgba::new(0x22, 0x33, 0x52, 0xFF));
+        assert_eq!(palette.accent, Rgba::new(0x60, 0xA5, 0xFA, 0xFF));
+        // Brand lock: default theme is dark obsidian-navy with luminous blue accent.
+        assert!(palette.bg.b > palette.bg.r && palette.bg.b > palette.bg.g);
+        assert!(palette.accent.b > palette.accent.r && palette.accent.b > palette.accent.g);
+        assert_eq!(palette.footer_bg, palette.rail);
+    }
+
+    #[test]
+    fn theme_mode_strings_round_trip() {
+        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemeMode::parse(mode.as_str()), Some(mode));
+            assert_eq!(mode.toggled().toggled(), mode);
+        }
+        assert_eq!(ThemeMode::parse(" DARK "), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::parse("system"), None);
+    }
+
+    #[test]
+    fn active_theme_defaults_to_midnight_blue_and_is_settable() {
+        let restore = active_theme();
+        let _guard = ThemeTestGuard::lock();
+        // The process starts dark: Zug Midnight Blue is the default.
+        assert_eq!(ThemeMode::default(), ThemeMode::Dark);
+
+        set_active_theme(ThemeMode::Dark);
+        assert_eq!(active_theme(), ThemeMode::Dark);
+        let dark = active_palette();
+        assert_eq!(dark.mode, ThemeMode::Dark);
+        assert_eq!(dark.bg, tokens().color_dark.bg);
+
+        set_active_theme(ThemeMode::Light);
+        assert_eq!(active_theme(), ThemeMode::Light);
+        assert_eq!(active_palette().ink, tokens().palette(ThemeMode::Light).ink);
+        assert_eq!(active_palette().bg, tokens().color.window_tint);
+        assert_eq!(toggle_active_theme(), ThemeMode::Dark);
+        assert_eq!(active_theme(), ThemeMode::Dark);
+
+        set_active_theme(restore);
     }
 
     #[test]
@@ -345,7 +859,7 @@ mod tests {
 
     #[test]
     fn rejects_an_invalid_colour() {
-        let raw = crate::DESIGN_TOKENS_TOML.replacen("\"#4C8DFF\"", "\"4C8DFF\"", 1);
+        let raw = crate::DESIGN_TOKENS_TOML.replacen("\"#1D4ED8FF\"", "\"1D4ED8FF\"", 1);
         let err = Tokens::parse(&raw).expect_err("missing '#' must be rejected");
         assert!(err.to_string().contains("must start with '#'"), "{err}");
     }
@@ -381,5 +895,170 @@ mod tests {
         );
         let err = Tokens::parse(&raw).expect_err("unknown token keys must be rejected");
         assert!(err.to_string().contains("mystery_size"), "{err}");
+    }
+
+    #[test]
+    fn rejects_negative_backdrop_blur() {
+        let raw = crate::DESIGN_TOKENS_TOML.replacen(
+            "blur_px              = 24.0",
+            "blur_px              = -4.0",
+            1,
+        );
+        let err = Tokens::parse(&raw).expect_err("negative backdrop blur must be rejected");
+        assert!(err.to_string().contains("blur"), "{err}");
+    }
+
+    #[test]
+    fn rejects_layout_radii_that_drift_from_the_radii_table() {
+        let raw = crate::DESIGN_TOKENS_TOML.replacen(
+            "window_radius        = 12",
+            "window_radius        = 14",
+            1,
+        );
+        let err = Tokens::parse(&raw).expect_err("window radius drift must be rejected");
+        assert!(err.to_string().contains("radii.modal"), "{err}");
+    }
+
+    #[test]
+    fn rejects_radii_out_of_order() {
+        let raw = crate::DESIGN_TOKENS_TOML.replacen(
+            "modal                = 12",
+            "modal                = 4",
+            1,
+        );
+        let err = Tokens::parse(&raw).expect_err("radii order must be enforced");
+        assert!(err.to_string().contains("radii must grow"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod contrast {
+    use super::*;
+
+    /// WCAG 2.x AA body text / icon floors (`[lint]`).
+    const TEXT: f32 = 4.5;
+    const ICON: f32 = 3.0;
+
+    /// `(foreground, fg role, background, bg role)`.
+    type Pair = (Rgba, &'static str, Rgba, &'static str);
+
+    /// The backdrop a translucent fill actually shows on (`tag_bg` has alpha in
+    /// Moonlit Pine, so it is measured over the card beneath it).
+    fn opaque(fill: Rgba, under: Rgba) -> Rgba {
+        if fill.a == 0xFF {
+            fill
+        } else {
+            fill.over(under)
+        }
+    }
+
+    fn text_pairs(p: &ResolvedPalette) -> Vec<Pair> {
+        vec![
+            (p.ink, "ink", p.bg, "bg"),
+            (p.ink, "ink", p.rail, "rail"),
+            (p.ink, "ink", p.surface, "surface"),
+            (p.ink, "ink", p.card, "card"),
+            (p.ink, "ink", p.kbd_bg, "kbd_bg"),
+            (p.muted, "muted", p.bg, "bg"),
+            (p.muted, "muted", p.surface, "surface"),
+            (p.muted, "muted", p.card, "card"),
+            (p.accent, "accent", p.bg, "bg"),
+            (p.accent, "accent", p.card, "card"),
+            (p.accent_ink, "accent_ink", p.accent, "accent"),
+            (p.accent_ink, "accent_ink", p.accent_hover, "accent_hover"),
+            (p.tag_text, "tag_text", opaque(p.tag_bg, p.card), "tag_bg"),
+            (p.danger, "danger", p.bg, "bg"),
+            (p.success, "success", p.bg, "bg"),
+        ]
+    }
+
+    fn icon_pairs(p: &ResolvedPalette) -> Vec<Pair> {
+        vec![
+            (p.accent, "accent", p.bg, "bg"),
+            (p.accent, "accent", p.card, "card"),
+            (p.accent_focus, "accent_focus", p.bg, "bg"),
+            (p.danger, "danger", p.bg, "bg"),
+            (p.success, "success", p.bg, "bg"),
+            (p.warning, "warning", p.bg, "bg"),
+            (p.studio_doc, "studio_doc", p.card, "card"),
+            (p.studio_slides, "studio_slides", p.card, "card"),
+            (p.studio_sheet, "studio_sheet", p.card, "card"),
+            (p.studio_design, "studio_design", p.card, "card"),
+            (p.studio_whiteboard, "studio_whiteboard", p.card, "card"),
+        ]
+    }
+
+    /// Both Zug Midnight Blue and Zug Crisp Ice clear every WCAG AA floor with zero known gaps.
+    fn known_gaps(_p: ResolvedPalette) -> Vec<(Pair, f32)> {
+        Vec::new()
+    }
+
+    fn check(pairs: &[Pair], floor: f32, mode: ThemeMode, kind: &str) {
+        let mut failures = Vec::new();
+        for &(fg, fg_name, bg, bg_name) in pairs {
+            let ratio = fg.contrast_ratio_over(bg);
+            if ratio < floor {
+                failures.push(format!(
+                    "{mode:?} {kind} {fg_name} on {bg_name}: {ratio:.2}:1 < {floor}:1"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn birch_paper_text_meets_wcag_aa() {
+        check(
+            &text_pairs(&Tokens::get().palette(ThemeMode::Light)),
+            TEXT,
+            ThemeMode::Light,
+            "text",
+        );
+    }
+
+    #[test]
+    fn moonlit_pine_text_meets_wcag_aa() {
+        check(
+            &text_pairs(&Tokens::get().palette(ThemeMode::Dark)),
+            TEXT,
+            ThemeMode::Dark,
+            "text",
+        );
+    }
+
+    #[test]
+    fn birch_paper_icons_and_studio_meet_three_to_one() {
+        check(
+            &icon_pairs(&Tokens::get().palette(ThemeMode::Light)),
+            ICON,
+            ThemeMode::Light,
+            "icon",
+        );
+    }
+
+    #[test]
+    fn moonlit_pine_icons_and_studio_meet_three_to_one() {
+        check(
+            &icon_pairs(&Tokens::get().palette(ThemeMode::Dark)),
+            ICON,
+            ThemeMode::Dark,
+            "icon",
+        );
+    }
+
+    #[test]
+    fn known_design_gaps_are_still_open() {
+        let tokens = Tokens::get();
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = tokens.palette(mode);
+            for ((fg, fg_name, bg, bg_name), floor) in known_gaps(palette) {
+                let ratio = fg.contrast_ratio_over(bg);
+                assert!(
+                    ratio < floor,
+                    "{mode:?} {fg_name} on {bg_name} now measures {ratio:.2}:1 and clears \
+                     {floor}:1 — remove it from known_gaps and add it to the checked pairs"
+                );
+            }
+        }
     }
 }

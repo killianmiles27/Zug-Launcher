@@ -1,5 +1,11 @@
-//! Clean, Raycast-grade Quick AI tab with lightweight OpenIntelligentUI-inspired
-//! structured response rendering (native GPUI, zero WebView).
+//! Quick AI — the editorial conversation panel in the **Birch Paper** /
+//! **Moonlit Pine** design language (native GPUI, zero WebView).
+//!
+//! Every colour is read from [`zug_ui::active_palette`] and every size from
+//! [`Tokens::get`], so a theme switch repaints the panel without a single hex
+//! literal in this file. The panel is four bands: a header rail (back, Saturn
+//! mark, title, model pill), a scrolling transcript, a compact composer with a
+//! real `accent_focus` caret, and a footer rail with monospaced keycaps.
 
 use std::sync::{Arc, Mutex};
 
@@ -9,13 +15,11 @@ use gpui::{
 };
 use zug_ai::structured::{parse_ui_blocks, CalloutKind, UiBlock};
 use zug_ai::web_live::WebCitation;
-use zug_ui::Tokens;
+use zug_ui::{active_palette, Tokens};
 
 use crate::ai_settings::{provider_display_name, provider_logo_path};
 use crate::desktop_shell::{QuickAiState, WebSearchMode};
-use crate::icons::UiIcon;
-use crate::ui_root::{caret, divider, kbd_chip, v_divider};
-use crate::{glass, gpui_color, icons};
+use crate::gpui_color;
 
 /// Renders the Quick AI tab inside the 750×474 launcher shell.
 pub fn quick_ai_shell(
@@ -23,7 +27,10 @@ pub fn quick_ai_shell(
     body_scroll: gpui::ScrollHandle,
 ) -> impl IntoElement {
     let tokens = Tokens::get();
+    let palette = active_palette();
     let layout = &tokens.layout;
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
 
     let (
         prompt,
@@ -66,39 +73,53 @@ pub fn quick_ai_shell(
         )
     };
 
-    // ── Auto-growing top input bar: wraps long prompts cleanly instead of clipping ──
-    let (input_text, input_color) = if prompt.is_empty() {
-        ("Ask AI...".to_owned(), tokens.color.text_tertiary)
-    } else {
-        (format!("{prompt}|"), tokens.color.text_primary)
-    };
-    let input_row = if prompt.is_empty() {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap(px(0.0))
-            .child(caret())
-            .child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight(400.0))
-                    .text_color(gpui_color(input_color))
-                    .child(input_text),
-            )
-    } else {
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .max_h(px(76.0))
-            .overflow_hidden()
-            .text_size(px(15.5))
-            .font_weight(FontWeight(400.0))
-            .text_color(gpui_color(input_color))
-            .child(input_text)
-    };
+    // ── Header rail: ← Back · Saturn mark + Quick AI · presence · model pill ──
+    let back_shared = Arc::clone(&shared);
+    let back_button = div()
+        .id("qai-back")
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(28.0))
+        .rounded(px(radii.control))
+        .bg(gpui_color(palette.card))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
+        .hover(|state| state.bg(gpui_color(palette.surface)))
+        .child(
+            svg()
+                .path("icons/arrow-left.svg")
+                .size(px(14.0))
+                .text_color(gpui_color(palette.ink)),
+        )
+        .on_click(move |_, window, _| {
+            if let Ok(mut guard) = back_shared.lock() {
+                guard.exit();
+            }
+            window.refresh();
+        });
+
+    let title = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_shrink_0()
+        .child(
+            svg()
+                .path("zug-glyph.svg")
+                .size(px(16.0))
+                .text_color(gpui_color(palette.accent)),
+        )
+        .child(
+            div()
+                .font_family(fonts.family_serif.clone())
+                .text_size(px(16.0))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(palette.ink))
+                .child("Quick AI"),
+        );
 
     let picker_shared = Arc::clone(&shared);
     let logo_path = if connected {
@@ -122,38 +143,39 @@ pub fn quick_ai_shell(
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .gap(px(6.0))
-        .max_w(px(190.0))
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
+        .gap(px(4.0))
+        .max_w(px(200.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(radii.control))
         .bg(gpui_color(if picker_open {
-            tokens.color.accent_soft
+            palette.accent_soft
         } else {
-            tokens.color.kbd_bg
+            palette.card
         }))
         .border(px(1.0))
         .border_color(gpui_color(if picker_open {
-            tokens.color.accent
+            palette.accent
         } else {
-            tokens.color.kbd_border
+            palette.border
         }))
-        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+        .hover(|state| state.bg(gpui_color(palette.surface)))
         .child(
             svg()
                 .path(logo_path)
-                .size(px(13.0))
+                .size(px(14.0))
                 .text_color(gpui_color(if connected {
-                    tokens.color.accent
+                    palette.accent
                 } else {
-                    tokens.color.text_tertiary
+                    palette.muted
                 })),
         )
         .child(
             div()
+                .font_family(fonts.family.clone())
                 .text_size(px(12.0))
                 .font_weight(FontWeight(500.0))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .text_color(gpui_color(palette.ink))
                 .truncate()
                 .child(short_model),
         )
@@ -164,31 +186,57 @@ pub fn quick_ai_shell(
             window.refresh();
         });
 
-    let back_chip = div()
+    let mut trailing = div()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(24.0))
-        .rounded(px(6.0))
-        .bg(gpui_color(tokens.color.kbd_bg))
-        .border(px(glass::hairline_thickness()))
-        .border_color(gpui_color(tokens.color.kbd_border))
-        .child(icons::ui_icon(UiIcon::ArrowLeft, 14.0));
+        .gap(px(8.0))
+        .flex_shrink_0();
+    if pending {
+        // Copper / lantern-amber presence: the one warm accent on the page.
+        trailing = trailing.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(24.0))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .rounded(px(radii.pill))
+                        .bg(gpui_color(palette.presence)),
+                )
+                .child(
+                    div()
+                        .font_family(fonts.family_mono.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(palette.muted))
+                        .child(if streaming_text.is_empty() {
+                            "Thinking"
+                        } else {
+                            "Writing"
+                        }),
+                ),
+        );
+    }
+    trailing = trailing.child(model_pill);
 
-    let top_bar = div()
+    let header = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(12.0))
-        .min_h(px(layout.search_bar_height))
-        .px(px(layout.spacing[3]))
-        .py(px(10.0))
-        .child(back_chip)
-        .child(input_row)
-        .child(model_pill);
+        .h(px(layout.search_bar_height))
+        .px(px(layout.spacing[4]))
+        .bg(gpui_color(palette.rail))
+        .child(back_button)
+        .child(title)
+        .child(div().flex_1())
+        .child(trailing);
 
-    // ── Attachment chips bar (only shown when files/screenshots attached) ──
+    // ── Attachment chips (only when files or screenshots are attached) ──
     let attachment_strip = if attachments.is_empty() {
         None
     } else {
@@ -197,35 +245,37 @@ pub fn quick_ai_shell(
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
-            .px(px(20.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(gpui_color(tokens.color.divider));
+            .gap(px(8.0))
+            .px(px(layout.spacing[4]))
+            .py(px(8.0));
         for (idx, label) in attachments.into_iter().enumerate() {
-            let rm_shared = Arc::clone(&shared);
+            let remove_shared = Arc::clone(&shared);
             strip = strip.child(
                 div()
                     .id(gpui::SharedString::from(format!("qai-att-{idx}")))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
+                    .h(px(24.0))
                     .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(gpui_color(tokens.color.accent_soft))
+                    .rounded(px(radii.control))
+                    .bg(gpui_color(palette.surface))
+                    .border(px(1.0))
+                    .border_color(gpui_color(palette.border))
+                    .hover(|state| state.border_color(gpui_color(palette.accent)))
+                    .font_family(fonts.family_mono.clone())
                     .text_size(px(11.5))
                     .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.text_primary))
+                    .text_color(gpui_color(palette.ink))
                     .child(label)
                     .child(
                         div()
-                            .text_color(gpui_color(tokens.color.text_secondary))
+                            .text_color(gpui_color(palette.muted))
                             .child("\u{00D7}"),
                     )
                     .on_click(move |_, window, _| {
-                        if let Ok(mut guard) = rm_shared.lock() {
+                        if let Ok(mut guard) = remove_shared.lock() {
                             guard.remove_attachment(idx);
                         }
                         window.refresh();
@@ -235,28 +285,48 @@ pub fn quick_ai_shell(
         Some(strip)
     };
 
-    // ── Clean editorial conversation body (Up/Down arrow scrollable) ──
+    // ── Scrolling transcript ──
     let mut body = div()
         .id("quick-ai-body")
         .track_scroll(&body_scroll)
         .flex()
         .flex_1()
+        .min_h(px(0.0))
         .flex_col()
         .gap(px(16.0))
-        .px(px(20.0))
-        .py(px(16.0))
+        .px(px(layout.spacing[4]))
+        .py(px(layout.spacing[3]))
         .overflow_y_scroll();
 
     if let Some(note) = notice {
         body = body.child(
             div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(gpui_color(tokens.color.tag_bg))
-                .text_size(px(12.0))
-                .text_color(gpui_color(tokens.color.tag_text))
-                .child(note),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(radii.control))
+                .bg(gpui_color(palette.surface))
+                .border(px(1.0))
+                .border_color(gpui_color(palette.border))
+                .child(
+                    div()
+                        .font_family(fonts.family_mono.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(palette.accent))
+                        .child("Note"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(fonts.family.clone())
+                        .text_size(px(12.0))
+                        .text_color(gpui_color(palette.ink))
+                        .child(note),
+                ),
         );
     }
 
@@ -272,38 +342,18 @@ pub fn quick_ai_shell(
         if is_error_status {
             body = body.child(render_error_banner(&status));
         } else {
-            body = body.child(render_empty_state(connected, &model_ref));
+            body = body.child(render_empty_state(
+                connected,
+                &model_ref,
+                Arc::clone(&shared),
+            ));
         }
     } else {
         for (t_idx, turn) in turns.iter().enumerate() {
-            let mut turn_col = div().flex().flex_col().gap(px(8.0));
+            let mut turn_col = div().flex().flex_col().gap(px(12.0));
+            turn_col = turn_col.child(user_prompt_card(&turn.user, turn.had_image));
 
-            // User prompt: quiet secondary label so the AI answer takes visual priority
-            let mut user_line = div().flex().flex_row().items_center().gap(px(8.0)).child(
-                div()
-                    .flex_1()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(tokens.color.text_secondary))
-                    .child(turn.user.clone()),
-            );
-            if turn.had_image {
-                user_line = user_line.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(gpui_color(tokens.color.tag_bg))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.tag_text))
-                        .child("Screenshot"),
-                );
-            }
-            turn_col = turn_col.child(user_line);
-
-            // Assistant response: borderless airy flow with structured blocks
-            let mut answer_col = div().flex().flex_col().gap(px(8.0));
+            let mut answer_col = div().flex().flex_col().gap(px(10.0));
             for (b_idx, block) in turn.blocks.iter().enumerate() {
                 answer_col =
                     answer_col.child(render_ui_block(block, t_idx, b_idx, Arc::clone(&shared)));
@@ -314,39 +364,18 @@ pub fn quick_ai_shell(
             turn_col = turn_col.child(answer_col);
 
             if t_idx + 1 < turns.len() {
-                turn_col = turn_col.child(div().pt(px(4.0)).child(divider()));
+                turn_col = turn_col.child(div().pt(px(4.0)).child(hairline()));
             }
             body = body.child(turn_col);
         }
 
         if pending {
-            let mut live_col = div().flex().flex_col().gap(px(8.0));
+            let mut live_col = div().flex().flex_col().gap(px(12.0));
             if !turns.is_empty() {
-                live_col = live_col.child(divider());
+                live_col = live_col.child(hairline());
             }
             if !streaming_prompt.is_empty() {
-                let mut u = div().flex().flex_row().items_center().gap(px(8.0)).child(
-                    div()
-                        .flex_1()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_secondary))
-                        .child(streaming_prompt),
-                );
-                if streaming_had_image {
-                    u = u.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(gpui_color(tokens.color.tag_bg))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight(500.0))
-                            .text_color(gpui_color(tokens.color.tag_text))
-                            .child("Screenshot"),
-                    );
-                }
-                live_col = live_col.child(u);
+                live_col = live_col.child(user_prompt_card(&streaming_prompt, streaming_had_image));
             }
             if streaming_text.is_empty() {
                 live_col = live_col.child(
@@ -356,11 +385,17 @@ pub fn quick_ai_shell(
                         .items_center()
                         .gap(px(8.0))
                         .py(px(4.0))
-                        .child(icons::ui_icon(UiIcon::Sparkles, 14.0))
                         .child(
                             div()
-                                .text_size(px(13.5))
-                                .text_color(gpui_color(tokens.color.text_secondary))
+                                .size(px(6.0))
+                                .rounded(px(radii.pill))
+                                .bg(gpui_color(palette.presence)),
+                        )
+                        .child(
+                            div()
+                                .font_family(fonts.family.clone())
+                                .text_size(px(12.5))
+                                .text_color(gpui_color(palette.muted))
                                 .child(status),
                         ),
                 );
@@ -381,78 +416,130 @@ pub fn quick_ai_shell(
         }
     }
 
-    // ── Clean 40 px footer: Web toggle + subtle chat actions | Ask ↵ · Back Esc ──
+    // ── Composer: clean 1 px rim, real accent caret, no fake `|` ──
+    let composer_text = composer_line(&prompt);
+    let composer_content = if prompt.is_empty() {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .font_family(fonts.family.clone())
+            .text_size(px(15.0))
+            .font_weight(FontWeight(400.0))
+            .line_height(px(22.0))
+            .text_color(gpui_color(palette.muted))
+            .child("Ask anything\u{2026}")
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .max_h(px(72.0))
+            .overflow_hidden()
+            .font_family(fonts.family.clone())
+            .text_size(px(15.0))
+            .font_weight(FontWeight(500.0))
+            .line_height(px(22.0))
+            .text_color(gpui_color(palette.ink))
+            .child(composer_text.to_owned())
+    };
+
+    let composer = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .min_h(px(40.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(radii.card))
+        .bg(gpui_color(palette.card))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
+        .child(accent_caret())
+        .child(composer_content);
+
+    let composer_band = div()
+        .px(px(layout.spacing[4]))
+        .pb(px(layout.spacing[2]))
+        .child(composer);
+
+    // ── Footer rail: Web toggle · transcript actions | Ask ↵ · Back Esc ──
     let web_shared = Arc::clone(&shared);
     let copy_shared = Arc::clone(&shared);
     let save_shared = Arc::clone(&shared);
     let new_shared = Arc::clone(&shared);
-    let footer_bg: gpui::Hsla = gpui_color(tokens.glass.shadow_outer.color).into();
     let web_active = !matches!(web_mode, WebSearchMode::Off);
     let has_turns = !turns.is_empty();
 
-    let mut left_footer = div().flex().flex_row().items_center().gap(px(6.0)).child(
-        div()
-            .id("qai-web-toggle")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(7.0))
-            .py(px(3.0))
-            .rounded(px(5.0))
-            .bg(gpui_color(if web_active {
-                tokens.color.kbd_bg
-            } else {
-                tokens.color.row_hover
-            }))
-            .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
-            .child(
-                svg()
-                    .path("icons/globe.svg")
-                    .size(px(12.0))
-                    .text_color(gpui_color(if web_active {
-                        tokens.color.accent
-                    } else {
-                        tokens.color.text_tertiary
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight(500.0))
-                    .text_color(gpui_color(if web_active {
-                        tokens.color.text_secondary
-                    } else {
-                        tokens.color.text_tertiary
-                    }))
-                    .child(web_mode.label()),
-            )
-            .on_click(move |_, window, _| {
-                if let Ok(mut guard) = web_shared.lock() {
-                    guard.cycle_web_mode();
-                }
-                window.refresh();
-            }),
-    );
+    let web_toggle = div()
+        .id("qai-web-toggle")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(radii.control))
+        .bg(gpui_color(palette.card))
+        .border(px(1.0))
+        .border_color(gpui_color(if web_active {
+            palette.accent_border
+        } else {
+            palette.border
+        }))
+        .hover(|state| state.bg(gpui_color(palette.surface)))
+        .child(
+            svg()
+                .path("icons/globe.svg")
+                .size(px(12.0))
+                .text_color(gpui_color(if web_active {
+                    palette.accent
+                } else {
+                    palette.muted
+                })),
+        )
+        .child(
+            div()
+                .font_family(fonts.family.clone())
+                .text_size(px(11.5))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(if web_active {
+                    palette.accent
+                } else {
+                    palette.muted
+                }))
+                .child(web_mode.label()),
+        )
+        .on_click(move |_, window, _| {
+            if let Ok(mut guard) = web_shared.lock() {
+                guard.cycle_web_mode();
+            }
+            window.refresh();
+        });
 
+    let mut left_footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(web_toggle);
     if has_turns {
         left_footer = left_footer
-            .child(v_divider(12.0))
+            .child(v_hairline(16.0))
             .child(footer_mini_btn("qai-copy-chat", "Copy", move |window| {
-                if let Ok(mut g) = copy_shared.lock() {
-                    g.copy_transcript();
+                if let Ok(mut guard) = copy_shared.lock() {
+                    guard.copy_transcript();
                 }
                 window.refresh();
             }))
             .child(footer_mini_btn("qai-save-md", "Save .md", move |window| {
-                if let Ok(mut g) = save_shared.lock() {
-                    g.save_transcript();
+                if let Ok(mut guard) = save_shared.lock() {
+                    guard.save_transcript();
                 }
                 window.refresh();
             }))
             .child(footer_mini_btn("qai-new-chat", "New", move |window| {
-                if let Ok(mut g) = new_shared.lock() {
-                    g.reset_chat();
+                if let Ok(mut guard) = new_shared.lock() {
+                    guard.reset_chat();
                 }
                 window.refresh();
             }));
@@ -463,10 +550,10 @@ pub fn quick_ai_shell(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(layout.spacing[2]))
+        .gap(px(8.0))
         .h(px(layout.footer_height))
-        .px(px(layout.spacing[3]))
-        .bg(footer_bg.opacity(0.22))
+        .px(px(layout.spacing[4]))
+        .bg(gpui_color(palette.rail))
         .child(left_footer)
         .child(
             div()
@@ -474,24 +561,26 @@ pub fn quick_ai_shell(
                 .flex_row()
                 .items_center()
                 .flex_shrink_0()
-                .gap(px(layout.spacing[1]))
+                .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_family(fonts.family.clone())
+                        .text_size(px(11.5))
                         .font_weight(FontWeight(600.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
+                        .text_color(gpui_color(palette.ink))
                         .child("Ask"),
                 )
-                .child(kbd_chip("\u{21B5}"))
-                .child(div().px(px(layout.spacing[0])).child(v_divider(14.0)))
+                .child(mono_keycap("\u{21B5}"))
+                .child(v_hairline(16.0))
                 .child(
                     div()
-                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_family(fonts.family.clone())
+                        .text_size(px(11.5))
                         .font_weight(FontWeight(500.0))
-                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .text_color(gpui_color(palette.ink))
                         .child("Back"),
                 )
-                .child(kbd_chip("Esc")),
+                .child(mono_keycap("Esc")),
         );
 
     // ── Drag-and-drop file/image support ──
@@ -502,6 +591,11 @@ pub fn quick_ai_shell(
         .flex()
         .flex_col()
         .size_full()
+        .font_family(fonts.family.clone())
+        .text_color(gpui_color(palette.ink))
+        .bg(gpui_color(palette.bg))
+        .child(header)
+        .child(hairline())
         .on_drop(move |paths: &ExternalPaths, window, _| {
             if let Ok(mut guard) = drop_shared.lock() {
                 for path in paths.paths() {
@@ -509,44 +603,46 @@ pub fn quick_ai_shell(
                 }
             }
             window.refresh();
-        })
-        .child(top_bar)
-        .child(divider());
+        });
 
     if let Some(strip) = attachment_strip {
         shell = shell.child(strip);
     }
 
-    shell = shell.child(body).child(divider()).child(footer);
+    shell = shell
+        .child(body)
+        .child(composer_band)
+        .child(hairline())
+        .child(footer);
 
     // ── Floating model picker overlay ──
     if picker_open {
         let mut menu = div()
             .id("qai-model-dropdown")
             .absolute()
-            .top(px(layout.search_bar_height + 6.0))
-            .right(px(14.0))
+            .top(px(layout.search_bar_height + 8.0))
+            .right(px(layout.spacing[4]))
             .w(px(270.0))
             .max_h(px(260.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .p(px(6.0))
-            .rounded(px(10.0))
-            .bg(gpui_color(tokens.color.window_tint_compact))
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded(px(radii.modal))
+            .bg(gpui_color(palette.card))
             .border(px(1.0))
-            .border_color(gpui_color(tokens.color.glass_border))
-            .shadow(vec![glass::outer_shadow()]);
+            .border_color(gpui_color(palette.border));
 
         let available_models = available_models.as_deref().unwrap_or_default();
         if available_models.is_empty() {
             menu = menu.child(
                 div()
-                    .px(px(10.0))
+                    .px(px(8.0))
                     .py(px(8.0))
+                    .font_family(fonts.family.clone())
                     .text_size(px(12.0))
-                    .text_color(gpui_color(tokens.color.text_tertiary))
+                    .text_color(gpui_color(palette.muted))
                     .child("No models enabled yet. Open Settings (Ctrl+,) \u{2192} AI."),
             );
         } else {
@@ -561,19 +657,27 @@ pub fn quick_ai_shell(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .min_h(px(40.0))
                         .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(radii.control))
                         .bg(gpui_color(if active {
-                            tokens.color.accent_soft
+                            palette.accent_soft
                         } else {
-                            tokens.color.row_hover
+                            palette.card
                         }))
+                        .border(px(1.0))
+                        .border_color(gpui_color(if active {
+                            palette.accent_border
+                        } else {
+                            palette.card
+                        }))
+                        .hover(|state| state.bg(gpui_color(palette.surface)))
                         .child(
                             svg()
                                 .path(provider_logo_path(&model.provider))
                                 .size(px(14.0))
-                                .text_color(gpui_color(tokens.color.accent)),
+                                .text_color(gpui_color(palette.accent)),
                         )
                         .child(
                             div()
@@ -583,16 +687,18 @@ pub fn quick_ai_shell(
                                 .overflow_hidden()
                                 .child(
                                     div()
+                                        .font_family(fonts.family.clone())
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight(if active { 600.0 } else { 500.0 }))
-                                        .text_color(gpui_color(tokens.color.text_primary))
+                                        .text_color(gpui_color(palette.ink))
                                         .truncate()
                                         .child(model.model.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
-                                        .text_color(gpui_color(tokens.color.text_tertiary))
+                                        .font_family(fonts.family_mono.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(gpui_color(palette.muted))
                                         .truncate()
                                         .child(provider_display_name(&model.provider)),
                                 ),
@@ -613,69 +719,246 @@ pub fn quick_ai_shell(
     shell
 }
 
-fn render_empty_state(connected: bool, model_ref: &zug_ai::ModelRef) -> impl IntoElement {
+/// A user prompt as a crisp paper card (Archivo, `card` fill, 1 px rim).
+fn user_prompt_card(text: &str, had_image: bool) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let (title, subtitle) = if connected {
-        (
-            format!(
-                "{} · {}",
-                provider_display_name(&model_ref.provider),
-                model_ref.model
-            ),
-            "Ask a quick question, paste or drop a file, or ask \"what's on my screen?\"",
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
+
+    let mut card = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(radii.card))
+        .bg(gpui_color(palette.card))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
+        .child(
+            div()
+                .mt(px(2.0))
+                .flex_shrink_0()
+                .font_family(fonts.family_mono.clone())
+                .text_size(px(10.0))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(palette.muted))
+                .child("You"),
         )
-    } else {
-        (
-            "Connect an AI Provider".to_owned(),
-            "Press Ctrl+, and open AI to sign in with ChatGPT, Ollama, OpenCode Go, OpenRouter, or an API key.",
-        )
-    };
-    div()
+        .child(
+            div()
+                .flex_1()
+                .font_family(fonts.family.clone())
+                .text_size(px(14.0))
+                .font_weight(FontWeight(500.0))
+                .line_height(px(20.0))
+                .text_color(gpui_color(palette.ink))
+                .child(text.to_owned()),
+        );
+    if had_image {
+        card = card.child(
+            div()
+                .flex_shrink_0()
+                .h(px(20.0))
+                .px(px(8.0))
+                .rounded(px(radii.pill))
+                .bg(gpui_color(palette.surface))
+                .border(px(1.0))
+                .border_color(gpui_color(palette.border))
+                .font_family(fonts.family_mono.clone())
+                .text_size(px(10.0))
+                .text_color(gpui_color(palette.muted))
+                .child("Screenshot"),
+        );
+    }
+    card
+}
+
+fn render_empty_state(
+    connected: bool,
+    model_ref: &zug_ai::ModelRef,
+    shared: Arc<Mutex<QuickAiState>>,
+) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
+
+    let mut column = div()
         .flex()
         .flex_1()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
-        .py(px(56.0))
-        .child(
+        .gap(px(12.0))
+        .py(px(tokens.layout.spacing[4]));
+
+    column = column.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(48.0))
+            .rounded(px(radii.pill))
+            .bg(gpui_color(palette.surface))
+            .border(px(1.0))
+            .border_color(gpui_color(palette.border))
+            .child(
+                svg()
+                    .path("zug-glyph.svg")
+                    .size(px(24.0))
+                    .text_color(gpui_color(palette.accent)),
+            ),
+    );
+
+    if connected {
+        column = column
+            .child(
+                div()
+                    .font_family(fonts.family_serif.clone())
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight(600.0))
+                    .line_height(px(26.0))
+                    .text_center()
+                    .text_color(gpui_color(palette.ink))
+                    .child("Ask a quick question"),
+            )
+            .child(
+                div()
+                    .max_w(px(420.0))
+                    .font_family(fonts.family.clone())
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .text_center()
+                    .text_color(gpui_color(palette.muted))
+                    .child(format!(
+                        "{} \u{00B7} {}. Paste or drop a file, or ask what is on your screen.",
+                        provider_display_name(&model_ref.provider),
+                        model_ref.model
+                    )),
+            );
+
+        let mut suggestions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .justify_center()
+            .gap(px(8.0))
+            .pt(px(4.0));
+        for (idx, suggestion) in [
+            "What's on my screen?",
+            "Summarize this error",
+            "Explain this code",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chip_shared = Arc::clone(&shared);
+            suggestions = suggestions.child(
+                div()
+                    .id(gpui::SharedString::from(format!("qai-suggest-{idx}")))
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .rounded(px(radii.control))
+                    .bg(gpui_color(palette.card))
+                    .border(px(1.0))
+                    .border_color(gpui_color(palette.border))
+                    .hover(|state| {
+                        state
+                            .bg(gpui_color(palette.surface))
+                            .border_color(gpui_color(palette.accent))
+                    })
+                    .font_family(fonts.family.clone())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(palette.ink))
+                    .child(suggestion)
+                    .on_click(move |_, window, _| {
+                        if let Ok(mut guard) = chip_shared.lock() {
+                            guard.prompt = suggestion.to_owned();
+                        }
+                        window.refresh();
+                    }),
+            );
+        }
+        column = column.child(suggestions);
+    } else {
+        column = column
+            .child(
+                div()
+                    .font_family(fonts.family_serif.clone())
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight(600.0))
+                    .line_height(px(26.0))
+                    .text_center()
+                    .text_color(gpui_color(palette.ink))
+                    .child("Connect an AI provider"),
+            )
+            .child(
+                div()
+                    .max_w(px(400.0))
+                    .font_family(fonts.family.clone())
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .text_center()
+                    .text_color(gpui_color(palette.muted))
+                    .child(
+                        "Zug runs on your own keys. Add one, or sign in once, and this panel starts answering.",
+                    ),
+            );
+
+        // NOTE(shell): the Settings route lives in `lib.rs` and is not
+        // reachable from the Quick AI state handle. This primary action closes
+        // Quick AI back to the launcher, where `Ctrl+,` opens Settings — the
+        // shell owner can swap `exit` for `open_settings_route` when it wires
+        // the hand-off through.
+        let settings_shared = Arc::clone(&shared);
+        column = column.child(
             div()
+                .id("qai-open-settings")
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
-                .size(px(36.0))
-                .rounded(px(10.0))
-                .bg(gpui_color(tokens.color.accent_soft))
-                .child(
-                    svg()
-                        .path(if connected {
-                            provider_logo_path(&model_ref.provider)
-                        } else {
-                            "icons/sparkles.svg"
-                        })
-                        .size(px(18.0))
-                        .text_color(gpui_color(tokens.color.accent)),
-                ),
-        )
-        .child(
-            div()
+                .gap(px(8.0))
+                .h(px(32.0))
+                .px(px(16.0))
+                .rounded(px(radii.control))
+                .bg(gpui_color(palette.accent_btn))
+                .hover(|state| state.bg(gpui_color(palette.accent_hover)))
+                .font_family(fonts.family.clone())
                 .text_size(px(14.0))
                 .font_weight(FontWeight(600.0))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child(title),
-        )
-        .child(
-            div()
-                .max_w(px(460.0))
-                .text_size(px(12.5))
-                .text_color(gpui_color(tokens.color.text_tertiary))
-                .child(subtitle),
-        )
+                .text_color(gpui_color(palette.accent_ink))
+                .child("Open AI Settings")
+                .child(
+                    div()
+                        .font_family(fonts.family_mono.clone())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight(500.0))
+                        .child("Ctrl+,"),
+                )
+                .on_click(move |_, window, _| {
+                    if let Ok(mut guard) = settings_shared.lock() {
+                        guard.exit();
+                    }
+                    window.refresh();
+                }),
+        );
+    }
+
+    column
 }
 
 fn render_error_banner(message: &str) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let danger_bg: gpui::Hsla = gpui_color(tokens.color.danger).into();
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
     let friendly = if message.contains("error sending request") || message.contains("timed out") {
         "Couldn't reach the AI provider right now. Check your connection and press Enter to retry."
             .to_owned()
@@ -687,24 +970,27 @@ fn render_error_banner(message: &str) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .gap(px(4.0))
         .px(px(12.0))
-        .py(px(9.0))
-        .rounded(px(8.0))
-        .bg(danger_bg.opacity(0.12))
-        .border_l_2()
-        .border_color(gpui_color(tokens.color.danger))
+        .py(px(8.0))
+        .rounded(px(radii.control))
+        .bg(gpui_color(palette.surface))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
         .child(
             div()
-                .text_size(px(12.0))
-                .font_weight(FontWeight(600.0))
-                .text_color(gpui_color(tokens.color.danger))
-                .child("Couldn't complete request"),
+                .font_family(fonts.family_mono.clone())
+                .text_size(px(10.0))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(palette.danger))
+                .child("Error"),
         )
         .child(
             div()
+                .font_family(fonts.family.clone())
                 .text_size(px(12.5))
-                .text_color(gpui_color(tokens.color.text_primary))
+                .line_height(px(19.0))
+                .text_color(gpui_color(palette.ink))
                 .child(friendly),
         )
 }
@@ -715,53 +1001,89 @@ fn render_ui_block(
     b_idx: usize,
     shared: Arc<Mutex<QuickAiState>>,
 ) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
+
     match block {
         UiBlock::Heading { level, text } => div()
-            .pt(px(2.0))
-            .text_size(px(if *level <= 2 { 15.0 } else { 14.0 }))
+            .pt(px(4.0))
+            .font_family(fonts.family_serif.clone())
+            .text_size(px(if *level <= 2 { 16.0 } else { 14.0 }))
             .font_weight(FontWeight(600.0))
-            .text_color(gpui_color(tokens.color.text_primary))
+            .line_height(px(22.0))
+            .text_color(gpui_color(palette.ink))
             .child(text.clone())
             .into_any_element(),
         UiBlock::Paragraph(text) => div()
+            .font_family(fonts.family_serif.clone())
             .text_size(px(14.0))
-            .text_color(gpui_color(tokens.color.text_primary))
+            .line_height(px(23.0))
+            .text_color(gpui_color(palette.ink))
             .child(text.clone())
             .into_any_element(),
         UiBlock::Callout { kind, text } => {
-            let accent = match kind {
-                CalloutKind::Info => tokens.color.accent,
-                CalloutKind::Tip => tokens.color.success,
-                CalloutKind::Warning => tokens.color.warning,
+            let (accent, label) = match kind {
+                CalloutKind::Info => (palette.accent, "Note"),
+                CalloutKind::Tip => (palette.success, "Tip"),
+                CalloutKind::Warning => (palette.warning, "Warning"),
             };
             div()
                 .flex()
-                .flex_row()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(4.0))
                 .px(px(12.0))
                 .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(gpui_color(tokens.color.kbd_bg))
-                .border_l_2()
-                .border_color(gpui_color(accent))
-                .text_size(px(12.5))
-                .text_color(gpui_color(tokens.color.text_primary))
-                .child(text.clone())
+                .rounded(px(radii.control))
+                .bg(gpui_color(palette.surface))
+                .border(px(1.0))
+                .border_color(gpui_color(palette.border))
+                .child(
+                    // The dot carries the semantic colour; the label stays ink
+                    // so every callout kind clears the 4.5:1 text floor.
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded(px(radii.pill))
+                                .bg(gpui_color(accent)),
+                        )
+                        .child(
+                            div()
+                                .font_family(fonts.family_mono.clone())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight(500.0))
+                                .text_color(gpui_color(palette.ink))
+                                .child(label),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(fonts.family_serif.clone())
+                        .text_size(px(14.0))
+                        .line_height(px(21.0))
+                        .text_color(gpui_color(palette.ink))
+                        .child(text.clone()),
+                )
                 .into_any_element()
         }
         UiBlock::KeyValueCard { entries } => {
             let mut card = div()
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(4.0))
                 .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(8.0))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .py(px(8.0))
+                .rounded(px(radii.card))
+                .bg(gpui_color(palette.surface))
                 .border(px(1.0))
-                .border_color(gpui_color(tokens.color.divider));
-            for (k, v) in entries {
+                .border_color(gpui_color(palette.border));
+            for (key, value) in entries {
                 card = card.child(
                     div()
                         .flex()
@@ -771,17 +1093,18 @@ fn render_ui_block(
                         .gap(px(12.0))
                         .child(
                             div()
+                                .font_family(fonts.family.clone())
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight(500.0))
-                                .text_color(gpui_color(tokens.color.text_secondary))
-                                .child(k.clone()),
+                                .text_color(gpui_color(palette.muted))
+                                .child(key.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight(600.0))
-                                .text_color(gpui_color(tokens.color.text_primary))
-                                .child(v.clone()),
+                                .font_family(fonts.family_mono.clone())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight(500.0))
+                                .text_color(gpui_color(palette.ink))
+                                .child(value.clone()),
                         ),
                 );
             }
@@ -793,10 +1116,10 @@ fn render_ui_block(
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(8.0))
-                .bg(gpui_color(tokens.color.window_tint_compact))
+                .rounded(px(radii.control))
+                .bg(gpui_color(palette.surface))
                 .border(px(1.0))
-                .border_color(gpui_color(tokens.color.divider))
+                .border_color(gpui_color(palette.border))
                 .overflow_hidden()
                 .child(
                     div()
@@ -804,14 +1127,15 @@ fn render_ui_block(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .px(px(12.0))
+                        .py(px(4.0))
                         .border_b_1()
-                        .border_color(gpui_color(tokens.color.divider))
+                        .border_color(gpui_color(palette.border))
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(gpui_color(tokens.color.text_tertiary))
+                                .font_family(fonts.family_mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(gpui_color(palette.muted))
                                 .child(lang_label),
                         )
                         .child(
@@ -819,16 +1143,19 @@ fn render_ui_block(
                                 .id(gpui::SharedString::from(format!(
                                     "qai-copy-{t_idx}-{b_idx}"
                                 )))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(gpui_color(tokens.color.kbd_bg))
-                                .text_size(px(10.5))
-                                .text_color(gpui_color(tokens.color.text_secondary))
+                                .flex()
+                                .items_center()
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(radii.control))
+                                .hover(|state| state.bg(gpui_color(palette.card)))
+                                .font_family(fonts.family_mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(gpui_color(palette.muted))
                                 .child("Copy")
                                 .on_click(move |_, window, _| {
-                                    if let Ok(mut g) = shared.lock() {
-                                        g.copy_text(&code_copy, "Copied code block.");
+                                    if let Ok(mut guard) = shared.lock() {
+                                        guard.copy_text(&code_copy, "Copied code block.");
                                     }
                                     window.refresh();
                                 }),
@@ -836,72 +1163,76 @@ fn render_ui_block(
                 )
                 .child(
                     div()
-                        .px(px(10.0))
+                        .px(px(12.0))
                         .py(px(8.0))
-                        .font_family(tokens.type_.family_mono.clone())
-                        .text_size(px(12.0))
-                        .text_color(gpui_color(tokens.color.text_primary))
+                        .font_family(fonts.family_mono.clone())
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(gpui_color(palette.ink))
                         .child(code.clone()),
                 )
                 .into_any_element()
         }
         UiBlock::Table { headers, rows } => {
-            let mut tbl = div()
+            let mut table = div()
                 .flex()
                 .flex_col()
-                .rounded(px(8.0))
+                .rounded(px(radii.control))
+                .bg(gpui_color(palette.card))
                 .border(px(1.0))
-                .border_color(gpui_color(tokens.color.divider))
+                .border_color(gpui_color(palette.border))
                 .overflow_hidden();
-            let mut hdr_row = div()
+            let mut header_row = div()
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .px(px(10.0))
+                .px(px(12.0))
                 .py(px(6.0))
-                .bg(gpui_color(tokens.color.kbd_bg))
+                .bg(gpui_color(palette.surface))
                 .border_b_1()
-                .border_color(gpui_color(tokens.color.divider));
-            for h in headers {
-                hdr_row = hdr_row.child(
+                .border_color(gpui_color(palette.border));
+            for header in headers {
+                header_row = header_row.child(
                     div()
                         .flex_1()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight(600.0))
-                        .text_color(gpui_color(tokens.color.text_secondary))
+                        .font_family(fonts.family_mono.clone())
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight(500.0))
+                        .text_color(gpui_color(palette.muted))
                         .truncate()
-                        .child(h.clone()),
+                        .child(header.clone()),
                 );
             }
-            tbl = tbl.child(hdr_row);
+            table = table.child(header_row);
             for row in rows.iter().take(10) {
-                let mut r = div()
+                let mut table_row = div()
                     .flex()
                     .flex_row()
                     .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(12.0))
+                    .py(px(4.0))
                     .border_b_1()
-                    .border_color(gpui_color(tokens.color.divider));
+                    .border_color(gpui_color(palette.divider));
                 for cell in row {
-                    r = r.child(
+                    table_row = table_row.child(
                         div()
                             .flex_1()
+                            .font_family(fonts.family.clone())
                             .text_size(px(12.0))
-                            .text_color(gpui_color(tokens.color.text_primary))
+                            .text_color(gpui_color(palette.ink))
                             .truncate()
                             .child(cell.clone()),
                     );
                 }
-                tbl = tbl.child(r);
+                table = table.child(table_row);
             }
-            tbl.into_any_element()
+            table.into_any_element()
         }
         UiBlock::List { ordered, items } => {
             let mut list = div().flex().flex_col().gap(px(4.0)).pl(px(4.0));
-            for (i, item) in items.iter().enumerate() {
+            for (index, item) in items.iter().enumerate() {
                 let marker = if *ordered {
-                    format!("{}.", i + 1)
+                    format!("{}.", index + 1)
                 } else {
                     "\u{2022}".to_owned()
                 };
@@ -909,54 +1240,106 @@ fn render_ui_block(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .text_color(gpui_color(tokens.color.accent))
+                                .flex_shrink_0()
+                                .font_family(fonts.family_mono.clone())
+                                .text_size(px(12.0))
+                                .line_height(px(23.0))
+                                .text_color(gpui_color(palette.accent))
                                 .child(marker),
                         )
                         .child(
                             div()
                                 .flex_1()
+                                .font_family(fonts.family_serif.clone())
                                 .text_size(px(14.0))
-                                .text_color(gpui_color(tokens.color.text_primary))
+                                .line_height(px(23.0))
+                                .text_color(gpui_color(palette.ink))
                                 .child(item.clone()),
                         ),
                 );
             }
             list.into_any_element()
         }
-        UiBlock::Divider => divider().into_any_element(),
+        UiBlock::Divider => hairline().into_any_element(),
     }
 }
 
+/// Safe, clickable citation pills.
+///
+/// A URL that is not a plain `http(s)` URL (or that carries shell
+/// metacharacters) still renders, so the title is visible, but it never
+/// becomes clickable — see [`safe_citation_url`].
 fn render_citations(citations: &[WebCitation], t_idx: usize) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
-    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0)).pt(px(4.0));
+    let radii = &tokens.radii;
+    let fonts = &tokens.type_;
+
+    let mut row = div().flex().flex_row().flex_wrap().gap(px(8.0)).pt(px(4.0));
     for (c_idx, cite) in citations.iter().take(4).enumerate() {
-        let url = cite.url.clone();
-        row = row.child(
-            div()
-                .id(gpui::SharedString::from(format!(
-                    "qai-cite-{t_idx}-{c_idx}"
-                )))
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(gpui_color(tokens.color.tag_bg))
-                .text_size(px(11.0))
-                .text_color(gpui_color(tokens.color.tag_text))
-                .child(format!("[{}] {}", c_idx + 1, cite.title))
+        let safe_url = safe_citation_url(&cite.url).map(str::to_owned);
+        let clickable = safe_url.is_some();
+        let mut pill = div()
+            .id(gpui::SharedString::from(format!(
+                "qai-cite-{t_idx}-{c_idx}"
+            )))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .max_w(px(280.0))
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(radii.pill))
+            .bg(gpui_color(if clickable {
+                palette.card
+            } else {
+                palette.surface
+            }))
+            .border(px(1.0))
+            .border_color(gpui_color(palette.border))
+            .child(
+                div()
+                    .font_family(fonts.family_mono.clone())
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight(500.0))
+                    .text_color(gpui_color(if clickable {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }))
+                    .child(format!("[{}]", c_idx + 1)),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .font_family(fonts.family.clone())
+                    .text_size(px(11.5))
+                    .text_color(gpui_color(if clickable {
+                        palette.ink
+                    } else {
+                        palette.muted
+                    }))
+                    .child(cite.title.clone()),
+            );
+
+        if let Some(url) = safe_url {
+            pill = pill
+                .hover(|state| {
+                    state
+                        .bg(gpui_color(palette.surface))
+                        .border_color(gpui_color(palette.accent))
+                })
                 .on_click(move |_, _, _| {
-                    if !zug_platform::dry_run_enabled() {
-                        #[cfg(windows)]
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", &url])
-                            .spawn();
-                    }
-                }),
-        );
+                    // Direct `ShellExecuteW` launch of a validated URL — never
+                    // `cmd.exe`, so `&`, `|` and friends cannot become commands.
+                    let _ = open_citation(&url);
+                });
+        }
+        row = row.child(pill);
     }
     row
 }
@@ -966,16 +1349,284 @@ fn footer_mini_btn(
     label: &'static str,
     on_press: impl Fn(&mut gpui::Window) + 'static,
 ) -> impl IntoElement {
+    let palette = active_palette();
     let tokens = Tokens::get();
     div()
         .id(id)
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
-        .hover(|s| s.bg(gpui_color(tokens.color.row_hover)))
+        .flex()
+        .items_center()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(tokens.radii.control))
+        .hover(|state| state.bg(gpui_color(palette.surface)))
+        .font_family(tokens.type_.family.clone())
         .text_size(px(11.5))
         .font_weight(FontWeight(500.0))
-        .text_color(gpui_color(tokens.color.text_secondary))
+        .text_color(gpui_color(palette.ink))
         .child(label)
         .on_click(move |_, window, _| on_press(window))
+}
+
+/// 1 px horizontal rule in the active palette.
+fn hairline() -> impl IntoElement {
+    div().h(px(1.0)).bg(gpui_color(active_palette().divider))
+}
+
+/// 1 px vertical rule of `height_px` in the active palette.
+fn v_hairline(height_px: f32) -> impl IntoElement {
+    div()
+        .w(px(1.0))
+        .h(px(height_px))
+        .bg(gpui_color(active_palette().divider))
+}
+
+/// A real caret: 1.5 px `accent_focus` bar, never an ASCII `|` in the text.
+fn accent_caret() -> impl IntoElement {
+    div()
+        .mt(px(1.0))
+        .flex_shrink_0()
+        .w(px(1.5))
+        .h(px(20.0))
+        .rounded(px(1.0))
+        .bg(gpui_color(active_palette().accent_focus))
+}
+
+/// JetBrains Mono keycap, 24 px tall so it doubles as an honest hit target.
+fn mono_keycap(label: &str) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let is_symbol = label.chars().count() == 1;
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .min_w(px(24.0))
+        .px(px(if is_symbol { 4.0 } else { 8.0 }))
+        .rounded(px(tokens.radii.control))
+        .bg(gpui_color(palette.kbd_bg))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.kbd_border))
+        .font_family(tokens.type_.family_mono.clone())
+        .text_size(px(if is_symbol { 12.0 } else { 11.5 }))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(palette.ink))
+        .child(label.to_owned())
+}
+
+/// The composer's visible text: the prompt verbatim.
+///
+/// The caret is painted as a separate `accent_focus` bar, so the typed string
+/// never grows a fake trailing `|` (which used to be copied and sent as part
+/// of the question).
+fn composer_line(prompt: &str) -> &str {
+    prompt
+}
+
+/// Rejects anything that is not a plain `http(s)` URL a browser can open
+/// directly, and refuses shell metacharacters on the way.
+///
+/// The citation click path used to be `cmd /C start <url>`, so a citation such
+/// as `https://x.com&calc` or `javascript:…` turned into a command. Launches
+/// now go straight to `ShellExecuteW` through [`zug_links::launch_url`]; this
+/// check is the belt to that braces. Whitespace and control characters are
+/// refused outright, `&` is only tolerated inside a query string (where it is
+/// data, not a command separator), and backslashes/quotes/redirection symbols
+/// never pass.
+fn safe_citation_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let has_http_scheme = url
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"));
+    let has_https_scheme = url
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+    if !has_http_scheme && !has_https_scheme {
+        return None;
+    }
+    if url
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+    let query_start = url.find(['?', '#']);
+    for (index, character) in url.char_indices() {
+        let in_query = query_start.is_some_and(|start| index > start);
+        let allowed = match character {
+            '\\' | '"' | '\'' | '`' | '|' | '<' | '>' | '^' => false,
+            // `&` separates commands in a shell and joins parameters in a
+            // query string; only the latter is safe to keep.
+            '&' => in_query,
+            other => !other.is_control(),
+        };
+        if !allowed {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+/// Launches a citation through the injected runner (the test seam) or
+/// [`zug_links::PlatformRunner`] in the app.
+fn open_citation_with(
+    runner: &dyn zug_links::CommandRunner,
+    url: &str,
+) -> Result<zug_links::LaunchOutcome, zug_links::LinksError> {
+    match safe_citation_url(url) {
+        Some(url) => zug_links::launch_url(runner, url, &zug_links::LaunchTarget::SystemUrl),
+        None => Err(zug_links::LinksError::InvalidUrl(format!(
+            "refused unsafe citation URL {url:?}"
+        ))),
+    }
+}
+
+fn open_citation(url: &str) -> Result<zug_links::LaunchOutcome, zug_links::LinksError> {
+    open_citation_with(&zug_links::PlatformRunner, url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn citation_urls_reject_shell_metacharacters_and_foreign_schemes() {
+        for url in [
+            "javascript:alert(1)",
+            "javascript:require('child_process').exec('calc')",
+            "ile:///C:/Windows/System32/calc.exe",
+            "file:///C:/Windows/System32/calc.exe",
+            "cmd.exe /C calc",
+            "https://x.com&calc",
+            "https://x.com/\" & calc",
+            "https://x.com/a b",
+            "https://x.com/a\tb",
+            "https://x.com/a\nb",
+            "https://x.com\\calc",
+            "https://x.com|calc",
+            "https://x.com/^calc",
+            "https://x.com?a=1&b=2|calc",
+            "",
+            "   ",
+        ] {
+            assert!(
+                safe_citation_url(url).is_none(),
+                "{url:?} must be refused, not launched"
+            );
+        }
+
+        // Query strings keep their `&`: it is data there, not a separator.
+        assert_eq!(
+            safe_citation_url(" https://example.com/story?a=1&b=2 "),
+            Some("https://example.com/story?a=1&b=2")
+        );
+        assert_eq!(
+            safe_citation_url("HTTPS://example.com/Path#frag"),
+            Some("HTTPS://example.com/Path#frag")
+        );
+    }
+
+    #[test]
+    fn citation_launch_is_direct_and_never_through_a_shell() {
+        let runner = zug_links::FakeRunner::new();
+        for url in [
+            "javascript:alert(1)",
+            "ile:///C:/Windows/System32/calc.exe",
+            "https://x.com&calc",
+        ] {
+            assert!(
+                open_citation_with(&runner, url).is_err(),
+                "{url:?} must not launch"
+            );
+        }
+        assert!(
+            runner.calls().is_empty(),
+            "refused citations must never reach a runner: {:?}",
+            runner.calls()
+        );
+
+        open_citation_with(&runner, "https://example.com/story?a=1&b=2")
+            .expect("a validated citation launches");
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].file, "https://example.com/story?a=1&b=2");
+        assert!(
+            calls[0].parameters.is_empty(),
+            "the URL is the target, not an argument: {:?}",
+            calls[0]
+        );
+        let command_line = format!("{} {}", calls[0].file, calls[0].parameters).to_lowercase();
+        assert!(
+            !command_line.contains("cmd") && !command_line.contains(" /c "),
+            "direct ShellExecute launch, no shell: {command_line}"
+        );
+    }
+
+    #[test]
+    fn composer_text_is_the_prompt_verbatim_without_a_fake_caret() {
+        let prompt = "summarize this error";
+        assert_eq!(composer_line(prompt), prompt);
+        assert!(
+            !composer_line(prompt).contains('|'),
+            "the ASCII caret hack must stay gone"
+        );
+        assert_eq!(composer_line(""), "");
+    }
+
+    #[test]
+    fn shell_builds_the_disconnected_empty_state_without_panicking() {
+        let shared = Arc::new(Mutex::new(QuickAiState::new()));
+        let element = quick_ai_shell(Arc::clone(&shared), gpui::ScrollHandle::new());
+        // Building the tree touches every palette/radius lookup in the empty
+        // state, the composer and the footer; a panic here is a render bug.
+        let _ = element.into_any_element();
+    }
+
+    #[test]
+    fn shell_builds_a_transcript_with_code_tables_and_citations() {
+        use crate::desktop_shell::QuickAiTurn;
+
+        let blocks = parse_ui_blocks(
+            "## Why it fails\n\nThe error is a missing key.\n\n- read it\n- fix it\n\n\
+             ```rust\nfn main() {}\n```\n\n> [!TIP]\n> Keep it crisp.\n\n\
+             | Key | Value |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n",
+        );
+        assert!(blocks.len() > 3, "the fixture must exercise several blocks");
+
+        let turn = QuickAiTurn {
+            user: "why does a|b fail?".to_owned(),
+            assistant: "Because a|b is a pipe.".to_owned(),
+            blocks,
+            model: zug_ai::ModelRef::new("test", "test-model"),
+            citations: vec![
+                WebCitation {
+                    title: "Safe source".to_owned(),
+                    url: "https://example.com/story?a=1&b=2".to_owned(),
+                    snippet: String::new(),
+                },
+                WebCitation {
+                    title: "Unsafe source".to_owned(),
+                    url: "javascript:alert(1)".to_owned(),
+                    snippet: String::new(),
+                },
+            ],
+            had_image: true,
+        };
+
+        let mut state = QuickAiState::new();
+        state.turns = Arc::new(vec![turn]);
+        state.pending = true;
+        state.streaming_prompt = "and the next one".to_owned();
+        state.streaming_text = "Streaming an answer".to_owned();
+        state.model_picker_open = true;
+        state.notice = Some("Web grounding is off.".to_owned());
+
+        let shared = Arc::new(Mutex::new(state));
+        let element = quick_ai_shell(Arc::clone(&shared), gpui::ScrollHandle::new());
+        let _ = element.into_any_element();
+    }
 }

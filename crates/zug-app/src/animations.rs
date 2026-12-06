@@ -462,11 +462,11 @@ mod tests {
         assert_eq!(open_duration_ms(), tokens.motion.open_ms);
         assert_eq!(close_duration_ms(), 80);
         assert_eq!(close_duration_ms(), tokens.motion.close_ms);
-        assert_eq!(open_scale_from(), 0.98);
+        assert_eq!(open_scale_from(), 0.97);
         assert_eq!(open_scale_from(), tokens.motion.open_scale_from);
         assert_eq!(expand_duration_ms(), 180);
         assert_eq!(expand_duration_ms(), tokens.motion.compact_expand_ms);
-        assert_eq!(list_fade_delay_ms(), 60);
+        assert_eq!(list_fade_delay_ms(), 50);
         assert_eq!(list_fade_delay_ms(), tokens.motion.list_fade_delay_ms);
         assert_eq!(spring_stiffness(), 500.0);
         assert_eq!(spring_damping(), 40.0);
@@ -566,17 +566,18 @@ mod tests {
 
     #[test]
     fn row_stagger_delays_later_rows_by_one_frame() {
+        let delay = u64::from(list_fade_delay_ms());
         assert!(approx(row_alpha(0, 0, false, false), 0.0));
-        assert!(approx(row_alpha(0, 60, false, false), 0.0));
-        let early = row_alpha(0, 61, false, false);
+        assert!(approx(row_alpha(0, delay, false, false), 0.0));
+        let early = row_alpha(0, delay + 1, false, false);
         assert!(early > 0.0 && early < 1.0, "row 0 mid fade {early}");
-        // Row 1 starts one frame later, so at 61 ms it has not started.
-        assert!(approx(row_alpha(1, 61, false, false), 0.0));
-        let row1 = row_alpha(1, 77, false, false);
+        // Row 1 starts one frame later, so at delay + 1 ms it has not started.
+        assert!(approx(row_alpha(1, delay + 1, false, false), 0.0));
+        let row1 = row_alpha(1, delay + 17, false, false);
         assert!(row1 > 0.0 && row1 < 1.0);
-        // Every row is fully faded by 60 + n*16 + 110 ms.
+        // Every row is fully faded by delay + n*16 + 110 ms.
         for index in 0..5 {
-            let done = 60 + index as u64 * 16 + 110;
+            let done = delay + index as u64 * 16 + 110;
             assert!(approx(row_alpha(index, done, false, false), 1.0));
         }
     }

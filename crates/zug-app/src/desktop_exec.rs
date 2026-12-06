@@ -64,6 +64,14 @@ pub enum ExecOutcome {
     OpenClipboardHistory,
     /// Open the inline File Search sub-view (FILE-01..10).
     OpenFileSearch,
+    /// Open the inline Quick AI view (AI-01).
+    OpenQuickAi,
+    /// Open the inline Emoji & Symbols picker (WINT-09).
+    OpenEmojiPicker,
+    /// Open the inline Notes sub-view (WINT-13).
+    OpenNotes,
+    /// Open the inline Snippets sub-view (SNIP-03).
+    OpenSnippets,
     /// The row could not run; `0` shows why in the footer.
     Failed(String),
 }
@@ -161,7 +169,21 @@ impl DesktopExecContext {
 /// `clipboard-history`, `quick-ai`, `search-files`, `quit-zug`) →
 /// Settings deep links (`settings:<page>[/<entry>]`) → system →
 /// window → app → quicklink → unknown (`Failed`).
+///
+/// A successful launch also records a pick in the persistent search store
+/// ([`crate::desktop_catalog::record_desktop_pick`]), so the learned
+/// frecency ranks the item higher next time.
 pub fn execute_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> ExecOutcome {
+    let outcome = dispatch_desktop_row(id, query, ctx);
+    // The calculator row is synthesized per query, not a catalog item, so
+    // it has nothing to teach the ranker.
+    if id != "__zug_calculator" && matches!(outcome, ExecOutcome::Executed { .. }) {
+        crate::desktop_catalog::record_desktop_pick(query, id);
+    }
+    outcome
+}
+
+fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> ExecOutcome {
     match id {
         "__zug_calculator" => execute_calculator(query, ctx),
         "open-settings" => ExecOutcome::OpenSettings(None),
@@ -179,11 +201,11 @@ pub fn execute_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) 
         }
         "check-updates" => execute_check_updates(),
         "clipboard-history" => ExecOutcome::OpenClipboardHistory,
-        "quick-ai" => ExecOutcome::Executed {
-            toast: "Quick AI: no selection to send".to_owned(),
-            hide_launcher: false,
-        },
+        "quick-ai" => ExecOutcome::OpenQuickAi,
         "search-files" => ExecOutcome::OpenFileSearch,
+        "emoji-picker" => ExecOutcome::OpenEmojiPicker,
+        "notes" => ExecOutcome::OpenNotes,
+        "snippets" => ExecOutcome::OpenSnippets,
         "toggle-start-menu" => {
             execute_hook_toggle(ctx, "Replace Start Menu", |hooks| hooks.toggle_start_menu())
         }
@@ -200,6 +222,9 @@ pub fn execute_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) 
                     Some(page) => ExecOutcome::OpenSettings(Some(page)),
                     None => ExecOutcome::Failed(format!("unknown settings page: {id:?}")),
                 };
+            }
+            if let Some(slug) = id.strip_prefix("win-setting:") {
+                return execute_win_setting(slug);
             }
             if let Some(command) = ctx.catalog.system_command_by_id(id) {
                 execute_system(command, ctx)
@@ -240,6 +265,46 @@ fn execute_hook_toggle(
             toast: format!("{label}: hooks unavailable in {} mode", mode_label()),
             hide_launcher: false,
         },
+    }
+}
+
+/// Copies `text` to the host clipboard (or test sink) in a dry-run safe way,
+/// recording a self-write so clipboard capture ignores it.
+pub fn copy_text_to_clipboard(text: &str, label: &str, ctx: &DesktopExecContext) -> ExecOutcome {
+    if let Some(sink) = &ctx.clipboard_sink {
+        if let Ok(mut guard) = sink.lock() {
+            guard.push(text.to_owned());
+        }
+    }
+    if zug_platform::skip_if_dry_run("SetClipboardText", format!("copy {label}")) {
+        return ExecOutcome::Executed {
+            toast: format!("Copied {label}"),
+            hide_launcher: true,
+        };
+    }
+    #[cfg(windows)]
+    {
+        match clipboard_win::set_clipboard_string(text) {
+            Ok(()) => {
+                // SAFETY: `GetClipboardSequenceNumber` is a stateless Win32 query.
+                let seq =
+                    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+                ctx.self_writes.record(seq);
+                ExecOutcome::Executed {
+                    toast: format!("Copied {label}"),
+                    hide_launcher: true,
+                }
+            }
+            Err(err) => ExecOutcome::Failed(format!("clipboard copy failed: {err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+        ExecOutcome::Executed {
+            toast: format!("Copied {label}"),
+            hide_launcher: true,
+        }
     }
 }
 
@@ -412,7 +477,7 @@ pub fn paste_clipboard_item(
 ) -> ExecOutcome {
     match plan_clipboard_paste(target_hwnd) {
         PastePlan::CopyOnly => match copy_item_to_clipboard(item, &deps.self_writes) {
-            Ok(()) => ExecOutcome::Executed {
+            Ok(_) => ExecOutcome::Executed {
                 toast: "Copied (no target window)".to_owned(),
                 hide_launcher: true,
             },
@@ -478,7 +543,10 @@ fn run_background_paste(
         write_item_or_restore(item, previous_formats, self_writes)?;
         return Ok("Copied (no target window)".to_owned());
     }
-    write_item_or_restore(item, previous_formats, self_writes)?;
+    // Sequence number captured while our write still held the clipboard:
+    // the restore below only runs while the clipboard holds exactly this
+    // copy, so a user/other-app copy in the meantime is never overwritten.
+    let written_sequence = write_item_or_restore(item, previous_formats, self_writes)?;
     // Re-check focus after the clipboard write and before the chord: if
     // the target lost focus in between, the item stays copied and no
     // input is injected.
@@ -490,9 +558,8 @@ fn run_background_paste(
     {
         return Ok(FOCUS_SHIFTED_TOAST.to_owned());
     }
-    let table = zug_clip::paste::TerminalTable::with_defaults();
-    let inputs: Vec<_> = table
-        .chord_for("")
+    let target_app = window_process_name(target_hwnd);
+    let inputs: Vec<_> = paste_chord_for(target_app.as_deref())
         .key_inputs()
         .into_iter()
         .map(|key| zug_platform::KeyInput {
@@ -503,10 +570,7 @@ fn run_background_paste(
     finish_paste(
         || zug_platform::inject_input(&inputs).map_err(|err| err.to_string()),
         || std::thread::sleep(std::time::Duration::from_millis(PASTE_RESTORE_DELAY_MS)),
-        || match &previous {
-            Some(formats) => write_clipboard_formats(formats, self_writes),
-            None => Ok(()),
-        },
+        || restore_clipboard_if_ours(previous.as_deref(), self_writes, written_sequence),
     )
 }
 
@@ -517,11 +581,11 @@ fn write_item_or_restore(
     item: &zug_clip::item::ClipboardItem,
     previous: Option<&[zug_clip::item::FormatBlob]>,
     self_writes: &SelfWriteGuard,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     restore_after_failed_write(
         || copy_item_to_clipboard(item, self_writes),
         || match previous {
-            Some(formats) => write_clipboard_formats(formats, self_writes),
+            Some(formats) => write_clipboard_formats(formats, self_writes).map(|_sequence| ()),
             None => Ok(()),
         },
     )
@@ -532,12 +596,12 @@ fn write_item_or_restore(
 /// error). `write` may have emptied the clipboard before failing, which is
 /// why the saved clipboard must go back. The side effects are injected so
 /// the policy is unit-testable.
-pub(crate) fn restore_after_failed_write(
-    write: impl FnOnce() -> Result<(), String>,
+pub(crate) fn restore_after_failed_write<T>(
+    write: impl FnOnce() -> Result<T, String>,
     restore: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<T, String> {
     match write() {
-        Ok(()) => Ok(()),
+        Ok(value) => Ok(value),
         Err(err) => {
             if let Err(restore_err) = restore() {
                 tracing::warn!(
@@ -547,6 +611,142 @@ pub(crate) fn restore_after_failed_write(
             Err(err)
         }
     }
+}
+
+/// Verdict on restoring the user's clipboard after a paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardRestoreGate {
+    /// The clipboard still holds this paste's temporary payload.
+    Restore,
+    /// Something newer was copied meanwhile: never overwrite it.
+    KeepCurrent,
+}
+
+/// Whether the paste may put the previous clipboard snapshot back.
+///
+/// The worker records `GetClipboardSequenceNumber` while its own write
+/// still holds the clipboard open (so no other app can have changed it
+/// yet); before restoring it compares the live number. A mismatch means
+/// the user (or another app) copied something new in the meantime, and
+/// overwriting that would silently destroy their clipboard. Dry-run never
+/// touches the host, so it always restores (the call is recorded, not
+/// made). A missing sequence number on either side authorises no live
+/// overwrite.
+pub(crate) fn clipboard_restore_gate(
+    dry_run: bool,
+    written: Option<u32>,
+    current: Option<u32>,
+) -> ClipboardRestoreGate {
+    if dry_run {
+        return ClipboardRestoreGate::Restore;
+    }
+    match (written, current) {
+        (Some(written), Some(current)) if written == current => ClipboardRestoreGate::Restore,
+        _ => ClipboardRestoreGate::KeepCurrent,
+    }
+}
+
+/// Restores the saved clipboard snapshot only while the clipboard is
+/// still this paste's temporary payload (see [`clipboard_restore_gate`]).
+fn restore_clipboard_if_ours(
+    previous: Option<&[zug_clip::item::FormatBlob]>,
+    self_writes: &SelfWriteGuard,
+    written_sequence: Option<u32>,
+) -> Result<(), String> {
+    let Some(formats) = previous else {
+        return Ok(());
+    };
+    let current = crate::desktop_hooks::clipboard_sequence_number();
+    match clipboard_restore_gate(zug_platform::dry_run_enabled(), written_sequence, current) {
+        ClipboardRestoreGate::Restore => {
+            write_clipboard_formats(formats, self_writes).map(|_sequence| ())
+        }
+        ClipboardRestoreGate::KeepCurrent => {
+            tracing::info!(
+                "clipboard changed during the paste; keeping the newer contents instead of restoring"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The paste chord for a resolved target executable (`None` = unknown).
+fn paste_chord_for(app: Option<&str>) -> zug_clip::paste::PasteChord {
+    zug_clip::paste::TerminalTable::with_defaults().chord_for(app.unwrap_or(""))
+}
+
+/// Executable file name of the process that owns `target_hwnd`.
+///
+/// The terminal paste table matches on the app name, so a paste into
+/// Windows Terminal needs the real `WindowsTerminal.exe` instead of an
+/// empty string. Dry-run records the intended `get process image name`
+/// calls and returns `None` (the default `Ctrl+V` chord).
+fn window_process_name(target_hwnd: isize) -> Option<String> {
+    if zug_platform::skip_if_dry_run(
+        "GetWindowThreadProcessId",
+        format!(
+            "hwnd={target_hwnd}; OpenProcess PROCESS_QUERY_LIMITED_INFORMATION; QueryFullProcessImageNameW; CloseHandle"
+        ),
+    ) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        window_process_name_win32(target_hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn window_process_name_win32(target_hwnd: isize) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let hwnd = windows::Win32::Foundation::HWND(target_hwnd as *mut std::ffi::c_void);
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` is a borrowed window handle from the caller's target
+    // and `pid` is valid output storage for the call's duration.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    process_image_name(pid)
+}
+
+/// Executable file name of `pid` (`WindowsTerminal.exe`), if readable.
+#[cfg(windows)]
+fn process_image_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: Win32 validates the process id; the returned handle is owned
+    // and closed exactly once below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0u16; 512];
+    let mut size: u32 = buffer.len() as u32;
+    // SAFETY: `handle` is a valid process handle and `buffer` is writable
+    // storage for `size` wide chars.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    // SAFETY: `handle` came from OpenProcess and is closed once.
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result.ok()?;
+    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Toast for a paste whose target lost focus after the clipboard write.
@@ -643,7 +843,7 @@ fn foreground_hwnd() -> Option<isize> {
 fn copy_item_to_clipboard(
     item: &zug_clip::item::ClipboardItem,
     self_writes: &SelfWriteGuard,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     let formats = zug_clip::paste::paste_formats(item, false);
     let names: Vec<&str> = formats.iter().map(|blob| blob.format.as_str()).collect();
     if zug_platform::skip_if_dry_run(
@@ -654,7 +854,7 @@ fn copy_item_to_clipboard(
             formats.len()
         ),
     ) {
-        return Ok(());
+        return Ok(None);
     }
     write_clipboard_formats(&formats, self_writes)
 }
@@ -665,12 +865,15 @@ fn copy_item_to_clipboard(
 /// Every write is tagged `ExcludeClipboardContentFromMonitorProcessing`
 /// so other clipboard monitors skip it, and its resulting sequence number
 /// is recorded in `self_writes` so Zug's own capture session ignores it.
+/// The sequence number is also returned, captured while the clipboard is
+/// still open (no other app can change it in that window), so the paste
+/// restore can prove the clipboard still holds our payload.
 /// The open is retried briefly, since another app may hold the clipboard.
 #[cfg(windows)]
 fn write_clipboard_formats(
     formats: &[zug_clip::item::FormatBlob],
     self_writes: &SelfWriteGuard,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     use clipboard_win::raw;
 
     let mut open_error = String::new();
@@ -722,18 +925,19 @@ fn write_clipboard_formats(
     // The clipboard is still open, so no other app can change it: this is
     // exactly the sequence number our writes produced. Recorded even when
     // the write failed, because EmptyClipboard may already have changed it.
-    if let Some(sequence) = crate::desktop_hooks::clipboard_sequence_number() {
+    let sequence = crate::desktop_hooks::clipboard_sequence_number();
+    if let Some(sequence) = sequence {
         self_writes.record(sequence);
     }
     let _ = raw::close();
-    outcome
+    outcome.map(|()| sequence)
 }
 
 #[cfg(not(windows))]
 fn write_clipboard_formats(
     _formats: &[zug_clip::item::FormatBlob],
     _self_writes: &SelfWriteGuard,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     Err("clipboard write is Windows only".to_owned())
 }
 
@@ -1031,9 +1235,41 @@ fn execute_app(app: &App) -> ExecOutcome {
     }
 }
 
+/// The text the user typed after the quicklink's name.
+///
+/// A quicklink is launched from its own row, so the query usually starts
+/// with the quicklink title/alias it matched: typing "GitHub search: rust"
+/// and pressing Enter must render `{query}` as "rust", not repeat the
+/// title inside the URL. The name is matched case-insensitively at the
+/// start of the trimmed query, optionally followed by a separator
+/// (whitespace, `:`, `-`, `–`, `—`, `,` or `|`). Anything else keeps the
+/// whole query, and a title-only query yields an empty argument.
+pub(crate) fn quicklink_query_argument<'a>(
+    quicklink: &ExtendedQuicklink,
+    query: &'a str,
+) -> &'a str {
+    let trimmed = query.trim();
+    let name = quicklink.name.trim();
+    if name.is_empty() || trimmed.len() < name.len() || !trimmed.is_char_boundary(name.len()) {
+        return trimmed;
+    }
+    let (head, tail) = trimmed.split_at(name.len());
+    if !head.eq_ignore_ascii_case(name) {
+        return trimmed;
+    }
+    let tail = tail.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '-' | '\u{2013}' | '\u{2014}' | ',' | '|')
+    });
+    tail.trim()
+}
+
 fn execute_quicklink(quicklink: &ExtendedQuicklink, query: &str) -> ExecOutcome {
-    let context = zug_links::DeterministicContext::new(None, 0, "zug-launcher");
-    let rendered = match quicklink.render(&[query], &[], &context) {
+    // Real wall-clock instant so `{date}`/`{time}` templates launch with
+    // today's date, not the epoch.
+    let now_ms = crate::desktop_catalog::now_unix_millis();
+    let context = zug_links::DeterministicContext::new(None, now_ms, "zug-launcher");
+    let argument = quicklink_query_argument(quicklink, query);
+    let rendered = match quicklink.render(&[argument], &[], &context) {
         Ok(url) => url,
         Err(err) => return ExecOutcome::Failed(format!("quicklink render failed: {err}")),
     };
@@ -1050,10 +1286,32 @@ fn execute_quicklink(quicklink: &ExtendedQuicklink, query: &str) -> ExecOutcome 
     }
 }
 
+fn execute_win_setting(slug: &str) -> ExecOutcome {
+    let Some(entry) = zug_win::settings::entry_by_id(slug) else {
+        return ExecOutcome::Failed(format!("unknown Windows setting: {slug:?}"));
+    };
+    match zug_win::settings::open_entry(entry) {
+        Ok(()) => ExecOutcome::Executed {
+            toast: format!("Opened {}", entry.title),
+            hide_launcher: true,
+        },
+        Err(err) => ExecOutcome::Failed(format!("open {} failed: {err}", entry.title)),
+    }
+}
+
+const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/zug-launcher/zug-launcher";
+
 fn execute_check_updates() -> ExecOutcome {
-    use crate::update::{UpdateManager, UpdateState, VelopackTransport};
+    use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
     let mut manager = UpdateManager::default();
-    let mut transport = VelopackTransport::dry_run();
+    let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
+    // `VelopackTransport::check` gates every live network call behind
+    // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network
+    // while desktop runs query the real GitHub Releases feed.
+    let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
     manager.check(&mut transport);
     match manager.state {
         UpdateState::UpToDate => ExecOutcome::Executed {
@@ -1336,13 +1594,10 @@ mod tests {
             execute_desktop_row("search-files", "", &mut ctx),
             ExecOutcome::OpenFileSearch
         );
-        match execute_desktop_row("quick-ai", "", &mut ctx) {
-            ExecOutcome::Executed {
-                hide_launcher: false,
-                ..
-            } => {}
-            other => panic!("quick-ai: expected info toast, got {other:?}"),
-        }
+        assert_eq!(
+            execute_desktop_row("quick-ai", "", &mut ctx),
+            ExecOutcome::OpenQuickAi
+        );
         // DESK-04B: hook toggles without a controller report dry-run
         // toasts and install nothing.
         for id in [
@@ -1503,6 +1758,94 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_clipboard_is_never_overwritten_by_the_paste_restore() {
+        // Dry-run never touches the host: the restore intent is recorded.
+        assert_eq!(
+            clipboard_restore_gate(true, Some(7), Some(9)),
+            ClipboardRestoreGate::Restore
+        );
+        // The clipboard is still this paste's temporary payload.
+        assert_eq!(
+            clipboard_restore_gate(false, Some(7), Some(7)),
+            ClipboardRestoreGate::Restore
+        );
+        // The user (or another app) copied something new meanwhile: keep it.
+        assert_eq!(
+            clipboard_restore_gate(false, Some(7), Some(8)),
+            ClipboardRestoreGate::KeepCurrent
+        );
+        // Without a sequence number no live overwrite is authorised.
+        assert_eq!(
+            clipboard_restore_gate(false, None, Some(8)),
+            ClipboardRestoreGate::KeepCurrent
+        );
+        assert_eq!(
+            clipboard_restore_gate(false, Some(8), None),
+            ClipboardRestoreGate::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn terminal_targets_get_their_own_paste_chord() {
+        use zug_clip::paste::PasteChord;
+        // Resolved from the target window's process, not an empty name.
+        assert_eq!(
+            paste_chord_for(Some("WindowsTerminal.exe")),
+            PasteChord::CtrlShiftV
+        );
+        assert_eq!(paste_chord_for(Some("cmd.exe")), PasteChord::ShiftInsert);
+        assert_eq!(
+            paste_chord_for(Some(r"C:\Program Files\WezTerm\wezterm-gui.exe")),
+            PasteChord::ShiftInsert
+        );
+        // Ordinary apps and an unresolved target keep the default chord.
+        assert_eq!(paste_chord_for(Some("notepad.exe")), PasteChord::CtrlV);
+        assert_eq!(paste_chord_for(None), PasteChord::CtrlV);
+    }
+
+    #[test]
+    fn quicklink_arguments_drop_the_matched_title_prefix() {
+        let quicklink =
+            ExtendedQuicklink::new("GitHub search", "https://github.com/search?q={query}");
+        assert_eq!(
+            quicklink_query_argument(&quicklink, "GitHub search rust"),
+            "rust"
+        );
+        assert_eq!(
+            quicklink_query_argument(&quicklink, "github search: async rust"),
+            "async rust"
+        );
+        assert_eq!(
+            quicklink_query_argument(&quicklink, "  GitHub Search - rust  "),
+            "rust"
+        );
+        // No title prefix: the whole query is the argument.
+        assert_eq!(
+            quicklink_query_argument(&quicklink, "offline docs"),
+            "offline docs"
+        );
+        // Title only: nothing is repeated inside the URL.
+        assert_eq!(quicklink_query_argument(&quicklink, "GitHub search"), "");
+    }
+
+    #[test]
+    fn quicklinks_render_with_a_real_timestamp() {
+        // `{date}`/`{time}` templates must not launch with 1970-01-01.
+        assert!(crate::desktop_catalog::now_unix_millis() > 0);
+        let quicklink = ExtendedQuicklink::new("Today", "https://example.com/?d={date}");
+        let argument = quicklink_query_argument(&quicklink, "Today");
+        let context = zug_links::DeterministicContext::new(
+            None,
+            crate::desktop_catalog::now_unix_millis(),
+            "zug-launcher",
+        );
+        let rendered = quicklink
+            .render(&[argument], &[], &context)
+            .expect("date template renders");
+        assert!(!rendered.contains("1970"), "rendered {rendered}");
+    }
+
+    #[test]
     fn successful_injection_settles_then_restores_and_reports_pasted() {
         use std::cell::Cell;
         let order = std::cell::RefCell::new(Vec::new());
@@ -1540,7 +1883,7 @@ mod tests {
         // The item write fails after the previous clipboard was saved: the
         // restore runs and the original error is what the caller sees.
         let restored = Cell::new(false);
-        let result = restore_after_failed_write(
+        let result = restore_after_failed_write::<()>(
             || Err("SetClipboardData(13) failed".to_owned()),
             || {
                 restored.set(true);
@@ -1551,7 +1894,7 @@ mod tests {
         assert!(restored.get(), "the previous clipboard comes back");
 
         // A failed restore is best-effort: it never masks the write error.
-        let result = restore_after_failed_write(
+        let result = restore_after_failed_write::<()>(
             || Err("EmptyClipboard failed".to_owned()),
             || Err("OpenClipboard failed".to_owned()),
         );
@@ -1559,7 +1902,7 @@ mod tests {
 
         // A successful write restores nothing.
         let calls = RefCell::new(0usize);
-        let result = restore_after_failed_write(
+        let result = restore_after_failed_write::<()>(
             || Ok(()),
             || {
                 *calls.borrow_mut() += 1;

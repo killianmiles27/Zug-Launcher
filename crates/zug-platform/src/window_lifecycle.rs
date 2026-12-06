@@ -389,9 +389,112 @@ pub fn show_instant(hwnd: isize) -> [LifecycleCall; 3] {
     [show, foreground, flush]
 }
 
+/// Clips the OS window hit-test and paint region to `(0, 0, width_px, height_px)`
+/// when `height_px` is `Some` (Compact mode), or restores the full unclipped
+/// window region when `height_px` is `None` (Expanded mode / sub-views).
+///
+/// Uses `SetWindowRgn` so mouse clicks below the compact bar fall through to
+/// underlying windows without resizing the DXGI swapchain. Dry-run logs the
+/// intent and never touches the OS.
+pub fn set_window_clip_rect(hwnd: isize, width_px: i32, height_px: Option<i32>) -> LifecycleCall {
+    let detail = match height_px {
+        Some(h) => format!("hwnd=0x{hwnd:X} clip={width_px}x{h}"),
+        None => format!("hwnd=0x{hwnd:X} clip=full"),
+    };
+    if skip_if_dry_run("SetWindowRgn", detail.clone()) {
+        return LifecycleCall {
+            effect: SideEffect::new("SetWindowRgn", detail),
+            mode: LifecycleMode::DryRun,
+            ok: true,
+        };
+    }
+    if hwnd == 0 {
+        return unsupported("SetWindowRgn", "hwnd=0x0 (no window handle)".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
+        };
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: `CreateRectRgn` returns a valid GDI region or null; on success
+        // `SetWindowRgn` takes ownership of the region, so we only delete it on
+        // failure (return value 0).
+        let ok = unsafe {
+            match height_px {
+                Some(h) if width_px > 0 && h > 0 => {
+                    let rgn = CreateRectRgn(0, 0, width_px, h);
+                    if rgn.is_invalid() {
+                        false
+                    } else if SetWindowRgn(target, Some(rgn), true) != 0 {
+                        true
+                    } else {
+                        let _ = DeleteObject(rgn.into());
+                        false
+                    }
+                }
+                _ => SetWindowRgn(target, None, true) != 0,
+            }
+        };
+        applied().record("SetWindowRgn", detail.clone());
+        LifecycleCall {
+            effect: SideEffect::new("SetWindowRgn", detail),
+            mode: LifecycleMode::Applied,
+            ok,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        unsupported("SetWindowRgn", detail)
+    }
+}
+
+/// Returns the DPI scale factor (`dpi / 96.0`) for `hwnd`, defaulting to `1.0`
+/// in dry-run, for `hwnd == 0`, or on non-Windows hosts.
+pub fn window_dpi_scale(hwnd: isize) -> f32 {
+    if hwnd == 0 || crate::dry_run_enabled() {
+        return 1.0;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{Foundation::HWND, UI::HiDpi::GetDpiForWindow};
+        // SAFETY: `GetDpiForWindow` returns 0 on an invalid handle, handled below.
+        let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut _)) };
+        if dpi == 0 {
+            1.0
+        } else {
+            dpi as f32 / 96.0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_window_clip_rect_is_dry_run_safe() {
+        let _guard = crate::LAB_SWITCH.lock().expect("lab switch mutex");
+        let prior_lab = crate::lab_mode();
+        crate::set_lab_mode(true);
+
+        let compact = set_window_clip_rect(0x1234, 750, Some(64));
+        assert!(compact.is_dry_run());
+        assert!(compact.ok);
+        assert!(compact.effect.detail.contains("clip=750x64"));
+
+        let full = set_window_clip_rect(0x1234, 750, None);
+        assert!(full.is_dry_run());
+        assert!(full.ok);
+        assert!(full.effect.detail.contains("clip=full"));
+
+        crate::set_lab_mode(prior_lab);
+    }
 
     #[test]
     fn show_command_win32_values_match_windows_rs() {

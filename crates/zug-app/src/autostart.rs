@@ -64,8 +64,22 @@ mod tests {
         assert!(!controller.current_user_run_enabled().unwrap());
         let run = r#"HKCU\Software\Microsoft\Windows\CurrentVersion\Run value=ZugLauncher command="C:\Program Files\Zug\zug.exe""#;
         let task = r#"name=ZugLauncher path="C:\\Program Files\\Zug\\zug.exe" trigger=logon runlevel=highest"#;
+        // The dry-run log is process-wide, and other tests in this binary
+        // drive dry-run `ShowWindow`/DWM calls from their own threads. Keep
+        // only the autostart intents (registry + task scheduler), which no
+        // other test in this binary produces, then assert the exact order.
+        let autostart_intents: Vec<SideEffect> = zug_platform::log()
+            .take()
+            .into_iter()
+            .filter(|effect| {
+                matches!(
+                    effect.api.as_str(),
+                    "ITaskService" | "RegSetValueExW" | "RegDeleteValueW" | "RegQueryValueExW"
+                )
+            })
+            .collect();
         assert_eq!(
-            zug_platform::log().take(),
+            autostart_intents,
             vec![
                 SideEffect::new("ITaskService", format!("{task} enabled=false")),
                 SideEffect::new("RegSetValueExW", format!("{run} enabled=true")),

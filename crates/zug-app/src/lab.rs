@@ -93,10 +93,16 @@ impl LabRuntime {
         // user config. Lab isolation (AGENTS.md §2.3) depends on it.
         std::env::set_var("ZUG_LAB", instance.config().name.clone());
         let tokens = Tokens::get();
-        instance.set_font(LabFontPolicy::pinned(
-            tokens.type_.family.clone(),
-            tokens.type_.family_fallback.clone(),
-        ))?;
+        // W1: the binary embeds Archivo / Newsreader / JetBrains Mono
+        // (`assets/fonts/`) and registers them before the window opens, so the
+        // lab renders the repo's own faces, never an installed look-alike.
+        instance.set_font(
+            LabFontPolicy::pinned(
+                tokens.type_.family.clone(),
+                tokens.type_.family_fallback.clone(),
+            )
+            .with_bundled(true),
+        )?;
         instance.log().info(
             "layout",
             &[
@@ -211,7 +217,10 @@ impl LabRuntime {
             let mut cx = cx.clone();
             async move {
                 if let Some(bounds) = desired {
-                    place_lab_window(bounds);
+                    let scale = handle
+                        .update(&mut cx, |_view, window, _cx| window.scale_factor())
+                        .unwrap_or(1.0);
+                    place_lab_window(bounds, scale);
                 }
                 let attached = handle
                     .update(&mut cx, move |_view, window, _cx| {
@@ -257,7 +266,8 @@ impl LabRuntime {
 /// Applies `WS_EX_NOACTIVATE` and sizes the lab window before `Window` is
 /// borrowed by `handle.update`, so GPUI's synchronous `WM_SIZE` -> `bounds_changed`
 /// updates `viewport_size` and `content_mask`.
-fn place_lab_window(bounds: Bounds<Pixels>) {
+fn place_lab_window(bounds: Bounds<Pixels>, scale: f32) {
+    let scale = if scale > 0.0 { scale } else { 1.0 };
     let hwnds = zug_platform::process_windows(std::process::id());
     let mut main = None;
     for hwnd in &hwnds {
@@ -272,21 +282,35 @@ fn place_lab_window(bounds: Bounds<Pixels>) {
         return;
     };
     let (x, y, width, height) = (
-        f32::from(bounds.origin.x).round() as i32,
-        f32::from(bounds.origin.y).round() as i32,
-        f32::from(bounds.size.width).round() as i32,
-        f32::from(bounds.size.height).round() as i32,
+        (f32::from(bounds.origin.x) * scale).round() as i32,
+        (f32::from(bounds.origin.y) * scale).round() as i32,
+        (f32::from(bounds.size.width) * scale).round() as i32,
+        (f32::from(bounds.size.height) * scale).round() as i32,
     );
     zug_platform::place_no_activate(hwnd, x, y, width, height);
+    let (mut outer_w, mut outer_h) = (width, height);
+    let (mut outer_x, mut outer_y) = (x, y);
     if let Some((frame_width, frame_height)) = zug_platform::frame_delta(hwnd) {
         if frame_width != 0 || frame_height != 0 {
-            zug_platform::place_no_activate(
-                hwnd,
-                x - frame_width / 2,
-                y - frame_height / 2,
-                width + frame_width,
-                height + frame_height,
-            );
+            outer_x = x - frame_width / 2;
+            outer_y = y - frame_height / 2;
+            outer_w = width + frame_width;
+            outer_h = height + frame_height;
+            zug_platform::place_no_activate(hwnd, outer_x, outer_y, outer_w, outer_h);
+        }
+    }
+    for _ in 0..2 {
+        if let Some((cw, ch)) = zug_platform::client_rect(hwnd) {
+            let dx = width - cw;
+            let dy = height - ch;
+            if dx.abs() <= 1 && dy.abs() <= 1 {
+                break;
+            }
+            outer_w += dx;
+            outer_h += dy;
+            zug_platform::place_no_activate(hwnd, outer_x, outer_y, outer_w, outer_h);
+        } else {
+            break;
         }
     }
 }
@@ -347,6 +371,7 @@ pub fn attach_lab_window(
         crate::capture::set_window_handle(hwnd);
     }
 
+    let scale = window.scale_factor();
     if let (Some((hwnd, _)), Some((x, y, width, height))) = (main, requested) {
         let (left, top) = ((x * scale).round() as i32, (y * scale).round() as i32);
         let (client_width, client_height) = (
@@ -357,15 +382,31 @@ pub fn attach_lab_window(
         // GPUI renders the *client* area, so 750x474 must be the client size,
         // exactly like the real launcher.
         zug_platform::place_no_activate(hwnd, left, top, client_width, client_height);
+        let (mut outer_w, mut outer_h) = (client_width, client_height);
         if let Some((frame_width, frame_height)) = zug_platform::frame_delta(hwnd) {
-            if frame_width != 0 || frame_height != 0 {
-                zug_platform::place_no_activate(
-                    hwnd,
-                    left - frame_width / 2,
-                    top - frame_height / 2,
-                    client_width + frame_width,
-                    client_height + frame_height,
-                );
+            outer_w += frame_width;
+            outer_h += frame_height;
+            zug_platform::place_no_activate(
+                hwnd,
+                left - frame_width / 2,
+                top - frame_height / 2,
+                outer_w,
+                outer_h,
+            );
+        }
+        // Bounded residual pass so mixed-DPI monitors converge to exact client_width/height.
+        for _ in 0..2 {
+            if let Some((cw, ch)) = zug_platform::client_rect(hwnd) {
+                let dx = client_width - cw;
+                let dy = client_height - ch;
+                if dx.abs() <= 1 && dy.abs() <= 1 {
+                    break;
+                }
+                outer_w += dx;
+                outer_h += dy;
+                zug_platform::place_no_activate(hwnd, left, top, outer_w, outer_h);
+            } else {
+                break;
             }
         }
     }
