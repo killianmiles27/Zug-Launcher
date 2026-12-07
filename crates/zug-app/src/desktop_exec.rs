@@ -3358,6 +3358,30 @@ mod tests {
         restore_dry_run(prior);
     }
 
+    /// BUG-02: Exhaustive truth table over `(dry_run, written, current)` —
+    /// restoring a clipboard is strictly compare-and-swap on sequence number
+    /// (including wraparound `u32::MAX` -> `0`) and never overwrites a newer copy.
+    #[test]
+    fn prop_restore_gate_truth_table_exhaustive() {
+        let seqs = [None, Some(0u32), Some(1u32), Some(u32::MAX)];
+        for dry_run in [false, true] {
+            for &written in &seqs {
+                for &current in &seqs {
+                    let got = clipboard_restore_gate(dry_run, written, current);
+                    let expected = if dry_run || (written.is_some() && written == current) {
+                        ClipboardRestoreGate::Restore
+                    } else {
+                        ClipboardRestoreGate::KeepCurrent
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "gate mismatch for dry_run={dry_run} written={written:?} current={current:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Immutable scratch path for the Cloud Sync tests (never the user's
     /// real config dir, and inside the repo's `target/`).
     fn cloud_sync_scratch_dir(name: &str) -> std::path::PathBuf {

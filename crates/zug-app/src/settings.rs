@@ -171,13 +171,6 @@ impl SettingsState {
         *self.close_requested.lock().expect("settings close lock") = true;
     }
 
-    /// Consumes the pending close request (false when nothing was asked).
-    /// Called by the root view on every key/frame tick.
-    pub fn take_close_request(&self) -> bool {
-        let mut requested = self.close_requested.lock().expect("settings close lock");
-        std::mem::replace(&mut *requested, false)
-    }
-
     /// Whether a close is pending (used by tests and the root render loop).
     pub fn close_requested(&self) -> bool {
         *self.close_requested.lock().expect("settings close lock")

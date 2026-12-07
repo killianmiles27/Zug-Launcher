@@ -835,12 +835,32 @@ impl HotkeyHandle {
     pub fn close(self) {}
 }
 
+/// Maximum time [`HotkeyHandle::drop`] waits for a hotkey pump thread to
+/// exit before detaching it so shutdown on the UI thread stays bounded.
+const HOTKEY_JOIN_DEADLINE: Duration = Duration::from_millis(500);
+/// Maximum time [`register_hotkey_windows`] waits for the hotkey pump thread
+/// to report readiness.
+#[cfg(windows)]
+const HOTKEY_READY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Joins `thread` up to `deadline` before detaching it so a wedged OS hook
+/// chain can never hang process shutdown or the GPUI event loop.
+fn join_with_deadline(thread: std::thread::JoinHandle<()>, deadline: Duration) {
+    let start = std::time::Instant::now();
+    while !thread.is_finished() && start.elapsed() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if thread.is_finished() {
+        let _ = thread.join();
+    }
+}
+
 impl Drop for HotkeyHandle {
     fn drop(&mut self) {
         #[cfg(windows)]
         signal_shutdown(&self.shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_with_deadline(thread, HOTKEY_JOIN_DEADLINE);
         }
     }
 }
@@ -907,7 +927,7 @@ fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> 
     let handle = std::thread::spawn(move || {
         hotkey_thread(def, sink, thread_shutdown, ready_tx);
     });
-    match ready_rx.recv() {
+    match ready_rx.recv_timeout(HOTKEY_READY_TIMEOUT) {
         Ok(Ok(kind)) => Ok(HotkeyHandle {
             def,
             kind,
@@ -918,11 +938,20 @@ fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> 
             receiver: rx,
         }),
         Ok(Err(err)) => {
-            let _ = handle.join();
+            signal_shutdown(&shutdown);
+            join_with_deadline(handle, HOTKEY_JOIN_DEADLINE);
             Err(err)
         }
-        Err(_) => {
-            let _ = handle.join();
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            signal_shutdown(&shutdown);
+            join_with_deadline(handle, HOTKEY_JOIN_DEADLINE);
+            Err(HotkeyError::ThreadFailed {
+                detail: "hotkey thread timed out waiting for readiness".to_owned(),
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            signal_shutdown(&shutdown);
+            join_with_deadline(handle, HOTKEY_JOIN_DEADLINE);
             Err(HotkeyError::ThreadFailed {
                 detail: "hotkey thread exited before reporting readiness".to_owned(),
             })

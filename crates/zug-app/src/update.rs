@@ -935,8 +935,11 @@ fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAsset
         ),
         WindowsAssetKind::RawExe => format!("Copy-Item -LiteralPath {asset} -Destination {exe} -Force"),
     };
+    let pid = std::process::id();
     format!(
-        "$ErrorActionPreference = 'Stop'; Start-Sleep -Milliseconds {}; {install}; \
+        "$ErrorActionPreference = 'Stop'; \
+         Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds {}; {install}; \
          if (Test-Path -LiteralPath {exe}) {{ Start-Process -FilePath {exe} }}",
         UPDATE_EXIT_GRACE_MS
     )

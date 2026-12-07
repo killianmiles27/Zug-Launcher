@@ -112,9 +112,27 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// In-memory generation-tracked cache for per-keystroke bulk reads.
+/// Invalidated atomically on every mutating store operation so cached
+/// maps are linearizable with respect to writes.
+#[derive(Default)]
+struct StoreCache {
+    generation: u64,
+    frecency: Option<(u64, i64, HashMap<String, f64>)>,
+    disabled: Option<(u64, Vec<String>)>,
+    last_prune_at: Option<i64>,
+    picks_since_prune: u32,
+}
+
+/// Minimum interval (seconds) between automatic retention sweeps inside
+/// [`Store::record_pick`], unless the pick counter hits [`PRUNE_EVERY_N_PICKS`].
+const AUTO_PRUNE_INTERVAL_SECS: i64 = 3_600;
+const PRUNE_EVERY_N_PICKS: u32 = 64;
+
 /// Persistent frecency + query-learning store.
 pub struct Store {
     conn: Mutex<Connection>,
+    cache: Mutex<StoreCache>,
 }
 
 impl fmt::Debug for Store {
@@ -252,6 +270,7 @@ impl Store {
         Self::init(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            cache: Mutex::new(StoreCache::default()),
         })
     }
 
@@ -266,7 +285,38 @@ impl Store {
         Self::init(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            cache: Mutex::new(StoreCache::default()),
         })
+    }
+
+    fn invalidate_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.frecency = None;
+        cache.disabled = None;
+    }
+
+    fn should_auto_prune(&self, now_epoch_secs: i64) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        match cache.last_prune_at {
+            None => true,
+            Some(last) => {
+                now_epoch_secs.saturating_sub(last).abs() >= AUTO_PRUNE_INTERVAL_SECS
+                    || cache.picks_since_prune >= PRUNE_EVERY_N_PICKS
+            }
+        }
+    }
+
+    fn mark_pick_recorded(&self, pruned_at: Option<i64>) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.frecency = None;
+        if let Some(at) = pruned_at {
+            cache.last_prune_at = Some(at);
+            cache.picks_since_prune = 0;
+        } else {
+            cache.picks_since_prune = cache.picks_since_prune.saturating_add(1);
+        }
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -313,8 +363,12 @@ impl Store {
                 pick.execute(rusqlite::params![item_id, prefix, now_epoch_secs])?;
             }
         }
-        prune_locked(&tx, now_epoch_secs, MAX_FRECENCY_ROWS, MAX_QUERY_PICK_ROWS)?;
+        let do_prune = self.should_auto_prune(now_epoch_secs);
+        if do_prune {
+            prune_locked(&tx, now_epoch_secs, MAX_FRECENCY_ROWS, MAX_QUERY_PICK_ROWS)?;
+        }
         tx.commit()?;
+        self.mark_pick_recorded(do_prune.then_some(now_epoch_secs));
         Ok(())
     }
 
@@ -332,6 +386,7 @@ impl Store {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let report = prune_locked(&tx, now_epoch_secs, MAX_FRECENCY_ROWS, MAX_QUERY_PICK_ROWS)?;
         tx.commit()?;
+        self.invalidate_cache();
         Ok(report)
     }
 
@@ -385,15 +440,30 @@ impl Store {
     /// Frecency contributions for every known item at `now_epoch_secs`.
     ///
     /// The ranker calls this once per keystroke (a single scan of
-    /// `frecency_uses`) instead of one query per item.
+    /// `frecency_uses`) instead of one query per item; repeated reads at the
+    /// same timestamp with no intervening writes are served from cache.
     pub fn frecency_map(&self, now_epoch_secs: i64) -> Result<HashMap<String, f64>, StoreError> {
-        self.raw_map(
+        let generation = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((gen, at, map)) = &cache.frecency {
+                if *gen == cache.generation && *at == now_epoch_secs {
+                    return Ok(map.clone());
+                }
+            }
+            cache.generation
+        };
+        let map = self.raw_map(
             "SELECT item_id, used_at FROM frecency_uses",
             &[],
             now_epoch_secs,
             FRECENCY_HALF_LIFE_DAYS,
             FRECENCY_CAP,
-        )
+        )?;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.generation == generation {
+            cache.frecency = Some((generation, now_epoch_secs, map.clone()));
+        }
+        Ok(map)
     }
 
     /// Query-learning contributions for every item picked on `query`
@@ -432,14 +502,19 @@ impl Store {
         let mut rows = stmt.query(params)?;
         let mut sums: HashMap<String, f64> = HashMap::new();
         while let Some(row) = rows.next()? {
-            let item_id: String = row.get(0)?;
+            let item_id = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
             let at: i64 = row.get(1)?;
-            *sums.entry(item_id).or_insert(0.0) += decay(now_epoch_secs, at, half_life_days);
+            let delta = decay(now_epoch_secs, at, half_life_days);
+            if let Some(slot) = sums.get_mut(item_id) {
+                *slot += delta;
+            } else {
+                sums.insert(item_id.to_owned(), delta);
+            }
         }
-        Ok(sums
-            .into_iter()
-            .map(|(id, sum)| (id, (sum * cap).min(cap)))
-            .collect())
+        for sum in sums.values_mut() {
+            *sum = (*sum * cap).min(cap);
+        }
+        Ok(sums)
     }
 
     /// Records a root query in the search-history ring (SRCH-11) at
@@ -528,6 +603,7 @@ impl Store {
              ON CONFLICT(command_id) DO UPDATE SET enabled = excluded.enabled",
             rusqlite::params![command_id, enabled as i64],
         )?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -542,6 +618,15 @@ impl Store {
 
     /// Ids of commands the user disabled, sorted for stable dumps.
     pub fn disabled_command_ids(&self) -> Result<Vec<String>, StoreError> {
+        let generation = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((gen, ids)) = &cache.disabled {
+                if *gen == cache.generation {
+                    return Ok(ids.clone());
+                }
+            }
+            cache.generation
+        };
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(
             "SELECT command_id FROM command_states
@@ -552,6 +637,10 @@ impl Store {
         for id in rows {
             out.push(id?);
         }
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.generation == generation {
+            cache.disabled = Some((generation, out.clone()));
+        }
         Ok(out)
     }
 
@@ -560,6 +649,7 @@ impl Store {
         let conn = self.lock()?;
         conn.execute("DELETE FROM frecency_uses WHERE item_id = ?1", [item_id])?;
         conn.execute("DELETE FROM query_picks WHERE item_id = ?1", [item_id])?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -567,6 +657,7 @@ impl Store {
     pub fn reset_all(&self) -> Result<(), StoreError> {
         let conn = self.lock()?;
         conn.execute_batch("DELETE FROM frecency_uses; DELETE FROM query_picks;")?;
+        self.invalidate_cache();
         Ok(())
     }
 

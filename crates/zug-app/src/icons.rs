@@ -418,24 +418,57 @@ const SETTINGS_ICON_TABLE: &[(&[&str], &str)] = &[
     (&["system"], "icons/info.svg"),
 ];
 
+fn fnv1a_pair(a: &str, b: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in a.as_bytes().iter().chain(&[0xff]).chain(b.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// The embedded SVG asset for a Windows Settings row.
 ///
 /// Zug's own `settings:<page>` rows reuse [`settings_page_icon_path`] so the
 /// search row and the Settings sidebar never disagree. Windows deep links
 /// (`win-setting:<slug>`) resolve through the category table on their
 /// slug, title and category subtitle; anything unrecognised keeps the gear, so
-/// a new catalog entry still renders cleanly.
+/// a new catalog entry still renders cleanly. Results are memoized by `row.id`
+/// (verified against a zero-allocation title/subtitle fingerprint) so rendering
+/// 30+ visible settings rows per frame does zero substring scans.
 pub fn settings_row_icon_path(row: &Row) -> &'static str {
     if let Some(page) = settings_page_for_id(row.id.as_str()) {
         return settings_page_icon_path(page);
     }
-    let haystack = settings_haystack(row);
-    for (keywords, path) in SETTINGS_ICON_TABLE {
-        if keywords.iter().any(|keyword| haystack.contains(keyword)) {
-            return path;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u64, &'static str)>>,
+    > = std::sync::OnceLock::new();
+    let fingerprint = fnv1a_pair(&row.title, &row.subtitle);
+    if !row.id.is_empty() {
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(cached_fp, path)) = guard.get(row.id.as_str()) {
+            if cached_fp == fingerprint {
+                return path;
+            }
         }
     }
-    "icons/settings.svg"
+    let haystack = settings_haystack(row);
+    let mut resolved = "icons/settings.svg";
+    for (keywords, path) in SETTINGS_ICON_TABLE {
+        if keywords.iter().any(|keyword| haystack.contains(keyword)) {
+            resolved = path;
+            break;
+        }
+    }
+    if !row.id.is_empty() {
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < 1024 {
+            guard.insert(row.id.clone(), (fingerprint, resolved));
+        }
+    }
+    resolved
 }
 
 /// Per-kind clipboard row glyph (Image / Link / File / Color / Text).

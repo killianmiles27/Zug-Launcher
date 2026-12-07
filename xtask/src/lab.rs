@@ -681,10 +681,14 @@ fn eval_asserts(
                 .iter()
                 .filter(|title| top.contains(title))
                 .collect();
-            ok &= bad.is_empty();
+            // Guard against vacuous passes: `not_in_top` requires a positive
+            // window and at least one returned row.
+            ok &= spec.n > 0 && !titles.is_empty() && bad.is_empty();
             parts.push(format!(
-                "not_in_top n={} excluded={:?}",
-                spec.n, spec.titles
+                "not_in_top n={} rows={} excluded={:?}",
+                spec.n,
+                titles.len(),
+                spec.titles
             ));
         }
         if let Some(event) = &assert.event {
@@ -703,7 +707,7 @@ fn eval_asserts(
         if let Some(want) = assert.lint.as_deref() {
             if want == "clean" {
                 match lint {
-                    Some(Ok(summary)) if summary.contains("clean") => {
+                    Some(Ok(summary)) if summary.trim_start().starts_with("ui-lint: clean") => {
                         parts.push(format!("lint=clean ({summary})"))
                     }
                     Some(Err(err)) => {
@@ -714,7 +718,10 @@ fn eval_asserts(
                         ok = false;
                         parts.push(format!("lint=clean FAILED ({summary})"));
                     }
-                    None => parts.push("lint=clean (not fetched)".to_owned()),
+                    None => {
+                        ok = false;
+                        parts.push("lint=clean FAILED (not fetched)".to_owned());
+                    }
                 }
             } else {
                 parts.push(format!("lint={want:?} (unknown value)"));

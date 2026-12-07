@@ -72,7 +72,7 @@ use zug_clip::capture::{self, CaptureOutcome, ClipboardListener};
 use zug_clip::item::FormatBlob;
 use zug_clip::privacy::PrivacyFilter;
 use zug_clip::retention::RetentionPolicy;
-use zug_clip::winv::{install_win_v_hook, ReplaceWinVOptions, WinVHookHandle, WinVTrigger};
+use zug_clip::winv::{install_win_v_hook, ReplaceWinVOptions, WinVHookHandle};
 use zug_clip::{ClipError, ClipboardStore};
 use zug_platform::hotkey::{HotkeyDef, KeyEvent, TriggerNotify};
 use zug_search::hotkeys::{
@@ -457,11 +457,6 @@ impl DesktopHooks {
             .is_some_and(|handle| handle.try_recv().is_ok())
     }
 
-    /// Drains one raw Win+V trigger, if any.
-    pub fn poll_winv_trigger(&self) -> Option<WinVTrigger> {
-        self.winv.as_ref().and_then(|handle| handle.try_recv().ok())
-    }
-
     // ── Hyper Key (WINT-04) ──
 
     /// Toggles the Hyper Key hook.
@@ -716,8 +711,15 @@ impl Drop for DesktopHooks {
 
 impl std::fmt::Debug for DesktopHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Avoid locking the clipboard SQLite store during Debug formatting.
         f.debug_struct("DesktopHooks")
-            .field("status", &self.status())
+            .field("start_menu_active", &self.start_menu_active())
+            .field("winv_active", &self.winv_active())
+            .field("hyper_active", &self.hyper_active())
+            .field("snippets_active", &self.snippets_active())
+            .field("clipboard_active", &self.clipboard_store.is_some())
+            .field("command_hotkeys", &self.command_hotkey_count())
+            .field("command_hotkey_conflicts", &self.hotkey_conflicts.len())
             .finish()
     }
 }
@@ -1345,7 +1347,10 @@ fn chord_claim_key(binding: &CommandHotkey) -> HotkeyDef {
             vk: binding.def.vk,
             no_repeat: false,
         },
-        _ => binding.def,
+        _ => HotkeyDef {
+            no_repeat: false,
+            ..binding.def
+        },
     }
 }
 
@@ -1363,7 +1368,15 @@ pub fn resolve_command_hotkey_conflicts(
 ) -> (Vec<CommandHotkey>, Vec<HotkeyConflict>) {
     let mut claimed: std::collections::HashMap<HotkeyDef, String> = reserved
         .iter()
-        .map(|def| (*def, "launcher".to_owned()))
+        .map(|def| {
+            (
+                HotkeyDef {
+                    no_repeat: false,
+                    ..*def
+                },
+                "launcher".to_owned(),
+            )
+        })
         .collect();
     let mut kept = Vec::with_capacity(bindings.len());
     let mut conflicts = Vec::new();
@@ -1804,6 +1817,19 @@ fn command_hook_thread(
     // SAFETY: a thread timer (no window) posts WM_TIMER to this queue and
     // is killed below.
     let timer = unsafe { SetTimer(None, COMMAND_HOLD_TIMER_ID, COMMAND_HOLD_POLL_MS, None) };
+    let needs_hold_timer = bindings
+        .iter()
+        .any(|b| matches!(b.mode, HotkeyMode::HoldToShow));
+    if timer == 0 && needs_hold_timer {
+        // SAFETY: unhook + destroy window before reporting failure so no hook leaks.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::UnhookWindowsHookEx(hook) };
+        COMMAND_HOOK_STATE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = ready_tx.send(Err("SetTimer failed for HoldToShow command hook".to_owned()));
+        return;
+    }
     let _ = ready_tx.send(Ok(()));
     run_command_pump(&shutdown, hook);
     if timer != 0 {

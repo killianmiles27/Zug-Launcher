@@ -1415,26 +1415,17 @@ fn footer_mini_btn(
 
 /// 1 px horizontal rule in the active palette.
 fn hairline() -> impl IntoElement {
-    div().h(px(1.0)).bg(gpui_color(active_palette().divider))
+    crate::ui_root::divider()
 }
 
 /// 1 px vertical rule of `height_px` in the active palette.
 fn v_hairline(height_px: f32) -> impl IntoElement {
-    div()
-        .w(px(1.0))
-        .h(px(height_px))
-        .bg(gpui_color(active_palette().divider))
+    crate::ui_root::v_divider(height_px)
 }
 
 /// A real caret: 1.5 px `accent_focus` bar, never an ASCII `|` in the text.
 fn accent_caret() -> impl IntoElement {
-    div()
-        .mt(px(1.0))
-        .flex_shrink_0()
-        .w(px(1.5))
-        .h(px(20.0))
-        .rounded(px(1.0))
-        .bg(gpui_color(active_palette().accent_focus))
+    crate::ui_root::caret()
 }
 
 /// JetBrains Mono keycap, 24 px tall so it doubles as an honest hit target.

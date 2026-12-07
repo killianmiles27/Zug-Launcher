@@ -44,17 +44,12 @@ fn hairline_px() -> f32 {
 
 /// 1 px horizontal rule in the active palette's `divider` colour.
 fn hairline() -> impl IntoElement {
-    div()
-        .h(px(hairline_px()))
-        .bg(gpui_color(active_palette().divider))
+    crate::ui_root::divider()
 }
 
 /// 1 px vertical rule in the active palette's `divider` colour.
 fn vertical_hairline(height_px: f32) -> impl IntoElement {
-    div()
-        .w(px(hairline_px()))
-        .h(px(height_px))
-        .bg(gpui_color(active_palette().divider))
+    crate::ui_root::v_divider(height_px)
 }
 
 /// Embedded SVG tinted from the active palette (the shared
@@ -194,14 +189,7 @@ fn match_badge(label: &str) -> impl IntoElement {
 
 /// Thin accent caret in `accent_focus`.
 fn caret() -> impl IntoElement {
-    let tokens = Tokens::get();
-    let palette = active_palette();
-    div()
-        .flex_shrink_0()
-        .w(px(hairline_px() * 1.5))
-        .h(px(tokens.layout.logo_size))
-        .rounded(px(hairline_px()))
-        .bg(gpui_color(palette.accent_focus))
+    crate::ui_root::caret()
 }
 
 /// `"1 match"` / `"12 matches"` — the badge never says `"1 matches"`.

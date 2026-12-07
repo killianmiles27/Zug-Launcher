@@ -21,6 +21,7 @@ struct RankingFile {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Case {
     query: String,
     frecency: Option<String>,
@@ -33,6 +34,7 @@ struct Case {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TopN {
     n: usize,
     titles: Vec<String>,
@@ -145,6 +147,15 @@ fn ranking_toml_cases_pass() {
 }
 
 fn assert_case(case: &Case) {
+    assert!(
+        case.top.is_some()
+            || case.top_any.is_some()
+            || case.in_top.is_some()
+            || case.not_in_top.is_some()
+            || case.kind_first.is_some(),
+        "ranking case {:?} has no assertion keys (would pass vacuously)",
+        case.query
+    );
     let results = results_for(case);
     let debug_prefix = format!(
         "case {:?} (note: {})\n{}",

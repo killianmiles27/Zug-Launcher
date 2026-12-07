@@ -527,4 +527,27 @@ mod tests {
             assert_eq!(item.kind, expected, "fake entry {}", entry.id);
         }
     }
+
+    /// BUG-13: Exhaustive check over all 65,536 Win32 clipboard format IDs
+    /// proving GDI-handle formats (`CF_BITMAP`, `CF_METAFILEPICT`, `CF_PALETTE`,
+    /// `CF_ENHMETAFILE`) are never passed to `GlobalSize`/`GlobalLock`.
+    #[cfg(windows)]
+    #[test]
+    fn prop_hglobal_format_allow_list_exhaustive() {
+        for format in 0u32..=0xFFFF {
+            let expected = matches!(
+                format,
+                1 | 7 | 8 | 11 | 12 | 13 | 15 | 16 | 17 | 0xC000..=0xFFFF
+            );
+            assert_eq!(
+                is_hglobal_clipboard_format(format),
+                expected,
+                "clipboard format {format:#x} misclassified"
+            );
+        }
+        // Explicit guard on dangerous GDI handle formats.
+        for gdi in [2u32, 3, 9, 14] {
+            assert!(!is_hglobal_clipboard_format(gdi));
+        }
+    }
 }
