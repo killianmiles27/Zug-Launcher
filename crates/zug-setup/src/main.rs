@@ -1,6 +1,6 @@
 //! Zero-UAC Windows installer & uninstaller for Zug Launcher (`zug-setup.exe`).
 //!
-//! Double-clicking `Zug-Setup-v0.1.0-win64.exe`:
+//! Double-clicking the Windows installer:
 //! 1. Stops any running `zug.exe` cleanly so upgrades overwrite smoothly.
 //! 2. Extracts `zug.exe`, `zug-indexer.exe`, and `zug.ico` into
 //!    `%LOCALAPPDATA%\Programs\Zug\` (no administrator elevation required).

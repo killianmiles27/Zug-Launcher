@@ -19,12 +19,9 @@ dark-blue instrument that reads instantly at a glance.
   backdrop (`[glass].blur_px = 24 px`, `DWMSBT_TRANSIENTWINDOW`, applied by
   `zug_platform::glass::apply_glass`) seen *through* a translucent canvas tint
   (`glass::window_tint_translucent`: alpha `0.82` dark / `0.88` light, so text
-  contrast survives any wallpaper). On top of that: one crisp `1 px`
-  `palette.border` hairline, a `1 px` **blue top specular rim**
-  (`glass::rim_color`, the accent at `0.55` / `0.45` alpha) and the token drop
-  shadows (`[glass].shadow_outer` / `shadow_inner`). DWM owns the crisp shadow
-  outside the frame; GPUI paints the in-window falloff at a fraction of the
-  token alpha (`glass::glass_shadows`).
+  contrast survives any wallpaper). A single `1 px` `palette.border` hairline
+  follows the rounded window. DWM draws the shadow outside the frame and GPUI
+  paints the in-window falloff from the shadow tokens (`glass::glass_shadows`).
 - **Brand mark:** geometric **Saturn** emblem (`assets/zug-glyph.svg`) — planet
   sphere + tilted orbital ring — in electric azure (dark) or royal blue (light).
 - **Type:** **Archivo** carries all launcher chrome (titles, rows, controls,

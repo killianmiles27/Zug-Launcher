@@ -20,7 +20,7 @@ raycast_tier: Free
 Dark translucent window with blur; themes Raycast Dark/Light.
 
 ## Our spec
-Win11 22H2+: DWM Acrylic (transient) backdrop + our GPU layer: navy tint, 1px inner rim highlight (top-lit gradient), soft outer shadow, subtle noise to kill banding, specular sweep on open. Win10 fallback: accent-policy acrylic. Real refraction of the desktop is NOT possible without screen capture — fake it with tint+rim+highlight. See docs/spec/design-tokens.toml.
+On Windows 11 22H2 and later, DWM supplies a transient acrylic backdrop. The GPU layer specifies the theme tint, a continuous 1 px rounded border, soft outer shadows, subtle noise to reduce banding, and a specular sweep on open. The Windows 10 fallback uses accent-policy acrylic. See `docs/spec/design-tokens.toml`.
 
 ## Windows API / hook
 DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE=DWMSBT_TRANSIENTWINDOW, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE=ROUND, DWMWA_BORDER_COLOR); DwmExtendFrameIntoClientArea(-1). Win10: SetWindowCompositionAttribute (undocumented).
@@ -39,6 +39,7 @@ Lab scenario + ui-lint + golden shot
 
 ## Notes
 <!-- worker/coordinator notes, decisions, follow-ups -->
+- 2026-12-07: Removed the separate top accent strip at the user's request. The theme border now supplies the full window outline. Dark and light CORE-08 lab scenarios passed layout lint. Before/after pixel comparisons for both idle and query states showed changes only on the former accent row (`target/lab/run-20156` → `run-8908` dark, `run-27544` → `run-27424` light).
 - Coordinator design (2026-11-16, for `muse+sol-review`):
   - Win32 DWM backdrop (`crates/zug-platform/src/glass.rs`): `DwmSetWindowAttribute` with `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`, `DWMWA_USE_IMMERSIVE_DARK_MODE = TRUE`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, `DWMWA_BORDER_COLOR` from `window_tint` / `glass_border`, `DwmExtendFrameIntoClientArea(-1)` (MARGINS {-1,-1,-1,-1}), plus Win10 fallback (`SetWindowCompositionAttribute` `ACCENT_ENABLE_ACRYLICBLURBEHIND` when Win11 attribute unsupported) and full `ZUG_DRY_RUN=1` / lab logging + `applied` tracking.
   - GPUI surface (`crates/zug-app/src/glass.rs`): use `zug_ui::Tokens::get()` (`color.window_tint`, `color.glass_border`, `color.glass_highlight`, `glass.rim_top`, `glass.rim_bottom`, `glass.noise_opacity`, `shadow.window`, `layout.window_radius`) to paint the 1 px top-lit inner rim highlight gradient, navy glass tint, outer shadow/border, and optional subtle noise/specular sweep (`motion.rim_sweep_ms` / `rim_sweep_opacity`, off by default). Do NOT sample desktop pixels; stay deterministic in lab.

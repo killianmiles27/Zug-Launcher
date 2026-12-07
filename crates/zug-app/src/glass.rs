@@ -5,8 +5,7 @@
 //! Acrylic/Mica backdrop (`DWMSBT_TRANSIENTWINDOW`, `[glass].blur_px` = 24 px,
 //! applied by [`glass_config`]) seen *through* a translucent canvas tint
 //! ([`window_tint_translucent`]) instead of an opaque fill. On top of the tint
-//! sits one crisp `1 px` `palette.border` hairline, a `1 px` blue specular rim
-//! along the top edge ([`rim_color`], painted by [`top_specular_rim`]) and the
+//! sits one crisp `1 px` `palette.border` hairline and the
 //! `[glass]` `shadow_outer` / `shadow_inner` drop shadows ([`glass_shadows`]).
 //!
 //! Colours come from [`zug_ui::active_palette`] and radii/shadows from
@@ -14,7 +13,7 @@
 //! Crisp Ice repaints this surface with no branch here.
 //!
 //! **Two roots.** [`glass_root`] paints the expanded launcher (translucent
-//! canvas + hairline + specular rim + drop shadow). [`glass_root_compact`]
+//! canvas + hairline + drop shadow). [`glass_root_compact`]
 //! paints nothing at all — the compact card (`ui_root::compact_shell`) is the
 //! only visible surface, so compact mode never shows a 474 px tinted rectangle
 //! behind a 64 px bar.
@@ -27,7 +26,7 @@
 //! tint is translucent, the desktop that DWM blurs shows through in real runs;
 //! nothing in this module samples desktop pixels, so lab stays deterministic.
 
-use gpui::{div, point, px, BoxShadow, Div, IntoElement, ParentElement, Styled};
+use gpui::{div, point, px, BoxShadow, Div, Styled};
 use zug_platform::glass as platform_glass;
 use zug_ui::{active_palette, ResolvedPalette, Rgba, ShadowTokens, ThemeMode, Tokens};
 
@@ -46,12 +45,6 @@ pub const WINDOW_TINT_ALPHA_DARK: u8 = 0xD1;
 /// alabaster keeps a little of the desktop blur without losing its light,
 /// crisp read.
 pub const WINDOW_TINT_ALPHA_LIGHT: u8 = 0xE0;
-
-/// Alpha of the blue specular rim on top of the dark canvas.
-pub const RIM_ALPHA_DARK: u8 = 0x8C;
-
-/// Alpha of the blue specular rim on top of the light canvas.
-pub const RIM_ALPHA_LIGHT: u8 = 0x73;
 
 /// Fraction of the `[glass]` shadow alpha the in-window copy keeps.
 ///
@@ -95,25 +88,6 @@ pub fn window_radius() -> f32 {
     Tokens::get().radii.modal
 }
 
-/// Height of the top specular rim: one hairline (`hairline_thickness`).
-pub fn rim_height() -> f32 {
-    hairline_thickness()
-}
-
-/// Blue specular rim ink: `palette.accent` at a per-theme alpha.
-///
-/// The rim is a light-catch, not a border: it is the accent colour bled over
-/// the top edge, so it follows the theme (azure on Midnight Blue, royal blue
-/// on Crisp Ice) without a second colour literal in any view.
-pub fn rim_color(palette: &ResolvedPalette) -> Rgba {
-    let accent = palette.accent;
-    let alpha = match palette.mode {
-        ThemeMode::Dark => RIM_ALPHA_DARK,
-        ThemeMode::Light => RIM_ALPHA_LIGHT,
-    };
-    Rgba::new(accent.r, accent.g, accent.b, alpha)
-}
-
 /// Fraction of the window height the rim gradient fades over (`0.25`).
 pub fn rim_fade_fraction() -> f32 {
     Tokens::get().glass.rim_fade_fraction
@@ -129,8 +103,8 @@ pub fn noise_opacity() -> f32 {
     Tokens::get().glass.noise_opacity
 }
 
-/// Hairline thickness in logical px: the 1 px canvas border, the specular rim
-/// and every hairline separator. Derived from the token grid as
+/// Hairline thickness in logical px for the canvas border and separators.
+/// Derived from the token grid as
 /// `layout.spacing[0] / lint.grid` (4 px / 4 px = 1.0 at 100%) so no bare
 /// `1.0` literal remains — if the grid ever changes, the hairline follows.
 pub fn hairline_thickness() -> f32 {
@@ -217,29 +191,9 @@ pub fn glass_surface() -> GlassSurface {
 
 // ── Root surfaces ──
 
-/// The top specular rim: a 1 px blue light-catch along the top edge.
-///
-/// Painted through [`gpui::deferred`] so it lands *after* the shell that fills
-/// the window — the shell owns the content, the rim is chrome that must stay
-/// visible above it. It stops at the `radii.modal` corner arcs, so the line
-/// follows the rounded card instead of cutting across the corners.
-pub fn top_specular_rim() -> impl IntoElement {
-    let palette = active_palette();
-    let radius = window_radius();
-    let rim = div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(radius))
-        .right(px(radius))
-        .h(px(rim_height()))
-        .bg(gpui_color(rim_color(&palette)));
-    gpui::deferred(rim)
-}
-
 /// The expanded launcher surface: translucent `window_tint` over the DWM
 /// backdrop, a crisp `1px` `palette.border`, `radii.modal` corners clipped so
-/// nothing paints outside the rounded window, the `[glass]` drop shadows and
-/// the blue top specular rim.
+/// nothing paints outside the rounded window, and the `[glass]` drop shadows.
 pub fn glass_root() -> Div {
     let surface = glass_surface();
     let tokens = Tokens::get();
@@ -253,7 +207,6 @@ pub fn glass_root() -> Div {
         .rounded(px(surface.radius))
         .overflow_hidden()
         .shadow(glass_shadows())
-        .child(top_specular_rim())
 }
 
 /// The compact-mode root: a full-size, fully transparent container.
@@ -407,22 +360,6 @@ mod tests {
         }
         // Zug Midnight Blue lets a little more backdrop through than Crisp Ice.
         assert!(window_tint_alpha(&dark()) < window_tint_alpha(&light()));
-    }
-
-    #[test]
-    fn top_specular_rim_is_a_blue_hairline_from_the_accent_token() {
-        for palette in [light(), dark()] {
-            let rim = rim_color(&palette);
-            assert_eq!(
-                (rim.r, rim.g, rim.b),
-                (palette.accent.r, palette.accent.g, palette.accent.b),
-                "the rim is the accent colour, never a new literal"
-            );
-            assert!(rim.a < 0xFF && rim.a > 0x40, "a light-catch, not a border");
-        }
-        assert_eq!(rim_height(), hairline_thickness());
-        assert_eq!(rim_color(&dark()).a, RIM_ALPHA_DARK);
-        assert_eq!(rim_color(&light()).a, RIM_ALPHA_LIGHT);
     }
 
     #[test]
