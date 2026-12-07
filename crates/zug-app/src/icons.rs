@@ -4,8 +4,8 @@
 //! [`crate::assets::ZugAssets`]). Tiles are **flat studio swatches**: a solid
 //! `palette.studio_*` fill, a `radii.control` (5 px) corner and an ink chosen
 //! by contrast ([`ink_on`]) so the glyph clears the 3:1 icon floor in *both*
-//! Birch Paper and Moonlit Pine — white ink on the dark paper studios, pine
-//! ink on the bright pine studios.
+//! Zug Midnight Blue and Zug Crisp Ice — deep-navy ink on the bright azure
+//! studios, white ink on the darker cobalt/violet ones.
 //!
 //! Applications whose real `.ico` was not extracted (always the case in lab)
 //! render a **monogram tile**: the app's first letter on a deterministic
@@ -14,13 +14,18 @@
 //! swatch, and the same app always gets the same swatch.
 //!
 //! Quick AI never uses `danger` red: its sparkles sit on `palette.presence`
-//! (copper in Birch Paper, lantern amber in Moonlit Pine), which is the warm
+//! (sky blue in Crisp Ice, cyan in Midnight Blue), which is the warm
 //! "ask something" cue in DESIGN.md.
 //!
-//! Windows Settings rows stay monochrome (no box) on purpose: they are links
-//! into the OS, not app launches. The pure mappings ([`row_icon`],
-//! [`settings_page_icon_path`], [`ui_icon_path`]) are unit-tested;
-//! [`category_glyph`] stays the symbol table pinned by the footer tests.
+//! **Row glyphs are specific.** Windows Settings rows stay monochrome (no box,
+//! they are links into the OS, not app launches) but every category gets its
+//! own glyph ([`settings_row_icon_path`]) instead of one gear for all ~212
+//! rows; files use `icons/file.svg` while folders keep the folder glyph; and
+//! clipboard rows resolve a per-kind glyph through [`clipboard_kind_icon`].
+//! The pure mappings ([`row_icon`], [`settings_row_icon_path`],
+//! [`settings_page_icon_path`], [`ui_icon_path`], [`clipboard_kind_icon`]) are
+//! unit-tested; [`category_glyph`] stays the symbol table pinned by the footer
+//! tests.
 
 use gpui::{div, px, svg, Div, FontWeight, IntoElement, ParentElement, Styled};
 use zug_config::SettingsPage;
@@ -106,9 +111,10 @@ pub fn glyph_contrast(fg: Rgba, bg: Rgba) -> f64 {
 
 /// The readable ink on a solid studio swatch.
 ///
-/// `accent_ink` is white in Birch Paper and near-black in Moonlit Pine, so it
-/// is right for most swatches; `ink` is the opposite. Picking the better of
-/// the two keeps every glyph above the 3:1 icon floor without a third colour.
+/// `accent_ink` is white in Zug Crisp Ice and deep navy in Zug Midnight Blue,
+/// so it is right for most swatches; `ink` is the opposite. Picking the better
+/// of the two keeps every glyph above the 3:1 icon floor without a third
+/// colour.
 pub fn ink_on(bg: Rgba, palette: &ResolvedPalette) -> Rgba {
     if glyph_contrast(palette.accent_ink, bg) >= glyph_contrast(palette.ink, bg) {
         palette.accent_ink
@@ -170,6 +176,296 @@ fn is_windows_settings(row: &Row) -> bool {
     row.tag == "Windows Settings"
 }
 
+/// The Zug Settings page a `settings:<page>` id points at (if any).
+fn settings_page_for_id(id: &str) -> Option<SettingsPage> {
+    let slug = id.strip_prefix("settings:")?;
+    SettingsPage::ALL
+        .iter()
+        .copied()
+        .find(|page| page.id() == slug)
+}
+
+/// Lowercased id slug + title + subtitle, the haystack the category table
+/// matches against.
+///
+/// `win-setting:<slug>` (the ~212 Windows deep links, subtitle = the Windows
+/// category) and `settings:<page>` (Zug's own pages) are stripped to words, so
+/// `win-setting:powersleep` reads as `power sleep` and still finds the power
+/// glyph.
+fn settings_haystack(row: &Row) -> String {
+    let slug = row
+        .id
+        .strip_prefix("win-setting:")
+        .or_else(|| row.id.strip_prefix("settings:"))
+        .unwrap_or(row.id.as_str())
+        .replace([':', '-', '_', '/', '&'], " ");
+    format!("{slug} {} {}", row.title, row.subtitle).to_ascii_lowercase()
+}
+
+/// Category → glyph table for Windows Settings rows, most specific first.
+///
+/// The set of embedded line icons is fixed (`assets/icons/`), so a few related
+/// categories share one metaphor (printers and files both read as a document,
+/// troubleshooting and time both read as a cycle) rather than falling back to
+/// the gear.
+const SETTINGS_ICON_TABLE: &[(&[&str], &str)] = &[
+    // Display, projection and night light.
+    (
+        &[
+            "display",
+            "brightness",
+            "night light",
+            "hdr",
+            "resolution",
+            "monitor",
+            "screen",
+            "graphics",
+        ],
+        "icons/display.svg",
+    ),
+    // Sound and voice.
+    (
+        &[
+            "sound",
+            "audio",
+            "volume",
+            "speaker",
+            "microphone",
+            "voice",
+            "spatial",
+        ],
+        "icons/audio.svg",
+    ),
+    // Bluetooth pairing.
+    (&["bluetooth", "pair", "wireless"], "icons/link.svg"),
+    // Network and connectivity.
+    (
+        &[
+            "network", "wi-fi", "wifi", "ethernet", "vpn", "proxy", "internet", "hotspot",
+            "airplane", "cellular", "dns", "sharing", "mail",
+        ],
+        "icons/globe.svg",
+    ),
+    // Printing and scanners.
+    (&["printer", "printing", "scanner", "fax"], "icons/file.svg"),
+    // Keyboard, mouse, pen, touch and typing.
+    (
+        &[
+            "keyboard",
+            "mouse",
+            "touchpad",
+            "pen",
+            "typing",
+            "text input",
+            "cursor",
+            "touch",
+        ],
+        "icons/keyboard.svg",
+    ),
+    // Gaming.
+    (
+        &["gaming", "game", "controller", "xbox"],
+        "icons/gamepad.svg",
+    ),
+    // Privacy, security and sign-in.
+    (
+        &[
+            "privacy",
+            "security",
+            "firewall",
+            "permission",
+            "defender",
+            "virus",
+            "ransomware",
+            "sign-in",
+            "sign in",
+            "windows hello",
+            "password",
+            "fingerprint",
+            "face recognition",
+            "pin",
+        ],
+        "icons/shield.svg",
+    ),
+    // Installed, default and startup apps.
+    (
+        &[
+            "apps",
+            "installed",
+            "uninstall",
+            "optional features",
+            "features",
+            "startup",
+            "background apps",
+        ],
+        "icons/app-grid.svg",
+    ),
+    // Power and battery.
+    (
+        &[
+            "power",
+            "battery",
+            "sleep",
+            "hibernate",
+            "energy",
+            "fast startup",
+            "lid",
+        ],
+        "icons/power.svg",
+    ),
+    // Personalization: themes, colours, wallpaper, taskbar, lock screen.
+    (
+        &[
+            "personalization",
+            "personalisation",
+            "theme",
+            "background",
+            "wallpaper",
+            "color",
+            "colour",
+            "lock screen",
+            "taskbar",
+            "start menu",
+            "fonts",
+            "title bar",
+            "transparency",
+            "accent",
+        ],
+        "icons/moon.svg",
+    ),
+    // Time, language and region. `time` (not `date`) is the key: `date` is a
+    // substring of `update`, which would paint the clock on Windows Update.
+    (
+        &["time", "calendar", "language", "region", "speech", "clock"],
+        "icons/refresh.svg",
+    ),
+    // Updates and delivery optimisation.
+    (
+        &["update", "upgrade", "delivery optimization", "insider"],
+        "icons/cloud.svg",
+    ),
+    // Accessibility aids.
+    (
+        &[
+            "accessibility",
+            "narrator",
+            "magnifier",
+            "contrast",
+            "caption",
+            "visual effect",
+            "text size",
+        ],
+        "icons/search.svg",
+    ),
+    // Accounts and family.
+    (
+        &[
+            "account",
+            "family",
+            "other users",
+            "email",
+            "work or school",
+            "your info",
+        ],
+        "icons/emoji.svg",
+    ),
+    // Troubleshooting, recovery and reset.
+    (
+        &["troubleshoot", "recovery", "reset", "restore", "backup"],
+        "icons/refresh.svg",
+    ),
+    // System information and activation.
+    (
+        &["about", "system info", "activation", "specifications"],
+        "icons/info.svg",
+    ),
+    // Storage.
+    (&["storage", "disk", "drive", "sense"], "icons/folder.svg"),
+    // Multitasking, projection, remote desktop and virtual desktops.
+    (
+        &[
+            "multitasking",
+            "snap",
+            "window",
+            "remote desktop",
+            "projecting",
+            "desktop",
+        ],
+        "icons/window-split.svg",
+    ),
+    // Clipboard.
+    (&["clipboard"], "icons/clipboard.svg"),
+    // Developer surfaces.
+    (
+        &["developer", "terminal", "command prompt"],
+        "icons/code.svg",
+    ),
+    // Notifications and focus.
+    (
+        &["notification", "focus assist", "do not disturb", "quieter"],
+        "icons/target.svg",
+    ),
+    // Search and indexing.
+    (&["search", "indexing"], "icons/search.svg"),
+    // Folders and tools.
+    (
+        &["folder", "explorer", "control panel", "tool"],
+        "icons/folder.svg",
+    ),
+    // Category fallbacks: a generic `Devices` row is an input-device row and a
+    // generic `System` row is system information.
+    (&["devices"], "icons/keyboard.svg"),
+    (&["system"], "icons/info.svg"),
+];
+
+/// The embedded SVG asset for a Windows Settings row.
+///
+/// Zug's own `settings:<page>` rows reuse [`settings_page_icon_path`] so the
+/// search row and the Settings sidebar never disagree. Windows deep links
+/// (`win-setting:<slug>`) resolve through the category table on their
+/// slug, title and category subtitle; anything unrecognised keeps the gear, so
+/// a new catalog entry still renders cleanly.
+pub fn settings_row_icon_path(row: &Row) -> &'static str {
+    if let Some(page) = settings_page_for_id(row.id.as_str()) {
+        return settings_page_icon_path(page);
+    }
+    let haystack = settings_haystack(row);
+    for (keywords, path) in SETTINGS_ICON_TABLE {
+        if keywords.iter().any(|keyword| haystack.contains(keyword)) {
+            return path;
+        }
+    }
+    "icons/settings.svg"
+}
+
+/// Per-kind clipboard row glyph (Image / Link / File / Color / Text).
+///
+/// Clipboard history used to paint the same clipboard SVG on every row. Each
+/// stored kind now gets its own line icon, so an image, a URL, a file, a
+/// colour swatch and plain text are distinguishable at a glance. Matching is
+/// case-insensitive and accepts the short forms the clipboard store uses
+/// (`url`, `colour`, `txt`, …); anything unknown falls back to the text glyph.
+pub fn clipboard_kind_icon(kind: &str) -> &'static str {
+    let kind = kind.trim().to_ascii_lowercase();
+    if kind.contains("image")
+        || matches!(
+            kind.as_str(),
+            "img" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+        )
+    {
+        "icons/display.svg"
+    } else if kind.contains("link") || matches!(kind.as_str(), "url" | "uri" | "hyperlink") {
+        "icons/link.svg"
+    } else if kind.contains("file") || kind.contains("path") || kind.contains("folder") {
+        "icons/file.svg"
+    } else if kind.contains("color") || kind.contains("colour") || kind.contains("swatch") {
+        "icons/sparkles.svg"
+    } else {
+        // Text is the default: plain text, code, numbers, unknown kinds.
+        "icons/clipboard.svg"
+    }
+}
+
 /// Subtle category glyph for rows without a real app icon.
 ///
 /// Pure so the glyph table is unit-testable: quicklinks point out,
@@ -207,6 +503,22 @@ pub fn row_icon_for(row: &Row, palette: &ResolvedPalette) -> RowIcon {
         let bg = app_tile_color(id, initial, palette);
         return tile(RowGlyph::Initial(initial), bg, palette);
     }
+    // Windows Settings links are resolved before any command heuristic: ids
+    // like `win-setting:powersleep` or `win-setting:sound` must get their
+    // category glyph, never a command tile (a bare `contains("sleep")` used to
+    // paint the moon on the power page). Monochrome, no swatch: `row_icon_tile`
+    // keeps them box-free.
+    if is_windows_settings(row)
+        || id.starts_with("settings:")
+        || tag.eq_ignore_ascii_case("setting")
+        || tag.eq_ignore_ascii_case("settings")
+    {
+        return RowIcon {
+            glyph: RowGlyph::Svg(settings_row_icon_path(row)),
+            fg: palette.muted,
+            bg: palette.surface,
+        };
+    }
     if id == "quick-ai" || tag.eq_ignore_ascii_case("ai") {
         // Warm presence cue — never the danger red.
         svg_tile("icons/sparkles.svg", palette.presence, palette)
@@ -231,12 +543,13 @@ pub fn row_icon_for(row: &Row, palette: &ResolvedPalette) -> RowIcon {
         svg_tile("icons/calculator.svg", palette.studio_sheet, palette)
     } else if id.contains("clipboard") || tag == "clipboard" {
         svg_tile("icons/clipboard.svg", palette.studio_whiteboard, palette)
-    } else if id == "search-files"
-        || id == "search-file"
-        || id == "file"
-        || tag.eq_ignore_ascii_case("file")
-        || tag.eq_ignore_ascii_case("folder")
-    {
+    } else if id == "search-files" || id == "search-file" || id == "open-files" {
+        // The "Search Files" command: a folder is the honest glyph.
+        svg_tile("icons/folder.svg", palette.studio_design, palette)
+    } else if id == "file" || tag.eq_ignore_ascii_case("file") {
+        // A file result keeps the file glyph; only folders get the folder.
+        svg_tile("icons/file.svg", palette.studio_design, palette)
+    } else if tag.eq_ignore_ascii_case("folder") {
         svg_tile("icons/folder.svg", palette.studio_design, palette)
     } else if id.starts_with("quicklink:") {
         svg_tile("icons/link.svg", palette.studio_doc, palette)
@@ -255,18 +568,6 @@ pub fn row_icon_for(row: &Row, palette: &ResolvedPalette) -> RowIcon {
         svg_tile("icons/window-split.svg", palette.studio_design, palette)
     } else if id == "open-settings" {
         svg_tile("icons/settings.svg", palette.studio_whiteboard, palette)
-    } else if id.starts_with("settings:")
-        || tag == "Windows Settings"
-        || tag.eq_ignore_ascii_case("setting")
-        || tag.eq_ignore_ascii_case("settings")
-    {
-        // Monochrome link into Windows Settings, no swatch (see
-        // `row_icon_tile`); the swatch is only a fallback background.
-        RowIcon {
-            glyph: RowGlyph::Svg("icons/settings.svg"),
-            fg: palette.muted,
-            bg: palette.surface,
-        }
     } else if id == "toggle-hdr"
         || id.contains("brightness")
         || id.contains("display")
@@ -284,7 +585,14 @@ pub fn row_icon_for(row: &Row, palette: &ResolvedPalette) -> RowIcon {
     } else if id.contains("emoji") || tag == "emoji" {
         svg_tile("icons/emoji.svg", palette.studio_slides, palette)
     } else if tag == "File" || tag == "Folder" {
-        svg_tile("icons/folder.svg", palette.studio_design, palette)
+        // Desktop-catalog file rows carry a dedicated tag; keep the file/folder
+        // split the same way the id-based branch above does.
+        let path = if tag == "File" {
+            "icons/file.svg"
+        } else {
+            "icons/folder.svg"
+        };
+        svg_tile(path, palette.studio_design, palette)
     } else {
         svg_tile("icons/command.svg", palette.studio_doc, palette)
     }
@@ -294,7 +602,8 @@ pub fn row_icon_for(row: &Row, palette: &ResolvedPalette) -> RowIcon {
 ///
 /// Built-in commands get a solid studio swatch (`radii.control` = 5 px) with
 /// the contrast-picked ink. Applications without a real icon get a monogram
-/// tile. Windows Settings rows get a clean monochrome 18 px glyph, no box.
+/// tile. Windows Settings rows get a clean monochrome 18 px glyph for their
+/// category, no box.
 pub fn row_icon_tile(row: &Row) -> Div {
     row_icon_tile_for(row, &active_palette())
 }
@@ -305,6 +614,9 @@ pub fn row_icon_tile_for(row: &Row, palette: &ResolvedPalette) -> Div {
     let layout = &tokens.layout;
     let icon = row_icon_for(row, palette);
     if is_windows_settings(row) {
+        // Category glyph, still monochrome: a Settings row is a link into the
+        // OS, so it never gets a studio swatch.
+        let path = icon.svg_path().unwrap_or("icons/settings.svg");
         return div()
             .flex()
             .flex_row()
@@ -314,7 +626,7 @@ pub fn row_icon_tile_for(row: &Row, palette: &ResolvedPalette) -> Div {
             .size(px(layout.row_icon))
             .child(
                 svg()
-                    .path("icons/settings.svg")
+                    .path(path)
                     .size(px(18.0))
                     .text_color(gpui_color(palette.muted)),
             );
@@ -463,10 +775,14 @@ mod tests {
     }
 
     fn test_row(id: &str, tag: &str) -> Row {
+        test_row_with_subtitle(id, tag, "Sub")
+    }
+
+    fn test_row_with_subtitle(id: &str, tag: &str, subtitle: &str) -> Row {
         Row {
             id: id.to_owned(),
             title: "Title".to_owned(),
-            subtitle: "Sub".to_owned(),
+            subtitle: subtitle.to_owned(),
             tag: tag.to_owned(),
             score: ScoreBreakdown {
                 total: 0.5,
@@ -506,6 +822,12 @@ mod tests {
             ("snippet:greeting", "Command"),
             ("window-left-half", "Command"),
             ("settings:general", "Windows Settings"),
+            ("settings:keyboard", "Windows Settings"),
+            ("win-setting:sound", "Windows Settings"),
+            ("win-setting:wifi", "Windows Settings"),
+            ("win-setting:bluetooth", "Windows Settings"),
+            ("win-setting:privacy-general", "Windows Settings"),
+            ("win-setting:windows-update", "Windows Settings"),
             ("open-settings", "Command"),
             ("toggle-hdr", "Command"),
             ("brightness-up", "Command"),
@@ -564,6 +886,12 @@ mod tests {
             (
                 "notes.txt",
                 "File",
+                RowGlyph::Svg("icons/file.svg"),
+                palette.studio_design,
+            ),
+            (
+                "docs",
+                "Folder",
                 RowGlyph::Svg("icons/folder.svg"),
                 palette.studio_design,
             ),
@@ -874,5 +1202,231 @@ mod tests {
         for icon in icons {
             assert_icon_loads(ui_icon_path(icon));
         }
+    }
+
+    #[test]
+    fn file_rows_use_the_file_glyph_and_folders_keep_the_folder() {
+        let palette = light();
+        let file = row_icon_for(&test_row("C:\\Users\\dev\\notes.txt", "File"), &palette);
+        assert_eq!(file.svg_path(), Some("icons/file.svg"));
+        let folder = row_icon_for(&test_row("C:\\Users\\dev\\Documents", "Folder"), &palette);
+        assert_eq!(folder.svg_path(), Some("icons/folder.svg"));
+        // The Search Files command still reads as a folder, not a file.
+        let command = row_icon_for(&test_row("search-files", "Command"), &palette);
+        assert_eq!(command.svg_path(), Some("icons/folder.svg"));
+        // The bare `file` id is a file glyph too.
+        let bare = row_icon_for(&test_row("file", "Command"), &palette);
+        assert_eq!(bare.svg_path(), Some("icons/file.svg"));
+        for icon in [file, folder, command, bare] {
+            assert_icon_loads(icon.svg_path().expect("svg glyph"));
+        }
+    }
+
+    #[test]
+    fn windows_settings_rows_get_category_glyphs() {
+        // (id, title, Windows category subtitle, expected glyph)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "win-setting:display",
+                "Display Settings",
+                "System",
+                "icons/display.svg",
+            ),
+            (
+                "win-setting:sound",
+                "Sound Settings",
+                "System",
+                "icons/audio.svg",
+            ),
+            (
+                "win-setting:wifi",
+                "Wi-Fi",
+                "Network & internet",
+                "icons/globe.svg",
+            ),
+            (
+                "win-setting:bluetooth",
+                "Bluetooth & devices",
+                "Devices",
+                "icons/link.svg",
+            ),
+            (
+                "win-setting:printers-scanners",
+                "Printers & scanners",
+                "Devices",
+                "icons/file.svg",
+            ),
+            (
+                "win-setting:privacy-general",
+                "Privacy",
+                "Privacy & security",
+                "icons/shield.svg",
+            ),
+            (
+                "win-setting:installed-apps",
+                "Installed apps",
+                "Apps",
+                "icons/app-grid.svg",
+            ),
+            (
+                "win-setting:powersleep",
+                "Power & sleep",
+                "System",
+                "icons/power.svg",
+            ),
+            (
+                "win-setting:personalization",
+                "Personalization",
+                "Personalization",
+                "icons/moon.svg",
+            ),
+            (
+                "win-setting:date-time",
+                "Date & time",
+                "Time & language",
+                "icons/refresh.svg",
+            ),
+            (
+                "win-setting:windows-update",
+                "Windows Update",
+                "Windows Update",
+                "icons/cloud.svg",
+            ),
+            (
+                "win-setting:ease-of-access",
+                "Accessibility",
+                "Accessibility",
+                "icons/search.svg",
+            ),
+            (
+                "win-setting:yourinfo",
+                "Your info",
+                "Accounts",
+                "icons/emoji.svg",
+            ),
+            (
+                "win-setting:gaming-gamebar",
+                "Game bar",
+                "Gaming",
+                "icons/gamepad.svg",
+            ),
+            (
+                "win-setting:storage-sense",
+                "Storage sense",
+                "System",
+                "icons/folder.svg",
+            ),
+            (
+                "win-setting:multitasking",
+                "Multitasking",
+                "System",
+                "icons/window-split.svg",
+            ),
+            ("win-setting:about", "About", "System", "icons/info.svg"),
+            // Nothing recognisable: the gear still renders, never a blank.
+            (
+                "win-setting:mystery",
+                "Mystery",
+                "Other",
+                "icons/settings.svg",
+            ),
+        ];
+        let palette = light();
+        let mut glyphs = std::collections::HashSet::new();
+        for (id, title, subtitle, expected) in cases {
+            let mut row = test_row_with_subtitle(id, "Windows Settings", subtitle);
+            row.title = (*title).to_owned();
+            let icon = row_icon_for(&row, &palette);
+            assert_eq!(icon.svg_path(), Some(*expected), "glyph for {id}");
+            assert_eq!(icon.fg, palette.muted, "{id} stays monochrome");
+            assert_eq!(icon.bg, palette.surface, "{id} never paints a swatch");
+            assert_icon_loads(expected);
+            glyphs.insert(*expected);
+        }
+        assert!(
+            glyphs.len() >= 14,
+            "categories must not collapse to one gear"
+        );
+
+        // Zug's own pages reuse the Settings sidebar glyph so row and sidebar
+        // never disagree.
+        let page_cases: &[(&str, &str)] = &[
+            ("settings:general", "icons/settings.svg"),
+            ("settings:keyboard", "icons/keyboard.svg"),
+            ("settings:cloud-sync", "icons/cloud.svg"),
+            ("settings:about", "icons/info.svg"),
+            ("settings:ai", "icons/sparkles.svg"),
+            ("settings:applications", "icons/app-grid.svg"),
+            ("settings:browser", "icons/globe.svg"),
+            ("settings:extensions", "icons/puzzle.svg"),
+        ];
+        for (id, expected) in page_cases {
+            let row = test_row_with_subtitle(id, "Windows Settings", "");
+            assert_eq!(
+                settings_row_icon_path(&row),
+                *expected,
+                "Settings page glyph for {id}"
+            );
+            assert_icon_loads(expected);
+        }
+    }
+
+    #[test]
+    fn the_shipped_windows_catalog_gets_category_glyphs() {
+        // The real ~212-row catalog: every row must resolve to an embedded
+        // glyph and the catalog as a whole must use many glyphs, not one gear.
+        let items = zug_win::settings::search_items();
+        assert!(items.len() >= 200, "catalog size: {}", items.len());
+        let mut glyphs = std::collections::BTreeSet::new();
+        let mut gears = 0usize;
+        for item in items {
+            let row = Row {
+                id: item.id,
+                title: item.title,
+                subtitle: item.subtitle,
+                tag: "Windows Settings".to_owned(),
+                score: ScoreBreakdown {
+                    total: 0.0,
+                    match_score: 0.0,
+                    frecency: 0.0,
+                },
+            };
+            let path = settings_row_icon_path(&row);
+            assert_icon_loads(path);
+            if path == "icons/settings.svg" {
+                gears += 1;
+            }
+            glyphs.insert(path);
+        }
+        assert!(
+            glyphs.len() >= 12,
+            "the catalog collapsed into {} glyph(s): {glyphs:?}",
+            glyphs.len()
+        );
+        assert!(gears * 5 < 200, "{gears} rows still fall back to the gear");
+    }
+
+    #[test]
+    fn clipboard_kinds_get_distinct_glyphs() {
+        let cases: &[(&str, &str)] = &[
+            ("Image", "icons/display.svg"),
+            ("Link", "icons/link.svg"),
+            ("File", "icons/file.svg"),
+            ("Color", "icons/sparkles.svg"),
+            ("Text", "icons/clipboard.svg"),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (kind, path) in cases {
+            assert_eq!(clipboard_kind_icon(kind), *path, "clipboard kind {kind}");
+            assert!(seen.insert(*path), "{kind} must not share a glyph");
+            assert_icon_loads(path);
+            // Matching is case-insensitive and uses the store's short forms.
+            assert_eq!(clipboard_kind_icon(&kind.to_ascii_lowercase()), *path);
+        }
+        assert_eq!(clipboard_kind_icon("url"), "icons/link.svg");
+        assert_eq!(clipboard_kind_icon("colour"), "icons/sparkles.svg");
+        assert_eq!(clipboard_kind_icon(" png "), "icons/display.svg");
+        assert_eq!(clipboard_kind_icon("text/plain"), "icons/clipboard.svg");
+        assert_eq!(clipboard_kind_icon("mystery"), "icons/clipboard.svg");
     }
 }

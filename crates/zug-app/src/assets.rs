@@ -1,4 +1,4 @@
-//! Embedded assets (DESK-03, UI-POLISH, BIRCH-PINE).
+//! Embedded assets (DESK-03, UI-POLISH, Zug Midnight Blue / Crisp Ice).
 //!
 //! The Saturn glyph ships verbatim from `assets/zug-glyph.svg` and the
 //! UI icon set ships from `assets/icons/*.svg` (24×24 `currentColor` line
@@ -13,7 +13,10 @@
 //! are embedded from `assets/fonts/` and registered with the platform text
 //! system by [`register_bundled_fonts`]. Embedding keeps the launcher's
 //! typography identical on machines that do not have those fonts installed
-//! (and keeps the hot path free of font-file I/O).
+//! (and keeps the hot path free of font-file I/O). Archivo and JetBrains Mono
+//! are the only families launcher chrome names; Newsreader stays registered
+//! until the asset sweep removes its four unused faces (`EVALUATION_VS_RAYCAST`
+//! §4.1) so no user config that still names it renders as a fallback.
 
 use std::borrow::Cow;
 
@@ -182,7 +185,8 @@ pub const ICONS: &[(&str, &[u8])] = &[
 /// Static faces (not variable fonts) so DirectWrite matches each requested
 /// weight to the face the design system names: Archivo 400/500/600/700,
 /// Newsreader 400/500/600 plus italic, JetBrains Mono 400/500. Newsreader is
-/// instanced at its 16 pt optical size (the UI uses 20–28 px).
+/// instanced at its 16 pt optical size; DESIGN.md keeps it out of launcher
+/// chrome (Archivo everywhere), so it is only a legacy/config typeface now.
 pub const FONTS: &[(&str, &[u8])] = &[
     (
         "Archivo-Regular.ttf",

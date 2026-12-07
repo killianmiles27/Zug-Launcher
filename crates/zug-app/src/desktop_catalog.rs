@@ -36,8 +36,8 @@ use zug_lab::state::{
 };
 use zug_links::{preset_quicklinks, ExtendedQuicklink};
 use zug_search::{
-    group_into_sections, rank, rank_with, split_favorites, ItemKind, PreparedCatalog, RankConfig,
-    ScoredItem, SearchItem, Store,
+    group_into_sections, rank, split_favorites, ItemKind, PreparedCatalog, ScoredItem, SearchItem,
+    Store,
 };
 use zug_sys::catalog::{catalog as sys_catalog, search_item as sys_search_item, SystemCommand};
 use zug_wm::{all_wm_commands, WmCommand};
@@ -55,8 +55,8 @@ pub const DESKTOP_DISPLAY_ROWS: usize = 30;
 /// search.db` in live desktop mode, an in-memory store under dry-run/lab
 /// (which never writes host state) and as the fallback when the file
 /// cannot be opened. The ranker reads it through
-/// [`RankConfig::with_store`]; [`record_desktop_pick`] writes launches back
-/// so frecency and per-query picks teach the list.
+/// [`PreparedCatalog::rank_with_store`]; [`record_desktop_pick`] writes
+/// launches back so frecency and per-query picks teach the list.
 ///
 /// Unit tests never share this store: it is process-wide and would make
 /// empty-query order depend on which other test launched a row. The
@@ -372,8 +372,13 @@ fn is_volume_or_media(command: SystemCommand) -> bool {
 /// persistent learned-signal store (frecency + query picks).
 ///
 /// Calculator queries delegate (single row, budget-independent).
-/// Otherwise the shared favorites inject + split runs exactly as in
-/// `search::evaluate_for`, with `room = 30 - favorites`.
+/// Otherwise the prepared catalog ranks with the top-k budget and the
+/// learned signals in one call, then the shared favorites inject + split
+/// runs exactly as in `search::evaluate_for`, with
+/// `room = 30 - favorites`. A non-empty query that matches nothing gets
+/// the launchable web-search rows (SRCH-09, [`WEB_FALLBACKS`]); the
+/// `Ask AI` / `Search Files` / path-search kinds still need their dispatch
+/// in `desktop_exec`, so they are not surfaced yet (no dead rows).
 fn desktop_evaluate(catalog: &PreparedCatalog, query: &str) -> SearchResults {
     desktop_evaluate_with(catalog, query, desktop_store())
 }
@@ -394,15 +399,13 @@ fn desktop_evaluate_with(
     // the shared favorites lock across matching and sorting.
     let favorites = crate::search::favorite_ids();
     let budget = DESKTOP_DISPLAY_ROWS + favorites.len();
+    // Track 2 hot path: `rank_with_store` reuses the catalog's prepared
+    // field index and passes the top-k budget into the ranker, so a
+    // keystroke neither rebuilds the normalized fields nor sorts the whole
+    // catalog (the old `rank_with(... None, usize::MAX) + take(budget)` did
+    // both on every key). `catalog.rank` is the same call without a store.
     let ranked = match store {
-        Some(store) => rank_with(
-            query,
-            catalog.items(),
-            RankConfig::with_store(store, now_unix_secs()),
-        )
-        .into_iter()
-        .take(budget)
-        .collect(),
+        Some(store) => catalog.rank_with_store(query, budget, store, now_unix_secs()),
         None => catalog.rank(query, budget),
     };
     let mut sections = Vec::new();
@@ -434,7 +437,86 @@ fn desktop_evaluate_with(
             .rows
             .extend(section.rows.into_iter().map(desktop_stored_row));
     }
+    // SRCH-09: a typed query the catalog cannot answer offers the web
+    // search engines it actually carries (see [`WEB_FALLBACKS`]), so a
+    // dead-end query still has somewhere to go. This runs only when
+    // nothing matched, so it can never displace or reorder a real hit, and
+    // a blank query keeps the recents list untouched.
+    if results.rows.is_empty() {
+        let web = web_fallback_rows(catalog.items(), query);
+        if !web.is_empty() {
+            results.sections.push(LabSection {
+                id: WEB_FALLBACK_SECTION_ID.to_owned(),
+                title: WEB_FALLBACK_SECTION_TITLE.to_owned(),
+            });
+            results.rows.extend(web);
+        }
+    }
     results
+}
+
+/// Section id for the zero-result web-search rows.
+pub const WEB_FALLBACK_SECTION_ID: &str = "fallbacks";
+/// Section title for the zero-result web-search rows.
+pub const WEB_FALLBACK_SECTION_TITLE: &str = "Search the web";
+
+/// The web-search engines a zero-result query offers (SRCH-09), as
+/// `(catalog id, title verb, subtitle)`.
+///
+/// Every id is `quicklink:<slug>` of a [`zug_links::preset_quicklinks`]
+/// entry, so the row dispatches through the real quicklink launch path
+/// (`{argument}` = the typed query) instead of an unwired `fallback-*`
+/// stub. The verbs mirror [`zug_search::FallbackKind::title`], and a test
+/// pins the Google row to that wording so the two cannot drift.
+const WEB_FALLBACKS: [(&str, &str, &str); 3] = [
+    (
+        "quicklink:google-search",
+        "Search Google for",
+        "Search Google",
+    ),
+    (
+        "quicklink:duckduckgo-search",
+        "Search DuckDuckGo for",
+        "Search DuckDuckGo",
+    ),
+    (
+        "quicklink:github-search",
+        "Search GitHub for",
+        "Search GitHub",
+    ),
+];
+
+/// Rows for the web-search engines in [`WEB_FALLBACKS`] that `items`
+/// actually carries (and only for a non-blank query).
+///
+/// Pinned to the same flat score `zug_search::fallbacks` gives its rows
+/// (total `0.10`), so a future tail-under-results wiring keeps them at the
+/// bottom.
+fn web_fallback_rows(items: &[SearchItem], query: &str) -> Vec<LabRow> {
+    let queried = query.trim();
+    if queried.is_empty() {
+        return Vec::new();
+    }
+    WEB_FALLBACKS
+        .iter()
+        .filter_map(|(id, verb, subtitle)| {
+            // Only offer an engine whose quicklink is really in the
+            // catalog: an id the executor cannot resolve would toast
+            // "unknown row id", which is worse than an empty list.
+            items.iter().find(|item| item.id == *id)?;
+            Some(LabRow {
+                id: (*id).to_owned(),
+                title: format!("{verb} {queried}"),
+                subtitle: (*subtitle).to_owned(),
+                tag: ItemKind::Command.type_tag().to_owned(),
+                score: LabScore {
+                    total: 0.10,
+                    match_score: 0.10,
+                    frecency: 0.0,
+                },
+            })
+        })
+        .collect()
 }
 
 /// Mirrors `search::with_favorites_injected` (crate-private there): a
@@ -867,6 +949,8 @@ mod tests {
         assert_eq!(empty.wm_command_by_id("x"), None);
         assert_eq!(empty.quicklink_by_id("x"), None);
         let evaluator = DesktopCatalog::evaluator(Arc::new(empty));
+        // No catalog, no launchable web rows either: a fallback row whose
+        // id the executor cannot resolve would only toast an error.
         assert!(evaluator("hdr").rows.is_empty());
         assert!(evaluator("").rows.is_empty());
     }
@@ -1035,5 +1119,101 @@ mod tests {
         // Without a store the ranking is exactly the plain catalog rank.
         let plain = desktop_evaluate_with(&catalog.search, "safetyy", None);
         assert_eq!(score(&plain), before, "no store, no learned signals");
+    }
+
+    /// SRCH-09: a typed query that matches nothing falls back to the
+    /// web/file/AI rows instead of showing an empty list.
+    #[test]
+    fn zero_result_query_surfaces_fallbacks() {
+        let hdr = SearchItem::new("toggle-hdr", "Toggle HDR", ItemKind::Command)
+            .keywords(["hdr".to_owned(), "toggle".to_owned()])
+            .frecency(0.55);
+        let catalog = DesktopCatalog::assemble(
+            vec![],
+            vec![],
+            vec![],
+            preset_quicklinks(),
+            vec![hdr],
+            vec![],
+        );
+        let none = desktop_evaluate_with(&catalog.search, "zzzqqq", None);
+        let ids: Vec<&str> = none.rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "quicklink:google-search",
+                "quicklink:duckduckgo-search",
+                "quicklink:github-search",
+            ],
+            "the web engines in WEB_FALLBACKS order"
+        );
+        assert_eq!(
+            none.sections.last().map(|s| s.id.as_str()),
+            Some("fallbacks")
+        );
+        // The title wording is the crate's fallback wording, and `{argument}`
+        // carries the typed query (the row is a real quicklink, not a stub).
+        assert_eq!(
+            none.rows[0].title,
+            zug_search::FallbackKind::Google.title("zzzqqq")
+        );
+        assert_eq!(none.rows[0].subtitle, "Search Google");
+        assert_eq!(none.rows[1].title, "Search DuckDuckGo for zzzqqq");
+        assert_eq!(none.rows[2].title, "Search GitHub for zzzqqq");
+        // Every offered row resolves to a quicklink the executor can launch,
+        // so the list never paints a dead row (EVALUATION §1.3).
+        for row in &none.rows {
+            assert!(
+                catalog.quicklink_by_id(&row.id).is_some(),
+                "{} must be dispatchable",
+                row.id
+            );
+        }
+        assert!(
+            !none.rows.iter().any(|row| row.id == "toggle-hdr"),
+            "the real command must not match a junk query"
+        );
+    }
+
+    /// SRCH-09: web rows never appear while a real hit owns the list, and a
+    /// blank query keeps the recents list web-free.
+    #[test]
+    fn matched_and_blank_queries_stay_web_free() {
+        let hdr = SearchItem::new("toggle-hdr", "Toggle HDR", ItemKind::Command)
+            .keywords(["hdr".to_owned(), "toggle".to_owned()])
+            .frecency(0.55);
+        let catalog = DesktopCatalog::assemble(
+            vec![],
+            vec![],
+            vec![],
+            preset_quicklinks(),
+            vec![hdr],
+            vec![],
+        );
+        let results = desktop_evaluate_with(&catalog.search, "hdr", None);
+        assert_eq!(results.rows[0].id, "toggle-hdr", "the real row leads");
+        assert!(
+            !results.sections.iter().any(|s| s.id == "fallbacks"),
+            "no web section while a real hit matched: {:?}",
+            results.sections.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        assert!(!results.rows.is_empty());
+        assert!(results.rows.len() <= DESKTOP_DISPLAY_ROWS);
+        // Blank query: recents only, never web/AI rows. (`quicklink:`
+        // presets are ordinary recents rows; only the query-carrying web
+        // rows are fallbacks.)
+        let empty = desktop_evaluate_with(&catalog.search, "   ", None);
+        assert!(
+            !empty.sections.iter().any(|s| s.id == "fallbacks"),
+            "a blank query must not offer web search"
+        );
+        assert!(
+            empty
+                .rows
+                .iter()
+                .all(|row| !row.title.starts_with("Search Google for")),
+            "titles: {:?}",
+            empty.rows.iter().map(|row| &row.title).collect::<Vec<_>>()
+        );
     }
 }

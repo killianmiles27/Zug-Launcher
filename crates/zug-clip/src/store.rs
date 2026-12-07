@@ -259,11 +259,24 @@ impl ClipboardStore {
     /// Delete every item captured strictly before `cutoff_ms`; format
     /// blobs cascade. Returns how many items were deleted (retention,
     /// CLIP-03).
+    ///
+    /// Pinned items (`CLIP-08`) are never pruned: a pin is the user's
+    /// "keep this forever" signal, so age-based retention stops at it.
     pub fn prune_older_than(&mut self, cutoff_ms: i64) -> Result<usize, ClipError> {
         let deleted = self.conn.execute(
-            "DELETE FROM clipboard_items WHERE captured_at_ms < ?1",
+            "DELETE FROM clipboard_items WHERE captured_at_ms < ?1 AND pinned = 0",
             [cutoff_ms],
         )?;
+        Ok(deleted)
+    }
+
+    /// Delete every *unpinned* item, keeping pinned ones (CLIP-08
+    /// "Clear History" — Raycast keeps pinned entries). Returns how many
+    /// items were deleted; format blobs cascade.
+    pub fn clear_unpinned(&mut self) -> Result<usize, ClipError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM clipboard_items WHERE pinned = 0", [])?;
         Ok(deleted)
     }
 
@@ -690,5 +703,28 @@ mod tests {
             })
             .expect("format count");
         assert_eq!(orphans, 1);
+    }
+
+    #[test]
+    fn pruning_and_clearing_never_delete_pinned_items() {
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let pinned = build_item(vec![text_blob("pinned")], "A", 100).expect("pinned");
+        let old = build_item(vec![text_blob("old unpinned")], "A", 200).expect("old");
+        store.insert(&pinned).expect("insert pinned");
+        store.insert(&old).expect("insert old");
+        assert!(store.set_pinned(&pinned.id, true).expect("pin"));
+
+        // Retention: the old item goes, the pinned one stays even though
+        // it is older than the cutoff too.
+        assert_eq!(store.prune_older_than(i64::MAX), Ok(1));
+        assert_eq!(store.count(), Ok(1));
+        assert!(store.get(&pinned.id).expect("get pinned").is_some());
+
+        // Clear History: same rule — pinned survives.
+        let recent = build_item(vec![text_blob("recent")], "A", 900).expect("recent");
+        store.insert(&recent).expect("insert recent");
+        assert_eq!(store.clear_unpinned(), Ok(1));
+        assert_eq!(store.count(), Ok(1));
+        assert!(store.get(&pinned.id).expect("get pinned").is_some());
     }
 }

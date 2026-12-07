@@ -156,6 +156,39 @@ impl PreparedCatalog {
             limit,
         )
     }
+
+    /// Ranks at most `limit` rows under `config`, reusing the prepared
+    /// fields.
+    ///
+    /// This is the hot keystroke path: unlike [`rank_with`] it neither
+    /// rebuilds [`CatalogFields`] nor scores the whole catalog (the top-k
+    /// selection cuts the sort from `n log n` to `n`). Learned signals
+    /// (frecency, query picks, disabled commands) come from `config`
+    /// exactly as in [`rank_with`].
+    pub fn rank_with_config(
+        &self,
+        query: &str,
+        config: RankConfig<'_>,
+        limit: usize,
+    ) -> Vec<ScoredItem> {
+        rank_catalog(query, &self.items, Some(&self.fields), config, limit)
+    }
+
+    /// Ranks at most `limit` rows with the persistent learned-signal
+    /// [`Store`] read at `now_unix_secs` (desktop/SRCH-02 hot path).
+    ///
+    /// Equivalent to [`Self::rank_with_config`] with
+    /// [`RankConfig::with_store`], but named for the one call the shell
+    /// makes per keystroke.
+    pub fn rank_with_store(
+        &self,
+        query: &str,
+        limit: usize,
+        store: &Store,
+        now_unix_secs: i64,
+    ) -> Vec<ScoredItem> {
+        self.rank_with_config(query, RankConfig::with_store(store, now_unix_secs), limit)
+    }
 }
 
 fn rank_catalog(
@@ -928,6 +961,115 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// SRCH-02 / Track 2: `rank_with_config` + `rank_with_store` reuse the
+    /// prepared fields and the top-k budget while producing exactly the
+    /// `rank_with` rows truncated to `limit`.
+    #[test]
+    fn prepared_rank_with_store_matches_rank_with_then_truncate() {
+        let catalog = PreparedCatalog::new(items());
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("a", "toggle-hdr", 10_000).unwrap();
+        let config = RankConfig::with_store(&store, 10_000);
+        for query in ["", "a", "hdr", "ext:pdf", "%appdata%", "2+2"] {
+            let all = rank_with(query, catalog.items(), config.clone());
+            for limit in [0, 1, 2, 8, usize::MAX] {
+                let expected: Vec<_> = all.iter().take(limit).cloned().collect();
+                assert_eq!(
+                    catalog.rank_with_store(query, limit, &store, 10_000),
+                    expected,
+                    "rank_with_store {query:?}, limit {limit}"
+                );
+                assert_eq!(
+                    catalog.rank_with_config(query, config.clone(), limit),
+                    expected,
+                    "rank_with_config {query:?}, limit {limit}"
+                );
+            }
+        }
+    }
+
+    /// Track 2: the desktop hot path must pass the prepared fields (no
+    /// per-keystroke rebuild) *and* see the learned signals, in one call.
+    #[test]
+    fn rank_with_store_carries_learned_signals_through_prepared_catalog() {
+        let set = vec![
+            SearchItem::new("arc", "Arc", ItemKind::App)
+                .frecency(1.0)
+                .popularity_prior(0.10),
+            SearchItem::new("av", "Application Verifier (WOW)", ItemKind::App)
+                .popularity_prior(-0.15),
+        ];
+        let catalog = PreparedCatalog::new(set);
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            catalog.rank_with_store("a", 30, &store, 5_000)[0].title(),
+            "Arc"
+        );
+        store.record_pick("a", "av", 5_000).unwrap();
+        let learned = catalog.rank_with_store("a", 30, &store, 5_000);
+        assert_eq!(learned[0].title(), "Application Verifier (WOW)");
+        assert!((learned[0].breakdown.query_learning - 0.50).abs() < 1e-9);
+    }
+
+    /// Track 2 timing probe for the keystroke path (no assertions, ignored
+    /// by default so `cargo test` stays fast and deterministic).
+    ///
+    /// ```text
+    /// cargo test -p zug-search --release --lib hot_path_timing -- --ignored --nocapture
+    /// ```
+    ///
+    /// Compares the old desktop call (`rank_with` on the raw slice, limit
+    /// `usize::MAX`, then `take`) with the new one
+    /// ([`PreparedCatalog::rank_with_store`] with a top-k limit) over a
+    /// 5 000-item synthetic catalog, which is the size of a real desktop
+    /// catalog (apps + system + window commands + quicklinks + built-ins +
+    /// Settings pages).
+    #[test]
+    #[ignore = "timing probe, run explicitly with --ignored --nocapture"]
+    fn hot_path_timing() {
+        let catalog: Vec<SearchItem> = (0..5_000)
+            .map(|n| {
+                let title = format!("Application {n} Tool");
+                let mut item = SearchItem::new(format!("item-{n}"), title, ItemKind::App)
+                    .keywords([format!("app{n}"), "tool".to_owned()])
+                    .frecency((n % 10) as f32 / 10.0);
+                item.popularity_prior = 0.02;
+                item
+            })
+            .collect();
+        let prepared = PreparedCatalog::new(catalog.clone());
+        let store = Store::open_in_memory().unwrap();
+        for n in 0..500 {
+            store
+                .record_pick("app", &format!("item-{n}"), 10_000)
+                .unwrap();
+        }
+        let time = |label: &str, mut run: Box<dyn FnMut() -> usize>| {
+            // Warm up, then average over 20 runs of the same keystroke.
+            run();
+            let start = std::time::Instant::now();
+            let mut rows = 0;
+            for _ in 0..20 {
+                rows = run();
+            }
+            let per_call = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            println!("{label:<8} {per_call:>8.3} ms/call  ({rows} rows)");
+        };
+        time(
+            "old",
+            Box::new(|| {
+                rank_with("app", &catalog, RankConfig::with_store(&store, 10_000))
+                    .into_iter()
+                    .take(30)
+                    .count()
+            }),
+        );
+        time(
+            "new",
+            Box::new(|| prepared.rank_with_store("app", 30, &store, 10_000).len()),
+        );
     }
 
     fn items() -> Vec<SearchItem> {
