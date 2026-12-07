@@ -16,6 +16,13 @@
 //!    `crate::hotkeys_allowed()` is false (lab mode): it records the
 //!    suppression in the dry-run log and returns
 //!    [`HotkeyError::SuppressedInLab`] *before* any OS call.
+//! 3. **Wake seam** (`TriggerNotify` / `TriggerWake`): the hotkey thread
+//!    signals a cloneable notifier at the same moment it queues a
+//!    [`HotkeyTrigger`], so a consumer can *block* on the trigger instead of
+//!    polling `try_recv` on a timer. The signal is sticky — a trigger that
+//!    arrives before the wait resolves the wait immediately, so nothing is
+//!    lost between waits, and [`HotkeyHandle::recv_timeout`] covers the
+//!    blocking style that prefers the channel itself.
 //!
 //! **Injected-event filtering** (Win32 limitation): `WM_HOTKEY` carries no
 //! `LLKHF_INJECTED` flag and does not identify its source, so the
@@ -38,12 +45,16 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::future::Future;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-#[cfg(windows)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 // ── Virtual keys (mirrors `windows::Win32::UI::Input::KeyboardAndMouse`) ──
 
@@ -586,11 +597,201 @@ pub struct HotkeyTrigger {
     pub kind: RegistrationKind,
 }
 
+// ── Wake notifier ──
+
+/// Cloneable wake signal for a [`HotkeyHandle`]'s trigger channel.
+///
+/// The hotkey thread sends on the trigger channel **and** signals this
+/// notifier in the same breath, so a consumer can block on the trigger
+/// instead of polling `try_recv` on a timer: the show path then starts on
+/// the tick the key was pressed on, with no poll interval in front of it.
+///
+/// The signal is sticky and *counted*, like a queued channel message: a
+/// trigger that arrives while nobody is waiting makes the next
+/// [`TriggerNotify::wake`] future resolve immediately, and two presses that
+/// land inside one tick are consumed by two waits. A [`TriggerWake`]
+/// consumes one signal when it resolves, so no trigger can be lost between
+/// waits.
+#[derive(Clone, Debug, Default)]
+pub struct TriggerNotify {
+    inner: Arc<TriggerNotifyInner>,
+}
+
+#[derive(Debug, Default)]
+struct TriggerNotifyInner {
+    /// Queued-but-not-yet-consumed triggers. Counted rather than a flag so a
+    /// burst cannot collapse into a single wake.
+    queued: AtomicUsize,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl TriggerNotify {
+    /// A notifier with nothing queued.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signals "a trigger is queued": queues one wake and wakes the waiting
+    /// task, if any.
+    ///
+    /// Cheap and lock-light by design — the `WH_KEYBOARD_LL` callback calls
+    /// this and must return well within `LowLevelHooksTimeout` (~300 ms).
+    pub fn signal(&self) {
+        self.inner.queued.fetch_add(1, Ordering::Release);
+        let waker = self
+            .inner
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Whether at least one trigger is queued but not yet consumed.
+    pub fn is_signalled(&self) -> bool {
+        self.inner.queued.load(Ordering::Acquire) > 0
+    }
+
+    /// A future that resolves on the next signal — immediately, when one is
+    /// already pending.
+    pub fn wake(&self) -> TriggerWake {
+        TriggerWake {
+            notify: self.clone(),
+        }
+    }
+
+    /// Consumes one pending signal.
+    fn take_signal(&self) -> bool {
+        let mut queued = self.inner.queued.load(Ordering::Acquire);
+        while queued > 0 {
+            match self.inner.queued.compare_exchange_weak(
+                queued,
+                queued - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => queued = actual,
+            }
+        }
+        false
+    }
+
+    /// Parks `waker` so the next [`Self::signal`] wakes it. Re-arming with an
+    /// equivalent waker is a no-op, so repeated ticks do not churn clones.
+    fn arm(&self, waker: &Waker) {
+        let mut slot = self
+            .inner
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|parked| parked.will_wake(waker)) {
+            return;
+        }
+        *slot = Some(waker.clone());
+    }
+}
+
+/// Future returned by [`TriggerNotify::wake`]. Resolves once per signal.
+#[derive(Debug)]
+pub struct TriggerWake {
+    notify: TriggerNotify,
+}
+
+impl Future for TriggerWake {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // `TriggerWake` holds an `Arc`, so it is `Unpin`.
+        let this = self.get_mut();
+        if this.notify.take_signal() {
+            return Poll::Ready(());
+        }
+        this.notify.arm(cx.waker());
+        // Re-check after arming: a signal that raced the arm is consumed here
+        // rather than waiting for the *next* `signal` call.
+        if this.notify.take_signal() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Future that resolves when **any** of its notifiers is signalled.
+///
+/// One poll of the app loop should wake for any source it can be woken by
+/// (the launcher chord, Alt+PrintScreen, …) instead of one interval per
+/// source. Sources with no notifier (tray, keyboard hooks) are covered by
+/// the caller's own timeout.
+#[derive(Debug)]
+pub struct AnyTriggerWake {
+    notifies: Vec<TriggerNotify>,
+}
+
+impl AnyTriggerWake {
+    pub fn new(notifies: impl IntoIterator<Item = TriggerNotify>) -> Self {
+        Self {
+            notifies: notifies.into_iter().collect(),
+        }
+    }
+}
+
+impl Future for AnyTriggerWake {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        // `Vec` of `Arc`s: `Unpin`.
+        let this = self.get_mut();
+        if this.notifies.iter().any(TriggerNotify::take_signal) {
+            return Poll::Ready(());
+        }
+        for notify in &this.notifies {
+            notify.arm(cx.waker());
+        }
+        if this.notifies.iter().any(TriggerNotify::take_signal) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Trigger channel sender plus wake signal: every [`HotkeyTrigger`] queued on
+/// the hotkey thread signals the notifier too, so the two can never disagree
+/// (a woken consumer always finds its message already in the channel).
+///
+/// Windows-only: it exists to feed [`HookCtx`] and the Win32 message pump,
+/// which are the only trigger sources.
+#[cfg(windows)]
+#[derive(Clone)]
+struct TriggerSink {
+    tx: mpsc::Sender<HotkeyTrigger>,
+    notify: TriggerNotify,
+}
+
+#[cfg(windows)]
+impl TriggerSink {
+    fn new(tx: mpsc::Sender<HotkeyTrigger>, notify: TriggerNotify) -> Self {
+        Self { tx, notify }
+    }
+
+    fn fire(&self, trigger: HotkeyTrigger) {
+        // Send first: a consumer woken by the signal drains the channel
+        // immediately, so the message has to be queued before the wake.
+        let _ = self.tx.send(trigger);
+        self.notify.signal();
+    }
+}
+
 /// Owns the hotkey thread; dropping it unregisters and joins the thread.
 pub struct HotkeyHandle {
     def: HotkeyDef,
     kind: RegistrationKind,
     hotkey_id: i32,
+    notify: TriggerNotify,
     #[cfg(windows)]
     shutdown: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
@@ -615,6 +816,21 @@ impl HotkeyHandle {
         self.receiver.try_recv()
     }
 
+    /// Blocking poll for a toggle request; `Err(Timeout)` means "nothing
+    /// yet". Handy for a dedicated trigger-pump thread that must not spin.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<HotkeyTrigger, mpsc::RecvTimeoutError> {
+        self.receiver.recv_timeout(timeout)
+    }
+
+    /// A wake notifier for this handle's trigger channel.
+    ///
+    /// Clone it freely: every clone is woken by the same signal (see
+    /// [`TriggerNotify`]). Cheaper than a blocking pump thread when the
+    /// consumer is already an event loop that can await a future.
+    pub fn notify(&self) -> TriggerNotify {
+        self.notify.clone()
+    }
+
     /// Explicit shutdown (also happens on drop).
     pub fn close(self) {}
 }
@@ -635,6 +851,7 @@ impl fmt::Debug for HotkeyHandle {
             .field("def", &self.def)
             .field("kind", &self.kind)
             .field("hotkey_id", &self.hotkey_id)
+            .field("pending", &self.notify.is_signalled())
             .finish()
     }
 }
@@ -683,16 +900,19 @@ pub fn register_hotkey(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> {
 fn register_hotkey_windows(def: HotkeyDef) -> Result<HotkeyHandle, HotkeyError> {
     let (tx, rx) = mpsc::channel::<HotkeyTrigger>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<RegistrationKind, HotkeyError>>();
+    let notify = TriggerNotify::new();
+    let sink = TriggerSink::new(tx, notify.clone());
     let shutdown = Arc::new(shutdown_event()?);
     let thread_shutdown = Arc::clone(&shutdown);
     let handle = std::thread::spawn(move || {
-        hotkey_thread(def, tx, thread_shutdown, ready_tx);
+        hotkey_thread(def, sink, thread_shutdown, ready_tx);
     });
     match ready_rx.recv() {
         Ok(Ok(kind)) => Ok(HotkeyHandle {
             def,
             kind,
             hotkey_id: LAUNCHER_HOTKEY_ID,
+            notify,
             shutdown,
             thread: Some(handle),
             receiver: rx,
@@ -778,7 +998,7 @@ fn current_held_keys(def: HotkeyDef) -> Vec<(u32, bool)> {
 #[cfg(windows)]
 fn hotkey_thread(
     def: HotkeyDef,
-    tx: mpsc::Sender<HotkeyTrigger>,
+    sink: TriggerSink,
     shutdown: Arc<OwnedHandle>,
     ready_tx: mpsc::Sender<Result<RegistrationKind, HotkeyError>>,
 ) {
@@ -844,11 +1064,11 @@ fn hotkey_thread(
             HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = Some(HookCtx {
                     machine: HotkeyStateMachine::with_held_keys(def, &initial),
-                    tx: tx.clone(),
+                    sink: sink.clone(),
                     def,
                 });
             });
-            run_message_loop(def, tx, &shutdown, Some(hook));
+            run_message_loop(def, sink, &shutdown, Some(hook));
             HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = None;
             });
@@ -858,7 +1078,7 @@ fn hotkey_thread(
             match registered {
                 Ok(()) => {
                     let _ = ready_tx.send(Ok(RegistrationKind::RegisterHotKey));
-                    run_message_loop(def, tx, &shutdown, None);
+                    run_message_loop(def, sink, &shutdown, None);
                 }
                 Err(_) => {
                     let code = unsafe { GetLastError() }.0;
@@ -895,7 +1115,7 @@ fn hotkey_thread(
 #[cfg(windows)]
 fn run_message_loop(
     def: HotkeyDef,
-    tx: mpsc::Sender<HotkeyTrigger>,
+    sink: TriggerSink,
     shutdown: &OwnedHandle,
     hook: Option<windows::Win32::UI::WindowsAndMessaging::HHOOK>,
 ) {
@@ -931,7 +1151,7 @@ fn run_message_loop(
         }
         if msg.message == WM_HOTKEY {
             if msg.wParam.0 as i32 == LAUNCHER_HOTKEY_ID {
-                let _ = tx.send(HotkeyTrigger { def, kind });
+                sink.fire(HotkeyTrigger { def, kind });
             }
         } else {
             // SAFETY: `msg` was filled by PeekMessageW above.
@@ -954,7 +1174,7 @@ fn run_message_loop(
 #[cfg(windows)]
 struct HookCtx {
     machine: HotkeyStateMachine,
-    tx: mpsc::Sender<HotkeyTrigger>,
+    sink: TriggerSink,
     def: HotkeyDef,
 }
 
@@ -1008,7 +1228,7 @@ unsafe extern "system" fn low_level_proc(
             if let Some(ctx) = slot.as_mut() {
                 match ctx.machine.feed(event) {
                     HotkeyOutcome::Triggered => {
-                        let _ = ctx.tx.send(HotkeyTrigger {
+                        ctx.sink.fire(HotkeyTrigger {
                             def: ctx.def,
                             kind: RegistrationKind::LowLevelHook,
                         });
@@ -1040,7 +1260,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn pump_dispatches_queued_hotkey_and_wakes_for_shutdown() {
-        use std::time::Duration;
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -1052,6 +1271,8 @@ mod tests {
         let worker_shutdown = Arc::clone(&shutdown);
         let (ready_tx, ready_rx) = mpsc::channel();
         let (trigger_tx, trigger_rx) = mpsc::channel();
+        let notify = TriggerNotify::new();
+        let worker_notify = notify.clone();
         let worker = std::thread::spawn(move || {
             let mut msg = MSG::default();
             // SAFETY: create this thread's message queue before publishing its ID.
@@ -1060,7 +1281,12 @@ mod tests {
                 GetCurrentThreadId()
             };
             ready_tx.send(id).unwrap();
-            run_message_loop(def, trigger_tx, &worker_shutdown, None);
+            run_message_loop(
+                def,
+                TriggerSink::new(trigger_tx, worker_notify),
+                &worker_shutdown,
+                None,
+            );
         });
         let deadline = Duration::from_secs(2);
         let id = ready_rx.recv_timeout(deadline).expect("pump ready");
@@ -1074,6 +1300,13 @@ mod tests {
             )
         };
         let received = trigger_rx.recv_timeout(deadline);
+        // The pump also signals the wake notifier, so a blocking consumer
+        // never has to poll. `fire` signals after the send, so wait for it.
+        let signalled_by = std::time::Instant::now();
+        while !notify.is_signalled() && signalled_by.elapsed() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(notify.is_signalled(), "pump must signal the notifier");
         signal_shutdown(&shutdown);
         assert_eq!(
             trigger_rx.recv_timeout(deadline),
@@ -1092,6 +1325,122 @@ mod tests {
 
     fn alt_space() -> HotkeyStateMachine {
         HotkeyStateMachine::launcher()
+    }
+
+    // ── Wake seam ──
+
+    /// Polls `future` once with a counting waker.
+    fn poll_once<F: Future + Unpin>(future: &mut F, wakes: &Arc<CountWake>) -> Poll<F::Output> {
+        let waker = Waker::from(Arc::clone(wakes));
+        let mut cx = Context::from_waker(&waker);
+        Pin::new(future).poll(&mut cx)
+    }
+
+    #[derive(Default)]
+    struct CountWake(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn trigger_notify_arms_and_wakes_the_waiting_task() {
+        let notify = TriggerNotify::new();
+        assert!(!notify.is_signalled());
+        let wakes = Arc::new(CountWake::default());
+        let mut wake = notify.wake();
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Pending);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        // Polling again while nothing was signalled stays pending, with no
+        // spurious wake.
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Pending);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+
+        notify.signal();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1, "signal wakes the task");
+        assert!(notify.is_signalled());
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Ready(()));
+        // Consumed: the next wait blocks again.
+        assert!(!notify.is_signalled());
+        let mut next = notify.wake();
+        assert_eq!(poll_once(&mut next, &wakes), Poll::Pending);
+    }
+
+    #[test]
+    fn a_signal_that_arrives_before_the_wait_is_not_lost() {
+        // The sticky flag is what makes the hidden poll loop safe: a hotkey
+        // press between two ticks resolves the next wait instantly.
+        let notify = TriggerNotify::new();
+        notify.signal();
+        assert!(notify.is_signalled());
+        let wakes = Arc::new(CountWake::default());
+        let mut wake = notify.wake();
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Ready(()));
+        assert!(!notify.is_signalled());
+    }
+
+    #[test]
+    fn two_signals_before_a_wait_are_both_consumed() {
+        // Counted, not a flag: a double press inside one tick must not
+        // collapse into a single wake (the second trigger would then wait for
+        // the housekeeping interval).
+        let notify = TriggerNotify::new();
+        notify.signal();
+        notify.signal();
+        let wakes = Arc::new(CountWake::default());
+        let mut first = notify.wake();
+        assert_eq!(poll_once(&mut first, &wakes), Poll::Ready(()));
+        assert!(notify.is_signalled());
+        let mut second = notify.wake();
+        assert_eq!(poll_once(&mut second, &wakes), Poll::Ready(()));
+        assert!(!notify.is_signalled());
+        let mut third = notify.wake();
+        assert_eq!(poll_once(&mut third, &wakes), Poll::Pending);
+    }
+
+    #[test]
+    fn any_trigger_wake_resolves_on_either_notifier() {
+        let launcher = TriggerNotify::new();
+        let prtsc = TriggerNotify::new();
+        let other = TriggerNotify::new();
+        let wakes = Arc::new(CountWake::default());
+
+        let mut wake = AnyTriggerWake::new([launcher.clone(), prtsc.clone()]);
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Pending);
+        // An unrelated notifier never wakes this wait.
+        other.signal();
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Pending);
+        prtsc.signal();
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_once(&mut wake, &wakes), Poll::Ready(()));
+        assert!(!prtsc.is_signalled());
+        assert!(!launcher.is_signalled());
+
+        let mut next = AnyTriggerWake::new([launcher.clone(), prtsc]);
+        assert_eq!(poll_once(&mut next, &wakes), Poll::Pending);
+        launcher.signal();
+        assert_eq!(poll_once(&mut next, &wakes), Poll::Ready(()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sink_fire_queues_the_trigger_and_signals_the_wake() {
+        // Both halves of the seam in one place: the message is already in the
+        // channel by the time a woken consumer can look, so a wake can never
+        // arrive without its trigger.
+        let (tx, rx) = mpsc::channel();
+        let notify = TriggerNotify::new();
+        let sink = TriggerSink::new(tx, notify.clone());
+        let trigger = HotkeyTrigger {
+            def: HotkeyDef::launcher_default(),
+            kind: RegistrationKind::RegisterHotKey,
+        };
+        sink.fire(trigger);
+        assert_eq!(rx.try_recv(), Ok(trigger));
+        assert!(notify.is_signalled());
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     #[test]

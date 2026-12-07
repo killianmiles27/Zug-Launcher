@@ -71,9 +71,10 @@ use zug_ui::{Rgba, Tokens};
 
 pub use desktop_shell::{map_key_down, DesktopKeyAction};
 use ui_quick_ai::quick_ai_shell;
-use ui_root::{compact_shell, root_shell};
+use ui_root::{compact_shell_with_favorites, root_shell};
 use ui_subviews::{
-    clipboard_shell, emoji_shell, file_shell, notes_shell, snippets_shell,
+    clipboard_shell_interactive, emoji_shell_interactive, file_shell_interactive,
+    notes_shell_interactive, snippets_shell_interactive, window_switcher_view,
 };
 
 /// Window title, also used by the lab layout dump in LAB-02.
@@ -308,8 +309,15 @@ pub struct LauncherView {
     /// Armed Enter-to-confirm for a destructive panel verb (`Uninstall`):
     /// the same id on the next `Enter` runs it, anything else disarms it.
     pending_confirm: Option<String>,
-    /// Clipboard History kind filter (`desktop-clip-filter:<kind>` pills).
-    clipboard_kind: zug_clip::view::KindFilter,
+    /// WIN-17 Switch Windows sub-view: the live MRU windows, its own fuzzy
+    /// query and its selection. Owned here (not on `DesktopShell`) because
+    /// the shell's constructor is a struct literal and the switcher is the
+    /// one surface with no `ActiveSubView` variant, so it renders as a flag.
+    window_switcher: desktop_shell::WindowSwitcherState,
+    /// Inline composer (`Ctrl+N` in Notes / Snippets). `Some` while the user
+    /// is typing a new note or snippet, so the list filter is frozen and the
+    /// composer owns every key.
+    draft: Option<desktop_shell::DraftEditor>,
     /// Lab events already pumped into the desktop action queue (separate
     /// from `events_seen`, which only feeds the shell-reaction table).
     desktop_events_seen: usize,
@@ -365,7 +373,8 @@ impl LauncherView {
             action_query: String::new(),
             action_submenu: None,
             pending_confirm: None,
-            clipboard_kind: zug_clip::view::KindFilter::All,
+            window_switcher: desktop_shell::WindowSwitcherState::new(),
+            draft: None,
             desktop_events_seen: 0,
             toast_repaint_pending: false,
             subview_menu: None,
@@ -447,6 +456,11 @@ impl LauncherView {
         self.action_submenu = None;
         self.subview_menu = None;
         self.pending_confirm = None;
+        // A view switch also drops a half-typed composer and closes the
+        // Switch Windows sub-view: two surfaces are never mounted at once
+        // (the switcher is a flag, so nothing else would reset it).
+        self.draft = None;
+        self.window_switcher.exit();
     }
 
     /// Opens the Clipboard History sub-view on the desktop shell
@@ -505,9 +519,33 @@ impl LauncherView {
         }
     }
 
+    /// Opens the Switch Windows sub-view (WIN-17): the live MRU window list
+    /// the `Switch Windows` row stands for.
+    ///
+    /// The root query is cleared (and the shell returned to root) first, so
+    /// typing filters windows instead of a hidden root search, and Esc lands
+    /// on an empty root list. Focus needs no work: the root element tracks
+    /// `desktop.focus` on every render.
+    pub fn open_window_switcher(&mut self, state: &Arc<LabAppState>) {
+        // Also drops a half-typed composer, so the switcher starts clean.
+        self.clear_panel_menus();
+        // `Backspace` is the only public way to shrink the root query, so the
+        // replay is bounded by the query's own length.
+        for _ in 0..state.snapshot().query.chars().count() {
+            let _ = state.press_key("backspace");
+        }
+        if let Some(desktop) = &mut self.desktop {
+            exit_quick_ai(desktop);
+            desktop.sub_view = desktop_shell::ActiveSubView::Root;
+        }
+        self.window_switcher.enter();
+    }
+
     /// Returns the desktop shell to root search. No-op for
     /// lab/standalone views.
     pub fn enter_root(&mut self) {
+        // Esc always lands on a clean root search: the composer is dropped and
+        // the switcher closed by `clear_panel_menus`.
         self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
@@ -1021,6 +1059,15 @@ impl LauncherView {
             cx.notify();
             return;
         }
+        // WIN-17: `Switch Windows` mounts the live switcher instead of moving
+        // the target window, so the row never reaches
+        // `SWITCH_WINDOWS_UNWIRED`.
+        if desktop_exec::is_window_switcher_row(&row.id) {
+            crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+            self.open_window_switcher(state);
+            cx.notify();
+            return;
+        }
         let outcome = {
             let mut guard = exec.lock().expect("desktop exec lock poisoned");
             desktop_exec::execute_desktop_row(&row.id, &snapshot.query, &mut guard)
@@ -1116,7 +1163,8 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         if let Some(submenu) = self.action_submenu.take() {
-            let index = ui_actions::clamp_action_selection(submenu.selection, submenu.children.len());
+            let index =
+                ui_actions::clamp_action_selection(submenu.selection, submenu.children.len());
             if let Some(child) = submenu.children.get(index).cloned() {
                 self.close_action_panel(snapshot, state);
                 self.execute_action_verb(
@@ -1362,9 +1410,7 @@ impl LauncherView {
                 quit_requested,
                 cx,
             ),
-            id @ ("open-with-notepad"
-            | "open-with-vscode"
-            | "open-with-terminal"
+            id @ ("open-with-notepad" | "open-with-vscode" | "open-with-terminal"
             | "open-with-explorer") => self.run_file_action(
                 id,
                 snapshot,
@@ -1673,17 +1719,35 @@ impl LauncherView {
                 .strip_prefix("desktop-subview-click:")
                 .and_then(|index| index.trim().parse::<usize>().ok())
             {
+                // WIN-17: a click on a switchable window focuses it, exactly
+                // like `Enter` on the highlighted row.
+                if self.window_switcher.open {
+                    self.window_switcher.selection = index;
+                    self.focus_selected_window(&state, &hide_requested, cx);
+                    continue;
+                }
                 self.select_and_activate_subview_row(index, &state, &exec, &hide_requested, cx);
                 continue;
             }
-            if let Some(kind) =
-                action.strip_prefix("desktop-clip-filter:").and_then(zug_clip::view::KindFilter::parse)
-            {
-                self.clipboard_kind = kind;
-                if let Some(desktop) = &mut self.desktop {
-                    desktop.clipboard.selection = 0;
+            if let Some(kind) = action.strip_prefix("desktop-clip-filter:") {
+                // The pill sets the shell's own stateful filter (which also
+                // resets the selection): one source of truth for the list, the
+                // pills and the `Ctrl+K` verbs. An unknown kind is ignored.
+                if zug_clip::view::KindFilter::parse(kind).is_some() {
+                    if let Some(desktop) = &mut self.desktop {
+                        desktop.clipboard.set_filter(kind);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
+                continue;
+            }
+            // A window verb from the switcher's `Ctrl+K` panel or a footer
+            // chip (`switch-focus`, `switch-minimize`, `switch-close`, …).
+            if let Some(window_action) = action
+                .strip_prefix("desktop-window-action:")
+                .and_then(window_action_for)
+            {
+                self.apply_switcher_window_action(window_action, cx);
                 continue;
             }
             if let Some(index) = action
@@ -1737,15 +1801,21 @@ impl LauncherView {
                 continue;
             }
             match action.as_str() {
-                "desktop-activate" => self.activate_selected_row(
-                    snapshot,
-                    &state,
-                    &exec,
-                    &hide_requested,
-                    &quit_requested,
-                    &quick_ai,
-                    cx,
-                ),
+                "desktop-activate" => {
+                    if self.window_switcher.open {
+                        self.focus_selected_window(&state, &hide_requested, cx);
+                    } else {
+                        self.activate_selected_row(
+                            snapshot,
+                            &state,
+                            &exec,
+                            &hide_requested,
+                            &quit_requested,
+                            &quick_ai,
+                            cx,
+                        );
+                    }
+                }
                 "desktop-toggle-actions" => {
                     let _ = state.press_key("ctrl+k");
                     self.action_selection = 0;
@@ -1828,19 +1898,339 @@ impl LauncherView {
         }
     }
 
+    /// The Clipboard History kind filter.
+    ///
+    /// [`desktop_shell::ClipboardHistoryState::filter`] is the single source
+    /// of truth: the pills set it, and the list rows, the `Enter` path and the
+    /// `Ctrl+K` verbs all read it, so they can never disagree.
+    fn clipboard_filter(&self) -> zug_clip::view::KindFilter {
+        self.desktop
+            .as_ref()
+            .map(|desktop| desktop.clipboard.filter)
+            .unwrap_or(zug_clip::view::KindFilter::All)
+    }
+
+    // ── Switch Windows (WIN-17) ──
+
+    /// Switch Windows keys.
+    ///
+    /// Typing filters the live window list, Up/Down move the selection,
+    /// Home/End jump to the first/last row, `Enter` focuses the window and
+    /// hides the launcher, `Esc` returns to root search and `Ctrl+K` opens the
+    /// per-window verbs (Focus / Minimize / Close / Fullscreen).
+    fn handle_window_switcher_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        // Home/End live in the sub-view chord table rather than in
+        // `DesktopKeyAction`, exactly like every other list view.
+        match desktop_shell::map_subview_key(keystroke) {
+            Some(desktop_shell::SubviewKeyAction::Home) => {
+                self.window_switcher.select_edge(false);
+                cx.notify();
+                return;
+            }
+            Some(desktop_shell::SubviewKeyAction::End) => {
+                self.window_switcher.select_edge(true);
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+        match action {
+            DesktopKeyAction::Escape => self.enter_root(),
+            DesktopKeyAction::ToggleActions => self.open_subview_menu(cx),
+            DesktopKeyAction::Activate => {
+                self.focus_selected_window(state, hide_requested, cx);
+                return;
+            }
+            DesktopKeyAction::Backspace => {
+                self.window_switcher.pop_char();
+            }
+            DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                self.window_switcher.move_selection(-1);
+            }
+            DesktopKeyAction::Down => {
+                self.window_switcher.move_selection(1);
+            }
+            DesktopKeyAction::Type(text) => {
+                self.window_switcher.push_text(text);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Focuses the highlighted window and closes the switcher (`Enter`, a row
+    /// click or the menu's `Focus` verb): the launcher hides, like Raycast's
+    /// switcher. A failure keeps the list open and says why.
+    fn focus_selected_window(
+        &mut self,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.window_switcher.selected() else {
+            self.show_desktop_toast("No window to switch to".to_owned(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        };
+        match self
+            .window_switcher
+            .apply(zug_wm::switcher::SwitcherAction::Focus)
+        {
+            Ok(applied) => {
+                let toast = if applied.dry_run {
+                    format!("Dry run: switch to {}", row.title)
+                } else {
+                    format!("Switched to {}", row.title)
+                };
+                self.window_switcher.exit();
+                state.close();
+                hide_requested.store(true, Ordering::Relaxed);
+                self.show_desktop_toast(toast, hud::ToastKind::Success);
+            }
+            Err(err) => {
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Runs one per-window verb on the highlighted window and re-enumerates
+    /// the MRU list, because the window may have moved, been restored or
+    /// vanished. Dry-run records the intent and never touches the host.
+    fn apply_switcher_window_action(
+        &mut self,
+        action: zug_wm::switcher::SwitcherAction,
+        cx: &mut Context<Self>,
+    ) {
+        use zug_wm::switcher::SwitcherAction;
+        if !self.window_switcher.open {
+            cx.notify();
+            return;
+        }
+        let Some(row) = self.window_switcher.selected() else {
+            self.show_desktop_toast("No window selected".to_owned(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        };
+        let verb = match action {
+            SwitcherAction::Focus => "Switched to",
+            SwitcherAction::Minimize => "Minimized",
+            SwitcherAction::Close => "Closed",
+            SwitcherAction::Fullscreen => "Fullscreen",
+            SwitcherAction::MinimizeToTray => "Sent to tray",
+        };
+        match self.window_switcher.apply(action) {
+            Ok(applied) => {
+                let toast = if applied.dry_run {
+                    format!("Dry run: {verb} {}", row.title)
+                } else {
+                    format!("{verb} {}", row.title)
+                };
+                self.window_switcher.refresh();
+                self.show_desktop_toast(toast, hud::ToastKind::Success);
+            }
+            Err(err) => {
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+            }
+        }
+        cx.notify();
+    }
+
+    // ── Inline composers (Ctrl+N) ──
+
+    /// The composer owns every key while it is open: typing edits the focused
+    /// field, `Tab`/`Shift+Tab` move the caret, `Enter` commits through
+    /// [`desktop_shell::DesktopShell::commit_draft`] and `Esc` cancels.
+    ///
+    /// Returns whether the key was consumed, so an unmatched one still falls
+    /// through to the list.
+    fn handle_draft_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        use desktop_shell::DesktopKeyAction;
+        match desktop_shell::map_key_down(keystroke) {
+            DesktopKeyAction::Escape => {
+                self.draft = None;
+            }
+            DesktopKeyAction::Activate => {
+                self.commit_draft(cx);
+                return true;
+            }
+            // `Tab` is `QuickAi` in the shell mapping (the root jump into the
+            // AI composer); inside a draft it moves the caret instead.
+            DesktopKeyAction::QuickAi => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus_next();
+                }
+            }
+            DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus_previous();
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(draft) = &mut self.draft {
+                    draft.focus_next();
+                }
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(draft) = &mut self.draft {
+                    draft.pop_char();
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.push_text(&text);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    /// Writes the open composer and closes it on success.
+    ///
+    /// An invalid or refused draft (dry-run/lab never writes) stays open with
+    /// its error line and a footer toast, so the typed text is never lost.
+    fn commit_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.clone() else {
+            return;
+        };
+        let Some(desktop) = &mut self.desktop else {
+            self.draft = None;
+            cx.notify();
+            return;
+        };
+        let outcome = desktop.commit_draft(&draft);
+        match outcome {
+            Ok(toast) => {
+                self.draft = None;
+                self.show_desktop_toast(toast, hud::ToastKind::Success);
+            }
+            Err(err) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.error = Some(err.clone());
+                }
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+            }
+        }
+        cx.notify();
+    }
+
+    /// `Ctrl+N` in Notes / Snippets starts the inline composer.
+    ///
+    /// Returns whether the chord was consumed: every other sub-view chord
+    /// falls through to [`desktop_shell::map_key_down`].
+    fn handle_subview_chord(
+        &mut self,
+        chord: desktop_shell::SubviewKeyAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use desktop_shell::{ActiveSubView, SubviewKeyAction};
+        if self.settings_open || self.draft.is_some() {
+            return false;
+        }
+        let draft = match (chord, self.active_sub_view()) {
+            (SubviewKeyAction::NewItem, ActiveSubView::Notes) => desktop_shell::DraftEditor::note(),
+            (SubviewKeyAction::NewItem, ActiveSubView::Snippets) => {
+                desktop_shell::DraftEditor::snippet()
+            }
+            _ => return false,
+        };
+        self.draft = Some(draft);
+        cx.notify();
+        true
+    }
+
+    // ── Secondary activation (Ctrl+Enter) ──
+
+    /// `Ctrl+Enter` / `Ctrl+Shift+Enter` on a root row: open the app in a new
+    /// window ([`desktop_exec::execute_open_new_window`]) or run it elevated
+    /// ([`desktop_exec::execute_run_as_admin`]) — the Action Panel's two app
+    /// verbs, on the chords Raycast uses. Rows that are not apps say so
+    /// instead of dead-ending.
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
+    fn secondary_activate_selected_row(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = snapshot.rows.get(snapshot.selection).cloned() else {
+            cx.notify();
+            return;
+        };
+        // Only app rows have a second instance / an elevated launch. The
+        // switcher row is a view, not a launch, so it is refused too.
+        let app = if desktop_exec::is_window_switcher_row(&row.id) {
+            None
+        } else {
+            let guard = exec.lock().expect("desktop exec lock poisoned");
+            guard.catalog.app_by_id(&row.id).cloned()
+        };
+        let Some(app) = app else {
+            self.show_desktop_toast(
+                format!("{}: press Enter to open it", row.title),
+                hud::ToastKind::Info,
+            );
+            cx.notify();
+            return;
+        };
+        let outcome = if keystroke.modifiers.shift {
+            desktop_exec::execute_run_as_admin(&app)
+        } else {
+            desktop_exec::execute_open_new_window(&app)
+        };
+        if matches!(outcome, desktop_exec::ExecOutcome::Executed { .. }) {
+            // A launch teaches the ranker exactly one pick, like `Enter` does.
+            crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+        }
+        self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+    }
+
     /// Opens the `Ctrl+K` Action Panel of the active sub-view for its
     /// selected row (clipboard pin/delete/plain-paste/clear, file
-    /// reveal/recycle/copy-path, note and snippet copy/delete).
+    /// reveal/recycle/copy-path, note and snippet copy/delete, the Switch
+    /// Windows Focus/Minimize/Close verbs).
     fn open_subview_menu(&mut self, cx: &mut Context<Self>) {
         use desktop_shell::ActiveSubView;
-        let kind = self.clipboard_kind;
+        // WIN-17: the switcher is not an `ActiveSubView` variant, so its verbs
+        // are built from the highlighted window instead of the sub-view match.
+        if self.window_switcher.open {
+            let Some(row) = self.window_switcher.selected() else {
+                self.show_desktop_toast("No window selected".to_owned(), hud::ToastKind::Info);
+                cx.notify();
+                return;
+            };
+            self.subview_menu = Some(SubViewMenu {
+                title: row.title,
+                verbs: window_switcher_menu_verbs(),
+                selection: 0,
+            });
+            cx.notify();
+            return;
+        }
         // Values are cloned out of the shell first: the toast / setter paths
         // below need `&mut self`, so no borrow of `self.desktop` may stay live.
-        let menu = self.desktop.as_mut().and_then(|desktop| {
+        let menu = self.desktop.as_ref().and_then(|desktop| {
             let entries: (String, Vec<SubViewVerb>) = match desktop.sub_view {
                 ActiveSubView::ClipboardHistory => {
-                    let rows =
-                        clipboard_rows_for_kind(&desktop.exec, &desktop.clipboard.query, kind);
+                    let rows = ui_subviews::clipboard_rows_for_filter(
+                        &desktop.exec,
+                        &desktop.clipboard.query,
+                        desktop.clipboard.filter,
+                    );
                     let title = rows
                         .get(desktop.clipboard.selection)
                         .map(|row| row.title.clone())
@@ -1848,7 +2238,6 @@ impl LauncherView {
                     (title, clipboard_menu_verbs())
                 }
                 ActiveSubView::FileSearch => {
-                    desktop.files.poll();
                     let title = desktop
                         .files
                         .selected()
@@ -1937,14 +2326,34 @@ impl LauncherView {
         cx: &mut Context<Self>,
     ) {
         use desktop_shell::ActiveSubView;
+        // WIN-17: a verb from the switcher's own panel runs on the highlighted
+        // window (`Focus` closes the switcher, the rest refresh the list).
+        if self.window_switcher.open {
+            match id {
+                "switch-focus" => self.focus_selected_window(state, hide_requested, cx),
+                other => match window_action_for(other) {
+                    Some(action) => self.apply_switcher_window_action(action, cx),
+                    None => {
+                        self.show_desktop_toast(
+                            format!("unknown window action {other:?}"),
+                            hud::ToastKind::Info,
+                        );
+                        cx.notify();
+                    }
+                },
+            }
+            return;
+        }
         match self.active_sub_view() {
             ActiveSubView::ClipboardHistory => {
-                let kind = self.clipboard_kind;
                 // The row id is cloned out first: the toast path below needs
                 // `&mut self`, so no borrow of `self.desktop` may stay live.
                 let item_id = self.desktop.as_ref().and_then(|desktop| {
-                    let rows =
-                        clipboard_rows_for_kind(&desktop.exec, &desktop.clipboard.query, kind);
+                    let rows = ui_subviews::clipboard_rows_for_filter(
+                        &desktop.exec,
+                        &desktop.clipboard.query,
+                        desktop.clipboard.filter,
+                    );
                     rows.get(desktop.clipboard.selection)
                         .map(|row| row.id.clone())
                 });
@@ -2137,7 +2546,8 @@ impl LauncherView {
             .unwrap_or_default();
         // The same kind-filtered rows the list paints, so `Enter` pastes the
         // row the user sees (never a row a kind pill has hidden).
-        let rows = clipboard_rows_for_kind(exec, &clip_query, self.clipboard_kind);
+        let rows =
+            ui_subviews::clipboard_rows_for_filter(exec, &clip_query, self.clipboard_filter());
         match action {
             DesktopKeyAction::Escape => {
                 self.enter_root();
@@ -2581,6 +2991,9 @@ impl LauncherView {
         // never be painted behind the view the user was in, and
         // `open_settings_route` leaves that view as part of the switch.
         if matches!(action, DesktopKeyAction::OpenSettings) {
+            // Settings is a full window over the shell: leaving the switcher
+            // first means it is never painted behind the Settings page.
+            self.window_switcher.exit();
             self.open_settings_route();
             cx.notify();
             return;
@@ -2598,8 +3011,8 @@ impl LauncherView {
                 }
                 DesktopKeyAction::Down => {
                     if let Some(submenu) = self.action_submenu.as_mut() {
-                        submenu.selection = (submenu.selection + 1)
-                            .min(submenu.children.len().saturating_sub(1));
+                        submenu.selection =
+                            (submenu.selection + 1).min(submenu.children.len().saturating_sub(1));
                     }
                     cx.notify();
                 }
@@ -2660,7 +3073,11 @@ impl LauncherView {
                 return;
             }
             if activate {
-                let index = self.subview_menu.as_ref().map(|menu| menu.selection).unwrap_or(0);
+                let index = self
+                    .subview_menu
+                    .as_ref()
+                    .map(|menu| menu.selection)
+                    .unwrap_or(0);
                 self.execute_subview_verb(
                     index,
                     &state,
@@ -2672,6 +3089,12 @@ impl LauncherView {
                 return;
             }
             cx.notify();
+            return;
+        }
+        // WIN-17: the Switch Windows sub-view owns every key while it is open
+        // (its own filter, its own selection, its own `Ctrl+K` panel).
+        if self.window_switcher.open {
+            self.handle_window_switcher_key(&event.keystroke, &action, &state, &hide_requested, cx);
             return;
         }
         // `Ctrl+K` inside a sub-view opens *that view's* Action Panel
@@ -2689,6 +3112,18 @@ impl LauncherView {
                 self.open_subview_menu(cx);
                 return;
             }
+        }
+        // The inline composer (`Ctrl+N`) owns every key while it is open, so a
+        // draft keystroke can never leak into the list's filter query.
+        if self.draft.is_some() && self.handle_draft_key(&event.keystroke, cx) {
+            return;
+        }
+        // The sub-view chords `map_key_down` deliberately leaves as `Ignore`:
+        // only `Ctrl+N` (a new note / snippet) is consumed here, everything
+        // else falls through unchanged.
+        let subview_chord = desktop_shell::map_subview_key(&event.keystroke);
+        if subview_chord.is_some_and(|chord| self.handle_subview_chord(chord, cx)) {
+            return;
         }
         // DESK-03: inline Quick AI owns keys while active. Typing edits
         // the prompt, Backspace deletes, Enter dispatches async, and
@@ -2823,6 +3258,41 @@ impl LauncherView {
             return;
         }
         let snapshot = state.snapshot();
+        // `Ctrl+Enter` / `Ctrl+Shift+Enter` on a root row: open the selected
+        // app in a new window / run it elevated. Checked before the plain
+        // `Activate` arm, because `map_key_down` reports both as `Activate`.
+        if desktop_shell::is_secondary_activate(&event.keystroke) {
+            if self.settings_open {
+                // Settings has no secondary action: keep Enter's plain meaning.
+                if let Some(view) = &self.settings {
+                    let _ = view.state().activate_focused();
+                }
+                cx.notify();
+                return;
+            }
+            if snapshot.actions_open {
+                self.execute_selected_action(
+                    &snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
+                );
+                return;
+            }
+            self.secondary_activate_selected_row(
+                &event.keystroke,
+                &snapshot,
+                &state,
+                &exec,
+                &hide_requested,
+                &quit_requested,
+                cx,
+            );
+            return;
+        }
         match action {
             DesktopKeyAction::QuickAi => {
                 if self.settings_open {
@@ -3098,9 +3568,11 @@ impl Render for LauncherView {
         let snapshot = self.snapshot_for_render();
         // Compact mode paints only the bar: painting the expanded canvas
         // here would leave a 474 px tinted box behind it, so the root is
-        // the transparent container in that mode.
-        let compact = window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
-            == window_mode::WindowMode::Compact;
+        // the transparent container in that mode. The Switch Windows list is
+        // an expanded surface, so it never starts inside the compact clip.
+        let compact = !self.window_switcher.open
+            && window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
+                == window_mode::WindowMode::Compact;
         let root = if compact {
             glass::glass_root_compact()
         } else {
@@ -3268,22 +3740,49 @@ impl Render for LauncherView {
         // mutable borrow of the desktop shell below.
         let submenu_card = self.action_submenu.clone();
         let subview_card = self.subview_menu.clone();
+        // WIN-17: Switch Windows paints over the shell like Quick AI. It is a
+        // flag on the view (there is no `ActiveSubView` variant for it), so it
+        // is checked before the sub-view match instead of inside it.
+        if self.window_switcher.open {
+            if let Some(desktop) = &self.desktop {
+                let rows = self.window_switcher.rows();
+                let query = self.window_switcher.query.clone();
+                let selection = self.window_switcher.selection;
+                let state = Some(Arc::clone(&desktop.state));
+                return with_menu_cards(
+                    root.child(wrap_content(
+                        window_switcher_view(&rows, &query, selection, state).into_any_element(),
+                    )),
+                    None,
+                    subview_card.as_ref(),
+                );
+            }
+        }
         if let Some(desktop) = &mut self.desktop {
             match desktop.sub_view {
                 desktop_shell::ActiveSubView::ClipboardHistory => {
-                    // CLIP-04: the kind pills (`desktop-clip-filter:<kind>`)
-                    // are part of the row query, so the selection can never
-                    // point at a row the filter hides.
-                    let rows = clipboard_rows_for_kind(
-                        &desktop.exec,
-                        &desktop.clipboard.query,
-                        self.clipboard_kind,
-                    );
+                    // CLIP-04: the pills set the shell's own kind filter
+                    // (`desktop-clip-filter:<kind>`), so the rows, the
+                    // selection and the painted pill can never disagree.
                     let query = desktop.clipboard.query.clone();
+                    let rows = ui_subviews::clipboard_rows_for_filter(
+                        &desktop.exec,
+                        &query,
+                        desktop.clipboard.filter,
+                    );
                     let selection = desktop.clipboard.selection;
+                    let filter_kind = desktop.clipboard.filter_label();
+                    let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            clipboard_shell(rows, &query, selection).into_any_element(),
+                            clipboard_shell_interactive(
+                                rows,
+                                &query,
+                                selection,
+                                filter_kind,
+                                state,
+                            )
+                            .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -3303,9 +3802,11 @@ impl Render for LauncherView {
                     let query = desktop.files.query.clone();
                     let selection = desktop.files.selection;
                     let pending = desktop.files.pending();
+                    let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            file_shell(hits, &query, selection, pending).into_any_element(),
+                            file_shell_interactive(hits, &query, selection, pending, state)
+                                .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -3315,9 +3816,11 @@ impl Render for LauncherView {
                     let rows = desktop.emoji.rows();
                     let query = desktop.emoji.query.clone();
                     let selection = desktop.emoji.selection;
+                    let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            emoji_shell(&rows, &query, selection).into_any_element(),
+                            emoji_shell_interactive(&rows, &query, selection, state)
+                                .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -3327,9 +3830,13 @@ impl Render for LauncherView {
                     let filtered = desktop.notes.filtered();
                     let query = desktop.notes.query.clone();
                     let selection = desktop.notes.selection;
+                    // The `Ctrl+N` composer paints above the list.
+                    let draft = self.draft.as_ref();
+                    let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            notes_shell(&filtered, &query, selection).into_any_element(),
+                            notes_shell_interactive(&filtered, &query, selection, draft, state)
+                                .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -3339,9 +3846,13 @@ impl Render for LauncherView {
                     let filtered = desktop.snippets.filtered();
                     let query = desktop.snippets.query.clone();
                     let selection = desktop.snippets.selection;
+                    // The `Ctrl+N` composer paints above the list.
+                    let draft = self.draft.as_ref();
+                    let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            snippets_shell(&filtered, &query, selection).into_any_element(),
+                            snippets_shell_interactive(&filtered, &query, selection, draft, state)
+                                .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -3370,7 +3881,13 @@ impl Render for LauncherView {
             // open level so the next expansion never resurrects it.
             self.action_submenu = None;
             self.subview_menu = None;
-            return root.child(wrap_content(compact_shell(&snapshot).into_any_element()));
+            return root.child(wrap_content(
+                compact_shell_with_favorites(
+                    &snapshot,
+                    window_mode::shows_favorites_strip(&self.window_mode),
+                )
+                .into_any_element(),
+            ));
         }
         // CORE-07: the footer shows the live toast only. An expired toast
         // leaves the footer idle (no stale text lingering from a previous
@@ -3492,39 +4009,50 @@ fn converted_copy_text(query: &str, target: &str) -> Option<String> {
         .map(|result| result.copy_text)
 }
 
-/// Clipboard History rows for `query` + `kind`, built from the live store.
-///
-/// The same shape [`desktop_shell::clipboard_rows`] produces, but with the
-/// kind pills' filter applied — so `desktop-clip-filter:<kind>` changes what
-/// the list (and therefore the selection) actually contains.
-fn clipboard_rows_for_kind(
-    exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
-    query: &str,
-    kind: zug_clip::view::KindFilter,
-) -> Vec<desktop_shell::ClipboardRow> {
-    let store = {
-        let guard = exec.lock().expect("desktop exec lock poisoned");
-        desktop_exec::clipboard_store(&guard)
-    };
-    let Some(store) = store else {
-        return Vec::new();
-    };
-    let store = store.lock().unwrap_or_else(|error| error.into_inner());
-    let items = store.list_recent(200).unwrap_or_default();
-    let filter = zug_clip::view::HistoryQuery {
-        search: query.to_owned(),
-        kind,
-        source_app: None,
-    };
-    zug_clip::view::filter_history(&items, &filter)
-        .into_iter()
-        .map(|item| desktop_shell::ClipboardRow {
-            id: item.id.clone(),
-            title: item.display_title(),
-            subtitle: format!("{} | {}", item.source_app, item.kind.label()),
-            captured_at_ms: item.captured_at_ms,
-        })
-        .collect()
+/// The [`SwitcherAction`](zug_wm::switcher::SwitcherAction) behind a
+/// `desktop-window-action:<id>` token (`switch-focus`, `switch-minimize`,
+/// `switch-close`, `switch-fullscreen`, `switch-minimize-to-tray`).
+fn window_action_for(id: &str) -> Option<zug_wm::switcher::SwitcherAction> {
+    use zug_wm::switcher::SwitcherAction;
+    match id.trim() {
+        "switch-focus" => Some(SwitcherAction::Focus),
+        "switch-minimize" => Some(SwitcherAction::Minimize),
+        "switch-close" => Some(SwitcherAction::Close),
+        "switch-fullscreen" => Some(SwitcherAction::Fullscreen),
+        "switch-minimize-to-tray" => Some(SwitcherAction::MinimizeToTray),
+        _ => None,
+    }
+}
+
+/// Verbs of the Switch Windows `Ctrl+K` panel (WIN-17).
+fn window_switcher_menu_verbs() -> Vec<SubViewVerb> {
+    vec![
+        SubViewVerb {
+            id: "switch-focus",
+            title: "Focus Window",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "switch-minimize",
+            title: "Minimize Window",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "switch-fullscreen",
+            title: "Toggle Fullscreen",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "switch-minimize-to-tray",
+            title: "Minimize to Tray",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "switch-close",
+            title: "Close Window",
+            destructive: true,
+        },
+    ]
 }
 
 /// Verbs of the Clipboard History `Ctrl+K` panel (CLIP-04/05/08).
@@ -3770,12 +4298,7 @@ fn floating_menu_card(
             .text_size(px(12.5))
             .font_weight(gpui::FontWeight(500.0))
             .text_color(gpui_color(text_color))
-            .child(
-                gpui::div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(label.clone()),
-            );
+            .child(gpui::div().min_w(px(0.0)).truncate().child(label.clone()));
         row = if is_selected {
             row.bg(gpui_color(palette.accent_soft))
         } else {
@@ -3818,7 +4341,12 @@ fn with_menu_cards(
         let rows: Vec<(String, bool)> = submenu
             .children
             .iter()
-            .map(|child| (child.title.clone(), ui_actions::is_destructive_action(child)))
+            .map(|child| {
+                (
+                    child.title.clone(),
+                    ui_actions::is_destructive_action(child),
+                )
+            })
             .collect();
         container = container.child(floating_menu_card(
             &submenu.parent_title,
@@ -4427,14 +4955,55 @@ mod tests {
     }
 
     #[test]
+    fn every_switcher_menu_verb_maps_to_a_window_action() {
+        // The `Ctrl+K` panel of the switcher dispatches by verb id, and the
+        // pump's `desktop-window-action:<id>` tokens use the same table: a verb
+        // without an action would be a dead row.
+        for verb in window_switcher_menu_verbs() {
+            assert!(
+                window_action_for(verb.id).is_some(),
+                "menu verb {} has no switcher action",
+                verb.id
+            );
+        }
+        assert_eq!(
+            window_action_for("switch-close"),
+            Some(zug_wm::switcher::SwitcherAction::Close)
+        );
+        assert_eq!(
+            window_action_for(" switch-focus "),
+            Some(zug_wm::switcher::SwitcherAction::Focus),
+            "ids are trimmed before matching"
+        );
+        assert_eq!(window_action_for("switch-nope"), None);
+        // The destructive verb paints in the danger colour, never silently.
+        assert!(window_switcher_menu_verbs()
+            .iter()
+            .any(|verb| verb.id == "switch-close" && verb.destructive));
+    }
+
+    #[test]
+    fn a_view_switch_drops_the_composer_and_the_switcher() {
+        // Both live on the view (the shell has no field for them), so a view
+        // switch is the only thing that can reset them: a stale composer or a
+        // switcher left open would paint over the next surface.
+        let mut view = LauncherView::new();
+        view.draft = Some(desktop_shell::DraftEditor::note());
+        view.window_switcher.open = true;
+        view.window_switcher.query = "arc".to_owned();
+        view.enter_root();
+        assert!(view.draft.is_none());
+        assert!(!view.window_switcher.open);
+        assert!(view.window_switcher.query.is_empty());
+    }
+
+    #[test]
     fn sub_view_menus_offer_real_verbs() {
         assert!(clipboard_menu_verbs().iter().any(|verb| verb.id == "pin"));
         assert!(clipboard_menu_verbs().iter().any(|verb| verb.id == "clear"));
         assert!(file_menu_verbs().iter().any(|verb| verb.id == "recycle"));
         assert!(notes_menu_verbs().iter().any(|verb| verb.id == "delete"));
-        assert!(snippets_menu_verbs()
-            .iter()
-            .any(|verb| verb.id == "copy"));
+        assert!(snippets_menu_verbs().iter().any(|verb| verb.id == "copy"));
         // A destructive verb paints in the danger colour, never silently.
         assert!(clipboard_menu_verbs()
             .iter()

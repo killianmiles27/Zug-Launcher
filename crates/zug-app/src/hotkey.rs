@@ -2,14 +2,26 @@
 //!
 //! Thin layer over [`zug_platform::hotkey`]: checks the lab guard first (lab
 //! never installs a hotkey or hook, AGENTS.md §2.2) and otherwise registers
-//! the default `Alt+Space` combo. The handle lives inside [`AppHotkey`]; the
-//! caller keeps it alive for the app lifetime and polls for toggle requests.
-//! `main.rs` is intentionally untouched by CORE-01: install here when ready
-//! in non-lab mode only, never unconditionally at startup during testing.
+//! the launcher hotkey from `config.toml`. The handle lives inside
+//! [`AppHotkey`]; the caller keeps it alive for the app lifetime.
+//!
+//! Two ways to wait for a trigger, both exposed here so `main.rs` never has
+//! to reach into the platform crate:
+//!
+//! * [`AppHotkey::try_recv`] / [`AppHotkey::recv_timeout`] — poll or block on
+//!   the trigger channel itself;
+//! * [`AppHotkey::notify`] — a sticky wake notifier the hotkey thread signals
+//!   as it queues the trigger, so an event loop can *await* the trigger
+//!   instead of polling for it. That is what lets the hidden launcher sleep
+//!   with sub-millisecond hotkey→show latency.
 
 pub use zug_platform::hotkey::{
-    describe_conflict, HotkeyDef, HotkeyError, HotkeyHandle, HotkeyTrigger, RegistrationKind,
+    describe_conflict, AnyTriggerWake, HotkeyDef, HotkeyError, HotkeyHandle, HotkeyTrigger,
+    RegistrationKind, TriggerNotify, TriggerWake,
 };
+
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Virtual key for the Space bar (`VK_SPACE`), the default launcher chord's key.
 const VK_SPACE: u32 = 0x0020;
@@ -201,6 +213,30 @@ impl AppHotkey {
             .as_ref()
             .and_then(|handle| handle.try_recv().ok())
     }
+
+    /// Blocks up to `timeout` for a toggle request.
+    ///
+    /// With no handle installed (lab, or a failed install) there is no
+    /// channel to block on, so this reports a timeout immediately: a caller's
+    /// wait loop then falls through to its own housekeeping instead of
+    /// sleeping for a trigger that can never arrive.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<HotkeyTrigger, mpsc::RecvTimeoutError> {
+        match self.handle.as_ref() {
+            Some(handle) => handle.recv_timeout(timeout),
+            None => Err(mpsc::RecvTimeoutError::Timeout),
+        }
+    }
+
+    /// Wake notifier for the installed hotkey, or `None` in lab / after a
+    /// failed install.
+    ///
+    /// This is the event-driven half of the seam: an app loop can await
+    /// [`TriggerNotify::wake`] (or [`AnyTriggerWake`]) instead of polling
+    /// `try_recv` on a timer, so a hotkey press starts the show path on the
+    /// tick it was pressed on.
+    pub fn notify(&self) -> Option<TriggerNotify> {
+        self.handle.as_ref().map(HotkeyHandle::notify)
+    }
 }
 
 impl std::fmt::Debug for AppHotkey {
@@ -286,6 +322,21 @@ mod tests {
         };
         let rendered = format!("{hotkey:?}");
         assert!(rendered.contains("SuppressedInLab"));
+    }
+
+    #[test]
+    fn uninstalled_hotkey_never_blocks_or_wakes() {
+        // No handle (lab / failed install): no wake seam, and a blocking read
+        // reports a timeout instead of sleeping for an event that cannot come.
+        let hotkey = AppHotkey {
+            handle: None,
+            status: HotkeyStatus::SuppressedInLab,
+        };
+        assert!(hotkey.notify().is_none());
+        assert_eq!(
+            hotkey.recv_timeout(Duration::from_millis(1)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
     }
 
     #[test]

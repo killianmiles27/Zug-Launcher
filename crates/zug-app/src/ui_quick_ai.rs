@@ -1358,10 +1358,7 @@ fn render_citations(citations: &[WebCitation], t_idx: usize) -> impl IntoElement
 /// an empty chip. `0` has no badge at all — [`turn_badge`] is only called
 /// with a non-empty transcript.
 pub fn turn_badge_label(count: usize) -> String {
-    format!(
-        "{count} {}",
-        if count == 1 { "turn" } else { "turns" }
-    )
+    format!("{count} {}", if count == 1 { "turn" } else { "turns" })
 }
 
 /// `N turns` badge in the header rail: the size of the conversation the

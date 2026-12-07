@@ -1211,13 +1211,18 @@ mod tests {
             .any(|role| role == "list" || role == "search-bar"));
         // The deep link selects its page in the rail and the H1.
         assert!(flat.iter().any(|role| role == "settings-page-title"));
-        let titles: Vec<&str> = tree
-            .children
-            .iter()
-            .flat_map(|node| node.children.iter())
-            .filter(|node| node.role == "settings-nav-label")
-            .filter_map(|node| node.text.as_deref())
-            .collect();
+        let mut titles: Vec<&str> = Vec::new();
+        fn collect_labels<'a>(node: &'a LayoutNode, out: &mut Vec<&'a str>) {
+            if node.role == "settings-nav-label" {
+                if let Some(text) = node.text.as_deref() {
+                    out.push(text);
+                }
+            }
+            for child in &node.children {
+                collect_labels(child, out);
+            }
+        }
+        collect_labels(&tree, &mut titles);
         assert!(titles.contains(&"Cloud Sync"), "{titles:?}");
     }
 

@@ -279,11 +279,7 @@ impl SettingsState {
     /// the click path for a row body.
     pub fn set_focus_index(&self, index: usize) -> usize {
         let count = self.visible_entries().len();
-        let clamped = if count == 0 {
-            0
-        } else {
-            index.min(count - 1)
-        };
+        let clamped = if count == 0 { 0 } else { index.min(count - 1) };
         *self.focused.lock().expect("settings focus lock") = Some(clamped);
         clamped
     }
@@ -315,7 +311,11 @@ impl SettingsState {
                     SettingValue::Percent(pct) => pct,
                     _ => 100,
                 };
-                SettingValue::Percent(if pct >= 130 { 50 } else { pct.saturating_add(10) })
+                SettingValue::Percent(if pct >= 130 {
+                    50
+                } else {
+                    pct.saturating_add(10)
+                })
             }
             SettingKind::Pixels => {
                 let gap = match entry.key.read(&model.config) {
@@ -349,7 +349,11 @@ impl SettingsState {
         };
         match self.apply(entry.id, value) {
             Ok(()) => {
-                let message = format!("{}: {}", entry.title, self.model_snapshot().value_text(entry));
+                let message = format!(
+                    "{}: {}",
+                    entry.title,
+                    self.model_snapshot().value_text(entry)
+                );
                 self.set_notice(message.clone());
                 Some(message)
             }
@@ -1702,30 +1706,30 @@ fn row_shell_focused(
         row = row.bg(gpui_color(palette.accent_soft));
     }
     row.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .gap(px(2.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(palette.ink))
-                        .truncate()
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(400.0))
-                        .text_color(gpui_color(palette.muted))
-                        .truncate()
-                        .child(description.to_string()),
-                ),
-        )
-        .child(control)
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap(px(2.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(tokens.type_.row_title.size))
+                    .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                    .text_color(gpui_color(palette.ink))
+                    .truncate()
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(tokens.type_.row_subtitle.size))
+                    .font_weight(FontWeight(400.0))
+                    .text_color(gpui_color(palette.muted))
+                    .truncate()
+                    .child(description.to_string()),
+            ),
+    )
+    .child(control)
 }
 
 /// Appearance picker: Zug Crisp Ice (light) / Zug Midnight Blue (dark).
@@ -3084,7 +3088,11 @@ mod tests {
         state.select_page(SettingsPage::Advanced);
         assert!(state.focused_row().is_none());
         let count = state.visible_entries().len();
-        assert_eq!(state.step_focus(0), 0, "the first Tab of a new page starts at 0");
+        assert_eq!(
+            state.step_focus(0),
+            0,
+            "the first Tab of a new page starts at 0"
+        );
         assert_eq!(state.step_focus(999), count.saturating_sub(1));
         assert_eq!(state.focused_row(), Some(count.saturating_sub(1)));
         // Entering a search result lands on its page (never a dead end).

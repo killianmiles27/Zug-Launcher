@@ -23,7 +23,7 @@ use zug_app::{
     desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
     desktop_shell::RootFileSearch,
     game_mode,
-    hotkey::{AppHotkey, HotkeyStatus},
+    hotkey::{AnyTriggerWake, AppHotkey, HotkeyStatus, TriggerNotify},
     lab::LabRuntime,
     placement, taskbar,
     tray_host::{TrayAction, TrayHost},
@@ -38,10 +38,18 @@ use zug_lab::LabAppState;
 /// edits the file.
 const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 
-// Hook receivers are nonblocking: 12 ms hidden keeps Alt+Space under the
-// 16 ms budget with near-zero idle CPU (just atomic/channel try_recv checks),
-// while visible dismissals and file results stay snappy at 8 ms.
-const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(12);
+// Track 2, fix 3 — event-driven wake. The hotkey thread signals a wake
+// notifier the moment it queues `Alt+Space` / `Alt+PrintScreen`, so the loop
+// below *awaits* those channels instead of re-checking them on a timer: the
+// show path starts on the tick the key was pressed on (no 12 ms queue delay)
+// and a hidden launcher idles instead of waking 83×/s. The hidden tick is now
+// only a housekeeping sweep for the sources that have no wake channel of
+// their own — tray icon, keyboard hooks (bare Win tap, Win+V, SRCH-07 command
+// chords), game-mode events and the config re-read — so 100 ms (10 wake-ups/s)
+// is plenty and invisible next to their own latency budgets.
+const HIDDEN_HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
+// Visible stays at 8 ms: dismissals, focus-loss and file results are measured
+// against this cadence, and a visible launcher is expected to be busy.
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const QUICK_AI_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -55,10 +63,36 @@ const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(250);
 ///
 /// Was 80 ms, which made a fast Alt+Space tap-tap-tap feel sticky: the third
 /// tap landed inside the debounce and was silently dropped. 25 ms is still
-/// longer than one hidden poll (12 ms) — so the duplicate trigger a hide
-/// queues is caught — while a deliberate reopen is never swallowed
+/// comfortably longer than the hole a hide leaves — the duplicate trigger it
+/// queues is handled on the very next wake (timerless, see
+/// [`wait_for_tick`]), so this now only has to outlast the toggle round trip —
+/// while a deliberate reopen is never swallowed
 /// (EVALUATION_VS_RAYCAST.md Track 2, fix 1).
 const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(25);
+
+/// Waits for the next poll tick, event-driven while the launcher is hidden.
+///
+/// * **Visible** — the unchanged 8 ms cadence: input, focus-loss and repaint
+///   all run against it, and a visible launcher is expected to be busy.
+/// * **Hidden** — resolves the instant a global hotkey fires: the platform
+///   wake notifier is signalled from the hotkey thread as it queues the
+///   trigger, so `ShowWindow` is never queued behind a poll interval. The
+///   [`HIDDEN_HOUSEKEEPING_INTERVAL`] timeout covers the sources that have no
+///   wake channel (tray, keyboard hooks, game mode, config re-read).
+async fn wait_for_tick(visible: bool, wakes: &[TriggerNotify], cx: &AsyncApp) {
+    use gpui::FutureExt;
+
+    if visible {
+        cx.background_executor().timer(VISIBLE_POLL_INTERVAL).await;
+        return;
+    }
+    // `TriggerNotify` is sticky, so a trigger that arrived between two ticks
+    // is still pending and resolves this wait immediately: the relaxed
+    // housekeeping interval can never swallow a hotkey.
+    let _ = AnyTriggerWake::new(wakes.iter().cloned())
+        .with_timeout(HIDDEN_HOUSEKEEPING_INTERVAL, cx.background_executor())
+        .await;
+}
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
     config
@@ -553,6 +587,19 @@ fn main() -> ExitCode {
                 .update(cx, |view, _, _| view.quick_ai_signals())
                 .expect("launcher window is initialized")
                 .expect("desktop launcher supplies Quick AI signals");
+            // Track 2, fix 3: the wake seam for the hidden loop. Every
+            // installed global hotkey contributes one notifier; the loop
+            // awaits all of them at once (`AnyTriggerWake`), so a hidden
+            // launcher reacts to a press instead of to the next tick.
+            // Sources without a notifier (tray, keyboard hooks) stay on the
+            // relaxed housekeeping interval inside `wait_for_tick`.
+            let mut hotkey_wakes: Vec<TriggerNotify> = Vec::new();
+            if let Some(notify) = hotkey.notify() {
+                hotkey_wakes.push(notify);
+            }
+            if let Some(handle) = alt_prtsc_hotkey.as_ref() {
+                hotkey_wakes.push(handle.notify());
+            }
             cx.spawn(move |cx: &mut AsyncApp| {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
@@ -586,12 +633,11 @@ fn main() -> ExitCode {
                     let mut last_quick_ai_repaint = Instant::now();
                     let mut last_clip_height: Option<Option<i32>> = None;
                     loop {
-                        let interval = if warm.state().is_visible() {
-                            VISIBLE_POLL_INTERVAL
-                        } else {
-                            HIDDEN_POLL_INTERVAL
-                        };
-                        cx.background_executor().timer(interval).await;
+                        // Track 2, fix 3: hidden ticks sleep on the hotkey
+                        // wake seam (sub-millisecond show latency, ≈10
+                        // housekeeping wake-ups/s instead of 83), while the
+                        // visible cadence stays 8 ms.
+                        wait_for_tick(warm.state().is_visible(), &hotkey_wakes, &cx).await;
                         if game_monitor.take_foreground_event() {
                             game_monitor.poll();
                         }
@@ -1044,11 +1090,26 @@ mod tests {
     #[test]
     fn hide_toggle_debounce_stays_short_enough_for_fast_taps() {
         // Track 2, fix 1: 80 ms swallowed a deliberate re-open (tap-tap-tap
-        // felt sticky). 25 ms still covers one hidden poll (12 ms), so the
-        // duplicate trigger a hide queues can never double-toggle.
+        // felt sticky). 25 ms still covers the duplicate trigger a hide
+        // queues — which the wake seam now delivers on the next wake, not on
+        // the next interval — while a deliberate fast reopen survives.
         assert_eq!(HIDE_TOGGLE_DEBOUNCE, Duration::from_millis(25));
-        assert!(HIDE_TOGGLE_DEBOUNCE >= HIDDEN_POLL_INTERVAL);
         assert!(HIDE_TOGGLE_DEBOUNCE < Duration::from_millis(80));
+        assert!(HIDE_TOGGLE_DEBOUNCE >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn hidden_idle_wake_ups_stay_at_or_below_ten_per_second() {
+        // Track 2, fix 3: the hidden tick no longer polls the hotkey channel
+        // (that is event-driven now), so it only sweeps the sources without a
+        // wake channel. 100 ms = 10 wake-ups/s, down from 83/s, and the
+        // visible cadence is untouched.
+        assert_eq!(HIDDEN_HOUSEKEEPING_INTERVAL, Duration::from_millis(100));
+        assert!(1_000 / HIDDEN_HOUSEKEEPING_INTERVAL.as_millis() <= 10);
+        assert_eq!(VISIBLE_POLL_INTERVAL, Duration::from_millis(8));
+        // The housekeeping sweep must stay slower than the visible cadence,
+        // or the event-driven wake would be pointless.
+        assert!(HIDDEN_HOUSEKEEPING_INTERVAL > VISIBLE_POLL_INTERVAL);
     }
 
     #[test]

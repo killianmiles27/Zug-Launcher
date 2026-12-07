@@ -95,6 +95,7 @@ fn opaque(rgba: [u8; 4]) -> [u8; 3] {
 #[derive(Clone, Debug)]
 pub struct TokenPolicy {
     /// `color` table by bare name (`"text_primary"`), parsed as RGBA.
+    #[allow(dead_code)] // retained for unit-test policy assertions alongside `themes`
     pub palette: HashMap<String, [u8; 4]>,
     /// Every palette the contrast/token rules resolve through, light first.
     pub themes: Vec<Theme>,
