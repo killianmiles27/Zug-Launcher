@@ -1026,6 +1026,7 @@ impl LauncherView {
             let _ = state.press_key("ctrl+k");
         }
         self.action_selection = 0;
+        self.pending_confirm = None;
     }
 
     /// Dispatches the selected root row exactly like `Enter`
@@ -1190,7 +1191,20 @@ impl LauncherView {
         }
         let index = ui_actions::clamp_action_selection(self.action_selection, actions.len());
         let action = actions[index].clone();
-        self.close_action_panel(snapshot, state);
+        let uninstall_key = snapshot
+            .rows
+            .get(snapshot.selection)
+            .map(|r| format!("uninstall:{}", r.id));
+        let arming_uninstall = action.id == "uninstall"
+            && uninstall_key.is_some()
+            && self.pending_confirm != uninstall_key;
+        if !arming_uninstall && !action.is_submenu() {
+            let saved_confirm = self.pending_confirm.clone();
+            self.close_action_panel(snapshot, state);
+            if action.id == "uninstall" {
+                self.pending_confirm = saved_confirm;
+            }
+        }
         self.execute_action_verb(
             &action,
             snapshot,
@@ -1334,10 +1348,13 @@ impl LauncherView {
                 cx,
             ),
             "uninstall" => {
-                // Enter-to-confirm, exactly like a destructive system command:
-                // the first press arms `pending_confirm`, the second runs it.
-                let confirmed = self.pending_confirm.as_deref() == Some("uninstall");
-                self.pending_confirm = (!confirmed).then(|| "uninstall".to_owned());
+                // Enter-to-confirm, keyed on the exact row ID so arming on App A
+                // can never unconfirmed-uninstall App B. The first press arms
+                // `pending_confirm` while keeping the panel open; the second
+                // press on the same app runs the uninstall.
+                let confirm_key = row.as_ref().map(|r| format!("uninstall:{}", r.id));
+                let confirmed = confirm_key.is_some() && self.pending_confirm == confirm_key;
+                self.pending_confirm = if confirmed { None } else { confirm_key };
                 self.run_app_action(
                     desktop_exec::AppAction::Uninstall,
                     confirmed,
