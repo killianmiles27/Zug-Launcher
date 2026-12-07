@@ -1,6 +1,7 @@
 # Current Progress State
 
-- **Updated:** 2026-12-06
+- **Updated:** 2026-12-07
+- **CORE-08 follow-up (2026-12-07):** Removed the separate blue top strip from the expanded launcher on `feat/core-08-clean-top-edge`. Dark and light CORE-08 lab scenarios passed and the frame comparison isolated the change to the former strip.
 - **Current phase:** Blue Raycast Overhaul (`feat/blue-raycast-overhaul` merged to `main`) — Zug Midnight Blue (dark default) + Zug Crisp Ice (light), first-launch placement & DPI fixes, Action Panel inline search, Settings overhaul, sub-views upgrade, and 29 official Raycast HQ reference screenshots (`OVERHAUL.md`).
 - **Recent work (2026-12-06):**
   - **Zug Midnight Blue + Crisp Ice Design System**: Replaced Birch Paper / Moonlit Pine with dark obsidian-navy translucent blue glass (`#0B1220`, `#60A5FA`/`#2563EB` accents, `blur_px = 24.0`, `window_radius = 12`, zero WCAG AA contrast gaps), removed editorial Newsreader serifs, restored right-aligned row tags (`Application`, `Command`, `Windows Settings`), and borderless soft-blue row selection pills.

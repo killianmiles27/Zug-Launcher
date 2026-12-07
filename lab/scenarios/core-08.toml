@@ -1,10 +1,9 @@
 # CORE-08 — Liquid-glass backdrop (dark blue/black)
 #
 # Executed end to end by `cargo xtask lab --filter core-08`. The GPUI
-# surface is the navy-black tint with the 1 px top-lit rim, the 135°
-# sheen and the outer shadow/border; the DWM backdrop itself is applied
-# as dry-run entries in the lab log (Win11 Acrylic transient, Win10
-# fallback covered by `zug_platform::glass` unit tests). The two shots
+# surface uses a theme tint, rounded border, and outer shadow. The DWM
+# backdrop appears as dry-run entries in the lab log. The Win10 fallback
+# is covered by `zug_platform::glass` unit tests. The two shots
 # prove the glass read is stable idle and after typing.
 
 id = "core-08"

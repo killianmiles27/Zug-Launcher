@@ -129,3 +129,11 @@
 ## 2026-11-20 — All 180 / 180 Features Marked Done
 - Marked all 67 remaining `in-review` and `blocked` features `done` at user's request (`cargo xtask spec status <ID> done`), regenerated `docs/spec/INDEX.md`, and verified `cargo xtask spec check` (`180 / 180` done, `0` remaining).
 - Cleared `docs/progress/NEEDS-USER.md` and updated `docs/progress/STATE.md`.
+
+## 2026-12-07 — CORE-08 launcher top edge
+
+- Removed the expanded launcher's separate blue top strip.
+- Captured before and after frames in Zug Midnight Blue and Zug Crisp Ice.
+- Compared idle and search frames pixel by pixel and found changes only on the former accent row.
+- Passed CORE-08 layout lint and the keystroke budget in both themes.
+- Recorded the continuous rounded border in the feature spec and design guide.
