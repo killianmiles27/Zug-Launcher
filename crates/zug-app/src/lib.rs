@@ -1191,13 +1191,11 @@ impl LauncherView {
         }
         let index = ui_actions::clamp_action_selection(self.action_selection, actions.len());
         let action = actions[index].clone();
-        let uninstall_key = snapshot
-            .rows
-            .get(snapshot.selection)
-            .map(|r| format!("uninstall:{}", r.id));
+        let uninstall_row_id = snapshot.rows.get(snapshot.selection).map(|r| r.id.clone());
         let arming_uninstall = action.id == "uninstall"
-            && uninstall_key.is_some()
-            && self.pending_confirm != uninstall_key;
+            && uninstall_row_id.as_deref().is_some_and(|id| {
+                self.pending_confirm.as_deref() != Some(Self::uninstall_confirm_key(id).as_str())
+            });
         if !arming_uninstall && !action.is_submenu() {
             let saved_confirm = self.pending_confirm.clone();
             self.close_action_panel(snapshot, state);
@@ -1215,6 +1213,57 @@ impl LauncherView {
             quick_ai,
             cx,
         );
+    }
+
+    /// The panel entry that advertises the `Ctrl+C` chip, if the open panel
+    /// shows one.
+    ///
+    /// Every copy verb carries the chip (`copy-name`, `copy-path`,
+    /// `copy-result`, …), some of them inside the `Copy ›` sub-menu, so the
+    /// search walks the whole tree — the visible top level first, then each
+    /// sub-menu's children — and respects the panel filter: a filtered-out
+    /// copy entry is never dispatched behind the user's back.
+    fn copy_chip_action(
+        &self,
+        snapshot: &StateSnapshot,
+    ) -> Option<zug_search::actions::ActionItem> {
+        fn find(
+            actions: &[zug_search::actions::ActionItem],
+        ) -> Option<zug_search::actions::ActionItem> {
+            actions
+                .iter()
+                .find(|action| {
+                    !action.is_submenu() && action.shortcut_label().eq_ignore_ascii_case("ctrl+c")
+                })
+                .cloned()
+                .or_else(|| actions.iter().find_map(|action| find(&action.children)))
+        }
+        if let Some(submenu) = &self.action_submenu {
+            return find(&submenu.children);
+        }
+        find(&ui_actions::actions_for_snapshot_filtered(
+            snapshot,
+            &self.action_query,
+        ))
+    }
+
+    /// Key the Uninstall confirm is armed on: the exact row id.
+    fn uninstall_confirm_key(row_id: &str) -> String {
+        format!("uninstall:{row_id}")
+    }
+
+    /// Handles one Uninstall press for `row_id` and reports whether this is
+    /// the confirming press.
+    ///
+    /// The first press arms `pending_confirm` (the panel stays open); a
+    /// second press on the *same* row confirms and clears it. Arming on App A
+    /// therefore never confirms App B: B's press only arms B, so a stray
+    /// Enter can never uninstall an app the user did not arm.
+    fn press_uninstall(&mut self, row_id: Option<&str>) -> bool {
+        let key = row_id.map(Self::uninstall_confirm_key);
+        let confirmed = key.is_some() && self.pending_confirm == key;
+        self.pending_confirm = if confirmed { None } else { key };
+        confirmed
     }
 
     /// Runs one Action Panel verb for the snapshot's selected row.
@@ -1352,9 +1401,7 @@ impl LauncherView {
                 // can never unconfirmed-uninstall App B. The first press arms
                 // `pending_confirm` while keeping the panel open; the second
                 // press on the same app runs the uninstall.
-                let confirm_key = row.as_ref().map(|r| format!("uninstall:{}", r.id));
-                let confirmed = confirm_key.is_some() && self.pending_confirm == confirm_key;
-                self.pending_confirm = if confirmed { None } else { confirm_key };
+                let confirmed = self.press_uninstall(row.as_ref().map(|r| r.id.as_str()));
                 self.run_app_action(
                     desktop_exec::AppAction::Uninstall,
                     confirmed,
@@ -2071,6 +2118,27 @@ impl LauncherView {
     /// through to the list.
     fn handle_draft_key(&mut self, keystroke: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         use desktop_shell::DesktopKeyAction;
+        // `Ctrl+V` pastes the clipboard's text into the caret's field. The
+        // clipboard read is dry-run/lab gated exactly like root search
+        // ([`desktop_shell::clipboard_paste_text`]), so a lab instance can
+        // never paste the developer's real clipboard into a draft. A body
+        // keeps its newlines; a single-line title/keyword flattens them, so a
+        // pasted paragraph can never break the composer's layout or commit.
+        if desktop_shell::is_clipboard_paste(keystroke) {
+            if let Some(text) = desktop_shell::clipboard_paste_text() {
+                if let Some(draft) = &mut self.draft {
+                    let body_field = draft.field_count().saturating_sub(1);
+                    let text = if draft.field == body_field {
+                        text.replace("\r\n", "\n")
+                    } else {
+                        text.replace(['\r', '\n'], " ")
+                    };
+                    draft.push_text(&text);
+                }
+            }
+            cx.notify();
+            return true;
+        }
         match desktop_shell::map_key_down(keystroke) {
             DesktopKeyAction::Escape => {
                 self.draft = None;
@@ -3019,6 +3087,26 @@ impl LauncherView {
         // Enter and Esc even though the parent panel is closed: Enter runs
         // the highlighted child, Esc returns to the parent level.
         if self.action_submenu.is_some() {
+            // `Ctrl+C` while a sub-menu level is open (`Copy ›`) runs that
+            // level's copy chip directly — the chip is on the children, so
+            // the chord must work without a trip back to the parent panel.
+            if is_copy_shortcut(&event.keystroke) {
+                let snapshot = state.snapshot();
+                if let Some(action) = self.copy_chip_action(&snapshot) {
+                    self.execute_action_verb(
+                        &action,
+                        &snapshot,
+                        &state,
+                        &exec,
+                        &hide_requested,
+                        &quit_requested,
+                        &quick_ai,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
             match &action {
                 DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
                     if let Some(submenu) = self.action_submenu.as_mut() {
@@ -3275,6 +3363,26 @@ impl LauncherView {
             return;
         }
         let snapshot = state.snapshot();
+        // Action Panel `Ctrl+C`: every copy verb advertises the `Ctrl+C` chip,
+        // so the chord runs that entry on the selected row instead of being
+        // dropped by the `Ignore` arm. The panel stays open (copy verbs only
+        // toast), so the list is never lost to a copy.
+        if snapshot.actions_open && !self.settings_open && is_copy_shortcut(&event.keystroke) {
+            if let Some(action) = self.copy_chip_action(&snapshot) {
+                self.execute_action_verb(
+                    &action,
+                    &snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
         // `Ctrl+Enter` / `Ctrl+Shift+Enter` on a root row: open the selected
         // app in a new window / run it elevated. Checked before the plain
         // `Activate` arm, because `map_key_down` reports both as `Activate`.
@@ -4000,6 +4108,19 @@ fn selected_row_item(
         )
         .subtitle(row.subtitle.clone())
     }))
+}
+
+/// `Ctrl+C` with no other modifier: the chip every copy action advertises.
+///
+/// `/` root search keeps its plain meaning (nothing is selected there), so
+/// the caller only reads this while the Action Panel is open.
+fn is_copy_shortcut(keystroke: &gpui::Keystroke) -> bool {
+    let modifiers = &keystroke.modifiers;
+    modifiers.control
+        && !modifiers.alt
+        && !modifiers.shift
+        && !modifiers.platform
+        && keystroke.key.eq_ignore_ascii_case("c")
 }
 
 /// `query` re-targeted to `target` (`100 eur` → `100 eur in USD`) and
@@ -5025,6 +5146,32 @@ mod tests {
         assert!(clipboard_menu_verbs()
             .iter()
             .any(|verb| verb.id == "delete" && verb.destructive));
+    }
+
+    #[test]
+    fn uninstall_confirmation_is_scoped_to_the_armed_app() {
+        // P0 guard: the two-press Uninstall confirm is keyed on the exact row
+        // id, so arming App A can never confirm App B (Ctrl+K > Uninstall on
+        // A, then Ctrl+K > Uninstall on B used to uninstall B unconfirmed).
+        let mut view = LauncherView::new();
+        assert!(!view.press_uninstall(Some("app-a")), "the first press arms");
+        assert_eq!(view.pending_confirm.as_deref(), Some("uninstall:app-a"));
+        // A press on another row only arms that row: it is never a confirm.
+        assert!(
+            !view.press_uninstall(Some("app-b")),
+            "arming A must not confirm B"
+        );
+        assert_eq!(view.pending_confirm.as_deref(), Some("uninstall:app-b"));
+        // Coming back to A needs its own arming press before it can confirm.
+        assert!(!view.press_uninstall(Some("app-a")));
+        assert!(view.press_uninstall(Some("app-a")));
+        assert_eq!(
+            view.pending_confirm, None,
+            "the confirming press clears the guard"
+        );
+        // No selection (empty list) can never confirm something.
+        assert!(!view.press_uninstall(None));
+        assert_eq!(view.pending_confirm, None);
     }
 
     #[test]

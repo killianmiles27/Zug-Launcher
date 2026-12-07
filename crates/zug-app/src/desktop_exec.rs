@@ -19,9 +19,11 @@
 //! * Window commands build their [`zug_wm::ExecContext`] from
 //!   fixture windows/monitors under dry-run and from live
 //!   enumeration (`enumerate_windows`, `all_monitors`) otherwise.
-//! * `check-updates` runs the [`crate::update`] state machine
-//!   against a `VelopackTransport::dry_run()` transport (no
-//!   network); `clipboard-history` / `quick-ai` / `search-files`
+//! * `check-updates` runs the [`crate::update`] state machine and, when the
+//!   GitHub Releases check finds a newer stable release, stages it so the next
+//!   press downloads it and hands the in-place swap to a hidden helper
+//!   (never in dry-run/lab: the intent is recorded instead);
+//!   `clipboard-history` / `quick-ai` / `search-files`
 //!   report status toasts instead of silently succeeding.
 //! * Clipboard pastes ([`paste_clipboard_item`],
 //!   [`paste_clipboard_plain_text`]) never type blindly: a paste needs a
@@ -127,6 +129,11 @@ pub struct DesktopExecContext {
     pub self_writes: Arc<SelfWriteGuard>,
     /// Paste worker threads, joined with a bounded wait on shutdown.
     pub paste_workers: Arc<PasteWorkers>,
+    /// The GitHub release the last `check-updates` press found and is waiting
+    /// to install: the next `check-updates` press (or
+    /// [`execute_apply_pending_update`]) downloads it, launches the swap helper
+    /// and quits so the helper can replace `zug.exe` in place.
+    pub pending_update: Option<crate::update::GithubUpdateInfo>,
 }
 
 impl DesktopExecContext {
@@ -147,6 +154,7 @@ impl DesktopExecContext {
             paste_results: Arc::new(Mutex::new(Vec::new())),
             self_writes: SelfWriteGuard::shared(),
             paste_workers: Arc::new(PasteWorkers::default()),
+            pending_update: None,
         }
     }
 
@@ -214,7 +222,7 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
                 hide_launcher: false,
             }
         }
-        "check-updates" => execute_check_updates(),
+        "check-updates" => execute_check_updates(ctx),
         "clipboard-history" => ExecOutcome::OpenClipboardHistory,
         "quick-ai" => ExecOutcome::OpenQuickAi,
         "search-files" => ExecOutcome::OpenFileSearch,
@@ -2017,32 +2025,77 @@ fn execute_win_setting(slug: &str) -> ExecOutcome {
 
 const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/zug-launcher/zug-launcher";
 
-fn execute_check_updates() -> ExecOutcome {
-    use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
-    let mut manager = UpdateManager::default();
-    let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
-    // `VelopackTransport::check` gates every live network call behind
-    // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network
-    // while desktop runs query the real GitHub Releases feed.
-    let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
-    manager.check(&mut transport);
-    match manager.state {
-        UpdateState::UpToDate => ExecOutcome::Executed {
+/// `Check for Updates`: first press checks the GitHub Releases API and stages
+/// the release; second press installs it (see
+/// [`execute_apply_pending_update`]).
+fn execute_check_updates(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    if ctx.pending_update.is_some() {
+        return execute_apply_pending_update(ctx);
+    }
+    match crate::update::check_github_release() {
+        Ok(info) if info.update_available => {
+            let latest = info.latest_version.clone();
+            ctx.pending_update = Some(info);
+            ExecOutcome::Executed {
+                toast: format!("Update {latest} ready — press Enter to install"),
+                hide_launcher: false,
+            }
+        }
+        Ok(_) => ExecOutcome::Executed {
             toast: "You're up to date".to_owned(),
             hide_launcher: false,
         },
-        UpdateState::Available => ExecOutcome::Executed {
-            toast: "Update available — Restart to update".to_owned(),
+        Err(err) => {
+            // Fall back to the velopack feed, so an install published before the
+            // GitHub Releases updater still finds its update; a repository with
+            // no release yet answers 404 and reports the GitHub error cleanly.
+            use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
+            let mut manager = UpdateManager::default();
+            let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
+            // `VelopackTransport::check` gates every live network call behind
+            // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network.
+            let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
+            manager.check(&mut transport);
+            if matches!(manager.state, UpdateState::Available) {
+                ExecOutcome::Executed {
+                    toast: "Update available — Restart to update".to_owned(),
+                    hide_launcher: false,
+                }
+            } else {
+                ExecOutcome::Failed(format!("update check failed: {err}"))
+            }
+        }
+    }
+}
+
+/// Downloads and launches the staged GitHub release update.
+///
+/// On success the helper process owns the in-place swap, so the outcome is
+/// [`ExecOutcome::Quit`]: Zug exits cleanly (`quit_app`) and the helper replaces
+/// `zug.exe` and relaunches it ~900 ms later.
+pub fn execute_apply_pending_update(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    let Some(info) = ctx.pending_update.take() else {
+        return ExecOutcome::Executed {
+            toast: "No update staged — run Check for Updates first".to_owned(),
             hide_launcher: false,
-        },
-        UpdateState::Error(msg) => ExecOutcome::Failed(msg),
-        other => ExecOutcome::Executed {
-            toast: format!("Update check: {other:?}"),
-            hide_launcher: false,
-        },
+        };
+    };
+    match crate::update::download_and_launch_update(&info) {
+        Ok(path) => {
+            tracing::info!(
+                "zug: update {} downloaded to {path}; quitting so the helper can swap the binary",
+                info.latest_version
+            );
+            ExecOutcome::Quit
+        }
+        Err(err) => {
+            // Keep the release staged so a retry does not need another check.
+            ctx.pending_update = Some(info);
+            ExecOutcome::Failed(format!("update install failed: {err}"))
+        }
     }
 }
 
@@ -2350,6 +2403,81 @@ mod tests {
             ExecOutcome::Failed(_)
         ));
         assert!(zug_platform::log().entries().is_empty());
+        restore_dry_run(prior);
+    }
+
+    /// A staged GitHub release, the way `check-updates` would store one.
+    fn staged_github_update() -> crate::update::GithubUpdateInfo {
+        crate::update::GithubUpdateInfo {
+            download_url: Some(
+                "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/Zug-Setup-v0.2.0-win64.exe"
+                    .to_owned(),
+            ),
+            asset_name: Some("Zug-Setup-v0.2.0-win64.exe".to_owned()),
+            latest_version: "v0.2.0".to_owned(),
+            update_available: true,
+            ..crate::update::GithubUpdateInfo::dry_run_current()
+        }
+    }
+
+    #[test]
+    fn check_updates_checks_then_installs_the_staged_release_and_quits() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut ctx = test_ctx(test_catalog());
+
+        // First press: the GitHub check runs dry (no request), nothing staged.
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Executed {
+                toast: "You're up to date".to_owned(),
+                hide_launcher: false,
+            }
+        );
+        assert!(ctx.pending_update.is_none());
+        assert!(dry_run_log().iter().any(|entry| entry.api == "HttpGet"));
+
+        // Second press with a staged release: download (dry) and quit for the swap.
+        ctx.pending_update = Some(staged_github_update());
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Quit
+        );
+        assert!(
+            ctx.pending_update.is_none(),
+            "applied update must be cleared"
+        );
+        let downloads: Vec<String> = dry_run_log()
+            .iter()
+            .filter(|entry| entry.api == "HttpDownload")
+            .map(|entry| entry.detail.clone())
+            .collect();
+        assert_eq!(downloads.len(), 1, "{downloads:?}");
+        assert!(downloads[0].contains("Zug-Setup-v0.2.0-win64.exe"));
+        assert!(downloads[0].contains("dry-run: nothing downloaded"));
+
+        // Nothing staged: the apply entry point reports it instead of quitting.
+        match execute_apply_pending_update(&mut ctx) {
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher: false,
+            } => assert!(toast.contains("No update staged"), "{toast}"),
+            other => panic!("expected staged-update hint, got {other:?}"),
+        }
+
+        // A failed install keeps the release staged for a retry.
+        ctx.pending_update = Some(crate::update::GithubUpdateInfo {
+            asset_name: Some("../../evil.exe".to_owned()),
+            ..staged_github_update()
+        });
+        match execute_apply_pending_update(&mut ctx) {
+            ExecOutcome::Failed(err) => assert!(err.contains("install failed"), "{err}"),
+            other => panic!("expected a failed install, got {other:?}"),
+        }
+        assert!(
+            ctx.pending_update.is_some(),
+            "retry must not require a re-check"
+        );
         restore_dry_run(prior);
     }
 

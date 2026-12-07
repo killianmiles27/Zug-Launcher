@@ -43,6 +43,15 @@
 //!   triggers from one ordered queue, one per poll: a hold's release
 //!   (`Hide`) is always returned after its own `Show`.
 //!
+//! Every source that can arrive while the launcher is hidden also wakes
+//! the caller's event loop instead of waiting for its housekeeping tick
+//! ([`DesktopHooks::notify`]): the Win+V hook thread signals through
+//! `WinVHookHandle::set_handler`, the hold/double-tap pump signals after
+//! pushing a trigger, and every registered tap chord exposes its own
+//! platform notifier ([`DesktopHooks::tap_hotkey_notifiers`]). `main.rs`
+//! folds those into the loop's `hotkey_wakes`, so a hidden launcher shows
+//! on the press instead of up to one housekeeping interval later.
+//!
 //! Construction is non-lab only: [`DesktopHooks::start`] refuses every
 //! install in lab/dry-run (each underlying installer also refuses on
 //! its own guard, returning a suppressed status) and never opens the
@@ -65,7 +74,7 @@ use zug_clip::privacy::PrivacyFilter;
 use zug_clip::retention::RetentionPolicy;
 use zug_clip::winv::{install_win_v_hook, ReplaceWinVOptions, WinVHookHandle, WinVTrigger};
 use zug_clip::{ClipError, ClipboardStore};
-use zug_platform::hotkey::{HotkeyDef, KeyEvent};
+use zug_platform::hotkey::{HotkeyDef, KeyEvent, TriggerNotify};
 use zug_search::hotkeys::{
     CommandHotkey, DoubleTapModifierStateMachine, DoubleTapOutcome, HoldOutcome,
     HoldToShowStateMachine, HotkeyMode, HotkeyRegistry, DEFAULT_DOUBLE_TAP_WINDOW_MS,
@@ -229,6 +238,13 @@ pub struct DesktopHooks {
     /// Bindings the last [`DesktopHooks::set_command_hotkeys`] dropped as
     /// conflicts (logged once per apply, counted in the status).
     hotkey_conflicts: Vec<HotkeyConflict>,
+    /// Wake token shared by every hook thread this controller owns.
+    ///
+    /// A hidden launcher blocks on the platform wake seam instead of
+    /// polling, so a Win+V intercept or a hold/double-tap trigger must
+    /// signal it from the thread that produced it: the show path then
+    /// starts on the press rather than on the next housekeeping tick.
+    notify: TriggerNotify,
 }
 
 impl DesktopHooks {
@@ -258,6 +274,7 @@ impl DesktopHooks {
             hotkey_bindings: Vec::new(),
             reserved_hotkeys: vec![HotkeyDef::launcher_default()],
             hotkey_conflicts: Vec::new(),
+            notify: TriggerNotify::new(),
         };
         if zug_platform::dry_run_enabled() {
             return hooks;
@@ -343,6 +360,31 @@ impl DesktopHooks {
         }
     }
 
+    /// The shared wake token for this controller's hook threads.
+    ///
+    /// `main.rs` pushes one clone into the hidden loop's wake set, so a
+    /// Win+V intercept or a hold/double-tap trigger shows the launcher on
+    /// the press instead of up to one housekeeping interval later. Clones
+    /// are signalled by the same hook threads; see
+    /// [`Self::tap_hotkey_notifiers`] for the chords registered through
+    /// `RegisterHotKey`, which carry their own token.
+    pub fn notify(&self) -> TriggerNotify {
+        self.notify.clone()
+    }
+
+    /// One notifier per registered tap chord (SRCH-07).
+    ///
+    /// A tap is registered with the platform hotkey thread, which signals
+    /// its own token as it queues the trigger, so those chords need one
+    /// wake entry each. Hold-to-show / double-tap chords come from this
+    /// module's pump instead and are covered by [`Self::notify`].
+    pub fn tap_hotkey_notifiers(&self) -> Vec<TriggerNotify> {
+        self.hotkeys
+            .iter()
+            .map(|(_, handle)| handle.notify())
+            .collect()
+    }
+
     // ── Start Menu replacement (CORE-02) ──
 
     /// Toggles the Start Menu replacement hook. Safe on startup and
@@ -384,6 +426,14 @@ impl DesktopHooks {
         match (enabled, self.winv.is_some()) {
             (true, false) => {
                 self.winv = install_win_v_hook(ReplaceWinVOptions::enabled()).ok();
+                // Wake the hidden launcher from the hook thread itself
+                // (CLIP-12): a Win+V press must show Clipboard History on
+                // that press, not on the next housekeeping tick. The handler
+                // runs on the hook thread and only signals a token.
+                if let Some(handle) = &self.winv {
+                    let notify = self.notify.clone();
+                    handle.set_handler(Arc::new(move || notify.signal()));
+                }
             }
             (false, true) => {
                 if let Some(handle) = self.winv.take() {
@@ -520,7 +570,7 @@ impl DesktopHooks {
                 }
             }
         }
-        self.command_hook = CommandHotkeyHook::install(&kept);
+        self.command_hook = CommandHotkeyHook::install(&kept, self.notify.clone());
     }
 
     /// Number of active per-command hotkeys (registered taps plus
@@ -1505,7 +1555,7 @@ impl CommandHotkeyHook {
     /// Lab/dry-run never installs a keyboard hook (AGENTS.md §2.2): the
     /// refusal is recorded as a `SetWindowsHookExW` dry-run line and no
     /// thread, window or hook exists.
-    fn install(bindings: &[CommandHotkey]) -> Option<Self> {
+    fn install(bindings: &[CommandHotkey], notify: TriggerNotify) -> Option<Self> {
         let hook_bindings: Vec<CommandHotkey> = bindings
             .iter()
             .filter(|binding| binding.mode != HotkeyMode::Tap)
@@ -1533,11 +1583,11 @@ impl CommandHotkeyHook {
         }
         #[cfg(windows)]
         {
-            Self::install_windows(hook_bindings)
+            Self::install_windows(hook_bindings, notify)
         }
         #[cfg(not(windows))]
         {
-            let _ = hook_bindings;
+            let _ = (hook_bindings, notify);
             None
         }
     }
@@ -1587,7 +1637,7 @@ impl CommandHotkeyHook {
     /// Spawns the `WH_KEYBOARD_LL` pump and waits for its readiness
     /// handshake.
     #[cfg(windows)]
-    fn install_windows(bindings: Vec<CommandHotkey>) -> Option<Self> {
+    fn install_windows(bindings: Vec<CommandHotkey>, notify: TriggerNotify) -> Option<Self> {
         let (tx, receiver) = mpsc::channel::<CommandHotkeyTrigger>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1604,6 +1654,7 @@ impl CommandHotkeyHook {
                     thread_shutdown,
                     thread_id_for_thread,
                     ready_tx,
+                    notify,
                 )
             });
         let thread = match spawned {
@@ -1671,6 +1722,9 @@ fn hook_now_ms() -> u64 {
 struct CommandHookState {
     machines: CommandHotkeyMachines,
     triggers: mpsc::Sender<CommandHotkeyTrigger>,
+    /// Signalled after each trigger is queued, so the consumer wakes
+    /// instead of waiting for its next poll tick.
+    notify: TriggerNotify,
 }
 
 #[cfg(windows)]
@@ -1688,6 +1742,7 @@ fn command_hook_thread(
     shutdown: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     ready_tx: mpsc::Sender<Result<(), String>>,
+    notify: TriggerNotify,
 ) {
     use windows::core::w;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -1740,6 +1795,7 @@ fn command_hook_thread(
         *cell.borrow_mut() = Some(CommandHookState {
             machines: CommandHotkeyMachines::new(&bindings),
             triggers,
+            notify,
         });
     });
     // Hold-to-show needs a clock tick even while the user holds the chord
@@ -1813,6 +1869,7 @@ fn poll_hold_thresholds() {
         if let Some(state) = slot.as_mut() {
             for trigger in state.machines.poll(now_ms) {
                 let _ = state.triggers.send(trigger);
+                state.notify.signal();
             }
         }
     });
@@ -1862,6 +1919,7 @@ unsafe extern "system" fn command_low_level_proc(
         if let Some(state) = slot.as_mut() {
             for trigger in state.machines.feed(event, now_ms) {
                 let _ = state.triggers.send(trigger);
+                state.notify.signal();
             }
         }
     });
@@ -2687,6 +2745,33 @@ mod tests {
             Some("clipboard.db")
         );
         assert!(path.to_string_lossy().contains("Zug"));
+    }
+
+    #[test]
+    fn hook_wake_token_is_shared_and_tap_chords_bring_their_own() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+
+        let mut hooks = DesktopHooks::start();
+        // P1: clones of the token are one counted signal, so the copy the app
+        // loop awaits is woken by whatever hook thread signals it.
+        let loop_copy = hooks.notify();
+        assert!(!loop_copy.is_signalled());
+        hooks.notify().signal();
+        assert!(loop_copy.is_signalled(), "clones share one token");
+        // Win+V and the hold/double-tap pump signal that shared token, so a
+        // lab controller (which registers no chord) needs no extra wake entry.
+        assert!(hooks.tap_hotkey_notifiers().is_empty());
+        hooks.set_command_hotkeys(vec![CommandHotkey::tap(
+            "toggle-hdr",
+            zug_platform::hotkey::HotkeyDef::launcher_default(),
+        )]);
+        assert!(
+            hooks.tap_hotkey_notifiers().is_empty(),
+            "lab registers no handle, so no tap chord has a notifier"
+        );
+        hooks.close();
+        restore_dry_run(prior_flag);
     }
 
     #[test]

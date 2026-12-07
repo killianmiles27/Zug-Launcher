@@ -42,12 +42,19 @@ const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 // notifier the moment it queues `Alt+Space` / `Alt+PrintScreen`, so the loop
 // below *awaits* those channels instead of re-checking them on a timer: the
 // show path starts on the tick the key was pressed on (no 12 ms queue delay)
-// and a hidden launcher idles instead of waking 83×/s. The hidden tick is now
-// only a housekeeping sweep for the sources that have no wake channel of
-// their own — tray icon, keyboard hooks (bare Win tap, Win+V, SRCH-07 command
-// chords), game-mode events and the config re-read — so 100 ms (10 wake-ups/s)
-// is plenty and invisible next to their own latency budgets.
+// and a hidden launcher idles instead of waking 83×/s. The same seam now
+// carries the desktop hooks: Win+V, hold-to-show and double-tap signal the
+// controller's token from their own hook threads, and every registered tap
+// chord brings its own. The hidden tick is therefore only a housekeeping
+// sweep for the sources that have no wake channel of their own — tray icon,
+// the bare-Win tap hook, game-mode events and the config re-read — so 100 ms
+// (10 wake-ups/s) is plenty and invisible next to their own latency budgets.
 const HIDDEN_HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
+// Bare-Win tap (CORE-02): `start_menu::try_install` hands back only a polling
+// handle (no notifier), so that one source still rides the sweep. While it is
+// live the sweep runs inside the 16 ms show budget instead of 100 ms; with the
+// replacement off, the lazy interval above applies unchanged.
+const BARE_WIN_TAP_POLL_INTERVAL: Duration = Duration::from_millis(12);
 // Visible stays at 8 ms: dismissals, focus-loss and file results are measured
 // against this cadence, and a visible launcher is expected to be busy.
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -76,10 +83,18 @@ const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(25);
 ///   all run against it, and a visible launcher is expected to be busy.
 /// * **Hidden** — resolves the instant a global hotkey fires: the platform
 ///   wake notifier is signalled from the hotkey thread as it queues the
-///   trigger, so `ShowWindow` is never queued behind a poll interval. The
-///   [`HIDDEN_HOUSEKEEPING_INTERVAL`] timeout covers the sources that have no
-///   wake channel (tray, keyboard hooks, game mode, config re-read).
-async fn wait_for_tick(visible: bool, wakes: &[TriggerNotify], cx: &AsyncApp) {
+///   trigger, so `ShowWindow` is never queued behind a poll interval. Win+V
+///   and the SRCH-07 hold/double-tap chords signal the desktop-hook token the
+///   same way. The housekeeping timeout then only covers the sources that
+///   have no wake channel (tray, the bare-Win tap hook, game mode, config
+///   re-read), and it tightens to
+///   [`BARE_WIN_TAP_POLL_INTERVAL`] while that hook is installed.
+async fn wait_for_tick(
+    visible: bool,
+    bare_win_tap_active: bool,
+    wakes: &[TriggerNotify],
+    cx: &AsyncApp,
+) {
     use gpui::FutureExt;
 
     if visible {
@@ -90,8 +105,26 @@ async fn wait_for_tick(visible: bool, wakes: &[TriggerNotify], cx: &AsyncApp) {
     // is still pending and resolves this wait immediately: the relaxed
     // housekeeping interval can never swallow a hotkey.
     let _ = AnyTriggerWake::new(wakes.iter().cloned())
-        .with_timeout(HIDDEN_HOUSEKEEPING_INTERVAL, cx.background_executor())
+        .with_timeout(
+            hidden_tick_interval(bare_win_tap_active),
+            cx.background_executor(),
+        )
         .await;
+}
+
+/// The hidden housekeeping interval for this tick.
+///
+/// Every source with a wake channel resolves [`wait_for_tick`] early, so this
+/// only bounds the sources that are polled: the tray host, game-mode events,
+/// the config re-read and the bare-Win tap hook. The Start Menu replacement
+/// has no notifier, so its owner keeps the sweep inside the 16 ms show budget
+/// ([`BARE_WIN_TAP_POLL_INTERVAL`]); otherwise the lazy interval applies.
+fn hidden_tick_interval(bare_win_tap_active: bool) -> Duration {
+    if bare_win_tap_active {
+        BARE_WIN_TAP_POLL_INTERVAL
+    } else {
+        HIDDEN_HOUSEKEEPING_INTERVAL
+    }
 }
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
@@ -569,6 +602,16 @@ fn main() -> ExitCode {
                 // so the paste target is read after the show.
                 let _ = warm.toggle();
                 sync_paste_target(&warm, &exec_ctx);
+                // The boot `--show` / hotkey-conflict path is a show like any
+                // other: pin topmost after the frame is up, or the launcher
+                // can be covered by the window that activated last.
+                let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+                if !topmost.ok {
+                    eprintln!(
+                        "zug: could not keep launcher topmost: {}",
+                        topmost.effect.detail
+                    );
+                }
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
                     window.activate_window();
@@ -591,14 +634,29 @@ fn main() -> ExitCode {
             // installed global hotkey contributes one notifier; the loop
             // awaits all of them at once (`AnyTriggerWake`), so a hidden
             // launcher reacts to a press instead of to the next tick.
-            // Sources without a notifier (tray, keyboard hooks) stay on the
-            // relaxed housekeeping interval inside `wait_for_tick`.
+            // Sources without a notifier (tray, the bare-Win tap hook) stay on
+            // the housekeeping interval inside `wait_for_tick`.
             let mut hotkey_wakes: Vec<TriggerNotify> = Vec::new();
             if let Some(notify) = hotkey.notify() {
                 hotkey_wakes.push(notify);
             }
             if let Some(handle) = alt_prtsc_hotkey.as_ref() {
                 hotkey_wakes.push(handle.notify());
+            }
+            // DESK-04B: Win+V, hold-to-show and double-tap signal this token
+            // from their own hook threads, and each registered tap chord
+            // carries a platform notifier of its own. Without these a hidden
+            // launcher waited up to one housekeeping tick (100 ms) before
+            // even looking at the trigger.
+            let mut stable_wake_count = hotkey_wakes.len();
+            if let Ok(hooks) = desktop_hooks.lock() {
+                hotkey_wakes.push(hooks.notify());
+                // Entries before this point are stable for the whole run; the
+                // tap-chord entries after it are re-collected whenever the
+                // config reloads (a chord added at runtime must wake the loop
+                // too, not just the chords that existed at boot).
+                stable_wake_count = hotkey_wakes.len();
+                hotkey_wakes.extend(hooks.tap_hotkey_notifiers());
             }
             cx.spawn(move |cx: &mut AsyncApp| {
                 // Clone the async context so the future owns it ('static).
@@ -636,8 +694,19 @@ fn main() -> ExitCode {
                         // Track 2, fix 3: hidden ticks sleep on the hotkey
                         // wake seam (sub-millisecond show latency, ≈10
                         // housekeeping wake-ups/s instead of 83), while the
-                        // visible cadence stays 8 ms.
-                        wait_for_tick(warm.state().is_visible(), &hotkey_wakes, &cx).await;
+                        // visible cadence stays 8 ms. The bare-Win tap hook
+                        // has no notifier, so the sweep tightens while it is
+                        // installed.
+                        let bare_win_tap_active = desktop_hooks
+                            .lock()
+                            .is_ok_and(|hooks| hooks.start_menu_active());
+                        wait_for_tick(
+                            warm.state().is_visible(),
+                            bare_win_tap_active,
+                            &hotkey_wakes,
+                            &cx,
+                        )
+                        .await;
                         if game_monitor.take_foreground_event() {
                             game_monitor.poll();
                         }
@@ -777,6 +846,15 @@ fn main() -> ExitCode {
                                 last_config_mtime = mtime;
                                 if let Ok(snapshot) = hotkey_config.reload() {
                                     apply_command_hotkeys(&desktop_hooks, &snapshot);
+                                    // The tap-chord wakes follow the handles
+                                    // `set_command_hotkeys` just (re)registered:
+                                    // truncating to the stable prefix and
+                                    // re-collecting keeps `hotkey_wakes` in
+                                    // step with the live chords.
+                                    hotkey_wakes.truncate(stable_wake_count);
+                                    if let Ok(hooks) = desktop_hooks.lock() {
+                                        hotkey_wakes.extend(hooks.tap_hotkey_notifiers());
+                                    }
                                     include_root_files =
                                         root_files_enabled(&hotkey_config, include_root_files);
                                     if let Some(host) = tray_host.as_ref() {
@@ -1110,6 +1188,18 @@ mod tests {
         // The housekeeping sweep must stay slower than the visible cadence,
         // or the event-driven wake would be pointless.
         assert!(HIDDEN_HOUSEKEEPING_INTERVAL > VISIBLE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn bare_win_tap_tightens_the_hidden_sweep_to_the_show_budget() {
+        // Everything with a wake channel resolves `wait_for_tick` early; the
+        // bare-Win tap hook is the one source that can only be polled, so its
+        // sweep has to stay inside the 16 ms show budget. With the replacement
+        // off, the lazy 100 ms interval applies unchanged.
+        assert_eq!(hidden_tick_interval(false), HIDDEN_HOUSEKEEPING_INTERVAL);
+        assert_eq!(hidden_tick_interval(true), BARE_WIN_TAP_POLL_INTERVAL);
+        assert!(BARE_WIN_TAP_POLL_INTERVAL <= Duration::from_millis(16));
+        assert!(BARE_WIN_TAP_POLL_INTERVAL < HIDDEN_HOUSEKEEPING_INTERVAL);
     }
 
     #[test]
