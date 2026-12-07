@@ -12,10 +12,13 @@
 //! (`2+`) has no answer yet, so the right half shows a muted italic
 //! Newsreader `Keep typing…` instead of a placeholder word.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use gpui::{div, px, Div, FontWeight, ParentElement, Styled};
+use gpui::{
+    div, px, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+};
 use zug_lab::state::Row;
+use zug_lab::LabAppState;
 use zug_ui::{active_palette, Tokens};
 
 use crate::{glass, gpui_color};
@@ -146,18 +149,81 @@ pub fn format_result(result: &str) -> String {
 /// The muted italic line shown while the expression is still incomplete.
 const KEEP_TYPING: &str = "Keep typing\u{2026}";
 
+/// Honest label for a currency conversion: `zug_calc` prices them from the
+/// bundled rate table, so the card says so instead of implying a live feed.
+pub const OFFLINE_RATE_LABEL: &str = "Offline rates";
+
+/// Whether this card's answer is a currency conversion priced from the
+/// bundled offline rates (`zug_calc::is_currency_query`), i.e. the case the
+/// [`OFFLINE_RATE_LABEL`] badge exists for. A placeholder answer never
+/// claims a rate.
+pub fn is_offline_currency(query: &str, placeholder: bool) -> bool {
+    !placeholder && zug_calc::is_currency_query(query)
+}
+
+/// `radii.control` badge in `tag_bg`/`muted`, 18 px tall so it sits on the
+/// `Result` caption's baseline without stretching the card.
+fn offline_rate_badge(palette: &zug_ui::ResolvedPalette) -> Div {
+    let tokens = Tokens::get();
+    let style = &tokens.type_.type_tag;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(18.0))
+        .px(px(tokens.layout.spacing[1]))
+        .rounded(px(tokens.radii.control))
+        .bg(gpui_color(palette.tag_bg))
+        .text_size(px(style.size))
+        .font_weight(FontWeight(style.weight as f32))
+        .text_color(gpui_color(palette.muted))
+        .child(OFFLINE_RATE_LABEL)
+}
+
 /// The live calculator card (CALC-01..04): the elevated split card.
 ///
 /// The expression and the result are re-derived from the query on mutation
 /// (cached across unchanged frames), so the snapshot's routing row and this
 /// card can never disagree.
 pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
+    calculator_card_inner(row, selected, query)
+}
+
+/// [`calculator_card`] wired for the desktop shell: clicking the card
+/// selects an unselected Calculator row and copies an already-selected
+/// answer through `desktop-activate` (the real `desktop_exec` copy path),
+/// with a hover wash so the affordance reads.
+pub fn calculator_card_clickable(
+    row: &Row,
+    selected: bool,
+    query: &str,
+    index: usize,
+    desktop_state: &Arc<LabAppState>,
+) -> gpui::Stateful<Div> {
+    let state = Arc::clone(desktop_state);
+    let palette = active_palette();
+    calculator_card_inner(row, selected, query)
+        .id(("zug-calc-card", index))
+        .on_click(move |_, window, _| {
+            if selected {
+                crate::ui_root::click_desktop_action(window, &state, "desktop-activate");
+            } else {
+                let _ = state.select(index);
+                window.refresh();
+            }
+        })
+        .hover(|s| s.bg(gpui_color(palette.row_hover)))
+}
+
+fn calculator_card_inner(row: &Row, selected: bool, query: &str) -> Div {
     let calc_card = cached_calc_card(row, query);
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let caption = &tokens.type_.section_header;
     let placeholder = is_placeholder_answer(&calc_card.result);
+    let offline_currency = is_offline_currency(query, placeholder);
     let answer = if placeholder {
         KEEP_TYPING.to_owned()
     } else {
@@ -229,6 +295,23 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
     if placeholder {
         result_text = result_text.italic();
     }
+    // Caption row: the `Result` label, plus the quiet `Offline rates` badge
+    // when the answer came from the bundled currency table.
+    let mut caption_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[1]));
+    if offline_currency {
+        caption_row = caption_row.child(offline_rate_badge(&palette));
+    }
+    caption_row = caption_row.child(
+        div()
+            .text_size(px(caption.size))
+            .font_weight(FontWeight(caption.weight as f32))
+            .text_color(gpui_color(palette.muted))
+            .child("Result"),
+    );
     card.child(
         div()
             .flex()
@@ -245,13 +328,7 @@ pub fn calculator_card(row: &Row, selected: bool, query: &str) -> Div {
                     .h(px(layout.row_height))
                     .child(result_text),
             )
-            .child(
-                div()
-                    .text_size(px(caption.size))
-                    .font_weight(FontWeight(caption.weight as f32))
-                    .text_color(gpui_color(palette.muted))
-                    .child("Result"),
-            ),
+            .child(caption_row),
     )
 }
 
@@ -322,6 +399,37 @@ mod tests {
         let _ = calculator_card(&row, false, "2+");
         let _ = calculator_card(&row, true, "");
         let _ = calculator_card(&row, false, "hdr");
+    }
+
+    #[test]
+    fn currency_conversions_are_labelled_offline() {
+        assert!(is_offline_currency("100 usd in eur", false));
+        assert!(is_offline_currency("10K won to gbp", false));
+        // A placeholder has no answer, so it claims no rate.
+        assert!(!is_offline_currency("100 usd in eur", true));
+        assert!(!is_offline_currency("5 km to miles", false));
+        assert!(!is_offline_currency("hdr", false));
+        assert!(!is_offline_currency("", false));
+        assert_eq!(OFFLINE_RATE_LABEL, "Offline rates");
+        // The card paints the badge branch without panicking headlessly.
+        let row = test_row("\u{a3}79.81");
+        let row = Row {
+            title: "100 usd in eur".to_owned(),
+            ..row
+        };
+        let _ = calculator_card(&row, true, "100 usd in eur");
+    }
+
+    #[test]
+    fn clickable_card_builds_with_a_desktop_state() {
+        let row = test_row("\u{a3}79.81");
+        let row = Row {
+            title: "100 usd in eur".to_owned(),
+            ..row
+        };
+        let state = std::sync::Arc::new(zug_lab::LabAppState::new());
+        let _ = calculator_card_clickable(&row, true, "100 usd in eur", 0, &state);
+        let _ = calculator_card_clickable(&row, false, "2+", 3, &state);
     }
 
     #[test]

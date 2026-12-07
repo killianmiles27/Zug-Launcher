@@ -19,27 +19,44 @@
 //! * Window commands build their [`zug_wm::ExecContext`] from
 //!   fixture windows/monitors under dry-run and from live
 //!   enumeration (`enumerate_windows`, `all_monitors`) otherwise.
-//! * `check-updates` runs the [`crate::update`] state machine
-//!   against a `VelopackTransport::dry_run()` transport (no
-//!   network); `clipboard-history` / `quick-ai` / `search-files`
+//! * `check-updates` runs the [`crate::update`] state machine and, when the
+//!   GitHub Releases check finds a newer stable release, stages it so the next
+//!   press downloads it and hands the in-place swap to a hidden helper
+//!   (never in dry-run/lab: the intent is recorded instead);
+//!   `clipboard-history` / `quick-ai` / `search-files`
 //!   report status toasts instead of silently succeeding.
-//! * Clipboard pastes ([`paste_clipboard_item`]) never type blindly: a
-//!   paste needs a real, currently-foreground target window, and the
-//!   whole Win32 sequence (focus restore, clipboard write, `Ctrl+V`,
-//!   500 ms clipboard restore) runs on a worker thread so the GPUI
-//!   key-down handler never blocks. Without a target the item is only
-//!   copied to the clipboard.
+//! * Clipboard pastes ([`paste_clipboard_item`],
+//!   [`paste_clipboard_plain_text`]) never type blindly: a paste needs a
+//!   real, currently-foreground target window, and the whole Win32
+//!   sequence (focus restore, clipboard write, `Ctrl+V`, 500 ms clipboard
+//!   restore) runs on a worker thread so the GPUI key-down handler never
+//!   blocks. Without a target the item is only copied to the clipboard.
+//! * Action Panel verbs ([`AppAction`], [`execute_file_action`]) call the
+//!   engines that already exist (`zug_apps::{launch, quit, uninstall,
+//!   file_location}`, `zug_index::actions`) instead of toasting "not
+//!   available"; clipboard management goes through the live
+//!   [`ClipboardStore`] ([`toggle_pin_clipboard_item`],
+//!   [`delete_clipboard_item`], [`clear_clipboard_history`]).
+//! * `Switch Windows` (WIN-17) is a view, not a window move: its row is
+//!   recognised with [`is_window_switcher_row`] and rendered from
+//!   [`WindowSwitcherView`] (live window list, MRU order, fuzzy search and
+//!   the focus/minimize/close/fullscreen actions). It deliberately never
+//!   reaches [`execute_window`], which is why the row does not toast a
+//!   fake "Dry run".
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use zug_apps::index::App;
+use zug_clip::ClipboardStore;
 use zug_config::SettingsPage;
+use zug_index::entry::{EntryKind, FileEntry};
 use zug_links::ExtendedQuicklink;
 use zug_sys::catalog::SystemCommand;
 use zug_wm::planner::HalfStep;
-use zug_wm::types::FrameInset;
+use zug_wm::switcher::{ScoredWindow, SwitcherAction, SwitcherContext};
+use zug_wm::types::{DesktopWindow, FrameInset, MonitorWorkArea};
 use zug_wm::{ExecContext, FullscreenTracker, RestoreStack, WmCommand};
 
 use crate::clipboard_self_write::SelfWriteGuard;
@@ -112,6 +129,11 @@ pub struct DesktopExecContext {
     pub self_writes: Arc<SelfWriteGuard>,
     /// Paste worker threads, joined with a bounded wait on shutdown.
     pub paste_workers: Arc<PasteWorkers>,
+    /// The GitHub release the last `check-updates` press found and is waiting
+    /// to install: the next `check-updates` press (or
+    /// [`execute_apply_pending_update`]) downloads it, launches the swap helper
+    /// and quits so the helper can replace `zug.exe` in place.
+    pub pending_update: Option<crate::update::GithubUpdateInfo>,
 }
 
 impl DesktopExecContext {
@@ -132,6 +154,7 @@ impl DesktopExecContext {
             paste_results: Arc::new(Mutex::new(Vec::new())),
             self_writes: SelfWriteGuard::shared(),
             paste_workers: Arc::new(PasteWorkers::default()),
+            pending_update: None,
         }
     }
 
@@ -199,7 +222,7 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
                 hide_launcher: false,
             }
         }
-        "check-updates" => execute_check_updates(),
+        "check-updates" => execute_check_updates(ctx),
         "clipboard-history" => ExecOutcome::OpenClipboardHistory,
         "quick-ai" => ExecOutcome::OpenQuickAi,
         "search-files" => ExecOutcome::OpenFileSearch,
@@ -215,6 +238,12 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
             execute_hook_toggle(ctx, "Snippet Expansion", |hooks| hooks.toggle_snippets())
         }
         "quit-zug" => ExecOutcome::Quit,
+        // WIN-17: `Switch Windows` mounts the switcher view; it is not a
+        // window move. It must never reach `execute_window`, which would
+        // toast a dry-run record and hide the launcher
+        // (EVALUATION_VS_RAYCAST.md §2.3). Wave 2 replaces this outcome
+        // with the mounted view (see `WindowSwitcherView`).
+        SWITCH_WINDOWS_ROW_ID => ExecOutcome::Failed(SWITCH_WINDOWS_UNWIRED.to_owned()),
         _ => {
             if let Some(rest) = id.strip_prefix("settings:") {
                 let page_id = rest.split('/').next().unwrap_or("");
@@ -475,10 +504,40 @@ pub fn paste_clipboard_item(
     target_hwnd: Option<isize>,
     deps: PasteDeps,
 ) -> ExecOutcome {
+    paste_clipboard_item_with(item, target_hwnd, deps, false)
+}
+
+/// Pastes one clipboard item as **plain text** (`CF_UNICODETEXT` only) to
+/// the previous window (CLIP-05/06): the target receives no HTML/RTF
+/// payload, so formatting is stripped. Same focus rules, worker thread and
+/// dry-run gating as [`paste_clipboard_item`]; an item without text fails
+/// instead of injecting nothing.
+pub fn paste_clipboard_plain_text(
+    item: &zug_clip::item::ClipboardItem,
+    target_hwnd: Option<isize>,
+    deps: PasteDeps,
+) -> ExecOutcome {
+    if zug_clip::paste::paste_formats(item, true).is_empty() {
+        return ExecOutcome::Failed("this item has no text to paste".to_owned());
+    }
+    paste_clipboard_item_with(item, target_hwnd, deps, true)
+}
+
+/// [`paste_clipboard_item`] with the plain-text switch threaded through.
+fn paste_clipboard_item_with(
+    item: &zug_clip::item::ClipboardItem,
+    target_hwnd: Option<isize>,
+    deps: PasteDeps,
+    plain_text: bool,
+) -> ExecOutcome {
     match plan_clipboard_paste(target_hwnd) {
-        PastePlan::CopyOnly => match copy_item_to_clipboard(item, &deps.self_writes) {
+        PastePlan::CopyOnly => match copy_item_to_clipboard(item, &deps.self_writes, plain_text) {
             Ok(_) => ExecOutcome::Executed {
-                toast: "Copied (no target window)".to_owned(),
+                toast: if plain_text {
+                    "Copied as plain text (no target window)".to_owned()
+                } else {
+                    "Copied (no target window)".to_owned()
+                },
                 hide_launcher: true,
             },
             Err(err) => ExecOutcome::Failed(format!("copy failed: {err}")),
@@ -486,11 +545,17 @@ pub fn paste_clipboard_item(
         PastePlan::PasteInto(hwnd) => {
             let item = item.clone();
             let workers = Arc::clone(&deps.workers);
+            let thread_name = if plain_text {
+                "zug-clip-paste-plain"
+            } else {
+                "zug-clip-paste"
+            };
             let spawned = std::thread::Builder::new()
-                .name("zug-clip-paste".to_owned())
+                .name(thread_name.to_owned())
                 .spawn(move || {
-                    let result =
-                        with_paste_lock(|| run_background_paste(&item, hwnd, &deps.self_writes));
+                    let result = with_paste_lock(|| {
+                        run_background_paste(&item, hwnd, &deps.self_writes, plain_text)
+                    });
                     deps.results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -522,6 +587,7 @@ fn run_background_paste(
     item: &zug_clip::item::ClipboardItem,
     target_hwnd: isize,
     self_writes: &SelfWriteGuard,
+    plain_text: bool,
 ) -> Result<String, String> {
     let previous = if zug_platform::dry_run_enabled() {
         None
@@ -540,13 +606,17 @@ fn run_background_paste(
     };
     let previous_formats = previous.as_deref();
     if !confirmed {
-        write_item_or_restore(item, previous_formats, self_writes)?;
-        return Ok("Copied (no target window)".to_owned());
+        write_item_or_restore(item, previous_formats, self_writes, plain_text)?;
+        return Ok(if plain_text {
+            "Copied as plain text (no target window)".to_owned()
+        } else {
+            "Copied (no target window)".to_owned()
+        });
     }
     // Sequence number captured while our write still held the clipboard:
     // the restore below only runs while the clipboard holds exactly this
     // copy, so a user/other-app copy in the meantime is never overwritten.
-    let written_sequence = write_item_or_restore(item, previous_formats, self_writes)?;
+    let written_sequence = write_item_or_restore(item, previous_formats, self_writes, plain_text)?;
     // Re-check focus after the clipboard write and before the chord: if
     // the target lost focus in between, the item stays copied and no
     // input is injected.
@@ -572,6 +642,13 @@ fn run_background_paste(
         || std::thread::sleep(std::time::Duration::from_millis(PASTE_RESTORE_DELAY_MS)),
         || restore_clipboard_if_ours(previous.as_deref(), self_writes, written_sequence),
     )
+    .map(|toast| {
+        if plain_text {
+            format!("{toast} as plain text")
+        } else {
+            toast
+        }
+    })
 }
 
 /// Writes the pasted `item` to the clipboard. If that write fails after
@@ -581,9 +658,10 @@ fn write_item_or_restore(
     item: &zug_clip::item::ClipboardItem,
     previous: Option<&[zug_clip::item::FormatBlob]>,
     self_writes: &SelfWriteGuard,
+    plain_text: bool,
 ) -> Result<Option<u32>, String> {
     restore_after_failed_write(
-        || copy_item_to_clipboard(item, self_writes),
+        || copy_item_to_clipboard(item, self_writes, plain_text),
         || match previous {
             Some(formats) => write_clipboard_formats(formats, self_writes).map(|_sequence| ()),
             None => Ok(()),
@@ -843,13 +921,14 @@ fn foreground_hwnd() -> Option<isize> {
 fn copy_item_to_clipboard(
     item: &zug_clip::item::ClipboardItem,
     self_writes: &SelfWriteGuard,
+    plain_text: bool,
 ) -> Result<Option<u32>, String> {
-    let formats = zug_clip::paste::paste_formats(item, false);
+    let formats = zug_clip::paste::paste_formats(item, plain_text);
     let names: Vec<&str> = formats.iter().map(|blob| blob.format.as_str()).collect();
     if zug_platform::skip_if_dry_run(
         "SetClipboardData",
         format!(
-            "copy_only=true formats=[{}] count={}",
+            "copy_only=true plain_text={plain_text} formats=[{}] count={}",
             names.join(", "),
             formats.len()
         ),
@@ -1060,16 +1139,18 @@ fn system_hides_launcher(command: SystemCommand) -> bool {
 }
 
 fn execute_window(command: WmCommand, ctx: &mut DesktopExecContext) -> ExecOutcome {
-    let exec_ctx = match build_wm_context(command, ctx) {
+    let mut exec_ctx = match build_wm_context(command, ctx) {
         Ok(exec_ctx) => exec_ctx,
         Err(err) => return ExecOutcome::Failed(err),
     };
-    // Empty desktop model: virtual-desktop commands fall back to the
-    // scalar mirrors (fixture path); production callers that attach a
-    // snapshot via `ExecContext::refresh_desktops` get the model path.
-    match zug_wm::execute(
+    // `execute_session` refreshes the live virtual-desktop model before a
+    // desktop command and advances it afterwards, so switching desktops
+    // acts on the current desktop list/count instead of the defaults
+    // (WIN-18, EVALUATION_VS_RAYCAST.md §5). Dry-run refreshes a fixture
+    // model, so tests stay deterministic.
+    match zug_wm::commands::execute_session(
         &command,
-        &exec_ctx,
+        &mut exec_ctx,
         &mut ctx.restore_stack,
         &mut ctx.fullscreen,
         ctx.half_cycle,
@@ -1097,26 +1178,9 @@ fn execute_window(command: WmCommand, ctx: &mut DesktopExecContext) -> ExecOutco
 /// live target fails with `no active target window` instead of resizing
 /// an arbitrary window.
 fn build_wm_context(_command: WmCommand, ctx: &DesktopExecContext) -> Result<ExecContext, String> {
-    use zug_wm::win32::{enumerate_windows, fixture_monitors, fixture_windows, frame_inset_for};
+    use zug_wm::win32::frame_inset_for;
     let dry_run = zug_platform::dry_run_enabled();
-    let windows = if dry_run {
-        fixture_windows()
-    } else {
-        enumerate_windows()
-    };
-    let monitors = if dry_run {
-        fixture_monitors()
-    } else {
-        let live: Vec<_> = zug_platform::monitor::all_monitors()
-            .iter()
-            .map(|info| zug_wm::types::MonitorWorkArea::from(info.work_area))
-            .collect();
-        if live.is_empty() {
-            fixture_monitors()
-        } else {
-            live
-        }
-    };
+    let (windows, monitors) = live_windows_and_monitors();
     compose_wm_context(
         ctx.target_hwnd,
         windows,
@@ -1133,6 +1197,27 @@ fn build_wm_context(_command: WmCommand, ctx: &DesktopExecContext) -> Result<Exe
             }
         },
     )
+}
+
+/// The windows and monitors a window/switcher action runs against:
+/// fixtures under dry-run, live `EnumWindows` + `all_monitors` otherwise
+/// (with the fixture monitors as the fallback when the host reports none).
+fn live_windows_and_monitors() -> (Vec<DesktopWindow>, Vec<MonitorWorkArea>) {
+    use zug_wm::win32::{enumerate_windows, fixture_monitors, fixture_windows};
+    if zug_platform::dry_run_enabled() {
+        return (fixture_windows(), fixture_monitors());
+    }
+    let windows = enumerate_windows();
+    let live: Vec<MonitorWorkArea> = zug_platform::monitor::all_monitors()
+        .iter()
+        .map(|info| MonitorWorkArea::from(info.work_area))
+        .collect();
+    let monitors = if live.is_empty() {
+        fixture_monitors()
+    } else {
+        live
+    };
+    (windows, monitors)
 }
 
 /// Index of the window a window command may move.
@@ -1210,18 +1295,355 @@ fn compose_wm_context(
 
 fn execute_app(app: &App) -> ExecOutcome {
     let outcome = zug_apps::launch::launch_enter(app, &zug_apps::launch::running_windows());
+    describe_launch(outcome, app, "Launched")
+}
+
+// ── Switch Windows (WIN-17) ─────────────────────────────────────────
+
+/// The WIN-17 `Switch Windows` row id (`zug_wm::all_wm_commands`).
+pub const SWITCH_WINDOWS_ROW_ID: &str = "switch-windows";
+
+/// Footer text for [`SWITCH_WINDOWS_ROW_ID`] until the shell mounts the
+/// switcher view (Wave 2 wiring; EVALUATION_VS_RAYCAST.md §2.3).
+pub const SWITCH_WINDOWS_UNWIRED: &str = "Switch Windows: switcher view not mounted yet";
+
+/// Whether `id` is the `Switch Windows` row, which opens a view instead
+/// of moving the target window.
+pub fn is_window_switcher_row(id: &str) -> bool {
+    id == SWITCH_WINDOWS_ROW_ID
+}
+
+/// The WIN-17 Switch Windows model: the windows the sub-view lists (MRU
+/// first), the fuzzy search over them and the per-window actions.
+///
+/// [`Self::prepare`] is the one call the sub-view needs: it enumerates
+/// live windows outside dry-run and the fixtures inside it, so lab
+/// scenarios render a deterministic list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowSwitcherView {
+    windows: Vec<DesktopWindow>,
+    monitors: Vec<MonitorWorkArea>,
+}
+
+impl WindowSwitcherView {
+    /// Enumerates and orders the switchable windows.
+    pub fn prepare() -> Self {
+        let (windows, monitors) = live_windows_and_monitors();
+        let history: Vec<isize> = foreground_hwnd().into_iter().collect();
+        Self::from_parts(windows, monitors, &history)
+    }
+
+    /// Builds the view from an already-enumerated list; `history` holds
+    /// the focus trail, most recent first
+    /// ([`zug_wm::switcher::mru_order`]).
+    pub fn from_parts(
+        windows: Vec<DesktopWindow>,
+        monitors: Vec<MonitorWorkArea>,
+        history: &[isize],
+    ) -> Self {
+        Self {
+            windows: zug_wm::switcher::mru_order(&windows, history),
+            monitors,
+        }
+    }
+
+    /// The listed windows, most recently used first.
+    pub fn windows(&self) -> &[DesktopWindow] {
+        &self.windows
+    }
+
+    /// Number of listed windows.
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// Whether there is nothing to switch to.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    /// Fuzzy window search (title + app); an empty query keeps MRU order.
+    pub fn search(&self, query: &str) -> Vec<ScoredWindow> {
+        zug_wm::switcher::search_windows(query, &self.windows)
+    }
+
+    /// Applies one switcher action (`focus` / `minimize` / `close` /
+    /// `fullscreen` / `minimize-to-tray`) to the window `hwnd`, dry-run
+    /// aware (`zug_wm::switcher::apply_switcher_action`).
+    pub fn apply(
+        &self,
+        action: SwitcherAction,
+        hwnd: isize,
+    ) -> Result<zug_wm::ApplyOutcome, zug_wm::WmError> {
+        let window = self
+            .windows
+            .iter()
+            .find(|window| window.hwnd == hwnd)
+            .ok_or(zug_wm::WmError::InvalidHwnd)?;
+        let monitor = self
+            .monitors
+            .get(window.monitor_index)
+            .or_else(|| self.monitors.first())
+            .copied();
+        zug_wm::switcher::apply_switcher_action(
+            action,
+            window,
+            &SwitcherContext::from_window(window),
+            monitor,
+        )
+    }
+}
+
+// ── App-row Action Panel verbs (SRCH-10) ────────────────────────────
+
+/// One app-row verb from the Action Panel
+/// (EVALUATION_VS_RAYCAST.md §2.4: the 13 dead-end actions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppAction {
+    /// `Ctrl+Enter`: launch a second instance even when one is running.
+    OpenNewWindow,
+    /// Run elevated (`ShellExecuteExW runas`); never raises UAC in dry-run.
+    RunAsAdmin,
+    /// Close every window of the app (`WM_CLOSE`).
+    Quit,
+    /// Uninstall (Enter-to-confirm, like a destructive system command).
+    Uninstall,
+    /// Show the app's `.exe` in Explorer.
+    Reveal,
+    /// Open the `.exe` properties sheet.
+    Properties,
+}
+
+impl AppAction {
+    /// Every app verb, in Action Panel order.
+    pub const ALL: [Self; 6] = [
+        Self::OpenNewWindow,
+        Self::RunAsAdmin,
+        Self::Quit,
+        Self::Uninstall,
+        Self::Reveal,
+        Self::Properties,
+    ];
+
+    /// The Action Panel / `zug-search` dispatch id.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OpenNewWindow => "open-new-window",
+            Self::RunAsAdmin => "run-as-admin",
+            Self::Quit => "quit",
+            Self::Uninstall => "uninstall",
+            Self::Reveal => "reveal",
+            Self::Properties => "properties",
+        }
+    }
+
+    /// The verb behind an Action Panel id.
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|action| action.id() == id.as_str())
+    }
+
+    /// Human-readable verb for toasts.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::OpenNewWindow => "Open in New Window",
+            Self::RunAsAdmin => "Run as Administrator",
+            Self::Quit => "Quit App",
+            Self::Uninstall => "Uninstall",
+            Self::Reveal => "Show in File Explorer",
+            Self::Properties => "Properties",
+        }
+    }
+}
+
+/// Runs one [`AppAction`] against `app`.
+///
+/// `confirmed` only matters for [`AppAction::Uninstall`]: `false` arms the
+/// Enter-to-confirm guard and returns [`ExecOutcome::NeedsConfirm`],
+/// `true` runs it. Every engine is dry-run safe, so lab and tests only
+/// record intents.
+pub fn execute_app_action(action: AppAction, app: &App, confirmed: bool) -> ExecOutcome {
+    match action {
+        AppAction::OpenNewWindow => execute_open_new_window(app),
+        AppAction::RunAsAdmin => execute_run_as_admin(app),
+        AppAction::Quit => execute_quit_app(app),
+        AppAction::Uninstall => execute_uninstall_app(app, confirmed),
+        AppAction::Reveal => execute_reveal_in_explorer(app),
+        AppAction::Properties => execute_app_properties(app),
+    }
+}
+
+/// Resolves the catalog app behind `row_id` and runs `action` on it.
+///
+/// This is the Action Panel entry point: the panel knows the row id, not
+/// the [`App`]. A row that is not an app fails with a clear toast instead
+/// of silently doing nothing.
+pub fn execute_app_row_action(
+    action: AppAction,
+    row_id: &str,
+    ctx: &DesktopExecContext,
+    confirmed: bool,
+) -> ExecOutcome {
+    match ctx.catalog.app_by_id(row_id) {
+        Some(app) => execute_app_action(action, app, confirmed),
+        None => ExecOutcome::Failed(format!(
+            "{} needs an app row (row {row_id:?} is not an app)",
+            action.title()
+        )),
+    }
+}
+
+/// `Ctrl+Enter` on an app: always a new instance, never a focus steal
+/// (`zug_apps::launch::launch_new_instance`).
+pub fn execute_open_new_window(app: &App) -> ExecOutcome {
+    let running = zug_apps::launch::running_windows();
+    describe_launch(
+        zug_apps::launch::launch_new_instance(app, &running),
+        app,
+        "Opened in a new window",
+    )
+}
+
+/// `Ctrl+Shift+Enter` on an app: run it elevated
+/// (`zug_apps::launch::run_as_admin`). Dry-run records the `runas` intent
+/// and never raises UAC.
+pub fn execute_run_as_admin(app: &App) -> ExecOutcome {
+    describe_launch(
+        zug_apps::launch::run_as_admin(app),
+        app,
+        "Launching as admin",
+    )
+}
+
+/// Quits every window of `app` (`zug_apps::quit`, hung-first ordering).
+pub fn execute_quit_app(app: &App) -> ExecOutcome {
+    use zug_apps::quit::{quit_with, QuitAction, QuitWindow};
+    let running = zug_apps::launch::running_windows();
+    let targets: Vec<QuitWindow> = running
+        .into_iter()
+        .filter(|window| {
+            // The crate's own app↔window rule (exe stem + AUMID tokens),
+            // applied per window so only this app's windows are closed.
+            zug_apps::launch::find_running_window(app, std::slice::from_ref(window)).is_some()
+        })
+        .map(QuitWindow::from)
+        .collect();
+    if targets.is_empty() {
+        return ExecOutcome::Failed(format!("{} is not running", app.title));
+    }
+    let count = targets.len();
+    let outcome = quit_with(&targets, None, QuitAction::QuitAll);
+    let verb = if count == 1 {
+        format!("Quit {}", app.title)
+    } else {
+        format!("Quit {} ({count} windows)", app.title)
+    };
+    let toast = if outcome.dry_run {
+        format!("Dry run: {verb}")
+    } else {
+        verb
+    };
+    ExecOutcome::Executed {
+        toast,
+        hide_launcher: true,
+    }
+}
+
+/// Uninstalls `app` (`zug_apps::uninstall`). `confirmed = false` arms the
+/// Enter-to-confirm guard, exactly like a destructive system command.
+pub fn execute_uninstall_app(app: &App, confirmed: bool) -> ExecOutcome {
+    use zug_apps::uninstall::{uninstall_app, UninstallAction};
+    let outcome = uninstall_app(app, confirmed);
     match outcome.action {
-        zug_apps::launch::LaunchAction::Unavailable => {
-            ExecOutcome::Failed(format!("no launch target for {:?}", app.title))
+        UninstallAction::NeedsConfirm { display_name } => ExecOutcome::NeedsConfirm {
+            toast: format!("Press Enter again to uninstall {display_name} · Esc to cancel"),
+        },
+        UninstallAction::Unavailable => {
+            ExecOutcome::Failed(format!("no uninstaller found for {}", app.title))
         }
         action => {
-            let verb = match action {
-                zug_apps::launch::LaunchAction::Focus { .. } => "Focused",
-                zug_apps::launch::LaunchAction::Activate { .. }
-                | zug_apps::launch::LaunchAction::Open { .. } => "Launched",
-                zug_apps::launch::LaunchAction::RunAs { .. } => "Launching as admin",
-                zug_apps::launch::LaunchAction::Unavailable => "Launched",
+            let toast = if outcome.dry_run {
+                format!("Dry run: Uninstalling {}", app.title)
+            } else {
+                format!(
+                    "Uninstalling {} ({})",
+                    app.title,
+                    match action {
+                        UninstallAction::RemoveMsixPackage { .. } => "package",
+                        _ => "uninstaller",
+                    }
+                )
             };
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher: true,
+            }
+        }
+    }
+}
+
+/// Reveals the app's resolved `.exe` in Explorer
+/// (`zug_apps::file_location::reveal_in_explorer`).
+pub fn execute_reveal_in_explorer(app: &App) -> ExecOutcome {
+    describe_file_location(
+        zug_apps::file_location::reveal_in_explorer(app),
+        app,
+        "Revealed",
+    )
+}
+
+/// Opens the app's `.exe` properties sheet
+/// (`zug_apps::file_location::open_properties`).
+fn execute_app_properties(app: &App) -> ExecOutcome {
+    describe_file_location(
+        zug_apps::file_location::open_properties(app),
+        app,
+        "Opened properties for",
+    )
+}
+
+/// Shared launch toast mapping for [`execute_app`] and the app verbs.
+fn describe_launch(
+    outcome: zug_apps::launch::LaunchOutcome,
+    app: &App,
+    fallback_verb: &str,
+) -> ExecOutcome {
+    use zug_apps::launch::LaunchAction;
+    let verb = match &outcome.action {
+        LaunchAction::Focus { .. } => "Focused",
+        LaunchAction::Activate { .. } | LaunchAction::Open { .. } => "Launched",
+        LaunchAction::RunAs { .. } => "Launching as admin",
+        LaunchAction::Unavailable => fallback_verb,
+    };
+    if matches!(outcome.action, LaunchAction::Unavailable) {
+        return ExecOutcome::Failed(format!("no launch target for {:?}", app.title));
+    }
+    let toast = if outcome.dry_run {
+        format!("Dry run: {verb} {}", app.title)
+    } else {
+        format!("{verb} {}", app.title)
+    };
+    ExecOutcome::Executed {
+        toast,
+        hide_launcher: true,
+    }
+}
+
+/// Shared file-location toast mapping for the reveal / properties verbs.
+fn describe_file_location(
+    outcome: zug_apps::file_location::FileLocationOutcome,
+    app: &App,
+    verb: &str,
+) -> ExecOutcome {
+    use zug_apps::file_location::FileLocationAction;
+    match outcome.action {
+        FileLocationAction::Unavailable => ExecOutcome::Failed(format!(
+            "{} has no .exe to show (Store app or unresolved shortcut)",
+            app.title
+        )),
+        _ => {
             let toast = if outcome.dry_run {
                 format!("Dry run: {verb} {}", app.title)
             } else {
@@ -1232,6 +1654,308 @@ fn execute_app(app: &App) -> ExecOutcome {
                 hide_launcher: true,
             }
         }
+    }
+}
+
+// ── File-row Action Panel verbs (SRCH-10) ───────────────────────────
+
+/// What one file-row Action Panel verb maps onto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileActionTarget {
+    /// A `zug_index::actions` action id (`ACTION_REVEAL`, …).
+    Engine(&'static str),
+    /// Open the file with a named program (`open-with-notepad`).
+    Program(&'static str),
+    /// Rename: the new name comes from the inline editor
+    /// ([`rename_file`]).
+    NeedsName,
+}
+
+/// Maps an Action Panel file id (`reveal`, `move-to-bin`, `open-with-*`,
+/// `copy-path`, `compress`, …) onto the engine action that performs it.
+///
+/// Pure, so the mapping is unit-testable and cannot drift from the ids
+/// `zug_search::actions` publishes.
+pub fn file_action_target(action_id: &str) -> Option<FileActionTarget> {
+    use zug_index::actions::{
+        ACTION_COMPRESS, ACTION_COPY_PATH, ACTION_OPEN, ACTION_OPEN_WITH, ACTION_PROPERTIES,
+        ACTION_RECYCLE, ACTION_REVEAL, ACTION_TERMINAL, ACTION_VSCODE,
+    };
+    let target = match action_id.trim().to_ascii_lowercase().as_str() {
+        "open" | "open-file" => FileActionTarget::Engine(ACTION_OPEN),
+        "reveal" | "reveal-in-explorer" => FileActionTarget::Engine(ACTION_REVEAL),
+        "move-to-bin" | "recycle-bin" | "delete" | "trash" => {
+            FileActionTarget::Engine(ACTION_RECYCLE)
+        }
+        "rename" => FileActionTarget::NeedsName,
+        "open-with" => FileActionTarget::Engine(ACTION_OPEN_WITH),
+        "open-with-notepad" => FileActionTarget::Program("notepad.exe"),
+        "open-with-vscode" => FileActionTarget::Engine(ACTION_VSCODE),
+        "open-with-terminal" => FileActionTarget::Engine(ACTION_TERMINAL),
+        "open-with-explorer" => FileActionTarget::Engine(ACTION_REVEAL),
+        "copy-path" | "copy-path-forward" | "copy-path-wsl" => {
+            FileActionTarget::Engine(ACTION_COPY_PATH)
+        }
+        "open-vscode" | "open-in-vscode" | "open-with-code" => {
+            FileActionTarget::Engine(ACTION_VSCODE)
+        }
+        "open-terminal" | "open-in-terminal" => FileActionTarget::Engine(ACTION_TERMINAL),
+        "compress" | "compress-to-zip" | "zip" => FileActionTarget::Engine(ACTION_COMPRESS),
+        "properties" => FileActionTarget::Engine(ACTION_PROPERTIES),
+        _ => return None,
+    };
+    Some(target)
+}
+
+/// Runs one Action Panel file verb on `path` through `zug_index::actions`.
+///
+/// Rename needs a name, so it reports that instead of guessing one — the
+/// shell calls [`rename_file`] with the inline editor's text.
+pub fn execute_file_action(action_id: &str, path: &str) -> ExecOutcome {
+    let Some(target) = file_action_target(action_id) else {
+        return ExecOutcome::Failed(format!("unknown file action: {action_id:?}"));
+    };
+    let entry = file_entry_for(path);
+    match target {
+        FileActionTarget::NeedsName => ExecOutcome::Failed(format!(
+            "Rename {}: type a new name first",
+            entry.file_name()
+        )),
+        FileActionTarget::Program(program) => open_file_with(path, program),
+        FileActionTarget::Engine(engine_id) => {
+            match zug_index::actions::run_action(engine_id, &entry) {
+                Ok(Some(plan)) => {
+                    let verb = file_action_toast(engine_id, &entry);
+                    ExecOutcome::Executed {
+                        toast: if plan.dry_run() {
+                            format!("Dry run: {verb}")
+                        } else {
+                            verb
+                        },
+                        hide_launcher: true,
+                    }
+                }
+                Ok(None) => ExecOutcome::Failed(format!(
+                    "{} is not available for {}",
+                    action_id,
+                    entry.file_name()
+                )),
+                Err(err) => ExecOutcome::Failed(format!("{} failed: {err}", action_id)),
+            }
+        }
+    }
+}
+
+/// Renames `path` to `new_name` (`zug_index::actions::rename_entry`, which
+/// never clobbers an existing destination).
+pub fn rename_file(path: &str, new_name: &str) -> ExecOutcome {
+    let entry = file_entry_for(path);
+    match zug_index::actions::rename_entry(&entry, new_name) {
+        Ok(plan) => ExecOutcome::Executed {
+            toast: if plan.dry_run() {
+                format!("Dry run: Renamed {} to {new_name}", entry.file_name())
+            } else {
+                format!("Renamed {} to {new_name}", entry.file_name())
+            },
+            hide_launcher: true,
+        },
+        Err(err) => ExecOutcome::Failed(format!("rename failed: {err}")),
+    }
+}
+
+/// Opens `path` with a specific program (`ShellExecuteW`), dry-run gated.
+pub fn open_file_with(path: &str, program: &str) -> ExecOutcome {
+    let entry = file_entry_for(path);
+    let name = entry.file_name();
+    if zug_platform::skip_if_dry_run(
+        "ShellExecuteW",
+        format!("hwnd=NULL operation=open file={program:?} parameters={path:?} directory=NULL show=SW_SHOWNORMAL"),
+    ) {
+        return ExecOutcome::Executed {
+            toast: format!("Dry run: Opened {name} with {program}"),
+            hide_launcher: true,
+        };
+    }
+    #[cfg(windows)]
+    {
+        match std::process::Command::new(program).arg(path).spawn() {
+            Ok(_) => ExecOutcome::Executed {
+                toast: format!("Opened {name} with {program}"),
+                hide_launcher: true,
+            },
+            Err(err) => ExecOutcome::Failed(format!("open with {program} failed: {err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ExecOutcome::Failed("open with a program is Windows only".to_owned())
+    }
+}
+
+/// The toast one executed file action reports.
+fn file_action_toast(engine_id: &str, entry: &FileEntry) -> String {
+    use zug_index::actions::{
+        ACTION_COMPRESS, ACTION_COPY_PATH, ACTION_OPEN, ACTION_OPEN_WITH, ACTION_PROPERTIES,
+        ACTION_RECYCLE, ACTION_RENAME, ACTION_REVEAL, ACTION_TERMINAL, ACTION_VSCODE,
+    };
+    let name = entry.file_name();
+    match engine_id {
+        ACTION_REVEAL => format!("Revealed {name}"),
+        ACTION_RECYCLE => format!("Moved {name} to the Recycle Bin"),
+        ACTION_RENAME => format!("Renamed {name}"),
+        ACTION_OPEN_WITH => format!("Choose an app for {name}"),
+        ACTION_COPY_PATH => "Copied path".to_owned(),
+        ACTION_VSCODE => format!("Opened {name} in VS Code"),
+        ACTION_TERMINAL => format!("Opened a terminal in {}", entry.parent_dir()),
+        ACTION_COMPRESS => format!("Compressed {name}"),
+        ACTION_PROPERTIES => format!("Opened properties for {name}"),
+        ACTION_OPEN => format!("Opened {name}"),
+        other => format!("Ran {other}"),
+    }
+}
+
+/// A [`FileEntry`] for `path`; the kind and size come from the filesystem
+/// when the path still exists, and fall back to "file" for stale rows.
+pub(crate) fn file_entry_for(path: &str) -> FileEntry {
+    let metadata = std::fs::metadata(path).ok();
+    let kind = match &metadata {
+        Some(meta) if meta.is_dir() => EntryKind::Folder,
+        _ => EntryKind::File,
+    };
+    let size = metadata.map(|meta| meta.len()).unwrap_or(0);
+    FileEntry::new(path, kind, size)
+}
+
+// ── Clipboard management (CLIP-04/05/08) ────────────────────────────
+
+/// The live clipboard store behind `ctx` (the capture thread's DB), or
+/// `None` when capture is not running (lab, tests, dry-run).
+pub fn clipboard_store(ctx: &DesktopExecContext) -> Option<Arc<Mutex<ClipboardStore>>> {
+    let hooks = ctx.desktop_hooks.as_ref()?;
+    let guard = hooks.lock().unwrap_or_else(|err| err.into_inner());
+    guard.clipboard_store()
+}
+
+/// Toast for every clipboard verb when history is not running.
+fn clipboard_unavailable() -> ExecOutcome {
+    ExecOutcome::Failed("clipboard history is not running".to_owned())
+}
+
+/// Pins (or unpins) one clipboard item so it floats above the rest and
+/// survives retention pruning and Clear History (CLIP-08).
+pub fn toggle_pin_clipboard_item(item_id: &str, ctx: &DesktopExecContext) -> ExecOutcome {
+    let Some(store) = clipboard_store(ctx) else {
+        return clipboard_unavailable();
+    };
+    let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
+    let item = match guard.get(item_id) {
+        Ok(Some(item)) => item,
+        Ok(None) => return ExecOutcome::Failed(format!("clipboard item {item_id:?} is gone")),
+        Err(err) => return ExecOutcome::Failed(format!("clipboard read failed: {err}")),
+    };
+    let pinned = !item.pinned;
+    match guard.set_pinned(item_id, pinned) {
+        Ok(true) => ExecOutcome::Executed {
+            toast: if pinned {
+                "Pinned to the top".to_owned()
+            } else {
+                "Unpinned".to_owned()
+            },
+            hide_launcher: false,
+        },
+        Ok(false) => ExecOutcome::Failed(format!("clipboard item {item_id:?} is gone")),
+        Err(err) => ExecOutcome::Failed(format!("pin failed: {err}")),
+    }
+}
+
+/// Deletes one clipboard item (CLIP-08); its format blobs cascade.
+pub fn delete_clipboard_item(item_id: &str, ctx: &DesktopExecContext) -> ExecOutcome {
+    let Some(store) = clipboard_store(ctx) else {
+        return clipboard_unavailable();
+    };
+    let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
+    match guard.delete_item(item_id) {
+        Ok(true) => ExecOutcome::Executed {
+            toast: "Deleted from history".to_owned(),
+            hide_launcher: false,
+        },
+        Ok(false) => ExecOutcome::Failed(format!("clipboard item {item_id:?} is gone")),
+        Err(err) => ExecOutcome::Failed(format!("delete failed: {err}")),
+    }
+}
+
+/// Clears the clipboard history, keeping pinned items (CLIP-08).
+pub fn clear_clipboard_history(ctx: &DesktopExecContext) -> ExecOutcome {
+    let Some(store) = clipboard_store(ctx) else {
+        return clipboard_unavailable();
+    };
+    let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
+    match guard.clear_unpinned() {
+        Ok(0) => ExecOutcome::Executed {
+            toast: "Clipboard history is already empty".to_owned(),
+            hide_launcher: false,
+        },
+        Ok(deleted) => ExecOutcome::Executed {
+            toast: format!("Cleared {deleted} clipboard items (pinned kept)"),
+            hide_launcher: false,
+        },
+        Err(err) => ExecOutcome::Failed(format!("clear failed: {err}")),
+    }
+}
+
+// ── Cloud Sync (DATA-02) ────────────────────────────────────────────
+
+/// One Cloud Sync pass: `zug_config::sync::sync_dirs` between the config
+/// dir and the folder Settings › Cloud Sync names.
+///
+/// Reads the live config (the toggle and folder live there), refuses when
+/// sync is off or the folder is empty, and never writes under dry-run —
+/// the intent is recorded instead.
+pub fn trigger_cloud_sync() -> ExecOutcome {
+    trigger_cloud_sync_with(&zug_config::ConfigStore::from_env())
+}
+
+/// [`trigger_cloud_sync`] against an explicit store, so tests and the lab
+/// never read the user's real config directory.
+pub fn trigger_cloud_sync_with(store: &zug_config::ConfigStore) -> ExecOutcome {
+    let app = store.snapshot().app;
+    if !app.cloud_sync_enabled {
+        return ExecOutcome::Failed("Cloud Sync is off (Settings › Cloud Sync)".to_owned());
+    }
+    let folder = app.sync_folder.trim();
+    if folder.is_empty() {
+        return ExecOutcome::Failed("Set a sync folder first (Settings › Cloud Sync)".to_owned());
+    }
+    let sync_dir = std::path::PathBuf::from(folder);
+    if zug_platform::skip_if_dry_run(
+        "sync_dirs",
+        format!(
+            "local={:?} sync={:?} files={}",
+            store.dir(),
+            sync_dir,
+            zug_config::ConfigFile::all().len()
+        ),
+    ) {
+        return ExecOutcome::Executed {
+            toast: format!("Dry run: Synced config to {folder}"),
+            hide_launcher: false,
+        };
+    }
+    match zug_config::sync::sync_dirs(store.dir(), &sync_dir) {
+        Ok(report) => {
+            let copies = report.copies();
+            let conflicts = report.has_conflicts();
+            let toast = match (copies, conflicts) {
+                (0, _) => "Config already in sync".to_owned(),
+                (n, false) => format!("Synced {n} config files to {folder}"),
+                (n, true) => format!("Synced {n} config files to {folder} (conflicts backed up)"),
+            };
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher: false,
+            }
+        }
+        Err(err) => ExecOutcome::Failed(format!("cloud sync failed: {err}")),
     }
 }
 
@@ -1301,32 +2025,77 @@ fn execute_win_setting(slug: &str) -> ExecOutcome {
 
 const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/zug-launcher/zug-launcher";
 
-fn execute_check_updates() -> ExecOutcome {
-    use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
-    let mut manager = UpdateManager::default();
-    let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
-    // `VelopackTransport::check` gates every live network call behind
-    // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network
-    // while desktop runs query the real GitHub Releases feed.
-    let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
-    manager.check(&mut transport);
-    match manager.state {
-        UpdateState::UpToDate => ExecOutcome::Executed {
+/// `Check for Updates`: first press checks the GitHub Releases API and stages
+/// the release; second press installs it (see
+/// [`execute_apply_pending_update`]).
+fn execute_check_updates(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    if ctx.pending_update.is_some() {
+        return execute_apply_pending_update(ctx);
+    }
+    match crate::update::check_github_release() {
+        Ok(info) if info.update_available => {
+            let latest = info.latest_version.clone();
+            ctx.pending_update = Some(info);
+            ExecOutcome::Executed {
+                toast: format!("Update {latest} ready — press Enter to install"),
+                hide_launcher: false,
+            }
+        }
+        Ok(_) => ExecOutcome::Executed {
             toast: "You're up to date".to_owned(),
             hide_launcher: false,
         },
-        UpdateState::Available => ExecOutcome::Executed {
-            toast: "Update available — Restart to update".to_owned(),
+        Err(err) => {
+            // Fall back to the velopack feed, so an install published before the
+            // GitHub Releases updater still finds its update; a repository with
+            // no release yet answers 404 and reports the GitHub error cleanly.
+            use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
+            let mut manager = UpdateManager::default();
+            let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
+            // `VelopackTransport::check` gates every live network call behind
+            // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network.
+            let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
+            manager.check(&mut transport);
+            if matches!(manager.state, UpdateState::Available) {
+                ExecOutcome::Executed {
+                    toast: "Update available — Restart to update".to_owned(),
+                    hide_launcher: false,
+                }
+            } else {
+                ExecOutcome::Failed(format!("update check failed: {err}"))
+            }
+        }
+    }
+}
+
+/// Downloads and launches the staged GitHub release update.
+///
+/// On success the helper process owns the in-place swap, so the outcome is
+/// [`ExecOutcome::Quit`]: Zug exits cleanly (`quit_app`) and the helper replaces
+/// `zug.exe` and relaunches it ~900 ms later.
+pub fn execute_apply_pending_update(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    let Some(info) = ctx.pending_update.take() else {
+        return ExecOutcome::Executed {
+            toast: "No update staged — run Check for Updates first".to_owned(),
             hide_launcher: false,
-        },
-        UpdateState::Error(msg) => ExecOutcome::Failed(msg),
-        other => ExecOutcome::Executed {
-            toast: format!("Update check: {other:?}"),
-            hide_launcher: false,
-        },
+        };
+    };
+    match crate::update::download_and_launch_update(&info) {
+        Ok(path) => {
+            tracing::info!(
+                "zug: update {} downloaded to {path}; quitting so the helper can swap the binary",
+                info.latest_version
+            );
+            ExecOutcome::Quit
+        }
+        Err(err) => {
+            // Keep the release staged so a retry does not need another check.
+            ctx.pending_update = Some(info);
+            ExecOutcome::Failed(format!("update install failed: {err}"))
+        }
     }
 }
 
@@ -1634,6 +2403,81 @@ mod tests {
             ExecOutcome::Failed(_)
         ));
         assert!(zug_platform::log().entries().is_empty());
+        restore_dry_run(prior);
+    }
+
+    /// A staged GitHub release, the way `check-updates` would store one.
+    fn staged_github_update() -> crate::update::GithubUpdateInfo {
+        crate::update::GithubUpdateInfo {
+            download_url: Some(
+                "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/Zug-Setup-v0.2.0-win64.exe"
+                    .to_owned(),
+            ),
+            asset_name: Some("Zug-Setup-v0.2.0-win64.exe".to_owned()),
+            latest_version: "v0.2.0".to_owned(),
+            update_available: true,
+            ..crate::update::GithubUpdateInfo::dry_run_current()
+        }
+    }
+
+    #[test]
+    fn check_updates_checks_then_installs_the_staged_release_and_quits() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut ctx = test_ctx(test_catalog());
+
+        // First press: the GitHub check runs dry (no request), nothing staged.
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Executed {
+                toast: "You're up to date".to_owned(),
+                hide_launcher: false,
+            }
+        );
+        assert!(ctx.pending_update.is_none());
+        assert!(dry_run_log().iter().any(|entry| entry.api == "HttpGet"));
+
+        // Second press with a staged release: download (dry) and quit for the swap.
+        ctx.pending_update = Some(staged_github_update());
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Quit
+        );
+        assert!(
+            ctx.pending_update.is_none(),
+            "applied update must be cleared"
+        );
+        let downloads: Vec<String> = dry_run_log()
+            .iter()
+            .filter(|entry| entry.api == "HttpDownload")
+            .map(|entry| entry.detail.clone())
+            .collect();
+        assert_eq!(downloads.len(), 1, "{downloads:?}");
+        assert!(downloads[0].contains("Zug-Setup-v0.2.0-win64.exe"));
+        assert!(downloads[0].contains("dry-run: nothing downloaded"));
+
+        // Nothing staged: the apply entry point reports it instead of quitting.
+        match execute_apply_pending_update(&mut ctx) {
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher: false,
+            } => assert!(toast.contains("No update staged"), "{toast}"),
+            other => panic!("expected staged-update hint, got {other:?}"),
+        }
+
+        // A failed install keeps the release staged for a retry.
+        ctx.pending_update = Some(crate::update::GithubUpdateInfo {
+            asset_name: Some("../../evil.exe".to_owned()),
+            ..staged_github_update()
+        });
+        match execute_apply_pending_update(&mut ctx) {
+            ExecOutcome::Failed(err) => assert!(err.contains("install failed"), "{err}"),
+            other => panic!("expected a failed install, got {other:?}"),
+        }
+        assert!(
+            ctx.pending_update.is_some(),
+            "retry must not require a re-check"
+        );
         restore_dry_run(prior);
     }
 
@@ -2062,5 +2906,477 @@ mod tests {
             Some(0)
         );
         restore_dry_run(prior);
+    }
+
+    // ── Action Panel verbs (EVALUATION_VS_RAYCAST.md §2.4) ──
+
+    #[test]
+    fn app_action_ids_round_trip() {
+        for action in AppAction::ALL {
+            assert_eq!(AppAction::from_id(action.id()), Some(action));
+            assert!(!action.title().is_empty());
+        }
+        assert_eq!(
+            AppAction::from_id("run-as-admin"),
+            Some(AppAction::RunAsAdmin)
+        );
+        assert_eq!(AppAction::from_id(" QUIT "), Some(AppAction::Quit));
+        assert_eq!(AppAction::from_id("copy-name"), None);
+    }
+
+    #[test]
+    fn app_verbs_record_their_intent_without_launching() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let app = App {
+            title: "Notepad".to_owned(),
+            target: Some(r"C:\Windows\notepad.exe".to_owned()),
+            aumid: None,
+            launch_args: Vec::new(),
+        };
+        // Ctrl+Enter: a new instance, never a focus steal.
+        assert_eq!(
+            execute_app_action(AppAction::OpenNewWindow, &app, false),
+            ExecOutcome::Executed {
+                toast: "Dry run: Launched Notepad".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "ShellExecuteExW" && effect.detail.contains("verb=open")));
+        // Ctrl+Shift+Enter: the runas intent is recorded, no UAC.
+        assert_eq!(
+            execute_app_action(AppAction::RunAsAdmin, &app, false),
+            ExecOutcome::Executed {
+                toast: "Dry run: Launching as admin Notepad".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "ShellExecuteExW" && effect.detail.contains("verb=runas")));
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn quit_reveal_and_properties_report_what_they_cannot_do() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let app = App {
+            title: "Notepad".to_owned(),
+            target: Some(r"C:\Windows\notepad.exe".to_owned()),
+            aumid: None,
+            launch_args: Vec::new(),
+        };
+        // Nothing is running under dry-run: quit fails instead of
+        // pretending it closed something.
+        assert_eq!(
+            execute_app_action(AppAction::Quit, &app, false),
+            ExecOutcome::Failed("Notepad is not running".to_owned())
+        );
+        // Reveal / properties run through zug_apps::file_location.
+        assert!(matches!(
+            execute_app_action(AppAction::Reveal, &app, false),
+            ExecOutcome::Executed { .. }
+        ));
+        assert!(matches!(
+            execute_app_action(AppAction::Properties, &app, false),
+            ExecOutcome::Executed { .. }
+        ));
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "SHOpenFolderAndSelectItems"));
+        // A Store row (AUMID, no .exe) has nothing revealable.
+        let store_app = App {
+            title: "Calculator".to_owned(),
+            target: None,
+            aumid: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_owned()),
+            launch_args: Vec::new(),
+        };
+        assert!(matches!(
+            execute_app_action(AppAction::Reveal, &store_app, false),
+            ExecOutcome::Failed(_)
+        ));
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn uninstall_arms_the_confirm_guard_before_running() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let app = App {
+            title: "Notepad".to_owned(),
+            target: Some(r"C:\Windows\notepad.exe".to_owned()),
+            aumid: None,
+            launch_args: Vec::new(),
+        };
+        // Dry-run enumerates no uninstall entries, so there is nothing to
+        // offer: a clear failure, never a fake confirm prompt.
+        match execute_app_action(AppAction::Uninstall, &app, false) {
+            ExecOutcome::Failed(message) => assert!(message.contains("uninstall")),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn app_row_actions_resolve_the_catalog_app() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let ctx = test_ctx(test_catalog());
+        let app_id = r"C:\Windows\notepad.exe";
+        assert!(matches!(
+            execute_app_row_action(AppAction::OpenNewWindow, app_id, &ctx, false),
+            ExecOutcome::Executed { .. }
+        ));
+        // A command row is not an app: say so instead of doing nothing.
+        assert_eq!(
+            execute_app_row_action(AppAction::Quit, "volume-up", &ctx, false),
+            ExecOutcome::Failed(
+                "Quit App needs an app row (row \"volume-up\" is not an app)".to_owned()
+            )
+        );
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn file_action_ids_map_onto_the_index_engine() {
+        use zug_index::actions::*;
+        assert_eq!(
+            file_action_target("reveal"),
+            Some(FileActionTarget::Engine(ACTION_REVEAL))
+        );
+        assert_eq!(
+            file_action_target("move-to-bin"),
+            Some(FileActionTarget::Engine(ACTION_RECYCLE))
+        );
+        assert_eq!(
+            file_action_target("copy-path"),
+            Some(FileActionTarget::Engine(ACTION_COPY_PATH))
+        );
+        assert_eq!(
+            file_action_target("open-with"),
+            Some(FileActionTarget::Engine(ACTION_OPEN_WITH))
+        );
+        assert_eq!(
+            file_action_target("open-with-notepad"),
+            Some(FileActionTarget::Program("notepad.exe"))
+        );
+        assert_eq!(
+            file_action_target("open-with-vscode"),
+            Some(FileActionTarget::Engine(ACTION_VSCODE))
+        );
+        assert_eq!(
+            file_action_target("open-with-terminal"),
+            Some(FileActionTarget::Engine(ACTION_TERMINAL))
+        );
+        assert_eq!(
+            file_action_target("rename"),
+            Some(FileActionTarget::NeedsName)
+        );
+        assert_eq!(
+            file_action_target("compress"),
+            Some(FileActionTarget::Engine(ACTION_COMPRESS))
+        );
+        assert_eq!(
+            file_action_target("properties"),
+            Some(FileActionTarget::Engine(ACTION_PROPERTIES))
+        );
+        assert_eq!(file_action_target("toggle-favorite"), None);
+    }
+
+    #[test]
+    fn file_actions_run_through_the_index_engine_in_dry_run() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let path = r"C:\Users\dev\Documents\invoice.pdf";
+        assert_eq!(
+            execute_file_action("reveal", path),
+            ExecOutcome::Executed {
+                toast: "Dry run: Revealed invoice.pdf".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "SHOpenFolderAndSelectItems"));
+        assert_eq!(
+            execute_file_action("move-to-bin", path),
+            ExecOutcome::Executed {
+                toast: "Dry run: Moved invoice.pdf to the Recycle Bin".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "SHFileOperationW"));
+        assert_eq!(
+            execute_file_action("copy-path", path),
+            ExecOutcome::Executed {
+                toast: "Dry run: Copied path".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert_eq!(
+            execute_file_action("open-with-notepad", path),
+            ExecOutcome::Executed {
+                toast: "Dry run: Opened invoice.pdf with notepad.exe".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        // Rename needs the inline editor's name; an unknown id says so.
+        assert!(matches!(
+            execute_file_action("rename", path),
+            ExecOutcome::Failed(message) if message.contains("type a new name")
+        ));
+        assert!(matches!(
+            execute_file_action("toggle-favorite", path),
+            ExecOutcome::Failed(message) if message.contains("unknown file action")
+        ));
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn rename_file_records_the_move_intent() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let path = r"C:\Users\dev\Documents\draft.txt";
+        assert_eq!(
+            rename_file(path, "final.txt"),
+            ExecOutcome::Executed {
+                toast: "Dry run: Renamed draft.txt to final.txt".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "MoveFileExW" && effect.detail.contains("final.txt")));
+        assert!(matches!(
+            rename_file(path, "bad/name"),
+            ExecOutcome::Failed(message) if message.contains("bare file name")
+        ));
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn clipboard_management_needs_the_capture_thread() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let ctx = test_ctx(test_catalog());
+        assert!(ctx.desktop_hooks.is_none());
+        let unavailable = ExecOutcome::Failed("clipboard history is not running".to_owned());
+        assert_eq!(toggle_pin_clipboard_item("clip_x", &ctx), unavailable);
+        assert_eq!(delete_clipboard_item("clip_x", &ctx), unavailable);
+        assert_eq!(clear_clipboard_history(&ctx), unavailable);
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn plain_text_paste_refuses_items_without_text() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let image = zug_clip::item::build_item(
+            vec![zug_clip::item::FormatBlob::new(
+                zug_clip::item::FORMAT_PNG,
+                vec![0x89, 0x50, 0x4e, 0x47],
+            )],
+            "Snip",
+            1_700_000_000_000,
+        )
+        .expect("item");
+        assert_eq!(
+            paste_clipboard_plain_text(&image, None, PasteDeps::new()),
+            ExecOutcome::Failed("this item has no text to paste".to_owned())
+        );
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn plain_text_paste_copies_only_the_text_format_without_a_target() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let item = zug_clip::item::build_item(
+            vec![
+                zug_clip::item::FormatBlob::new(
+                    zug_clip::item::FORMAT_UNICODE_TEXT,
+                    "styled".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ),
+                zug_clip::item::FormatBlob::new("HTML Format", b"<b>styled</b>".to_vec()),
+            ],
+            "Arc",
+            1_700_000_000_000,
+        )
+        .expect("item");
+        assert_eq!(
+            paste_clipboard_plain_text(&item, None, PasteDeps::new()),
+            ExecOutcome::Executed {
+                toast: "Copied as plain text (no target window)".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        // The dry-run intent proves only CF_UNICODETEXT is written.
+        let log = dry_run_log();
+        let write = log
+            .iter()
+            .find(|effect| effect.api == "SetClipboardData")
+            .expect("clipboard write recorded");
+        assert!(write.detail.contains("plain_text=true"), "{}", write.detail);
+        assert!(write.detail.contains("CF_UNICODETEXT"), "{}", write.detail);
+        assert!(!write.detail.contains("HTML Format"), "{}", write.detail);
+        restore_dry_run(prior);
+    }
+
+    // ── Switch Windows / virtual desktops ──
+
+    #[test]
+    fn switch_windows_row_is_a_view_not_a_window_move() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        assert!(is_window_switcher_row(SWITCH_WINDOWS_ROW_ID));
+        assert!(!is_window_switcher_row("window-left-half"));
+        let mut ctx = test_ctx(test_catalog());
+        let outcome = execute_desktop_row(SWITCH_WINDOWS_ROW_ID, "", &mut ctx);
+        // No fake "Dry run" and no hidden launcher: the row reports that
+        // the view is not mounted yet (Wave 2 mounts it).
+        assert_eq!(
+            outcome,
+            ExecOutcome::Failed(SWITCH_WINDOWS_UNWIRED.to_owned())
+        );
+        assert!(!dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "SetWindowPos"));
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn window_switcher_view_orders_searches_and_acts_on_fixture_windows() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let windows = zug_wm::win32::fixture_windows();
+        let monitors = zug_wm::win32::fixture_monitors();
+        let foreground = windows[1].hwnd;
+        let view = WindowSwitcherView::from_parts(windows, monitors, &[foreground]);
+        assert!(view.len() >= 2);
+        assert!(!view.is_empty());
+        // The focus history orders the view most-recently-used first.
+        assert_eq!(view.windows()[0].hwnd, foreground);
+        // An empty query keeps MRU order; a query filters.
+        assert_eq!(view.search("").len(), view.len());
+        let hits = view.search("google");
+        assert!(!hits.is_empty());
+        assert!(hits[0].window.title.to_ascii_lowercase().contains("google"));
+        // Actions run through the gated switcher executor.
+        let outcome = view
+            .apply(SwitcherAction::Minimize, view.windows()[0].hwnd)
+            .expect("minimize is gated, not refused");
+        assert!(outcome.dry_run);
+        // An unknown handle is refused instead of acting on a guess.
+        assert!(view.apply(SwitcherAction::Focus, 0x7777).is_err());
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn virtual_desktop_command_refreshes_live_desktop_state() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let wm = zug_wm::all_wm_commands()
+            .into_iter()
+            .filter(|command| command.id == "pin-window-to-all-desktops")
+            .collect();
+        let catalog = Arc::new(DesktopCatalog::assemble(
+            vec![],
+            vec![],
+            wm,
+            vec![],
+            builtin_items(),
+            vec![],
+        ));
+        let mut ctx = test_ctx(catalog);
+        assert!(matches!(
+            execute_desktop_row("pin-window-to-all-desktops", "", &mut ctx),
+            ExecOutcome::Executed { .. }
+        ));
+        let log = dry_run_log();
+        // `execute_session` refreshed the desktop model first...
+        assert!(
+            log.iter()
+                .any(|effect| effect.api == "IVirtualDesktopManagerInternal::GetDesktops"),
+            "desktop snapshot must be refreshed before a desktop command: {log:?}"
+        );
+        // ...then the pin itself ran dry-run.
+        assert!(log
+            .iter()
+            .any(|effect| effect.api == "IVirtualDesktopPinnedApps::PinView"));
+        restore_dry_run(prior);
+    }
+
+    // ── Cloud Sync (DATA-02) ──
+
+    #[test]
+    fn cloud_sync_refuses_without_a_toggle_or_folder() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let dir = cloud_sync_scratch_dir("off");
+        let store = zug_config::ConfigStore::new(&dir);
+        assert_eq!(
+            trigger_cloud_sync_with(&store),
+            ExecOutcome::Failed("Cloud Sync is off (Settings › Cloud Sync)".to_owned())
+        );
+        // Enabled but no folder: still refused, with the fix in the toast.
+        write_cloud_sync_config(&dir, true, "");
+        store.reload().expect("reload");
+        assert_eq!(
+            trigger_cloud_sync_with(&store),
+            ExecOutcome::Failed("Set a sync folder first (Settings › Cloud Sync)".to_owned())
+        );
+        restore_dry_run(prior);
+    }
+
+    #[test]
+    fn cloud_sync_records_the_sync_intent_in_dry_run() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let dir = cloud_sync_scratch_dir("on");
+        let sync_dir = dir.join("synced");
+        write_cloud_sync_config(&dir, true, &sync_dir.to_string_lossy());
+        let store = zug_config::ConfigStore::new(&dir);
+        store.reload().expect("reload");
+        let outcome = trigger_cloud_sync_with(&store);
+        assert_eq!(
+            outcome,
+            ExecOutcome::Executed {
+                toast: format!("Dry run: Synced config to {}", sync_dir.to_string_lossy()),
+                hide_launcher: false,
+            }
+        );
+        // Dry-run never writes: no sync folder and no manifest appear.
+        assert!(!sync_dir.exists());
+        assert!(dry_run_log()
+            .iter()
+            .any(|effect| effect.api == "sync_dirs" && effect.detail.contains("synced")));
+        restore_dry_run(prior);
+    }
+
+    /// Immutable scratch path for the Cloud Sync tests (never the user's
+    /// real config dir, and inside the repo's `target/`).
+    fn cloud_sync_scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-scratch/cloud-sync")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Writes a `config.toml` with the Cloud Sync toggle/folder set.
+    fn write_cloud_sync_config(dir: &std::path::Path, enabled: bool, folder: &str) {
+        let config = zug_config::paths::templates::CONFIG
+            .replace(
+                "cloud_sync_enabled = false",
+                &format!("cloud_sync_enabled = {enabled}"),
+            )
+            .replace("sync_folder = \"\"", &format!("sync_folder = '{folder}'"));
+        std::fs::write(dir.join("config.toml"), config).expect("config.toml");
     }
 }

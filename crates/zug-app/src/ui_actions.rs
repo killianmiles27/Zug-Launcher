@@ -6,14 +6,18 @@
 //! and the inline `Search for actions…` filter bar pinned to the bottom.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use gpui::{div, px, svg, Div, FontWeight, InteractiveElement, ParentElement, Styled};
+use gpui::{
+    div, px, svg, Div, FontWeight, InteractiveElement, ParentElement, ScrollHandle,
+    StatefulInteractiveElement, Styled,
+};
 use zug_lab::state::{Row, StateSnapshot};
+use zug_lab::LabAppState;
 use zug_search::actions::ActionItem;
 use zug_ui::{active_palette, Tokens};
 
-use crate::{glass, gpui_color, icons, search};
+use crate::{glass, gpui_color, icons, search, ui_root};
 
 /// The desktop Action Panel selection currently being painted.
 ///
@@ -26,6 +30,9 @@ use crate::{glass, gpui_color, icons, search};
 static CURRENT_ACTION_SELECTION: AtomicUsize = AtomicUsize::new(0);
 
 static CURRENT_ACTION_QUERY: Mutex<String> = Mutex::new(String::new());
+
+/// Action index the panel list last scrolled to (see [`reveal_action`]).
+static LAST_REVEALED_ACTION: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Publishes the desktop Action Panel's inline filter query (`Search for actions…`).
 pub fn set_action_query(query: &str) {
@@ -161,16 +168,30 @@ pub fn is_destructive_action(action: &ActionItem) -> bool {
 ///
 /// Every action gets a visual mark (Raycast parity, `05-action-panel.png`);
 /// the mapping is by action id first and falls back to a title/keyword
-/// scan, so a new action id still gets something sensible.
+/// scan, so a new action id still gets something sensible. The glyph must
+/// describe the verb: `Open`/`Run` is a go-arrow ([`action_icon_turn`]
+/// flips it), never the magnifier, and `Move to Recycle Bin`/`Delete` is the
+/// recycle loop, never the file glyph (see [`action_icon_turn`]'s note).
 pub fn action_icon(action: &ActionItem) -> icons::UiIcon {
     use icons::UiIcon;
     let id = action.id.to_ascii_lowercase();
     match id.as_str() {
-        "open" | "run" | "open-new-window" | "open-with" => UiIcon::Search,
+        // Search is a different verb: running a row is "go", so the arrow
+        // asset is used turned around (see [`action_icon_turn`]).
+        "open" | "run" => UiIcon::ArrowLeft,
+        // A second window, not a search.
+        "open-new-window" => UiIcon::WindowSplit,
+        // The shipped icon set has no trash glyph. A recycle/undo loop is
+        // the honest removal mark; the old `File` glyph claimed a delete was
+        // a file. Destructive rows are already painted in `palette.danger`.
+        "move-to-bin" | "delete" | "clear" | "clear-clipboard" => UiIcon::Refresh,
         "reveal" | "reveal-in-explorer" => UiIcon::Folder,
         "open-setting" | "open-settings" | "reset-setting" | "edit-command" => UiIcon::Settings,
         "quit" | "quit-zug" | "close-window" => UiIcon::Power,
-        "move-to-bin" | "delete" | "clear-clipboard" => UiIcon::File,
+        // `Open With…` (and its `open-with-<app>` children) is an app picker.
+        _ if id.starts_with("open-with") => UiIcon::AppGrid,
+        // Currency conversions are calculator work.
+        _ if id.starts_with("convert") => UiIcon::Calculator,
         _ if id.starts_with("copy-") => UiIcon::Clipboard,
         _ if id.starts_with("window-") => UiIcon::WindowSplit,
         _ if id.contains("link") => UiIcon::Link,
@@ -183,6 +204,18 @@ pub fn action_icon(action: &ActionItem) -> icons::UiIcon {
         _ if id.contains("clipboard") || id.contains("paste") => UiIcon::Clipboard,
         _ if id.contains("snippet") => UiIcon::Snippet,
         _ => UiIcon::Command,
+    }
+}
+
+/// Quarter-turns applied to [`action_icon`]'s glyph (`0.5` = 180°).
+///
+/// The go-arrow reuses the back-chevron asset turned around, so `Open` and
+/// `Run` read as "go" instead of the magnifier the panel used to paint (a
+/// search verb on an execute action).
+pub fn action_icon_turn(action: &ActionItem) -> f32 {
+    match action.id.to_ascii_lowercase().as_str() {
+        "open" | "run" => 0.5,
+        _ => 0.0,
     }
 }
 
@@ -248,21 +281,67 @@ fn mono_keycap(label: &str) -> Div {
 /// The `Ctrl+K` action panel overlay, highlighting the selection the
 /// desktop view published via [`set_selected_index`] (lab: `0`).
 ///
-/// Kept for `ui_root::root_shell`, which paints the panel without
-/// knowing the view's selection; see [`CURRENT_ACTION_SELECTION`].
+/// Lab/standalone keep this three-argument API (no click handlers); the
+/// desktop view paints [`action_panel_interactive`] so rows are clickable.
 pub fn action_panel(snapshot: &StateSnapshot, query: &str) -> Div {
+    action_panel_interactive(snapshot, current_selected_index(), query, None)
+}
+
+/// [`action_panel`] with the desktop state: every action row becomes a real
+/// target that emits `desktop-panel-exec:<idx>` (the same dispatch index
+/// `Enter` uses through `actions_for_snapshot_filtered`), and the list
+/// scrolls to the highlighted row.
+pub fn action_panel_interactive(
+    snapshot: &StateSnapshot,
+    selected_index: usize,
+    query: &str,
+    desktop_state: Option<&Arc<LabAppState>>,
+) -> Div {
     let effective_query = if query.is_empty() {
         current_action_query()
     } else {
         query.to_owned()
     };
-    action_panel_selected(snapshot, current_selected_index(), &effective_query)
+    action_panel_selected_with(snapshot, selected_index, &effective_query, desktop_state)
 }
 
 /// The `Ctrl+K` action panel overlay (SRCH-10): the selected row's
 /// contextual actions with per-action glyphs, section dividers, red
 /// destructive styling, shortcut chips, and inline `Search for actions…`.
 pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, query: &str) -> Div {
+    action_panel_selected_with(snapshot, selected_index, query, None)
+}
+
+/// The process-lifetime scroll handle the panel list tracks.
+///
+/// GPUI renders on one thread; a thread-local keeps the handle (and its
+/// offset) across frames without threading it through `LauncherView`, the
+/// same reason [`CURRENT_ACTION_SELECTION`] lives in this module.
+fn panel_scroll_handle() -> ScrollHandle {
+    thread_local! {
+        static PANEL_SCROLL: ScrollHandle = ScrollHandle::new();
+    }
+    PANEL_SCROLL.with(ScrollHandle::clone)
+}
+
+/// Scrolls the panel list to the highlighted action, once per move.
+///
+/// `child_index` counts *painted children* (the destructive-group dividers
+/// are children too), which is what `ScrollHandle::scroll_to_item` indexes.
+fn reveal_action(scroll: &ScrollHandle, action_index: usize, child_index: usize) {
+    if LAST_REVEALED_ACTION.load(Ordering::Relaxed) == action_index {
+        return;
+    }
+    LAST_REVEALED_ACTION.store(action_index, Ordering::Relaxed);
+    scroll.scroll_to_item(child_index);
+}
+
+fn action_panel_selected_with(
+    snapshot: &StateSnapshot,
+    selected_index: usize,
+    query: &str,
+    desktop_state: Option<&Arc<LabAppState>>,
+) -> Div {
     let tokens = Tokens::get();
     let palette = active_palette();
     let layout = &tokens.layout;
@@ -345,22 +424,39 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, qu
             ),
     );
     panel = panel.child(hairline());
+    // A freshly opened panel starts from the top: forget the previous
+    // reveal so the highlighted row is brought into view again.
+    if progress < 1.0 {
+        LAST_REVEALED_ACTION.store(usize::MAX, Ordering::Relaxed);
+    }
+    // The panel scrolls instead of truncating at 12 rows: the list shows
+    // about eight 32 px rows and then scrolls (wheel or selection follow),
+    // so a long action set is never silently cut off.
+    let max_list_height = layout.row_height * 7.0;
+    let panel_scroll = panel_scroll_handle();
     // 2 px between rows so a selected row and its hovered neighbour never
     // merge into one visually continuous block.
     let mut list = div()
+        .id("zug-action-list")
+        .track_scroll(&panel_scroll)
         .flex()
         .flex_col()
         .gap(px(2.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
-        .overflow_hidden();
+        .max_h(px(max_list_height))
+        .overflow_y_scroll();
     let mut prev_destructive = false;
-    for (index, ranked_action) in ranked.iter().take(12).enumerate() {
+    // Painted-child index (dividers are children too): `scroll_to_item`
+    // indexes the list's children, not the ranked actions.
+    let mut child = 0_usize;
+    for (index, ranked_action) in ranked.iter().enumerate() {
         let action = &ranked_action.action;
         let selected = index == highlighted;
         let destructive = is_destructive_action(action);
         if index > 0 && destructive && !prev_destructive {
             list = list.child(div().py(px(2.0)).child(hairline()));
+            child += 1;
         }
         prev_destructive = destructive;
         let mut chips = div()
@@ -387,6 +483,15 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, qu
         } else {
             gpui_color(palette.muted)
         };
+        let mut glyph = svg()
+            .path(icons::ui_icon_path(action_icon(action)))
+            .size(px(14.0))
+            .flex_shrink_0()
+            .text_color(icon_col);
+        let turn = action_icon_turn(action);
+        if turn != 0.0 {
+            glyph = glyph.with_transformation(gpui::Transformation::rotate(gpui::percentage(turn)));
+        }
         let mut label = div()
             .flex()
             .flex_row()
@@ -398,13 +503,7 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, qu
             .text_size(px(13.0))
             .font_weight(FontWeight(600.0))
             .text_color(text_col)
-            .child(
-                svg()
-                    .path(icons::ui_icon_path(action_icon(action)))
-                    .size(px(14.0))
-                    .flex_shrink_0()
-                    .text_color(icon_col),
-            )
+            .child(glyph)
             .child(div().min_w(px(0.0)).truncate().child(action.title.clone()));
         if !action.children.is_empty() {
             label = label.child(
@@ -416,7 +515,11 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, qu
                     .with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5))),
             );
         }
+        if selected {
+            reveal_action(&panel_scroll, index, child);
+        }
         let mut entry = div()
+            .id(("zug-action-row", index))
             .flex()
             .flex_row()
             .items_center()
@@ -427,12 +530,20 @@ pub fn action_panel_selected(snapshot: &StateSnapshot, selected_index: usize, qu
             .rounded(px(tokens.radii.card))
             .child(label)
             .child(chips);
+        if let Some(state) = desktop_state {
+            let state = Arc::clone(state);
+            entry = entry.on_click(move |_, window, _| {
+                let id = format!("desktop-panel-exec:{index}");
+                ui_root::click_desktop_action(window, &state, &id);
+            });
+        }
         if selected {
             entry = entry.bg(gpui_color(palette.accent_soft));
         } else {
             entry = entry.hover(|s| s.bg(gpui_color(palette.row_hover)));
         }
         list = list.child(entry);
+        child += 1;
     }
     if ranked.is_empty() {
         list = list.child(
@@ -542,6 +653,56 @@ mod tests {
         let mut empty = snapshot.clone();
         empty.rows.clear();
         assert!(actions_for_snapshot(&empty).is_empty());
+    }
+
+    #[test]
+    fn panel_glyphs_describe_the_verb() {
+        use zug_search::actions::ActionSlot;
+        let item = |id: &str| ActionItem::new(id, id, ActionSlot::Primary);
+        // Run/Open is a go-arrow (turned around), never a magnifier.
+        assert_eq!(action_icon(&item("open")), icons::UiIcon::ArrowLeft);
+        assert_eq!(action_icon_turn(&item("open")), 0.5);
+        assert_eq!(action_icon(&item("run")), icons::UiIcon::ArrowLeft);
+        assert_eq!(action_icon_turn(&item("run")), 0.5);
+        assert_ne!(action_icon(&item("run")), icons::UiIcon::Search);
+        assert_ne!(action_icon(&item("open")), icons::UiIcon::Search);
+        // A second window is a window, not a search.
+        assert_eq!(
+            action_icon(&item("open-new-window")),
+            icons::UiIcon::WindowSplit
+        );
+        // Removal is the recycle loop, never the file glyph.
+        for id in ["move-to-bin", "delete", "clear-clipboard"] {
+            assert_ne!(action_icon(&item(id)), icons::UiIcon::File, "{id}");
+            assert_eq!(action_icon(&item(id)), icons::UiIcon::Refresh, "{id}");
+            assert_eq!(action_icon_turn(&item(id)), 0.0, "{id}");
+        }
+        // Untouched mappings keep their meanings.
+        assert_eq!(action_icon(&item("copy-name")), icons::UiIcon::Clipboard);
+        assert_eq!(action_icon(&item("reveal")), icons::UiIcon::Folder);
+        assert_eq!(action_icon(&item("quit")), icons::UiIcon::Power);
+        assert_eq!(
+            action_icon(&item("open-with-vscode")),
+            icons::UiIcon::AppGrid
+        );
+        assert_eq!(action_icon(&item("convert-usd")), icons::UiIcon::Calculator);
+    }
+
+    #[test]
+    fn panel_paints_for_the_selected_row_in_lab_and_desktop_modes() {
+        let snapshot = snapshot_with_row("toggle-hdr", "Toggle HDR", "Command");
+        // Lab/standalone: the historical three-argument API still paints.
+        let _ = action_panel(&snapshot, "");
+        let _ = action_panel_selected(&snapshot, 0, "");
+        // Desktop: row clicks + selection follow are attached.
+        let state = Arc::new(LabAppState::new());
+        let _ = state.open();
+        let _ = action_panel_interactive(&snapshot, 1, "", Some(&state));
+        let _ = action_panel_interactive(&snapshot, 0, "copy", Some(&state));
+        // No selected row: an empty panel, never a panic.
+        let mut empty = snapshot.clone();
+        empty.rows.clear();
+        let _ = action_panel_interactive(&empty, 0, "", Some(&state));
     }
 
     #[test]

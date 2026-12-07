@@ -43,6 +43,15 @@
 //!   triggers from one ordered queue, one per poll: a hold's release
 //!   (`Hide`) is always returned after its own `Show`.
 //!
+//! Every source that can arrive while the launcher is hidden also wakes
+//! the caller's event loop instead of waiting for its housekeeping tick
+//! ([`DesktopHooks::notify`]): the Win+V hook thread signals through
+//! `WinVHookHandle::set_handler`, the hold/double-tap pump signals after
+//! pushing a trigger, and every registered tap chord exposes its own
+//! platform notifier ([`DesktopHooks::tap_hotkey_notifiers`]). `main.rs`
+//! folds those into the loop's `hotkey_wakes`, so a hidden launcher shows
+//! on the press instead of up to one housekeeping interval later.
+//!
 //! Construction is non-lab only: [`DesktopHooks::start`] refuses every
 //! install in lab/dry-run (each underlying installer also refuses on
 //! its own guard, returning a suppressed status) and never opens the
@@ -57,14 +66,15 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zug_clip::capture::{self, CaptureOutcome, ClipboardListener};
 use zug_clip::item::FormatBlob;
 use zug_clip::privacy::PrivacyFilter;
+use zug_clip::retention::RetentionPolicy;
 use zug_clip::winv::{install_win_v_hook, ReplaceWinVOptions, WinVHookHandle, WinVTrigger};
 use zug_clip::{ClipError, ClipboardStore};
-use zug_platform::hotkey::{HotkeyDef, KeyEvent};
+use zug_platform::hotkey::{HotkeyDef, KeyEvent, TriggerNotify};
 use zug_search::hotkeys::{
     CommandHotkey, DoubleTapModifierStateMachine, DoubleTapOutcome, HoldOutcome,
     HoldToShowStateMachine, HotkeyMode, HotkeyRegistry, DEFAULT_DOUBLE_TAP_WINDOW_MS,
@@ -89,6 +99,76 @@ const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 /// Upper bound on joining a hook thread during shutdown.
 const SHUTDOWN_JOIN_MS: u64 = 500;
+
+/// Retention the encrypted clipboard DB enforces (CLIP-03).
+///
+/// Raycast keeps three months of history and every retention option
+/// (`1d`…`unlimited`) is free here; 90 days is the shipped default. Pinned
+/// entries are never pruned (`CLIP-08`), so a user's "keep this forever"
+/// signal wins over age.
+pub const CLIPBOARD_RETENTION: RetentionPolicy = RetentionPolicy::Days(90);
+
+/// How often the capture thread re-runs retention pruning.
+pub const CLIPBOARD_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// `SetTimer` id for the capture window's retention timer.
+#[cfg(windows)]
+const CLIPBOARD_PRUNE_TIMER_ID: usize = 0x5A01;
+
+/// Deletes history older than [`CLIPBOARD_RETENTION`] from `store`.
+///
+/// Returns how many items were deleted (0 when nothing was old enough or
+/// the DB refused the delete — pruning must never take the capture thread
+/// down with it). Pinned items survive.
+pub fn prune_clipboard_store(store: &mut ClipboardStore, now_ms: i64) -> usize {
+    match CLIPBOARD_RETENTION.prune(store, now_ms) {
+        Ok(0) => 0,
+        Ok(deleted) => {
+            tracing::info!("clipboard retention pruned {deleted} item(s)");
+            deleted
+        }
+        Err(err) => {
+            tracing::warn!("clipboard retention prune failed: {err}");
+            0
+        }
+    }
+}
+
+/// [`prune_clipboard_store`] for the store behind the capture thread's mutex.
+fn prune_shared_store(store: &Mutex<ClipboardStore>, now_ms: i64) -> usize {
+    let mut guard = store.lock().unwrap_or_else(|err| err.into_inner());
+    prune_clipboard_store(&mut guard, now_ms)
+}
+
+/// Hourly retention schedule for the capture thread.
+///
+/// Startup prunes once when the store opens
+/// ([`DesktopHooks::clipboard_store`] is the read side); the live path then
+/// arms a `WM_TIMER` on the capture window so an idle session still prunes
+/// every [`CLIPBOARD_PRUNE_INTERVAL`]. This schedule is the fallback when
+/// that timer cannot be armed (and the only mechanism in the polling loop
+/// and on non-Windows builds): it prunes on the first capture after the
+/// interval elapsed.
+struct PruneSchedule {
+    next: Instant,
+}
+
+impl PruneSchedule {
+    fn new() -> Self {
+        Self {
+            next: Instant::now() + CLIPBOARD_PRUNE_INTERVAL,
+        }
+    }
+
+    /// Whether the interval elapsed; advances the deadline when it did.
+    fn due(&mut self) -> bool {
+        if Instant::now() < self.next {
+            return false;
+        }
+        self.next = Instant::now() + CLIPBOARD_PRUNE_INTERVAL;
+        true
+    }
+}
 
 /// Hold-to-show poll interval on the command-hotkey hook thread (ms).
 ///
@@ -158,6 +238,13 @@ pub struct DesktopHooks {
     /// Bindings the last [`DesktopHooks::set_command_hotkeys`] dropped as
     /// conflicts (logged once per apply, counted in the status).
     hotkey_conflicts: Vec<HotkeyConflict>,
+    /// Wake token shared by every hook thread this controller owns.
+    ///
+    /// A hidden launcher blocks on the platform wake seam instead of
+    /// polling, so a Win+V intercept or a hold/double-tap trigger must
+    /// signal it from the thread that produced it: the show path then
+    /// starts on the press rather than on the next housekeeping tick.
+    notify: TriggerNotify,
 }
 
 impl DesktopHooks {
@@ -187,6 +274,7 @@ impl DesktopHooks {
             hotkey_bindings: Vec::new(),
             reserved_hotkeys: vec![HotkeyDef::launcher_default()],
             hotkey_conflicts: Vec::new(),
+            notify: TriggerNotify::new(),
         };
         if zug_platform::dry_run_enabled() {
             return hooks;
@@ -205,9 +293,12 @@ impl DesktopHooks {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let Ok(store) = open_encrypted_clipboard_store(&path) else {
+        let Ok(mut store) = open_encrypted_clipboard_store(&path) else {
             return;
         };
+        // Retention before capture starts: a DB that grew while Zug was
+        // closed never reaches the first Clipboard History list (CLIP-03).
+        prune_clipboard_store(&mut store, crate::desktop_catalog::now_unix_millis());
         let store = Arc::new(Mutex::new(store));
         let shutdown = Arc::new(AtomicBool::new(false));
         let signal = CaptureSignal::new();
@@ -269,6 +360,31 @@ impl DesktopHooks {
         }
     }
 
+    /// The shared wake token for this controller's hook threads.
+    ///
+    /// `main.rs` pushes one clone into the hidden loop's wake set, so a
+    /// Win+V intercept or a hold/double-tap trigger shows the launcher on
+    /// the press instead of up to one housekeeping interval later. Clones
+    /// are signalled by the same hook threads; see
+    /// [`Self::tap_hotkey_notifiers`] for the chords registered through
+    /// `RegisterHotKey`, which carry their own token.
+    pub fn notify(&self) -> TriggerNotify {
+        self.notify.clone()
+    }
+
+    /// One notifier per registered tap chord (SRCH-07).
+    ///
+    /// A tap is registered with the platform hotkey thread, which signals
+    /// its own token as it queues the trigger, so those chords need one
+    /// wake entry each. Hold-to-show / double-tap chords come from this
+    /// module's pump instead and are covered by [`Self::notify`].
+    pub fn tap_hotkey_notifiers(&self) -> Vec<TriggerNotify> {
+        self.hotkeys
+            .iter()
+            .map(|(_, handle)| handle.notify())
+            .collect()
+    }
+
     // ── Start Menu replacement (CORE-02) ──
 
     /// Toggles the Start Menu replacement hook. Safe on startup and
@@ -310,6 +426,14 @@ impl DesktopHooks {
         match (enabled, self.winv.is_some()) {
             (true, false) => {
                 self.winv = install_win_v_hook(ReplaceWinVOptions::enabled()).ok();
+                // Wake the hidden launcher from the hook thread itself
+                // (CLIP-12): a Win+V press must show Clipboard History on
+                // that press, not on the next housekeeping tick. The handler
+                // runs on the hook thread and only signals a token.
+                if let Some(handle) = &self.winv {
+                    let notify = self.notify.clone();
+                    handle.set_handler(Arc::new(move || notify.signal()));
+                }
             }
             (false, true) => {
                 if let Some(handle) = self.winv.take() {
@@ -446,7 +570,7 @@ impl DesktopHooks {
                 }
             }
         }
-        self.command_hook = CommandHotkeyHook::install(&kept);
+        self.command_hook = CommandHotkeyHook::install(&kept, self.notify.clone());
     }
 
     /// Number of active per-command hotkeys (registered taps plus
@@ -1431,7 +1555,7 @@ impl CommandHotkeyHook {
     /// Lab/dry-run never installs a keyboard hook (AGENTS.md §2.2): the
     /// refusal is recorded as a `SetWindowsHookExW` dry-run line and no
     /// thread, window or hook exists.
-    fn install(bindings: &[CommandHotkey]) -> Option<Self> {
+    fn install(bindings: &[CommandHotkey], notify: TriggerNotify) -> Option<Self> {
         let hook_bindings: Vec<CommandHotkey> = bindings
             .iter()
             .filter(|binding| binding.mode != HotkeyMode::Tap)
@@ -1459,11 +1583,11 @@ impl CommandHotkeyHook {
         }
         #[cfg(windows)]
         {
-            Self::install_windows(hook_bindings)
+            Self::install_windows(hook_bindings, notify)
         }
         #[cfg(not(windows))]
         {
-            let _ = hook_bindings;
+            let _ = (hook_bindings, notify);
             None
         }
     }
@@ -1513,7 +1637,7 @@ impl CommandHotkeyHook {
     /// Spawns the `WH_KEYBOARD_LL` pump and waits for its readiness
     /// handshake.
     #[cfg(windows)]
-    fn install_windows(bindings: Vec<CommandHotkey>) -> Option<Self> {
+    fn install_windows(bindings: Vec<CommandHotkey>, notify: TriggerNotify) -> Option<Self> {
         let (tx, receiver) = mpsc::channel::<CommandHotkeyTrigger>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -1530,6 +1654,7 @@ impl CommandHotkeyHook {
                     thread_shutdown,
                     thread_id_for_thread,
                     ready_tx,
+                    notify,
                 )
             });
         let thread = match spawned {
@@ -1597,6 +1722,9 @@ fn hook_now_ms() -> u64 {
 struct CommandHookState {
     machines: CommandHotkeyMachines,
     triggers: mpsc::Sender<CommandHotkeyTrigger>,
+    /// Signalled after each trigger is queued, so the consumer wakes
+    /// instead of waiting for its next poll tick.
+    notify: TriggerNotify,
 }
 
 #[cfg(windows)]
@@ -1614,6 +1742,7 @@ fn command_hook_thread(
     shutdown: Arc<AtomicBool>,
     thread_id: Arc<AtomicU32>,
     ready_tx: mpsc::Sender<Result<(), String>>,
+    notify: TriggerNotify,
 ) {
     use windows::core::w;
     use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -1666,6 +1795,7 @@ fn command_hook_thread(
         *cell.borrow_mut() = Some(CommandHookState {
             machines: CommandHotkeyMachines::new(&bindings),
             triggers,
+            notify,
         });
     });
     // Hold-to-show needs a clock tick even while the user holds the chord
@@ -1739,6 +1869,7 @@ fn poll_hold_thresholds() {
         if let Some(state) = slot.as_mut() {
             for trigger in state.machines.poll(now_ms) {
                 let _ = state.triggers.send(trigger);
+                state.notify.signal();
             }
         }
     });
@@ -1788,6 +1919,7 @@ unsafe extern "system" fn command_low_level_proc(
         if let Some(state) = slot.as_mut() {
             for trigger in state.machines.feed(event, now_ms) {
                 let _ = state.triggers.send(trigger);
+                state.notify.signal();
             }
         }
     });
@@ -1901,6 +2033,7 @@ struct CaptureSession {
     filter: Option<PrivacyFilter>,
     tracker: SequenceTracker,
     self_writes: Arc<SelfWriteGuard>,
+    prune: PruneSchedule,
 }
 
 impl CaptureSession {
@@ -1909,6 +2042,7 @@ impl CaptureSession {
             filter: PrivacyFilter::with_defaults().ok(),
             tracker: SequenceTracker::default(),
             self_writes,
+            prune: PruneSchedule::new(),
         }
     }
 
@@ -1917,8 +2051,12 @@ impl CaptureSession {
     /// Attribution reads `GetClipboardOwner()` in the same callback the
     /// update arrived in, so the recorded source is the app that *made*
     /// this copy — never whatever window happens to be in front by the
-    /// time the launcher gets to it.
+    /// time the launcher gets to it. Retention pruning rides along here so
+    /// a session prunes even when the hourly `WM_TIMER` could not be armed.
     fn capture_now(&mut self, store: &Mutex<ClipboardStore>) {
+        if self.prune.due() {
+            prune_shared_store(store, crate::desktop_catalog::now_unix_millis());
+        }
         let Some(sequence) = clipboard_sequence_number() else {
             return;
         };
@@ -1947,6 +2085,14 @@ impl CaptureSession {
 /// runs inside the window proc.
 #[cfg(windows)]
 static CLIPBOARD_UPDATE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the capture loop for the hourly retention prune.
+///
+/// Set by `WM_TIMER` in the capture window's proc (which runs on the
+/// capture thread), consumed after `DispatchMessageW` returns, so the
+/// SQLite delete never runs inside the window proc.
+#[cfg(windows)]
+static CLIPBOARD_PRUNE_DUE: AtomicBool = AtomicBool::new(false);
 
 /// The capture thread's message-only window, shared so [`DesktopHooks::close`]
 /// can ask it to shut down from the GPUI thread.
@@ -2028,7 +2174,7 @@ fn run_capture_message_loop(
 ) -> Result<(), ()> {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DestroyWindow, DispatchMessageW, GetMessageW, SetTimer, TranslateMessage, MSG,
     };
 
     let hwnd = create_capture_window()?;
@@ -2052,6 +2198,24 @@ fn run_capture_message_loop(
     // history was running: WM_CLIPBOARDUPDATE only fires on changes, so
     // every message this loop sees is a real copy.
     CLIPBOARD_UPDATE_PENDING.store(false, Ordering::Release);
+    // True hourly retention even when nothing is copied: the timer posts
+    // WM_TIMER to the capture window, which wakes `GetMessageW` and sets
+    // PRUNE_DUE. The window owns the timer, so `DestroyWindow` below
+    // cancels it. A failure here only costs the idle-hour prune (the
+    // capture session still prunes on activity).
+    // SAFETY: `hwnd` is the capture window created on this thread and the
+    // timer is only an id on it; no callback runs on another thread.
+    let timer = unsafe {
+        SetTimer(
+            Some(hwnd),
+            CLIPBOARD_PRUNE_TIMER_ID,
+            CLIPBOARD_PRUNE_INTERVAL.as_millis() as u32,
+            None,
+        )
+    };
+    if timer == 0 {
+        tracing::warn!("clipboard retention timer could not be armed; pruning on capture only");
+    }
     loop {
         if shutdown.load(Ordering::Relaxed) {
             break;
@@ -2067,6 +2231,9 @@ fn run_capture_message_loop(
         unsafe {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
+        }
+        if CLIPBOARD_PRUNE_DUE.swap(false, Ordering::AcqRel) {
+            prune_shared_store(store, crate::desktop_catalog::now_unix_millis());
         }
         if CLIPBOARD_UPDATE_PENDING.swap(false, Ordering::AcqRel) {
             session.capture_now(store);
@@ -2178,10 +2345,16 @@ unsafe extern "system" fn clipboard_update_wndproc(
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+        WM_TIMER,
     };
     match msg {
         WM_CLIPBOARDUPDATE => {
             CLIPBOARD_UPDATE_PENDING.store(true, Ordering::Release);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            // Hourly retention tick (see CLIPBOARD_PRUNE_TIMER_ID).
+            CLIPBOARD_PRUNE_DUE.store(true, Ordering::Release);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -2224,6 +2397,7 @@ fn polling_capture_loop(
 ) {
     let filter = PrivacyFilter::with_defaults().ok();
     let mut tracker = SequenceTracker::default();
+    let mut prune = PruneSchedule::new();
     // Whatever is already on the clipboard when Zug starts is not a copy
     // the user made with history running: mark it inspected so the first
     // poll neither stores it nor attributes it to the current foreground
@@ -2235,6 +2409,11 @@ fn polling_capture_loop(
         signal.wait(CAPTURE_POLL_INTERVAL);
         if shutdown.load(Ordering::Relaxed) {
             break;
+        }
+        // Retention rides along on the poll tick, so an idle session still
+        // prunes hourly without another thread.
+        if prune.due() {
+            prune_shared_store(&store, crate::desktop_catalog::now_unix_millis());
         }
         let Some(sequence) = clipboard_sequence_number() else {
             continue;
@@ -2566,6 +2745,33 @@ mod tests {
             Some("clipboard.db")
         );
         assert!(path.to_string_lossy().contains("Zug"));
+    }
+
+    #[test]
+    fn hook_wake_token_is_shared_and_tap_chords_bring_their_own() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+
+        let mut hooks = DesktopHooks::start();
+        // P1: clones of the token are one counted signal, so the copy the app
+        // loop awaits is woken by whatever hook thread signals it.
+        let loop_copy = hooks.notify();
+        assert!(!loop_copy.is_signalled());
+        hooks.notify().signal();
+        assert!(loop_copy.is_signalled(), "clones share one token");
+        // Win+V and the hold/double-tap pump signal that shared token, so a
+        // lab controller (which registers no chord) needs no extra wake entry.
+        assert!(hooks.tap_hotkey_notifiers().is_empty());
+        hooks.set_command_hotkeys(vec![CommandHotkey::tap(
+            "toggle-hdr",
+            zug_platform::hotkey::HotkeyDef::launcher_default(),
+        )]);
+        assert!(
+            hooks.tap_hotkey_notifiers().is_empty(),
+            "lab registers no handle, so no tap chord has a notifier"
+        );
+        hooks.close();
+        restore_dry_run(prior_flag);
     }
 
     #[test]
@@ -3114,5 +3320,52 @@ mod tests {
         hold_tick(&hook, &mut dispatched, &mut visible);
         assert_eq!(dispatched, vec!["hold-b".to_owned()]);
         assert!(!visible);
+    }
+
+    // ── Retention pruning (CLIP-03 / CLIP-08) ──
+
+    fn text_item(text: &str, captured_at_ms: i64) -> zug_clip::item::ClipboardItem {
+        zug_clip::item::build_item(
+            vec![zug_clip::item::FormatBlob::new(
+                zug_clip::item::FORMAT_UNICODE_TEXT,
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )],
+            "Arc",
+            captured_at_ms,
+        )
+        .expect("item")
+    }
+
+    #[test]
+    fn retention_prune_drops_expired_items_and_keeps_pinned_ones() {
+        let day_ms: i64 = 86_400_000;
+        let now_ms: i64 = 1_700_000_000_000;
+        let mut store = ClipboardStore::in_memory().expect("store");
+        let stale = text_item("stale", now_ms - 91 * day_ms);
+        let fresh = text_item("fresh", now_ms - day_ms);
+        let pinned = text_item("pinned", now_ms - 200 * day_ms);
+        store.insert(&stale).expect("stale");
+        store.insert(&fresh).expect("fresh");
+        store.insert(&pinned).expect("pinned");
+        assert!(store.set_pinned(&pinned.id, true).expect("pin"));
+
+        assert_eq!(prune_clipboard_store(&mut store, now_ms), 1);
+        assert_eq!(store.count(), Ok(2));
+        assert!(store.get(&stale.id).expect("get stale").is_none());
+        assert!(store.get(&fresh.id).expect("get fresh").is_some());
+        assert!(store.get(&pinned.id).expect("get pinned").is_some());
+
+        // A second pass has nothing left to do.
+        assert_eq!(prune_clipboard_store(&mut store, now_ms), 0);
+    }
+
+    #[test]
+    fn prune_schedule_runs_hourly_not_on_every_wakeup() {
+        let mut schedule = PruneSchedule::new();
+        assert!(!schedule.due(), "a fresh schedule is not due immediately");
+        // Rewind the deadline to simulate an hour passing.
+        schedule.next = Instant::now() - Duration::from_millis(1);
+        assert!(schedule.due());
+        assert!(!schedule.due(), "the deadline advances after a prune");
     }
 }

@@ -1,0 +1,188 @@
+# Tag-driven Windows release for Zug Launcher.
+#
+# Mirrors scripts/build-release.ps1 so the asset names the in-app updater looks
+# for (crates/zug-app/src/update.rs, `select_windows_asset`) are exactly what a
+# release publishes:
+#
+#   Zug-Setup-<tag>-win64.exe          single-click installer (zug-setup.exe
+#                                      with the payload zip embedded)
+#   Zug-<tag>-win64-portable.zip       zug.exe, zug-indexer.exe, zug.ico, README.md
+#   SHA256SUMS.txt                     SHA-256 of both artifacts
+#
+# Pushed tag v0.2.0 -> "Zug v0.2.0". The same workflow runs on demand
+# (workflow_dispatch) - it then builds the artifact set and uploads it as a
+# workflow artifact without creating a release.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-release:
+    name: Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-release
+
+      - name: Derive the release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'
+          } else {
+            $tag = 'v' + (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' |
+              Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "release tags must be vMAJOR.MINOR.PATCH (got '$tag'); the in-app updater ignores pre-releases"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
+
+      - name: Build zug.exe + zug-indexer.exe (release)
+        run: |
+          cargo build --release -p zug-app
+          cargo build --release -p zug-index --bin zug-indexer
+
+      - name: Package the release artifacts
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDir = Join-Path $PWD 'target/release'
+          $distDir = Join-Path $PWD 'dist'
+          $payloadZip = Join-Path $releaseDir 'zug-payload.zip'
+          $zugExe = Join-Path $releaseDir 'zug.exe'
+          $indexerExe = Join-Path $releaseDir 'zug-indexer.exe'
+          $iconPath = Join-Path $PWD 'assets/zug.ico'
+          $readmePath = Join-Path $PWD 'README.md'
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          # 1. The payload zug-setup.exe embeds (same three files as
+          #    scripts/build-release.ps1), then the installer built around it.
+          Remove-Item -Force $payloadZip -ErrorAction SilentlyContinue
+          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath) -DestinationPath $payloadZip -Force
+          $env:ZUG_SETUP_PAYLOAD = (Resolve-Path $payloadZip).Path
+          cargo build --release -p zug-setup
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p zug-setup failed" }
+
+          $setupExe = Join-Path $distDir "Zug-Setup-$env:TAG-win64.exe"
+          $portableZip = Join-Path $distDir "Zug-$env:TAG-win64-portable.zip"
+
+          # 2. Installer + portable archive (zug.exe + zug-indexer.exe + icon + README).
+          Copy-Item (Join-Path $releaseDir 'zug-setup.exe') $setupExe -Force
+          Remove-Item -Force $portableZip -ErrorAction SilentlyContinue
+          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath, $readmePath) -DestinationPath $portableZip -Force
+
+          # 3. Checksums, plus the bare zug.exe so the updater's raw-exe
+          #    fallback has something to swap in.
+          $checksumLines = @($setupExe, $portableZip) | ForEach-Object {
+            $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "{0}  {1}" -f $hash, (Split-Path $_ -Leaf)
+          }
+          $checksumLines | Set-Content (Join-Path $distDir 'SHA256SUMS.txt') -Encoding utf8
+          Copy-Item $zugExe (Join-Path $distDir 'zug.exe') -Force
+
+          Get-ChildItem $distDir | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload the release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zug-windows-${{ steps.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the GitHub release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $distDir = Join-Path $PWD 'dist'
+
+          # Release notes: the tag's section from CHANGELOG.md when there is
+          # one, otherwise a short generated body.
+          $notesPath = Join-Path $PWD 'release-notes.md'
+          $notes = ''
+          if (Test-Path (Join-Path $PWD 'CHANGELOG.md')) {
+            $changelog = Get-Content -Path (Join-Path $PWD 'CHANGELOG.md') -Raw
+            $pattern = "(?ms)^##\s*\[?$([regex]::Escape($env:TAG))\]?.*?$(?=^##\s|\z)"
+            $match = [regex]::Match($changelog, $pattern)
+            if ($match.Success) { $notes = $match.Value.Trim() }
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $lines = @(
+              "Zug Launcher $env:TAG (Windows x64, no admin required).",
+              '',
+              "- Zug-Setup-$env:TAG-win64.exe - per-user installer, no UAC.",
+              "- Zug-$env:TAG-win64-portable.zip - unpack and run zug.exe.",
+              '- SHA256SUMS.txt - SHA-256 of both artifacts.',
+              '- zug.exe - the bare launcher binary.',
+              '',
+              'Existing installs update through **Check for Updates** (GitHub Releases updater).'
+            )
+            $notes = $lines -join "`n"
+          }
+          $notes | Set-Content -Path $notesPath -Encoding utf8
+
+          # Idempotent: rerunning a partially failed job updates the release.
+          $existing = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existing)) {
+            gh release edit $env:TAG --repo $env:GITHUB_REPOSITORY --title "Zug $env:TAG" --notes-file $notesPath --latest
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+            gh release upload $env:TAG --repo $env:GITHUB_REPOSITORY `
+              "$distDir/Zug-Setup-$env:TAG-win64.exe" `
+              "$distDir/Zug-$env:TAG-win64-portable.zip" `
+              "$distDir/SHA256SUMS.txt" `
+              "$distDir/zug.exe" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+            gh release create $env:TAG --repo $env:GITHUB_REPOSITORY --title "Zug $env:TAG" --notes-file $notesPath --latest `
+              "$distDir/Zug-Setup-$env:TAG-win64.exe" `
+              "$distDir/Zug-$env:TAG-win64-portable.zip" `
+              "$distDir/SHA256SUMS.txt" `
+              "$distDir/zug.exe"
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
+
+      - name: Verify the published release (what the in-app updater sees)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.version.outputs.tag }}'
+          $json = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
+          if ($json.tag_name -ne $tag) { throw "latest release is $($json.tag_name), expected $tag" }
+          if ($json.draft -or $json.prerelease) { throw 'the latest release must be published and stable' }
+          $names = $json.assets | ForEach-Object { $_.name }
+          foreach ($expected in @("Zug-Setup-$tag-win64.exe", "Zug-$tag-win64-portable.zip", 'SHA256SUMS.txt', 'zug.exe')) {
+            if ($names -notcontains $expected) { throw "release is missing $expected" }
+          }
+          "release $tag published with $($names -join ', ')"

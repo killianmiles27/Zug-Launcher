@@ -15,16 +15,39 @@
 //! waiting for the SRCH-* GPUI views. A future GPUI view will replace the
 //! projection, but the [`LayoutNode`] contract stays the same.
 //!
+//! Geometry mirrors the real views, not a private grid:
+//!
+//! * the launcher tree follows `crates/zug-app/src/ui_root.rs`
+//!   (`root_shell` → 56 px `search_bar`, 1 px divider, `result_list`, 40 px
+//!   footer) — full-width chrome, rows at the 40 px `row_height` pitch with
+//!   no gutter, one inline line per row (title + subtitle + right-aligned
+//!   type tag);
+//! * `snapshot.actions_open` appends the `Ctrl+K` panel as an `overlay`
+//!   node (320 px card, right 12 px, `footer_height + 8` from the bottom),
+//!   matching `crates/zug-app/src/ui_actions.rs`;
+//! * a Settings screen replaces the launcher tree with the 208 px rail +
+//!   content pane + footer of `crates/zug-app/src/settings.rs`.
+//!
+//! **Settings state.** [`StateSnapshot`](crate::state::StateSnapshot) has no
+//! `settings_open` field yet (`crates/zug-lab/src/state.rs` is outside the
+//! harness' owned paths), so [`settings_page`] derives it from the recorded
+//! events exactly the way `LauncherView` reacts to them: `ctrl+,`,
+//! `open-settings`, or a `settings:<page>` deep link opens Settings and a
+//! later `esc` closes it. When the state grows the real field, only that
+//! function changes.
+//!
 //! All colors, sizes and geometry below mirror
 //! `docs/spec/design-tokens.toml` verbatim. Each colored node carries a
 //! `token_source` (`"color.text_primary"`, …) naming the token it came
 //! from, and the unit test `builder_colors_match_token_file` embeds that
 //! file and fails when a mirror drifts. `xtask ui-lint` enforces the same
-//! property on every dump, so a stale mirror can never land silently.
+//! property on every dump and also resolves each `token_source` through the
+//! `[color_dark]` table, so a dark-theme contrast regression is caught even
+//! though this projection mirrors the light `[color]` values literally.
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::StateSnapshot;
+use crate::state::{Row, StateSnapshot};
 
 /// Logical-pixel rectangle. Coordinates are relative to the window origin
 /// (the root node sits at `0, 0`).
@@ -113,6 +136,12 @@ pub struct LayoutNode {
     /// Icon name for icon slots (`"app:toggle-hdr"`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The node is painted out of flow (an absolutely positioned overlay
+    /// such as the `Ctrl+K` action panel). ui-lint `overlap` only compares
+    /// in-flow siblings, so an overlay may cover the list it floats over
+    /// without being reported as a broken layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay: bool,
     /// Absolute text baseline in logical px (window origin). ui-lint
     /// `baseline` compares the offset `baseline_y - bounds.y` within each
     /// role so aligned rows spaced by the row pitch still pass.
@@ -150,6 +179,7 @@ impl LayoutNode {
             hit_target: false,
             icon_slot: false,
             icon: None,
+            overlay: false,
             baseline_y: None,
             token_source: None,
             background_token_source: None,
@@ -182,8 +212,10 @@ pub const TOKEN_ROW_ICON: f32 = 20.0;
 pub const TOKEN_MIN_HIT_TARGET: f32 = 24.0;
 pub const TOKEN_FONT_FAMILY: &str = "Archivo";
 pub const TOKEN_PLACEHOLDER: &str = "Search for apps and commands…";
-// Mirrors `[color]` in `docs/spec/design-tokens.toml` (Zug Crisp Ice / Midnight Blue tokens).
+// Mirrors `[color]` in `docs/spec/design-tokens.toml` (Zug Crisp Ice light
+// tokens; `[color_dark]` is resolved by `xtask ui-lint` from these names).
 pub const TOKEN_COLOR_WINDOW_TINT: &str = "#F4F7FCFF";
+pub const TOKEN_COLOR_DIVIDER: &str = "#D3DFEEFF";
 pub const TOKEN_COLOR_ACCENT: &str = "#1D4ED8FF";
 pub const TOKEN_COLOR_ACCENT_SOFT: &str = "#2563EB18";
 pub const TOKEN_COLOR_ROW_HOVER: &str = "#E6EDF7FF";
@@ -193,90 +225,195 @@ pub const TOKEN_COLOR_TEXT_TERTIARY: &str = "#475569FF";
 pub const TOKEN_COLOR_TAG_BG: &str = "#E4ECF7FF";
 pub const TOKEN_COLOR_TAG_TEXT: &str = "#1D4ED8FF";
 
-// Geometry inside the window (logical px). Window padding and every gap
-// take `layout.spacing` values (4/8/12/16/24), so the dump stays on the
-// lint grid by construction.
-const WINDOW_PAD: f32 = 12.0;
-const LIST_TOP_GAP: f32 = 12.0;
-const ROW_GAP: f32 = 4.0;
+// Geometry inside the window (logical px), mirroring
+// `crates/zug-app/src/ui_root.rs`. Every pad/gap is a `layout.spacing` value
+// (4/8/12/16/24), so the dump stays on the lint grid by construction.
+/// 1 px hairline: `glass::hairline_thickness() == spacing[0] / lint.grid`.
+const HAIRLINE: f32 = 1.0;
+/// `search_bar` `.px(px(layout.spacing[3]))`.
+const SEARCH_PAD_X: f32 = 16.0;
+/// `result_list` `.px(px(layout.spacing[1]))`.
+const LIST_PAD_X: f32 = 8.0;
+/// `result_list` `.py(px(layout.spacing[0]))`.
+const LIST_PAD_Y: f32 = 4.0;
+/// `result_row` `.px(px(layout.spacing[2]))`.
+const ROW_PAD_X: f32 = 12.0;
+/// `section_header` line box.
 const HEADER_HEIGHT: f32 = 20.0;
+/// `footer` `.px(px(layout.spacing[3]))`.
+const FOOTER_PAD_X: f32 = 16.0;
+/// `result_list` has `.gap(px(0.0))`: rows stack at the 40 px row pitch.
+const ROW_GAP: f32 = 0.0;
+/// Settings rail width (`settings.rs::SIDEBAR_WIDTH`).
+const SETTINGS_RAIL: f32 = 208.0;
+/// Settings sidebar rows: 32 px high, 2 px apart (`settings.rs`).
+const SETTINGS_NAV_PITCH: f32 = 34.0;
+
+/// The nine pages `settings.rs::VISIBLE_SETTINGS_PAGES` shows in the rail
+/// (`SettingsPage::title()` labels).
+const SETTINGS_PAGES: [&str; 9] = [
+    "General",
+    "Launcher",
+    "AI",
+    "Shortcuts",
+    "Keyboard",
+    "Applications",
+    "Cloud Sync",
+    "Advanced",
+    "About",
+];
+
+/// Approximate advance width of `text` at `size` px in Archivo (mean glyph
+/// advance ≈ 0.62 em). The dump has no text shaper; this models the width
+/// so sibling bounds stay disjoint and truncation is reported honestly.
+fn text_width(text: &str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * 0.62
+}
+
+/// The Settings page the recorded events put the launcher on, if any.
+///
+/// `StateSnapshot` has no `settings_open` field (see the module docs), so
+/// this mirrors `LauncherView`'s reaction to the same events.
+fn settings_page(snapshot: &StateSnapshot) -> Option<String> {
+    let mut page: Option<String> = None;
+    for event in &snapshot.events {
+        match (event.kind.as_str(), event.detail.as_str()) {
+            ("key", "ctrl+,") | ("action", "open-settings") | ("action", "settings") => {
+                page = Some("General".to_owned());
+            }
+            ("action", detail) => {
+                if let Some(slug) = detail.strip_prefix("settings:") {
+                    page = Some(page_title(slug));
+                }
+            }
+            ("key", "esc" | "escape") => page = None,
+            _ => {}
+        }
+    }
+    page
+}
+
+/// `"cloud-sync"` → `"Cloud Sync"` for the Settings H1 (the labels of
+/// `SettingsPage::title()`; only `ai` is not plain title case).
+fn page_title(slug: &str) -> String {
+    let slug = slug.trim().to_ascii_lowercase();
+    if slug == "ai" {
+        return "AI".to_owned();
+    }
+    let words: Vec<String> = slug
+        .split(['-', '_', ' '])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        "General".to_owned()
+    } else {
+        words.join(" ")
+    }
+}
 
 /// Projects `snapshot` onto the token window tree. A closed launcher
 /// (`visible == false`) dumps as the bare window: none of its children
 /// exist on screen, so only the root is returned.
 pub fn build_layout(snapshot: &StateSnapshot) -> LayoutNode {
-    let window = LayoutNode::leaf(
-        "window",
-        Bounds::new(0.0, 0.0, TOKEN_WINDOW_WIDTH, TOKEN_WINDOW_HEIGHT),
-    );
     let window = LayoutNode {
         background: Some(TOKEN_COLOR_WINDOW_TINT.to_owned()),
         background_token_source: Some("color.window_tint".to_owned()),
-        padding: Some([WINDOW_PAD, WINDOW_PAD, WINDOW_PAD, WINDOW_PAD]),
-        children: Vec::new(),
-        ..window
+        ..LayoutNode::leaf(
+            "window",
+            Bounds::new(0.0, 0.0, TOKEN_WINDOW_WIDTH, TOKEN_WINDOW_HEIGHT),
+        )
     };
     if !snapshot.visible {
         return window;
     }
 
-    let inner_w = TOKEN_WINDOW_WIDTH - WINDOW_PAD * 2.0;
-    let search = build_search(snapshot, inner_w);
-    let list = build_list(snapshot, inner_w);
-    let footer = build_footer(snapshot, inner_w);
+    // Settings owns the whole window while it is open: the launcher list is
+    // not on screen (settings.rs::settings_shell).
+    if let Some(page) = settings_page(snapshot) {
+        return LayoutNode {
+            children: vec![
+                build_settings_sidebar(&page),
+                build_settings_pane(&page),
+                build_settings_divider(),
+                build_settings_footer(),
+            ],
+            ..window
+        };
+    }
 
+    let mut children = vec![
+        build_search(snapshot),
+        build_divider(),
+        build_list(snapshot),
+        build_footer(snapshot),
+    ];
+    if snapshot.actions_open {
+        children.push(build_action_panel(snapshot));
+    }
+    LayoutNode { children, ..window }
+}
+
+/// The 1 px rule between the search bar and the list (`ui_root::divider`).
+fn build_divider() -> LayoutNode {
+    let bounds = Bounds::new(0.0, TOKEN_SEARCH_BAR_HEIGHT, TOKEN_WINDOW_WIDTH, HAIRLINE);
     LayoutNode {
-        children: vec![search, list, footer],
-        ..window
+        background: Some(TOKEN_COLOR_DIVIDER.to_owned()),
+        background_token_source: Some("color.divider".to_owned()),
+        ..LayoutNode::leaf("divider", bounds)
     }
 }
 
-fn build_search(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
-    let x = WINDOW_PAD;
-    let y = WINDOW_PAD;
-    let bounds = Bounds::new(x, y, inner_w, TOKEN_SEARCH_BAR_HEIGHT);
+fn build_search(snapshot: &StateSnapshot) -> LayoutNode {
+    let bounds = Bounds::new(0.0, 0.0, TOKEN_WINDOW_WIDTH, TOKEN_SEARCH_BAR_HEIGHT);
     let input_text = if snapshot.query.is_empty() {
         TOKEN_PLACEHOLDER.to_owned()
     } else {
         snapshot.query.clone()
     };
-    // Sibling geometry (search-icon 24..44, input 56..556, hint 600..720)
-    // keeps every sibling disjoint, so the overlap rule stays quiet.
-    let icon_bounds = Bounds::new(x + 12.0, y + 18.0, TOKEN_ROW_ICON, TOKEN_ROW_ICON);
+    // `ui_root::search_bar`: logo + gap(12) + input row + right-aligned
+    // `Quick AI  Tab` hint of `logo_size * 5 + spacing[1]` = 108 px.
+    let hint_width = TOKEN_ROW_ICON * 5.0 + 8.0;
+    let icon_bounds = Bounds::new(SEARCH_PAD_X, 18.0, TOKEN_ROW_ICON, TOKEN_ROW_ICON);
     let icon = LayoutNode {
-        role: "search-icon".to_owned(),
-        bounds: icon_bounds,
         icon: Some("logo".to_owned()),
         color: Some(TOKEN_COLOR_ACCENT.to_owned()),
         token_source: Some("color.accent".to_owned()),
         ..LayoutNode::leaf("search-icon", icon_bounds)
     };
-    let input_bounds = Bounds::new(x + 44.0, y + 16.0, 500.0, 24.0);
-    let input = LayoutNode {
-        role: "search-input".to_owned(),
-        bounds: input_bounds,
-        text: Some(input_text),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 17.0, 500)),
-        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
-        token_source: Some("color.text_primary".to_owned()),
-        baseline_y: Some(y + 34.0),
-        ..LayoutNode::leaf("search-input", input_bounds)
-    };
-    let hint_bounds = Bounds::new(x + inner_w - 132.0, y + 18.0, 120.0, 20.0);
+    let hint_bounds = Bounds::new(
+        TOKEN_WINDOW_WIDTH - SEARCH_PAD_X - hint_width,
+        18.0,
+        hint_width,
+        20.0,
+    );
     let hint = LayoutNode {
-        role: "quick-ai-hint".to_owned(),
-        bounds: hint_bounds,
         text: Some("Quick AI  Tab".to_owned()),
         font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
+        baseline_y: Some(18.0 + 15.0),
         ..LayoutNode::leaf("quick-ai-hint", hint_bounds)
     };
+    let input_x = SEARCH_PAD_X + TOKEN_ROW_ICON + 12.0;
+    let input_bounds = Bounds::new(input_x, 16.0, hint_bounds.x - 12.0 - input_x, 24.0);
+    let input = LayoutNode {
+        text: Some(input_text),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 17.0, 500)),
+        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+        token_source: Some("color.text_primary".to_owned()),
+        baseline_y: Some(16.0 + 18.0),
+        ..LayoutNode::leaf("search-input", input_bounds)
+    };
     LayoutNode {
-        role: "search-bar".to_owned(),
-        bounds,
         hit_target: true,
-        padding: Some([8.0, 8.0, 8.0, 8.0]),
+        padding: Some([16.0, 16.0, 16.0, 16.0]),
         background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
         background_token_source: Some("color.row_hover".to_owned()),
         children: vec![icon, input, hint],
@@ -284,23 +421,27 @@ fn build_search(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
     }
 }
 
-fn build_list(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
-    let x = WINDOW_PAD;
-    let y = WINDOW_PAD + TOKEN_SEARCH_BAR_HEIGHT + LIST_TOP_GAP;
-    let footer_y = TOKEN_WINDOW_HEIGHT - WINDOW_PAD - TOKEN_FOOTER_HEIGHT;
-    let height = (footer_y - WINDOW_PAD - y).max(HEADER_HEIGHT);
-    let bounds = Bounds::new(x, y, inner_w, height);
-
+fn build_list(snapshot: &StateSnapshot) -> LayoutNode {
+    let y = TOKEN_SEARCH_BAR_HEIGHT + HAIRLINE;
+    let height = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT - y;
+    let bounds = Bounds::new(0.0, y, TOKEN_WINDOW_WIDTH, height);
+    let inner_w = TOKEN_WINDOW_WIDTH - LIST_PAD_X * 2.0;
     let mut children = Vec::new();
-    let header_bounds = Bounds::new(x + 4.0, y + 4.0, inner_w - 8.0, HEADER_HEIGHT);
+
+    // `ui_root::section_header`: list px(8) + header px(12) == the x = 20 rail
+    // the row icons sit on.
+    let header_bounds = Bounds::new(
+        LIST_PAD_X + 12.0,
+        y + LIST_PAD_Y,
+        inner_w - 24.0,
+        HEADER_HEIGHT,
+    );
     let section_title = snapshot
         .sections
         .first()
         .map(|section| section.title.clone())
         .unwrap_or_else(|| "Commands".to_owned());
     children.push(LayoutNode {
-        role: "section-header".to_owned(),
-        bounds: header_bounds,
         text: Some(section_title),
         font: Some(Font::new(TOKEN_FONT_FAMILY, 11.5, 600)),
         color: Some(TOKEN_COLOR_TEXT_TERTIARY.to_owned()),
@@ -309,128 +450,559 @@ fn build_list(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
         ..LayoutNode::leaf("section-header", header_bounds)
     });
 
-    let first_row_y = y + 4.0 + HEADER_HEIGHT + ROW_GAP;
+    // Only rows inside the list viewport are painted; the real list scrolls
+    // the rest, so a long catalog must not report rows below the window.
+    let first_row_y = header_bounds.bottom();
+    let viewport_bottom = bounds.bottom() - LIST_PAD_Y;
     for (index, row) in snapshot.rows.iter().enumerate() {
         let row_y = first_row_y + index as f32 * (TOKEN_ROW_HEIGHT + ROW_GAP);
-        let row_bounds = Bounds::new(x, row_y, inner_w, TOKEN_ROW_HEIGHT);
-        let selected = index == snapshot.selection;
-        let background = selected.then(|| TOKEN_COLOR_ACCENT_SOFT.to_owned());
-        let background_token_source = selected.then(|| "color.accent_soft".to_owned());
-
-        let icon_bounds = Bounds::new(x + 8.0, row_y + 10.0, TOKEN_ROW_ICON, TOKEN_ROW_ICON);
-        let icon_node = LayoutNode {
-            role: "row-icon".to_owned(),
-            bounds: icon_bounds,
-            icon_slot: true,
-            icon: Some(format!("app:{}", row.id)),
-            color: Some(TOKEN_COLOR_ACCENT.to_owned()),
-            token_source: Some("color.accent".to_owned()),
-            ..LayoutNode::leaf("row-icon", icon_bounds)
-        };
-        let title_bounds = Bounds::new(x + 36.0, row_y + 2.0, 400.0, 18.0);
-        let title_node = LayoutNode {
-            role: "row-title".to_owned(),
-            bounds: title_bounds,
-            text: Some(row.title.clone()),
-            font: Some(Font::new(TOKEN_FONT_FAMILY, 14.0, 600)),
-            color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
-            token_source: Some("color.text_primary".to_owned()),
-            truncatable: true,
-            baseline_y: Some(title_bounds.y + 15.0),
-            ..LayoutNode::leaf("row-title", title_bounds)
-        };
-        let subtitle_bounds = Bounds::new(x + 36.0, row_y + 22.0, 400.0, 14.0);
-        // A selected row sits on `accent_soft`; `text_secondary` measures
-        // 4.19:1 over that tint in Birch Paper, so the highlighted row promotes
-        // its subtitle to `text_primary` (13.4:1) to keep WCAG AA. Unselected
-        // rows keep the muted subtitle.
-        let (subtitle_color, subtitle_source) = if selected {
-            (TOKEN_COLOR_TEXT_PRIMARY, "color.text_primary")
-        } else {
-            (TOKEN_COLOR_TEXT_SECONDARY, "color.text_secondary")
-        };
-        let subtitle_node = LayoutNode {
-            role: "row-subtitle".to_owned(),
-            bounds: subtitle_bounds,
-            text: Some(row.subtitle.clone()),
-            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
-            color: Some(subtitle_color.to_owned()),
-            token_source: Some(subtitle_source.to_owned()),
-            truncatable: true,
-            baseline_y: Some(subtitle_bounds.y + 12.0),
-            ..LayoutNode::leaf("row-subtitle", subtitle_bounds)
-        };
-        let tag_bounds = Bounds::new(x + inner_w - 72.0, row_y + 10.0, 60.0, 20.0);
-        let tag_node = LayoutNode {
-            role: "row-tag".to_owned(),
-            bounds: tag_bounds,
-            text: Some(row.tag.clone()),
-            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
-            color: Some(TOKEN_COLOR_TAG_TEXT.to_owned()),
-            background: Some(TOKEN_COLOR_TAG_BG.to_owned()),
-            token_source: Some("color.tag_text".to_owned()),
-            background_token_source: Some("color.tag_bg".to_owned()),
-            baseline_y: Some(tag_bounds.y + 14.0),
-            ..LayoutNode::leaf("row-tag", tag_bounds)
-        };
-
-        children.push(LayoutNode {
-            role: "row".to_owned(),
-            bounds: row_bounds,
-            hit_target: true,
-            padding: Some([4.0, 8.0, 4.0, 8.0]),
-            background,
-            background_token_source,
-            children: vec![icon_node, title_node, subtitle_node, tag_node],
-            ..LayoutNode::leaf("row", row_bounds)
-        });
+        if row_y + TOKEN_ROW_HEIGHT > viewport_bottom + 0.01 {
+            break;
+        }
+        children.push(build_row(row, index, row_y, inner_w, snapshot.selection));
     }
 
     LayoutNode {
-        role: "list".to_owned(),
-        bounds,
-        padding: Some([4.0, 4.0, 4.0, 4.0]),
+        padding: Some([LIST_PAD_Y, LIST_PAD_X, LIST_PAD_Y, LIST_PAD_X]),
         children,
         ..LayoutNode::leaf("list", bounds)
     }
 }
 
-fn build_footer(snapshot: &StateSnapshot, inner_w: f32) -> LayoutNode {
-    let x = WINDOW_PAD;
-    let y = TOKEN_WINDOW_HEIGHT - WINDOW_PAD - TOKEN_FOOTER_HEIGHT;
-    let bounds = Bounds::new(x, y, inner_w, TOKEN_FOOTER_HEIGHT);
+/// One `ui_root::result_row`: a 40 px rounded pill with the icon, the inline
+/// title + subtitle line and the right-aligned type tag.
+fn build_row(row: &Row, index: usize, row_y: f32, inner_w: f32, selection: usize) -> LayoutNode {
+    let row_bounds = Bounds::new(LIST_PAD_X, row_y, inner_w, TOKEN_ROW_HEIGHT);
+    let selected = index == selection;
+    let background = selected.then(|| TOKEN_COLOR_ACCENT_SOFT.to_owned());
+    let background_token_source = selected.then(|| "color.accent_soft".to_owned());
+
+    let icon_bounds = Bounds::new(
+        row_bounds.x + ROW_PAD_X,
+        row_y + (TOKEN_ROW_HEIGHT - TOKEN_ROW_ICON) / 2.0,
+        TOKEN_ROW_ICON,
+        TOKEN_ROW_ICON,
+    );
+    let icon = LayoutNode {
+        icon_slot: true,
+        icon: Some(format!("app:{}", row.id)),
+        color: Some(TOKEN_COLOR_ACCENT.to_owned()),
+        token_source: Some("color.accent".to_owned()),
+        ..LayoutNode::leaf("row-icon", icon_bounds)
+    };
+
+    // The type tag is a right-aligned text column, not a chip: its box is
+    // the modelled text width, pinned to the row's right padding.
+    let tag_label = row.tag.clone();
+    let tag_width = text_width(&tag_label, 12.0).clamp(48.0, 96.0);
+    let tag_bounds = Bounds::new(
+        row_bounds.right() - ROW_PAD_X - tag_width,
+        row_y + 11.0,
+        tag_width,
+        18.0,
+    );
+    let tag = LayoutNode {
+        text: Some(tag_label),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
+        color: Some(
+            if selected {
+                TOKEN_COLOR_TEXT_PRIMARY
+            } else {
+                TOKEN_COLOR_TEXT_SECONDARY
+            }
+            .to_owned(),
+        ),
+        token_source: Some(
+            if selected {
+                "color.text_primary"
+            } else {
+                "color.text_secondary"
+            }
+            .to_owned(),
+        ),
+        baseline_y: Some(row_y + 26.0),
+        ..LayoutNode::leaf("row-tag", tag_bounds)
+    };
+
+    // Title and subtitle share one line (`result_middle`), so the subtitle
+    // starts after the modelled title width and both baselines coincide.
+    let text_x = row_bounds.x + ROW_PAD_X + TOKEN_ROW_ICON + 12.0;
+    let text_budget = (tag_bounds.x - 12.0 - text_x).max(0.0);
+    let title_measured = text_width(&row.title, 14.0);
+    let title_width = title_measured.min((text_budget * 0.6).max(0.0));
+    let title_bounds = Bounds::new(text_x, row_y + 11.0, title_width, 18.0);
+    let title = LayoutNode {
+        text: Some(row.title.clone()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 14.0, 600)),
+        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+        token_source: Some("color.text_primary".to_owned()),
+        truncated: title_measured > title_width + 0.5,
+        truncatable: true,
+        baseline_y: Some(row_y + 26.0),
+        ..LayoutNode::leaf("row-title", title_bounds)
+    };
+    let subtitle_x = title_bounds.right() + 8.0;
+    let subtitle_measured = text_width(&row.subtitle, 12.5);
+    let subtitle_width = subtitle_measured.min((text_budget - title_width - 8.0).max(0.0));
+    // A selected row sits on `accent_soft`; `text_secondary` is the muted
+    // ink, so the highlight promotes its subtitle to `text_primary`.
+    let (subtitle_color, subtitle_source) = if selected {
+        (TOKEN_COLOR_TEXT_PRIMARY, "color.text_primary")
+    } else {
+        (TOKEN_COLOR_TEXT_SECONDARY, "color.text_secondary")
+    };
+    let subtitle_bounds = Bounds::new(subtitle_x, row_y + 13.0, subtitle_width, 14.0);
+    let subtitle = LayoutNode {
+        text: Some(row.subtitle.clone()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+        color: Some(subtitle_color.to_owned()),
+        token_source: Some(subtitle_source.to_owned()),
+        truncated: subtitle_measured > subtitle_width + 0.5,
+        truncatable: true,
+        baseline_y: Some(row_y + 26.0),
+        ..LayoutNode::leaf("row-subtitle", subtitle_bounds)
+    };
+
+    LayoutNode {
+        hit_target: true,
+        padding: Some([0.0, ROW_PAD_X, 0.0, ROW_PAD_X]),
+        background,
+        background_token_source,
+        children: vec![icon, title, subtitle, tag],
+        ..LayoutNode::leaf("row", row_bounds)
+    }
+}
+
+fn build_footer(snapshot: &StateSnapshot) -> LayoutNode {
+    let y = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT;
+    let bounds = Bounds::new(0.0, y, TOKEN_WINDOW_WIDTH, TOKEN_FOOTER_HEIGHT);
     let context = snapshot
         .toasts
         .last()
         .map(|toast| toast.message.clone())
         .unwrap_or_else(|| "Ready".to_owned());
-    let left_bounds = Bounds::new(x + 4.0, y + 10.0, 300.0, 20.0);
-    let right_bounds = Bounds::new(x + inner_w - 274.0, y + 10.0, 270.0, 20.0);
+    // `ui_root::footer`: the 16 px logo, `spacing[1]` gap, then the toast
+    // text (max 320 px); the key hints are right-aligned on `spacing[3]`.
+    let left_bounds = Bounds::new(FOOTER_PAD_X + 16.0 + 8.0, y + 10.0, 320.0, 20.0);
     let left = LayoutNode {
-        role: "footer-context".to_owned(),
-        bounds: left_bounds,
         text: Some(context),
         font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
         truncatable: true,
+        baseline_y: Some(left_bounds.y + 14.0),
         ..LayoutNode::leaf("footer-context", left_bounds)
     };
+    let right_width = 250.0;
+    let right_bounds = Bounds::new(
+        TOKEN_WINDOW_WIDTH - FOOTER_PAD_X - right_width,
+        y + 10.0,
+        right_width,
+        20.0,
+    );
     let right = LayoutNode {
-        role: "footer-actions".to_owned(),
-        bounds: right_bounds,
-        text: Some("↵ | Actions Ctrl K".to_owned()),
+        text: Some("Open  Enter   Actions  Ctrl K".to_owned()),
         font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
+        baseline_y: Some(right_bounds.y + 14.0),
         ..LayoutNode::leaf("footer-actions", right_bounds)
     };
     LayoutNode {
-        role: "footer".to_owned(),
-        bounds,
         hit_target: true,
+        // The real footer centres its rows (`items_center`) and only pads
+        // horizontally; vertical padding would leave the 4 px grid.
+        padding: Some([0.0, FOOTER_PAD_X, 0.0, FOOTER_PAD_X]),
+        background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
+        background_token_source: Some("color.row_hover".to_owned()),
         children: vec![left, right],
         ..LayoutNode::leaf("footer", bounds)
+    }
+}
+
+/// The `Ctrl+K` action panel (`ui_actions::action_panel_selected`): a 320 px
+/// card, 12 px from the right edge and `footer_height + 8` from the bottom.
+///
+/// The lab state has no action model (no `zug-search` dependency), so the
+/// four rows are the generic Raycast projection — the header names the real
+/// selected row, the rows are labelled as a projection. The node is an
+/// `overlay`: it floats over the list instead of joining its flow.
+fn build_action_panel(snapshot: &StateSnapshot) -> LayoutNode {
+    const ROWS: usize = 4;
+    const HEADER_PAD: f32 = 8.0;
+    const HEADER_HEIGHT: f32 = 20.0;
+    const ROW_HEIGHT: f32 = 32.0;
+    const ROW_PITCH: f32 = 34.0;
+    const SEARCH_HEIGHT: f32 = 36.0;
+    const WIDTH: f32 = 320.0;
+
+    let list_top_inset = HEADER_PAD + HEADER_HEIGHT + HAIRLINE + LIST_PAD_Y;
+    let list_height = ROWS as f32 * ROW_HEIGHT + (ROWS as f32 - 1.0) * 2.0;
+    let height = list_top_inset + list_height + LIST_PAD_Y + HAIRLINE + SEARCH_HEIGHT;
+    let x = TOKEN_WINDOW_WIDTH - 12.0 - WIDTH;
+    let y = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT - 8.0 - height;
+    let bounds = Bounds::new(x, y, WIDTH, height);
+    let title = snapshot
+        .rows
+        .get(snapshot.selection)
+        .map(|row| row.title.clone())
+        .unwrap_or_else(|| "Actions".to_owned());
+
+    let header_title_bounds = Bounds::new(x + 8.0, y + HEADER_PAD, 190.0, HEADER_HEIGHT);
+    let header_title = LayoutNode {
+        text: Some(title),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 14.0, 600)),
+        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+        token_source: Some("color.text_primary".to_owned()),
+        truncatable: true,
+        baseline_y: Some(header_title_bounds.y + 15.0),
+        ..LayoutNode::leaf("action-panel-title", header_title_bounds)
+    };
+    let header_meta_bounds =
+        Bounds::new(x + WIDTH - 8.0 - 90.0, y + HEADER_PAD, 90.0, HEADER_HEIGHT);
+    let header_meta = LayoutNode {
+        text: Some("Actions".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 11.5, 500)),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        baseline_y: Some(header_meta_bounds.y + 14.0),
+        ..LayoutNode::leaf("action-panel-meta", header_meta_bounds)
+    };
+
+    // The actions the real panel ranks per row (`Run`, `Copy`, …) with the
+    // shortcut chips `ui_actions::mono_keycap` draws.
+    let projected = [
+        ("Run", "Enter", "action:play"),
+        ("Copy", "Ctrl+C", "action:copy"),
+        ("Show in Explorer", "Ctrl+E", "action:folder"),
+        ("Remove", "Ctrl+Backspace", "action:trash"),
+    ];
+    let mut children = vec![header_title, header_meta];
+    for (index, (label, shortcut, icon)) in projected.iter().enumerate() {
+        let row_y = y + list_top_inset + index as f32 * ROW_PITCH;
+        let row_bounds = Bounds::new(x + 8.0, row_y, WIDTH - 16.0, ROW_HEIGHT);
+        let icon_bounds = Bounds::new(
+            row_bounds.x + 8.0,
+            row_y + 6.0,
+            TOKEN_ROW_ICON,
+            TOKEN_ROW_ICON,
+        );
+        let icon_node = LayoutNode {
+            icon_slot: true,
+            icon: Some((*icon).to_owned()),
+            color: Some(TOKEN_COLOR_ACCENT.to_owned()),
+            token_source: Some("color.accent".to_owned()),
+            ..LayoutNode::leaf("action-icon", icon_bounds)
+        };
+        let label_bounds = Bounds::new(icon_bounds.right() + 8.0, row_y + 6.0, 130.0, 20.0);
+        let label_node = LayoutNode {
+            text: Some((*label).to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+            color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+            token_source: Some("color.text_primary".to_owned()),
+            truncatable: true,
+            baseline_y: Some(label_bounds.y + 14.0),
+            ..LayoutNode::leaf("action-label", label_bounds)
+        };
+        let chip_width = text_width(shortcut, 12.0).clamp(40.0, 96.0);
+        let chip_bounds = Bounds::new(
+            row_bounds.right() - 8.0 - chip_width,
+            row_y + 6.0,
+            chip_width,
+            20.0,
+        );
+        let chip = LayoutNode {
+            text: Some((*shortcut).to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
+            color: Some(TOKEN_COLOR_TAG_TEXT.to_owned()),
+            background: Some(TOKEN_COLOR_TAG_BG.to_owned()),
+            token_source: Some("color.tag_text".to_owned()),
+            background_token_source: Some("color.tag_bg".to_owned()),
+            baseline_y: Some(chip_bounds.y + 14.0),
+            ..LayoutNode::leaf("action-shortcut", chip_bounds)
+        };
+        children.push(LayoutNode {
+            hit_target: true,
+            padding: Some([4.0, 8.0, 4.0, 8.0]),
+            children: vec![icon_node, label_node, chip],
+            ..LayoutNode::leaf("action-row", row_bounds)
+        });
+    }
+
+    let search_bounds = Bounds::new(x, y + height - SEARCH_HEIGHT, WIDTH, SEARCH_HEIGHT);
+    children.push(LayoutNode {
+        text: Some("Search for actions…".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        hit_target: true,
+        padding: Some([8.0, 8.0, 8.0, 8.0]),
+        background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
+        background_token_source: Some("color.row_hover".to_owned()),
+        baseline_y: Some(search_bounds.y + 20.0),
+        ..LayoutNode::leaf("action-search", search_bounds)
+    });
+
+    LayoutNode {
+        overlay: true,
+        background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
+        background_token_source: Some("color.row_hover".to_owned()),
+        children,
+        ..LayoutNode::leaf("action-panel", bounds)
+    }
+}
+
+/// Settings rail (`settings.rs::sidebar_column`): the wordmark, the search
+/// well and the nine page rows on the `palette.rail` surface.
+fn build_settings_sidebar(page: &str) -> LayoutNode {
+    let height = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT - HAIRLINE;
+    let bounds = Bounds::new(0.0, 0.0, SETTINGS_RAIL, height);
+    let wordmark_bounds = Bounds::new(12.0, 12.0, SETTINGS_RAIL - 24.0, 20.0);
+    let wordmark = LayoutNode {
+        text: Some("Settings".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 14.0, 600)),
+        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+        token_source: Some("color.text_primary".to_owned()),
+        baseline_y: Some(wordmark_bounds.y + 15.0),
+        ..LayoutNode::leaf("settings-wordmark", wordmark_bounds)
+    };
+    let search_bounds = Bounds::new(12.0, 44.0, SETTINGS_RAIL - 24.0, 32.0);
+    let search = LayoutNode {
+        text: Some("Search settings…".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        hit_target: true,
+        padding: Some([8.0, 8.0, 8.0, 8.0]),
+        background: Some(TOKEN_COLOR_TAG_BG.to_owned()),
+        background_token_source: Some("color.tag_bg".to_owned()),
+        baseline_y: Some(search_bounds.y + 21.0),
+        ..LayoutNode::leaf("settings-search", search_bounds)
+    };
+    let mut children = vec![wordmark, search];
+    for (index, title) in SETTINGS_PAGES.iter().enumerate() {
+        let row_y = 88.0 + index as f32 * SETTINGS_NAV_PITCH;
+        if row_y + 32.0 > height {
+            break;
+        }
+        let selected = title == &page;
+        let row_bounds = Bounds::new(12.0, row_y, SETTINGS_RAIL - 24.0, 32.0);
+        let icon_bounds = Bounds::new(24.0, row_y + 6.0, TOKEN_ROW_ICON, TOKEN_ROW_ICON);
+        let icon = LayoutNode {
+            icon_slot: true,
+            icon: Some("icon:settings".to_owned()),
+            color: Some(
+                if selected {
+                    TOKEN_COLOR_ACCENT
+                } else {
+                    TOKEN_COLOR_TEXT_SECONDARY
+                }
+                .to_owned(),
+            ),
+            token_source: Some(
+                if selected {
+                    "color.accent"
+                } else {
+                    "color.text_secondary"
+                }
+                .to_owned(),
+            ),
+            ..LayoutNode::leaf("settings-nav-icon", icon_bounds)
+        };
+        let label_bounds = Bounds::new(52.0, row_y + 6.0, SETTINGS_RAIL - 76.0, 20.0);
+        let label = LayoutNode {
+            text: Some((*title).to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+            color: Some(
+                if selected {
+                    TOKEN_COLOR_TEXT_PRIMARY
+                } else {
+                    TOKEN_COLOR_TEXT_SECONDARY
+                }
+                .to_owned(),
+            ),
+            token_source: Some(
+                if selected {
+                    "color.text_primary"
+                } else {
+                    "color.text_secondary"
+                }
+                .to_owned(),
+            ),
+            truncatable: true,
+            baseline_y: Some(label_bounds.y + 14.0),
+            ..LayoutNode::leaf("settings-nav-label", label_bounds)
+        };
+        children.push(LayoutNode {
+            hit_target: true,
+            padding: Some([4.0, 8.0, 4.0, 8.0]),
+            background: selected.then(|| TOKEN_COLOR_ACCENT_SOFT.to_owned()),
+            background_token_source: selected.then(|| "color.accent_soft".to_owned()),
+            children: vec![icon, label],
+            ..LayoutNode::leaf("settings-nav-item", row_bounds)
+        });
+    }
+    LayoutNode {
+        padding: Some([12.0, 12.0, 12.0, 12.0]),
+        background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
+        background_token_source: Some("color.row_hover".to_owned()),
+        children,
+        ..LayoutNode::leaf("settings-sidebar", bounds)
+    }
+}
+
+/// Settings content pane (`settings.rs::pane_column` → top bar, page H1 and
+/// the grouped card of setting rows).
+fn build_settings_pane(page: &str) -> LayoutNode {
+    let x = SETTINGS_RAIL;
+    let width = TOKEN_WINDOW_WIDTH - SETTINGS_RAIL;
+    let height = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT - HAIRLINE;
+    let bounds = Bounds::new(x, 0.0, width, height);
+
+    let back_bounds = Bounds::new(x + 20.0, 8.0, 24.0, 24.0);
+    let forward_bounds = Bounds::new(back_bounds.right() + 8.0, 8.0, 24.0, 24.0);
+    let close_bounds = Bounds::new(x + width - 20.0 - 24.0, 8.0, 24.0, 24.0);
+    let history = |role: &str, bounds: Bounds| LayoutNode {
+        hit_target: true,
+        icon_slot: true,
+        icon: Some("icon:arrow".to_owned()),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        ..LayoutNode::leaf(role, bounds)
+    };
+    let top_bar = LayoutNode {
+        padding: Some([8.0, 20.0, 8.0, 20.0]),
+        children: vec![
+            history("settings-history-back", back_bounds),
+            history("settings-history-forward", forward_bounds),
+            history("settings-close", close_bounds),
+        ],
+        ..LayoutNode::leaf("settings-top-bar", Bounds::new(x, 0.0, width, 40.0))
+    };
+
+    let title_bounds = Bounds::new(x + 20.0, 48.0, width - 40.0, 28.0);
+    let title = LayoutNode {
+        text: Some(page.to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 17.0, 600)),
+        color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+        token_source: Some("color.text_primary".to_owned()),
+        baseline_y: Some(title_bounds.y + 20.0),
+        ..LayoutNode::leaf("settings-page-title", title_bounds)
+    };
+
+    let card_bounds = Bounds::new(x + 20.0, 84.0, width - 40.0, 136.0);
+    let mut rows = Vec::new();
+    for (index, (label, value)) in [
+        ("Launch at login", "On"),
+        ("Show in the menu bar", "On"),
+        ("Global hotkey", "Alt+Space"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row_y = card_bounds.y + 12.0 + index as f32 * 40.0;
+        let row_bounds = Bounds::new(card_bounds.x + 12.0, row_y, card_bounds.width - 24.0, 32.0);
+        let label_bounds = Bounds::new(row_bounds.x + 12.0, row_y + 6.0, 300.0, 20.0);
+        let label_node = LayoutNode {
+            text: Some((*label).to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+            color: Some(TOKEN_COLOR_TEXT_PRIMARY.to_owned()),
+            token_source: Some("color.text_primary".to_owned()),
+            truncatable: true,
+            baseline_y: Some(label_bounds.y + 14.0),
+            ..LayoutNode::leaf("setting-row-label", label_bounds)
+        };
+        let value_width = text_width(value, 12.0).clamp(40.0, 120.0);
+        let value_bounds = Bounds::new(
+            row_bounds.right() - 12.0 - value_width,
+            row_y + 6.0,
+            value_width,
+            20.0,
+        );
+        let value_node = LayoutNode {
+            text: Some((*value).to_owned()),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
+            color: Some(TOKEN_COLOR_TAG_TEXT.to_owned()),
+            background: Some(TOKEN_COLOR_TAG_BG.to_owned()),
+            token_source: Some("color.tag_text".to_owned()),
+            background_token_source: Some("color.tag_bg".to_owned()),
+            baseline_y: Some(value_bounds.y + 14.0),
+            ..LayoutNode::leaf("setting-row-value", value_bounds)
+        };
+        rows.push(LayoutNode {
+            hit_target: true,
+            padding: Some([4.0, 12.0, 4.0, 12.0]),
+            children: vec![label_node, value_node],
+            ..LayoutNode::leaf("setting-row", row_bounds)
+        });
+    }
+    let card = LayoutNode {
+        padding: Some([12.0, 12.0, 12.0, 12.0]),
+        background: Some(TOKEN_COLOR_TAG_BG.to_owned()),
+        background_token_source: Some("color.tag_bg".to_owned()),
+        children: rows,
+        ..LayoutNode::leaf("settings-card", card_bounds)
+    };
+
+    LayoutNode {
+        padding: Some([4.0, 20.0, 32.0, 20.0]),
+        children: vec![top_bar, title, card],
+        ..LayoutNode::leaf("settings-pane", bounds)
+    }
+}
+
+/// The 1 px rule between the Settings body and its footer.
+fn build_settings_divider() -> LayoutNode {
+    let y = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT - HAIRLINE;
+    LayoutNode {
+        background: Some(TOKEN_COLOR_DIVIDER.to_owned()),
+        background_token_source: Some("color.divider".to_owned()),
+        ..LayoutNode::leaf(
+            "settings-divider",
+            Bounds::new(0.0, y, TOKEN_WINDOW_WIDTH, HAIRLINE),
+        )
+    }
+}
+
+/// Settings footer (`settings.rs::settings_footer`): save status on the left,
+/// the close hint on the right.
+fn build_settings_footer() -> LayoutNode {
+    let y = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT;
+    let bounds = Bounds::new(0.0, y, TOKEN_WINDOW_WIDTH, TOKEN_FOOTER_HEIGHT);
+    let status_bounds = Bounds::new(FOOTER_PAD_X, y + 10.0, 560.0, 20.0);
+    let status = LayoutNode {
+        text: Some("Changes save automatically".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        truncatable: true,
+        baseline_y: Some(status_bounds.y + 14.0),
+        ..LayoutNode::leaf("settings-status", status_bounds)
+    };
+    let hint_width = 134.0;
+    let hint_bounds = Bounds::new(
+        TOKEN_WINDOW_WIDTH - FOOTER_PAD_X - hint_width,
+        y + 10.0,
+        hint_width,
+        20.0,
+    );
+    let hint = LayoutNode {
+        text: Some("Esc  Close".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
+        token_source: Some("color.text_secondary".to_owned()),
+        baseline_y: Some(hint_bounds.y + 14.0),
+        ..LayoutNode::leaf("settings-close-hint", hint_bounds)
+    };
+    LayoutNode {
+        hit_target: true,
+        // The real footer centres its rows (`items_center`) and only pads
+        // horizontally; vertical padding would leave the 4 px grid.
+        padding: Some([0.0, FOOTER_PAD_X, 0.0, FOOTER_PAD_X]),
+        background: Some(TOKEN_COLOR_ROW_HOVER.to_owned()),
+        background_token_source: Some("color.row_hover".to_owned()),
+        children: vec![status, hint],
+        ..LayoutNode::leaf("settings-footer", bounds)
     }
 }
 
@@ -505,9 +1077,10 @@ pub fn on_grid(value: f32, grid: f32) -> bool {
     remainder <= 0.01 || remainder >= grid - 0.01
 }
 
-/// Opaque window RGB the lint composites translucent surfaces over
-/// (`color.window_tint`, Birch Paper light). Kept next to the builder so
-/// xtask and the unit tests share one effective-background model.
+/// Legacy litmus canvas (an old Birch Paper window tint) for the compositing
+/// helper's unit test. It is **not** what `xtask ui-lint` measures against:
+/// the lint composites every translucent surface over the canvas of each
+/// loaded palette (`[color].window_tint`, `[color_dark].bg`).
 pub const WINDOW_RGB: [u8; 3] = [0xF5, 0xF7, 0xF3];
 
 #[cfg(test)]
@@ -539,13 +1112,18 @@ mod tests {
         let snapshot = open_snapshot();
         let tree = build_layout(&snapshot);
         assert_eq!(tree.bounds, Bounds::new(0.0, 0.0, 750.0, 474.0));
-        assert_eq!(tree.children.len(), 3, "{tree:?}");
+        assert_eq!(tree.children.len(), 4, "{tree:?}");
         assert_eq!(tree.children[0].role, "search-bar");
-        assert_eq!(tree.children[1].role, "list");
-        assert_eq!(tree.children[2].role, "footer");
+        assert_eq!(tree.children[1].role, "divider");
+        assert_eq!(tree.children[2].role, "list");
+        assert_eq!(tree.children[3].role, "footer");
+        // `ui_root::root_shell` lays the search bar full-width over the
+        // window edge, not inset by a window padding.
+        assert_eq!(tree.children[0].bounds, Bounds::new(0.0, 0.0, 750.0, 56.0));
+        assert_eq!(tree.children[2].bounds.y, 57.0);
         assert_eq!(
-            tree.children[0].bounds,
-            Bounds::new(12.0, 12.0, 726.0, 56.0)
+            tree.children[3].bounds,
+            Bounds::new(0.0, 434.0, 750.0, 40.0)
         );
 
         // Search input shows the placeholder while the query is empty.
@@ -555,17 +1133,153 @@ mod tests {
         assert_eq!(input.font.as_ref().map(|font| font.size), Some(17.0));
 
         // List carries the section header plus one row per ranked fixture.
-        let list = &tree.children[1];
+        let list = &tree.children[2];
         assert_eq!(list.children[0].role, "section-header");
         assert_eq!(list.children[0].text.as_deref(), Some("Commands"));
+        // The header sits on the x = 20 rail the row icons share.
+        assert_eq!(list.children[0].bounds.x, 20.0);
         assert_eq!(list.children.len(), 1 + snapshot.rows.len());
         let first_row = &list.children[1];
         assert_eq!(first_row.role, "row");
         assert_eq!(first_row.bounds.height, TOKEN_ROW_HEIGHT);
         assert!(first_row.hit_target);
         assert_eq!(first_row.children.len(), 4);
+        assert_eq!(first_row.children[0].bounds.x, 20.0);
         assert_eq!(first_row.children[1].role, "row-title");
+        assert_eq!(first_row.children[1].bounds.x, 52.0);
         assert!(first_row.children[1].text.is_some());
+        // One inline line: title and subtitle baselines coincide.
+        assert_eq!(
+            first_row.children[1].baseline_y,
+            first_row.children[2].baseline_y
+        );
+        assert_eq!(first_row.children[3].role, "row-tag");
+    }
+
+    #[test]
+    fn rows_stack_at_the_token_row_pitch_without_a_gutter() {
+        let tree = build_layout(&open_snapshot());
+        let rows: Vec<_> = tree.children[2]
+            .children
+            .iter()
+            .filter(|node| node.role == "row")
+            .collect();
+        assert!(rows.len() > 1);
+        for pair in rows.windows(2) {
+            assert_eq!(
+                pair[1].bounds.y - pair[0].bounds.y,
+                TOKEN_ROW_HEIGHT,
+                "result_list has gap(0): rows stack at the 40 px pitch"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_screen_replaces_the_launcher_list() {
+        let state = crate::state::LabAppState::new();
+        state.open();
+        let snapshot = state
+            .invoke_action("settings:cloud-sync")
+            .expect("open settings");
+        let tree = build_layout(&snapshot);
+        let roles: Vec<&str> = tree
+            .children
+            .iter()
+            .map(|node| node.role.as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                "settings-sidebar",
+                "settings-pane",
+                "settings-divider",
+                "settings-footer"
+            ],
+            "{tree:?}"
+        );
+        // No launcher search bar or result list leaks into the dump.
+        let mut flat = Vec::new();
+        fn walk(node: &LayoutNode, flat: &mut Vec<String>) {
+            flat.push(node.role.clone());
+            for child in &node.children {
+                walk(child, flat);
+            }
+        }
+        walk(&tree, &mut flat);
+        assert!(!flat
+            .iter()
+            .any(|role| role == "list" || role == "search-bar"));
+        // The deep link selects its page in the rail and the H1.
+        assert!(flat.iter().any(|role| role == "settings-page-title"));
+        let mut titles: Vec<&str> = Vec::new();
+        fn collect_labels<'a>(node: &'a LayoutNode, out: &mut Vec<&'a str>) {
+            if node.role == "settings-nav-label" {
+                if let Some(text) = node.text.as_deref() {
+                    out.push(text);
+                }
+            }
+            for child in &node.children {
+                collect_labels(child, out);
+            }
+        }
+        collect_labels(&tree, &mut titles);
+        assert!(titles.contains(&"Cloud Sync"), "{titles:?}");
+    }
+
+    #[test]
+    fn action_panel_is_an_overlay_above_the_list() {
+        let mut snapshot = open_snapshot();
+        snapshot.actions_open = true;
+        let tree = build_layout(&snapshot);
+        let panel = tree
+            .children
+            .iter()
+            .find(|node| node.role == "action-panel")
+            .expect("action panel node");
+        assert!(panel.overlay, "the panel floats over the list");
+        assert_eq!(panel.bounds.width, 320.0);
+        assert_eq!(panel.bounds.right(), TOKEN_WINDOW_WIDTH - 12.0);
+        assert_eq!(panel.bounds.bottom(), 474.0 - TOKEN_FOOTER_HEIGHT - 8.0);
+        let rows: Vec<_> = panel
+            .children
+            .iter()
+            .filter(|node| node.role == "action-row")
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| row.hit_target));
+        assert!(rows
+            .iter()
+            .all(|row| row.children.iter().any(|child| child.icon_slot)));
+        // Header names the selected row, not a generic string.
+        let header = panel
+            .children
+            .iter()
+            .find(|node| node.role == "action-panel-title")
+            .expect("panel header");
+        assert_eq!(header.text, Some(snapshot.rows[0].title.clone()));
+    }
+
+    #[test]
+    fn a_large_catalog_stops_at_the_list_viewport() {
+        let mut snapshot = open_snapshot();
+        let template = snapshot.rows[0].clone();
+        snapshot.rows = (0..40)
+            .map(|index| Row {
+                id: format!("row-{index}"),
+                title: format!("Row {index}"),
+                ..template.clone()
+            })
+            .collect();
+        let tree = build_layout(&snapshot);
+        let list = &tree.children[2];
+        let painted: Vec<_> = list
+            .children
+            .iter()
+            .filter(|node| node.role == "row")
+            .collect();
+        assert!(painted.len() < 40, "rows are clipped to the viewport");
+        let last = painted.last().expect("at least one row");
+        assert!(last.bounds.bottom() <= list.bounds.bottom() + 0.01);
     }
 
     #[test]
@@ -573,7 +1287,7 @@ mod tests {
         let mut snapshot = open_snapshot();
         snapshot.selection = 1;
         let tree = build_layout(&snapshot);
-        let list = &tree.children[1];
+        let list = &tree.children[2];
         let rows: Vec<_> = list
             .children
             .iter()
@@ -595,7 +1309,7 @@ mod tests {
         let tree = build_layout(&snapshot);
         let input = &tree.children[0].children[1];
         assert_eq!(input.text.as_deref(), Some("hdr"));
-        let rows: Vec<_> = tree.children[1]
+        let rows: Vec<_> = tree.children[2]
             .children
             .iter()
             .filter(|node| node.role == "row")
@@ -652,7 +1366,7 @@ mod tests {
         check(&tree);
 
         // Every row-title shares the same baseline offset from its top edge.
-        let list = &tree.children[1];
+        let list = &tree.children[2];
         let mut title_offsets = Vec::new();
         let mut subtitle_offsets = Vec::new();
         for row in list.children.iter().filter(|node| node.role == "row") {
@@ -724,6 +1438,7 @@ mod tests {
         };
         for (mirror, name) in [
             (TOKEN_COLOR_WINDOW_TINT, "window_tint"),
+            (TOKEN_COLOR_DIVIDER, "divider"),
             (TOKEN_COLOR_ACCENT, "accent"),
             (TOKEN_COLOR_ACCENT_SOFT, "accent_soft"),
             (TOKEN_COLOR_ROW_HOVER, "row_hover"),

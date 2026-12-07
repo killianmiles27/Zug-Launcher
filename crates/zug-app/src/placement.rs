@@ -299,6 +299,10 @@ pub fn place_on_target(hwnd: isize, target: MonitorTarget) -> io::Result<Option<
 /// `scale_pct` is clamped to `50..=200`; the rect is computed with the same
 /// centering/clamping rule as [`placement_for`], then moved through
 /// [`zug_platform::monitor::move_window_physical`] (dry-run aware).
+///
+/// Every call issues a `SetWindowPos`, even when the window already sits on
+/// exactly those bounds. Code on the hotkey show path uses
+/// [`place_target_scaled_cached`] instead, which skips the redundant move.
 pub fn place_on_target_scaled(
     hwnd: isize,
     target: MonitorTarget,
@@ -307,6 +311,133 @@ pub fn place_on_target_scaled(
     let rect = placement_for_target_scaled(target, scale_pct)?;
     monitor::move_window_physical(hwnd, rect.x, rect.y, rect.width, rect.height)?;
     Ok(rect)
+}
+
+/// One placement this process already applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppliedPlacement {
+    target: MonitorTarget,
+    scale_pct: u32,
+    rect: PlacedRect,
+}
+
+/// Remembers the last placement this process applied so the show path can
+/// skip a redundant `SetWindowPos` (EVALUATION_VS_RAYCAST.md Track 2, fix 2).
+///
+/// The cache is only a hint: [`PlacementCache::needs_move`] additionally
+/// checks where the window really is, so a user drag (the popup is movable)
+/// or a monitor/DPI change still re-pins it. `Default` is "nothing placed
+/// yet", which always moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementCache {
+    last: Option<AppliedPlacement>,
+}
+
+impl PlacementCache {
+    /// An empty cache: the next placement always moves the window.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bounds this process last applied, if any.
+    pub fn last_rect(&self) -> Option<PlacedRect> {
+        self.last.map(|applied| applied.rect)
+    }
+
+    /// The screen last placed on, if any.
+    pub fn last_target(&self) -> Option<MonitorTarget> {
+        self.last.map(|applied| applied.target)
+    }
+
+    /// Forgets the last placement (e.g. after `WM_DPICHANGED` or a monitor
+    /// change), so the next show re-pins the window unconditionally.
+    pub fn invalidate(&mut self) {
+        self.last = None;
+    }
+
+    /// Whether the window has to be moved to reach `desired`.
+    ///
+    /// Skipping needs all three conditions: this process already applied this
+    /// exact target/scale/rect, and the window is verifiably still parked on
+    /// it (`live == Some(desired)`). `live == None` means "could not look"
+    /// (headless/not Windows), which conservatively moves: a real Win32 call
+    /// that is not needed is cheap, a skipped one that was needed is a visible
+    /// jump.
+    pub fn needs_move(
+        &self,
+        target: MonitorTarget,
+        scale_pct: u32,
+        desired: PlacedRect,
+        live: Option<PlacedRect>,
+    ) -> bool {
+        match self.last {
+            Some(applied)
+                if applied.target == target
+                    && applied.scale_pct == clamp_scale_pct(scale_pct)
+                    && applied.rect == desired =>
+            {
+                live != Some(desired)
+            }
+            _ => true,
+        }
+    }
+
+    fn remember(&mut self, target: MonitorTarget, scale_pct: u32, rect: PlacedRect) {
+        self.last = Some(AppliedPlacement {
+            target,
+            scale_pct: clamp_scale_pct(scale_pct),
+            rect,
+        });
+    }
+}
+
+/// Where `hwnd` currently is, in physical pixels, when that can be queried.
+///
+/// `None` in dry-run/lab (no OS calls there), for `hwnd == 0`, and on
+/// non-Windows hosts. One `GetWindowRect` is far cheaper than the
+/// `SetWindowPos` it lets us skip.
+fn live_window_rect(hwnd: isize) -> Option<PlacedRect> {
+    if hwnd == 0 || zug_platform::dry_run_enabled() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let rect = zug_platform::window_rect(hwnd)?;
+        Some(PlacedRect::new(
+            rect.left,
+            rect.top,
+            rect.width,
+            rect.height,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// [`place_on_target_scaled`], but skips the `SetWindowPos` when the window is
+/// already exactly on the desired bounds.
+///
+/// `Ok(None)` means "no monitor available" (headless host); nothing moved and
+/// the cache is untouched. `Err` is a genuine Win32 failure and also leaves
+/// the cache untouched, so the next show retries.
+pub fn place_target_scaled_cached(
+    hwnd: isize,
+    target: MonitorTarget,
+    scale_pct: u32,
+    cache: &mut PlacementCache,
+) -> io::Result<Option<PlacedRect>> {
+    let rect = match placement_for_target_scaled(target, scale_pct) {
+        Ok(rect) => rect,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if cache.needs_move(target, scale_pct, rect, live_window_rect(hwnd)) {
+        monitor::move_window_physical(hwnd, rect.x, rect.y, rect.width, rect.height)?;
+        cache.remember(target, scale_pct, rect);
+    }
+    Ok(Some(rect))
 }
 
 #[cfg(test)]
@@ -760,5 +891,77 @@ mod tests {
     #[test]
     fn wm_dpichanged_constant_matches_win32() {
         assert_eq!(WM_DPICHANGED, 0x02E0);
+    }
+
+    #[test]
+    fn placement_cache_skips_only_a_verified_unchanged_placement() {
+        let work = primary_96();
+        let desired = placement_for(work, 96);
+        let mut cache = PlacementCache::new();
+        // Nothing placed yet: always move.
+        assert_eq!(cache.last_rect(), None);
+        assert!(cache.needs_move(MonitorTarget::Cursor, 100, desired, Some(desired)));
+        // Record the placement the way `place_target_scaled_cached` does.
+        cache.remember(MonitorTarget::Cursor, 100, desired);
+        assert_eq!(cache.last_rect(), Some(desired));
+        assert_eq!(cache.last_target(), Some(MonitorTarget::Cursor));
+        // Same target/scale/rect and the window really is there: skip.
+        assert!(!cache.needs_move(MonitorTarget::Cursor, 100, desired, Some(desired)));
+        // A different screen, scale or rect always moves.
+        assert!(cache.needs_move(MonitorTarget::Primary, 100, desired, Some(desired)));
+        assert!(cache.needs_move(MonitorTarget::Cursor, 150, desired, Some(desired)));
+        let moved = PlacedRect::new(desired.x + 40, desired.y, desired.width, desired.height);
+        assert!(cache.needs_move(MonitorTarget::Cursor, 100, moved, Some(moved)));
+        // The user dragged the popup: re-pin it.
+        assert!(cache.needs_move(
+            MonitorTarget::Cursor,
+            100,
+            desired,
+            Some(PlacedRect::new(10, 10, desired.width, desired.height))
+        ));
+        // Could not look on this host (headless / dry-run / not Windows):
+        // conservatively move instead of trusting a stale cache.
+        assert!(cache.needs_move(MonitorTarget::Cursor, 100, desired, None));
+        // The scale is clamped when recorded, so 10% and 50% share a key.
+        cache.remember(MonitorTarget::Cursor, 10, desired);
+        assert!(!cache.needs_move(MonitorTarget::Cursor, 50, desired, Some(desired)));
+        // Invalidate forgets everything.
+        cache.invalidate();
+        assert_eq!(cache.last_rect(), None);
+        assert!(cache.needs_move(MonitorTarget::Cursor, 50, desired, Some(desired)));
+    }
+
+    #[test]
+    fn cached_placement_always_moves_in_dry_run() {
+        let _guard = crate::lab::lab_test_guard();
+        struct RestoreLab(bool);
+        impl Drop for RestoreLab {
+            fn drop(&mut self) {
+                zug_platform::set_lab_mode(self.0);
+            }
+        }
+        let _restore = RestoreLab(false);
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let mut cache = PlacementCache::new();
+        // Dry-run cannot read the live window rect, so every show records the
+        // move: the lab log keeps one SetWindowPos per show and the dry-run
+        // evidence contract is unchanged.
+        let first = place_target_scaled_cached(0xBEEF, MonitorTarget::Primary, 100, &mut cache)
+            .expect("dry-run placement succeeds")
+            .expect("a monitor is available");
+        assert_eq!(cache.last_rect(), Some(first));
+        let second = place_target_scaled_cached(0xBEEF, MonitorTarget::Primary, 100, &mut cache)
+            .expect("dry-run placement succeeds")
+            .expect("a monitor is available");
+        assert_eq!(first, second);
+        let moves = zug_platform::log()
+            .entries()
+            .iter()
+            .filter(|entry| entry.api == "SetWindowPos")
+            .count();
+        assert_eq!(moves, 2, "dry-run never skips the move: {moves}");
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(false);
     }
 }

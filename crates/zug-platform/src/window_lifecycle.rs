@@ -60,8 +60,21 @@ pub enum LifecycleMode {
     DryRun,
     /// Applied: the real Win32 call ran.
     Applied,
+    /// Deferred: the call was deliberately skipped on the critical path (it
+    /// would have blocked without changing the result). Nothing touched the
+    /// OS, and nothing needs to: the evidence records why the work was
+    /// unnecessary. Distinct from [`Self::Unsupported`], which means "could
+    /// not do this here".
+    Deferred,
     /// Unsupported: no window handle, or a non-Windows build outside dry-run.
     Unsupported,
+}
+
+impl LifecycleMode {
+    /// `true` when the call was skipped on purpose (see [`Self::Deferred`]).
+    pub fn is_deferred(self) -> bool {
+        matches!(self, Self::Deferred)
+    }
 }
 
 /// Evidence of one window-lifecycle Win32 call.
@@ -85,6 +98,12 @@ impl LifecycleCall {
     /// `true` when the real Win32 call actually ran.
     pub fn is_applied(&self) -> bool {
         self.mode == LifecycleMode::Applied
+    }
+
+    /// `true` when the call was skipped on purpose (see
+    /// [`LifecycleMode::Deferred`]).
+    pub fn is_deferred(&self) -> bool {
+        self.mode.is_deferred()
     }
 }
 
@@ -138,19 +157,14 @@ pub fn show_window(hwnd: isize, cmd: ShowCommand) -> LifecycleCall {
 /// Parks `hwnd` with `ShowWindow(SW_HIDE)`: the window is hidden, not
 /// destroyed, so the next hotkey show is just a `ShowWindow` again.
 ///
-/// Outside dry-run/lab on Windows, also asks the OS to trim idle working-set
-/// pages (`SetProcessWorkingSetSize(-1, -1)`) so the hidden launcher stays as
-/// light on resident RAM as possible.
+/// Deliberately does **not** trim the process working set. The old
+/// `SetProcessWorkingSetSize(-1, -1)` hint paged out exactly the pre-warmed
+/// pages the next show needs, so every Alt+Space paid a burst of soft faults
+/// on the hot path while barely moving the `private_mb` metric the budget
+/// cares about (EVALUATION_VS_RAYCAST.md Track 2, fix 3). Keeping the pages
+/// resident is what makes the next show instant.
 pub fn hide_window(hwnd: isize) -> LifecycleCall {
-    let call = show_window(hwnd, ShowCommand::Hide);
-    #[cfg(windows)]
-    if matches!(call.mode, LifecycleMode::Applied) {
-        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-        // SAFETY: Passing (usize::MAX, usize::MAX) is the documented Win32
-        // working-set trim hint on the current process pseudo-handle.
-        let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
-    }
-    call
+    show_window(hwnd, ShowCommand::Hide)
 }
 
 /// Pins `hwnd` to the topmost Z-order band (`HWND_TOPMOST`) without moving,
@@ -344,9 +358,12 @@ pub fn set_foreground_window(hwnd: isize) -> LifecycleCall {
 
 /// Blocks until the Desktop Window Manager has produced the next frame.
 ///
-/// Included in the instant-show sequence so "visible" means a frame really
-/// reached the screen, not just that `ShowWindow` returned. Dry-run logs the
-/// intent; a real run calls `DwmFlush`.
+/// **Not** part of the instant-show path any more: [`show_instant`] uses the
+/// non-blocking [`present_frame_hint`] because the frame is already
+/// pre-warmed. This stays available as an out-of-band measurement probe (and
+/// for the one-off boot prime in `PreWarmWindow::warm_up`), where waiting for
+/// a real presented frame is the point. Dry-run logs the intent; a real run
+/// calls `DwmFlush`.
 pub fn dwm_flush() -> LifecycleCall {
     let detail = "wait for DWM frame";
     if skip_if_dry_run("DwmFlush", detail) {
@@ -376,28 +393,81 @@ pub fn dwm_flush() -> LifecycleCall {
 }
 
 /// The instant-show sequence for a hotkey trigger, in order:
-/// `ShowWindow(SW_SHOW)` → `SetForegroundWindow` → `DwmFlush`.
+/// `ShowWindow(SW_SHOW)` → `SetForegroundWindow` → present hint.
 ///
-/// Runs synchronously: the first frame was already painted while the window
-/// waited hidden, so the only work here is making that frame visible. Always
-/// returns all three evidence entries, even when one of them fails, so the
-/// caller can report exactly which step did not land.
+/// Runs synchronously and **never blocks on the compositor**: the first frame
+/// was already painted while the window waited hidden, so `ShowWindow` hands
+/// DWM a ready surface. `DwmFlush` used to sit at the end of this sequence and
+/// stalled every hotkey for up to a full refresh interval (~16 ms at 60 Hz)
+/// without changing a single visible pixel, so the third slot is now a
+/// non-blocking [`present_frame_hint`] (evidence only). [`dwm_flush`] stays
+/// public for out-of-band probes and measurements.
+///
+/// Always returns all three evidence entries, even when one of them fails, so
+/// the caller can report exactly which step did not land.
 pub fn show_instant(hwnd: isize) -> [LifecycleCall; 3] {
     let show = show_window(hwnd, ShowCommand::Show);
     let foreground = set_foreground_window(hwnd);
-    let flush = dwm_flush();
-    [show, foreground, flush]
+    let present = present_frame_hint();
+    [show, foreground, present]
+}
+
+/// The non-blocking third slot of [`show_instant`].
+///
+/// Dry-run keeps the historical evidence entry (`DwmFlush` / `wait for DWM
+/// frame`) so lab scenarios and unit tests still see the step. A real run
+/// records [`LifecycleMode::Deferred`] instead of calling `DwmFlush`: the
+/// frame was pre-warmed and the compositor presents it on `ShowWindow`, so
+/// blocking here would only add latency.
+pub fn present_frame_hint() -> LifecycleCall {
+    let detail = "wait for DWM frame";
+    if skip_if_dry_run("DwmFlush", detail) {
+        return LifecycleCall {
+            effect: SideEffect::new("DwmFlush", detail),
+            mode: LifecycleMode::DryRun,
+            ok: true,
+        };
+    }
+    LifecycleCall {
+        effect: SideEffect::new(
+            "DwmFlush",
+            "deferred: frame pre-warmed, compositor presents on ShowWindow",
+        ),
+        mode: LifecycleMode::Deferred,
+        ok: true,
+    }
 }
 
 /// Clips the OS window hit-test and paint region to `(0, 0, width_px, height_px)`
 /// when `height_px` is `Some` (Compact mode), or restores the full unclipped
 /// window region when `height_px` is `None` (Expanded mode / sub-views).
 ///
-/// Uses `SetWindowRgn` so mouse clicks below the compact bar fall through to
-/// underlying windows without resizing the DXGI swapchain. Dry-run logs the
-/// intent and never touches the OS.
+/// Delegates to [`set_window_clip_rect_rounded`] with a square-cornered
+/// radius (`0`); callers that want the compact bar's bottom corners to stay
+/// rounded use that function directly.
 pub fn set_window_clip_rect(hwnd: isize, width_px: i32, height_px: Option<i32>) -> LifecycleCall {
+    set_window_clip_rect_rounded(hwnd, width_px, height_px, 0)
+}
+
+/// Same as [`set_window_clip_rect`], but the clipped region is a rounded
+/// rectangle with `radius_px` corners.
+///
+/// Compact mode used `CreateRectRgn`, which flattened the 12 px rounded
+/// bottom corners of the glass card into a hard 90° cut, so the clipped bar
+/// read as a different surface from the expanded window
+/// (EVALUATION_VS_RAYCAST.md §1.2). `CreateRoundRectRgn` keeps the card's own
+/// corner radius while the region still lets clicks below the bar fall
+/// through to the window underneath. `radius_px == 0` keeps the historical
+/// square region.
+pub fn set_window_clip_rect_rounded(
+    hwnd: isize,
+    width_px: i32,
+    height_px: Option<i32>,
+    radius_px: i32,
+) -> LifecycleCall {
+    let radius_px = radius_px.max(0);
     let detail = match height_px {
+        Some(h) if radius_px > 0 => format!("hwnd=0x{hwnd:X} clip={width_px}x{h} r={radius_px}"),
         Some(h) => format!("hwnd=0x{hwnd:X} clip={width_px}x{h}"),
         None => format!("hwnd=0x{hwnd:X} clip=full"),
     };
@@ -415,16 +485,22 @@ pub fn set_window_clip_rect(hwnd: isize, width_px: i32, height_px: Option<i32>) 
     {
         use windows::Win32::{
             Foundation::HWND,
-            Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
+            Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
         };
         let target = HWND(hwnd as *mut _);
-        // SAFETY: `CreateRectRgn` returns a valid GDI region or null; on success
-        // `SetWindowRgn` takes ownership of the region, so we only delete it on
-        // failure (return value 0).
+        // SAFETY: `CreateRectRgn`/`CreateRoundRectRgn` return a valid GDI
+        // region or null; on success `SetWindowRgn` takes ownership of the
+        // region, so we only delete it on failure (return value 0).
         let ok = unsafe {
             match height_px {
                 Some(h) if width_px > 0 && h > 0 => {
-                    let rgn = CreateRectRgn(0, 0, width_px, h);
+                    let rgn = if radius_px > 0 {
+                        // GDI round-rect angles are diameters; right/bottom are
+                        // exclusive, so +1 keeps the clip exactly width x height.
+                        CreateRoundRectRgn(0, 0, width_px + 1, h + 1, radius_px * 2, radius_px * 2)
+                    } else {
+                        CreateRectRgn(0, 0, width_px, h)
+                    };
                     if rgn.is_invalid() {
                         false
                     } else if SetWindowRgn(target, Some(rgn), true) != 0 {
@@ -494,6 +570,76 @@ mod tests {
         assert!(full.effect.detail.contains("clip=full"));
 
         crate::set_lab_mode(prior_lab);
+    }
+
+    #[test]
+    fn rounded_clip_region_carries_the_corner_radius() {
+        let _guard = crate::LAB_SWITCH.lock().expect("lab switch mutex");
+        let prior_lab = crate::lab_mode();
+        crate::set_lab_mode(true);
+
+        // Compact mode clips with the glass card's own 12 px radius so the
+        // bottom corners stay rounded (`CreateRoundRectRgn`).
+        let rounded = set_window_clip_rect_rounded(0x1234, 750, Some(64), 12);
+        assert!(rounded.is_dry_run());
+        assert!(rounded.ok);
+        assert_eq!(rounded.effect.api, "SetWindowRgn");
+        assert!(
+            rounded.effect.detail.contains("clip=750x64 r=12"),
+            "{rounded:?}"
+        );
+
+        // Radius 0 (and any negative value) keeps the historical square
+        // region and its exact evidence text.
+        for square in [
+            set_window_clip_rect(0x1234, 750, Some(64)),
+            set_window_clip_rect_rounded(0x1234, 750, Some(64), 0),
+            set_window_clip_rect_rounded(0x1234, 750, Some(64), -8),
+        ] {
+            assert!(square.effect.detail.contains("clip=750x64"));
+            assert!(!square.effect.detail.contains(" r="), "{square:?}");
+        }
+
+        // Restoring the full window never carries a radius.
+        let full = set_window_clip_rect_rounded(0x1234, 750, None, 12);
+        assert!(full.effect.detail.contains("clip=full"));
+
+        crate::set_lab_mode(prior_lab);
+    }
+
+    #[test]
+    fn instant_show_defers_the_present_hint_instead_of_flushing() {
+        let _guard = crate::LAB_SWITCH.lock().expect("lab switch mutex");
+        let prior_lab = crate::lab_mode();
+        let prior_env = std::env::var_os(crate::LAB_ENV).is_some();
+
+        // Dry-run keeps the historical `DwmFlush / wait for DWM frame`
+        // evidence entry (lab scenarios and the app tests assert on it).
+        crate::set_lab_mode(true);
+        let dry = present_frame_hint();
+        assert!(dry.is_dry_run());
+        assert_eq!(dry.effect.api, "DwmFlush");
+        assert_eq!(dry.effect.detail, "wait for DWM frame");
+        crate::set_lab_mode(false);
+
+        if !prior_env {
+            // Outside dry-run the hint never calls Win32: it is recorded as
+            // `Deferred`, which is what keeps `show_instant` off the
+            // compositor's clock (EVALUATION_VS_RAYCAST.md Track 2, fix 2).
+            let real = present_frame_hint();
+            assert!(real.is_deferred(), "{real:?}");
+            assert!(real.ok);
+            assert!(!real.is_applied());
+            assert_eq!(real.effect.api, "DwmFlush");
+
+            // A null handle keeps the sequence Win32-free while still
+            // reporting the deferred third step.
+            let seq = show_instant(0);
+            assert_eq!(seq[2].effect.api, "DwmFlush");
+            assert!(seq[2].is_deferred(), "{seq:?}");
+            assert!(!seq[2].is_applied());
+        }
+        crate::set_lab_mode(prior_lab && !prior_env);
     }
 
     #[test]

@@ -5,10 +5,13 @@
 //! during `open_window` (the frame is ready, the OS window just never
 //! appears), and the window is then parked hidden. A hotkey trigger performs
 //! the synchronous instant-show sequence — `ShowWindow(SW_SHOW)` +
-//! `SetForegroundWindow` + `DwmFlush` via [`zug_platform::window_lifecycle`] —
-//! and hides the window with `ShowWindow(SW_HIDE)` on the next trigger. The
-//! window is never destroyed: the swapchain and last frame survive every
-//! hide, so every show is hotkey → visible, never hotkey → create.
+//! `SetForegroundWindow` via [`zug_platform::window_lifecycle`] — and hides
+//! the window with `ShowWindow(SW_HIDE)` on the next trigger. The window is
+//! never destroyed: the swapchain and last frame survive every hide, so every
+//! show is hotkey → visible, never hotkey → create. The sequence does **not**
+//! wait on `DwmFlush` any more: the frame is pre-warmed, so blocking on the
+//! compositor only added up to a refresh interval of hotkey latency
+//! ([`zug_platform::window_lifecycle::present_frame_hint`]).
 //!
 //! Budget: hotkey → visible must stay under 16 ms (perf-budgets.toml
 //! `hotkey_to_visible_ms_p95 = 16`). [`PreWarmWindow`] measures every toggle
@@ -228,10 +231,11 @@ impl PreWarmWindow {
         }
     }
 
-    /// Shows the window now (`ShowWindow` + `SetForegroundWindow` + `DwmFlush`)
-    /// and records the latency. Captures the previous foreground first
-    /// (CORE-06) so the next hide can restore the app the user came from;
-    /// the capture is probe-only and does not change the show evidence.
+    /// Shows the window now (`ShowWindow` + `SetForegroundWindow` + the
+    /// non-blocking present hint) and records the latency. Captures the
+    /// previous foreground first (CORE-06) so the next hide can restore the
+    /// app the user came from; the capture is probe-only and does not change
+    /// the show evidence.
     pub fn show_now(&mut self) -> ShowReport {
         let started = Instant::now();
         self.previous_focus.capture_before_show();
@@ -355,7 +359,24 @@ pub fn discover_main_hwnd() -> Option<isize> {
 /// painted frame use; `place_and_resize` re-pins the exact DPI-scaled physical
 /// rect on every show afterwards. A host without a live monitor query (lab on
 /// CI, headless tests) falls back to the centered default.
+///
+/// This default entry point uses [`MonitorTarget::Cursor`] at 100%. The
+/// desktop launcher calls [`prewarm_window_options_for`] with the user's
+/// `show_on_screen` + `interface_scale_pct` instead (CORE-22), so the very
+/// first painted frame already lands on the configured screen at the
+/// configured zoom — previously the first frame always used the cursor screen
+/// at 100% and the next `place_and_resize` visibly snapped it.
 pub fn prewarm_window_options(cx: &App) -> WindowOptions {
+    prewarm_window_options_for(cx, MonitorTarget::Cursor, 100)
+}
+
+/// [`prewarm_window_options`] on `target`'s screen at `scale_pct` (clamped to
+/// `50..=200` by the placement math).
+pub fn prewarm_window_options_for(
+    cx: &App,
+    target: MonitorTarget,
+    scale_pct: u32,
+) -> WindowOptions {
     let mut options = WindowOptions {
         show: false,
         focus: false,
@@ -371,7 +392,7 @@ pub fn prewarm_window_options(cx: &App) -> WindowOptions {
         }),
         ..crate::window_options(cx)
     };
-    if let Some(bounds) = prewarm_bounds(MonitorTarget::Cursor, 100, cx) {
+    if let Some(bounds) = prewarm_bounds(target, scale_pct, cx) {
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
     }
     options
@@ -569,6 +590,50 @@ mod tests {
             .expect("token bounds");
         assert_eq!(size.width, gpui::px(750.0));
         assert_eq!(size.height, gpui::px(474.0));
+    }
+
+    #[test]
+    fn prewarm_options_follow_the_configured_screen_and_scale() {
+        let cx = gpui::TestAppContext::single();
+        let monitors = monitor::all_monitors();
+        if monitors.is_empty() {
+            // No live monitor query on this host: both entry points fall back
+            // to the centered default, which is the documented behaviour.
+            return;
+        }
+        // CORE-22: the first painted frame already honours the configured
+        // interface scale instead of always using 100% (the old hardcoded
+        // `prewarm_bounds(MonitorTarget::Cursor, 100, cx)`).
+        let options = cx.update(|cx| prewarm_window_options_for(cx, MonitorTarget::Primary, 150));
+        let size = options
+            .window_bounds
+            .as_ref()
+            .map(|b| b.get_bounds().size)
+            .expect("a resolved monitor yields token bounds");
+        // GPUI bounds are logical points, so the scale composes with DPI and
+        // the size is the token size times the scale percentage.
+        assert_eq!(size.width, gpui::px(1125.0));
+        assert_eq!(size.height, gpui::px(711.0));
+        // 100% on the same target is exactly the base token size.
+        let base = cx.update(|cx| prewarm_window_options_for(cx, MonitorTarget::Primary, 100));
+        let base_size = base
+            .window_bounds
+            .as_ref()
+            .map(|b| b.get_bounds().size)
+            .expect("token bounds");
+        assert_eq!(base_size.width, gpui::px(750.0));
+        assert_eq!(base_size.height, gpui::px(474.0));
+        // The default entry point still means "cursor screen at 100%".
+        assert_eq!(
+            cx.update(|cx| prewarm_window_options_for(cx, MonitorTarget::Cursor, 100))
+                .window_bounds
+                .as_ref()
+                .map(|b| b.get_bounds().size),
+            cx.update(|cx| prewarm_window_options(cx))
+                .window_bounds
+                .as_ref()
+                .map(|b| b.get_bounds().size)
+        );
     }
 
     #[test]

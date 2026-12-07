@@ -1,39 +1,88 @@
-//! CORE-08 — flat paper/pine window surface (Birch Paper / Moonlit Pine).
+//! CORE-08 — translucent blue-glass window surface (Zug Midnight Blue / Zug
+//! Crisp Ice).
 //!
-//! DESIGN.md is explicit: **no blur, no bokeh, no fake glass**. The window is
-//! one solid canvas (`palette.bg`) inside a clean `1px` `palette.border` with
-//! the `radii.modal` corner (10 px). There is no sheen, no noise veil, no
-//! gradient rim and no clipped outer `BoxShadow`: every ornament from the old
-//! liquid-glass build was removed rather than tuned.
+//! DESIGN.md describes the window as Raycast-grade glass: a Win11 DWM
+//! Acrylic/Mica backdrop (`DWMSBT_TRANSIENTWINDOW`, `[glass].blur_px` = 24 px,
+//! applied by [`glass_config`]) seen *through* a translucent canvas tint
+//! ([`window_tint_translucent`]) instead of an opaque fill. On top of the tint
+//! sits one crisp `1 px` `palette.border` hairline, a `1 px` blue specular rim
+//! along the top edge ([`rim_color`], painted by [`top_specular_rim`]) and the
+//! `[glass]` `shadow_outer` / `shadow_inner` drop shadows ([`glass_shadows`]).
 //!
-//! Colours come from [`zug_ui::active_palette`] and radii from
-//! [`Tokens::get`] at render time, so switching Birch Paper ↔ Moonlit Pine
-//! repaints this surface with no branch here.
+//! Colours come from [`zug_ui::active_palette`] and radii/shadows from
+//! [`Tokens::get`] at render time, so switching Zug Midnight Blue ↔ Zug
+//! Crisp Ice repaints this surface with no branch here.
 //!
-//! **Two roots.** [`glass_root`] paints the expanded launcher (solid canvas +
-//! hairline + modal radius). [`glass_root_compact`] paints nothing at all —
-//! the compact card (`ui_root::compact_shell`) is the only visible surface, so
-//! compact mode never shows a 474 px tinted rectangle behind a 64 px bar.
+//! **Two roots.** [`glass_root`] paints the expanded launcher (translucent
+//! canvas + hairline + specular rim + drop shadow). [`glass_root_compact`]
+//! paints nothing at all — the compact card (`ui_root::compact_shell`) is the
+//! only visible surface, so compact mode never shows a 474 px tinted rectangle
+//! behind a 64 px bar.
 //!
-//! [`try_apply_glass`] still connects the window to DWM: it finds this
-//! process's `Zug` window (the same `process_windows` + title match
+//! [`try_apply_glass`] connects the window to DWM: it finds this process's
+//! `Zug` window (the same `process_windows` + title match
 //! `lab::attach_lab_window` uses) and calls
 //! [`zug_platform::glass::apply_glass`] with the [`glass_config`] derived from
-//! the tokens. `LauncherView` calls it once on first render. The opaque
-//! canvas covers whatever the OS backdrop does, so no desktop pixels are ever
-//! sampled and lab stays deterministic.
+//! the tokens. `LauncherView` calls it once on first render. Because the canvas
+//! tint is translucent, the desktop that DWM blurs shows through in real runs;
+//! nothing in this module samples desktop pixels, so lab stays deterministic.
 
-use gpui::{div, px, Div, Styled};
+use gpui::{div, point, px, BoxShadow, Div, IntoElement, ParentElement, Styled};
 use zug_platform::glass as platform_glass;
-use zug_ui::{active_palette, ResolvedPalette, Rgba, Tokens};
+use zug_ui::{active_palette, ResolvedPalette, Rgba, ShadowTokens, ThemeMode, Tokens};
 
 use crate::{gpui_color, WINDOW_TITLE};
 
 // ── Token accessors (the only way to read a value) ──
 
-/// Expanded-window canvas from the active palette (`palette.bg`).
+/// Alpha of the Zug Midnight Blue canvas tint.
+///
+/// `209/255 ≈ 0.82`: translucent enough for Win11 Acrylic to modulate the
+/// glass, opaque enough that `palette.ink` keeps its `>= 4.5:1` contrast over
+/// the darkest and the brightest desktop behind it.
+pub const WINDOW_TINT_ALPHA_DARK: u8 = 0xD1;
+
+/// Alpha of the Zug Crisp Ice canvas tint. `224/255 ≈ 0.88`: frosted
+/// alabaster keeps a little of the desktop blur without losing its light,
+/// crisp read.
+pub const WINDOW_TINT_ALPHA_LIGHT: u8 = 0xE0;
+
+/// Alpha of the blue specular rim on top of the dark canvas.
+pub const RIM_ALPHA_DARK: u8 = 0x8C;
+
+/// Alpha of the blue specular rim on top of the light canvas.
+pub const RIM_ALPHA_LIGHT: u8 = 0x73;
+
+/// Fraction of the `[glass]` shadow alpha the in-window copy keeps.
+///
+/// GPUI paints only inside the client area, and this launcher's window *is*
+/// the card, so DWM owns the crisp shadow outside the frame. The token shadow
+/// is re-drawn here for the glass's own edge depth at a fraction of its alpha —
+/// at full strength a 64 px blur would wash the whole 750×474 surface in black.
+const SHADOW_ALPHA_OUTER: f32 = 0.18;
+const SHADOW_ALPHA_INNER: f32 = 0.10;
+
+/// Expanded-window canvas from the active palette (`palette.bg`, opaque).
+///
+/// Kept opaque for the tests and callers that pin the raw token colour;
+/// [`window_tint_translucent`] is what the glass actually paints.
 pub fn window_tint() -> Rgba {
     active_palette().bg
+}
+
+/// The canvas tint the window paints: `palette.window_tint` with its alpha
+/// lowered so the DWM Acrylic/Mica backdrop shows through.
+pub fn window_tint_translucent(palette: &ResolvedPalette) -> Rgba {
+    let tint = palette.bg;
+    Rgba::new(tint.r, tint.g, tint.b, window_tint_alpha(palette))
+}
+
+/// Alpha byte for `palette`, from the per-theme tint constants.
+pub fn window_tint_alpha(palette: &ResolvedPalette) -> u8 {
+    match palette.mode {
+        ThemeMode::Dark => WINDOW_TINT_ALPHA_DARK,
+        ThemeMode::Light => WINDOW_TINT_ALPHA_LIGHT,
+    }
 }
 
 /// Outer 1 px hairline from the active palette (`palette.border`).
@@ -41,31 +90,47 @@ pub fn glass_border() -> Rgba {
     active_palette().border
 }
 
-/// Corner radius from `[radii].modal` (10 px, == `layout.window_radius`).
+/// Corner radius from `[radii].modal` (12 px, == `layout.window_radius`).
 pub fn window_radius() -> f32 {
     Tokens::get().radii.modal
 }
 
-/// Fraction of the window height a rim gradient would fade over.
+/// Height of the top specular rim: one hairline (`hairline_thickness`).
+pub fn rim_height() -> f32 {
+    hairline_thickness()
+}
+
+/// Blue specular rim ink: `palette.accent` at a per-theme alpha.
 ///
-/// Always `0.0`: the paper/pine surface has one crisp hairline, no gradient
-/// rim. Kept as a token accessor so a future look change is a token edit.
+/// The rim is a light-catch, not a border: it is the accent colour bled over
+/// the top edge, so it follows the theme (azure on Midnight Blue, royal blue
+/// on Crisp Ice) without a second colour literal in any view.
+pub fn rim_color(palette: &ResolvedPalette) -> Rgba {
+    let accent = palette.accent;
+    let alpha = match palette.mode {
+        ThemeMode::Dark => RIM_ALPHA_DARK,
+        ThemeMode::Light => RIM_ALPHA_LIGHT,
+    };
+    Rgba::new(accent.r, accent.g, accent.b, alpha)
+}
+
+/// Fraction of the window height the rim gradient fades over (`0.25`).
 pub fn rim_fade_fraction() -> f32 {
     Tokens::get().glass.rim_fade_fraction
 }
 
-/// Sheen angle in degrees. Always `0.0` (the sheen is removed).
+/// Sheen angle in degrees (`135.0`, from `[glass]`).
 pub fn sheen_angle_deg() -> f32 {
     Tokens::get().glass.sheen_angle_deg
 }
 
-/// Banding/grain veil opacity. Always `0.0` (no noise).
+/// Banding/grain veil opacity (`0.02`, from `[glass]`).
 pub fn noise_opacity() -> f32 {
     Tokens::get().glass.noise_opacity
 }
 
-/// Hairline thickness in logical px: the 1 px canvas border and every
-/// hairline separator. Derived from the token grid as
+/// Hairline thickness in logical px: the 1 px canvas border, the specular rim
+/// and every hairline separator. Derived from the token grid as
 /// `layout.spacing[0] / lint.grid` (4 px / 4 px = 1.0 at 100%) so no bare
 /// `1.0` literal remains — if the grid ever changes, the hairline follows.
 pub fn hairline_thickness() -> f32 {
@@ -84,18 +149,51 @@ pub fn rim_sweep_enabled() -> bool {
     Tokens::get().glass.rim_fade_fraction > 0.0
 }
 
+// ── Drop shadow ──
+
+/// One `[glass]` shadow, with its token alpha scaled for an in-window draw.
+fn scaled_shadow(shadow: &ShadowTokens, alpha_scale: f32) -> BoxShadow {
+    let alpha = (f32::from(shadow.color.a) * alpha_scale)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let scaled = Rgba::new(shadow.color.r, shadow.color.g, shadow.color.b, alpha);
+    BoxShadow {
+        color: gpui_color(scaled).into(),
+        offset: point(px(0.0), px(shadow.y)),
+        blur_radius: px(shadow.blur),
+        spread_radius: px(0.0),
+    }
+}
+
+/// The `[glass]` drop shadows: the floating pane's outer falloff, then the
+/// crisp inner edge that keeps the card from looking pasted onto the desktop.
+///
+/// Both are token-driven (`shadow_outer` / `shadow_inner`); see
+/// `SHADOW_ALPHA_OUTER` / `SHADOW_ALPHA_INNER` for why the alpha is scaled
+/// rather than used raw.
+pub fn glass_shadows() -> Vec<BoxShadow> {
+    let glass = &Tokens::get().glass;
+    vec![
+        scaled_shadow(&glass.shadow_outer, SHADOW_ALPHA_OUTER),
+        scaled_shadow(&glass.shadow_inner, SHADOW_ALPHA_INNER),
+    ]
+}
+
 // ── Surface description ──
 
-/// The flat expanded-window surface: solid canvas, `1px` hairline, modal
-/// radius. Pure data so tests can pin both themes without moving the
+/// The expanded-window surface: translucent canvas tint, `1px` hairline,
+/// modal radius. Pure data so tests can pin both themes without moving the
 /// process-wide theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassSurface {
-    /// Solid canvas fill (`palette.bg`, opaque).
+    /// Raw, opaque token canvas (`palette.bg`) — what the theme declares.
     pub bg: Rgba,
+    /// The tint the window actually paints (`bg` with a lower alpha, so the
+    /// DWM Acrylic/Mica backdrop shows through).
+    pub tint: Rgba,
     /// `1px` composer rim (`palette.border`).
     pub border: Rgba,
-    /// Corner radius (`radii.modal`, 10 px).
+    /// Corner radius (`radii.modal`, 12 px).
     pub radius: f32,
     /// Border width in logical px (1 px, token-derived).
     pub border_width: f32,
@@ -105,6 +203,7 @@ pub struct GlassSurface {
 pub fn glass_surface_for(palette: &ResolvedPalette) -> GlassSurface {
     GlassSurface {
         bg: palette.bg,
+        tint: window_tint_translucent(palette),
         border: palette.border,
         radius: window_radius(),
         border_width: hairline_thickness(),
@@ -118,9 +217,29 @@ pub fn glass_surface() -> GlassSurface {
 
 // ── Root surfaces ──
 
-/// The expanded launcher surface: solid `palette.bg` inside a crisp `1px`
-/// `palette.border`, `radii.modal` corners, clipped so nothing paints outside
-/// the rounded window. No shadow, no sheen, no rim gradient, no noise layer.
+/// The top specular rim: a 1 px blue light-catch along the top edge.
+///
+/// Painted through [`gpui::deferred`] so it lands *after* the shell that fills
+/// the window — the shell owns the content, the rim is chrome that must stay
+/// visible above it. It stops at the `radii.modal` corner arcs, so the line
+/// follows the rounded card instead of cutting across the corners.
+pub fn top_specular_rim() -> impl IntoElement {
+    let palette = active_palette();
+    let radius = window_radius();
+    let rim = div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(radius))
+        .right(px(radius))
+        .h(px(rim_height()))
+        .bg(gpui_color(rim_color(&palette)));
+    gpui::deferred(rim)
+}
+
+/// The expanded launcher surface: translucent `window_tint` over the DWM
+/// backdrop, a crisp `1px` `palette.border`, `radii.modal` corners clipped so
+/// nothing paints outside the rounded window, the `[glass]` drop shadows and
+/// the blue top specular rim.
 pub fn glass_root() -> Div {
     let surface = glass_surface();
     let tokens = Tokens::get();
@@ -128,11 +247,13 @@ pub fn glass_root() -> Div {
         .relative()
         .size_full()
         .font_family(tokens.type_.family.clone())
-        .bg(gpui_color(surface.bg))
+        .bg(gpui_color(surface.tint))
         .border(px(surface.border_width))
         .border_color(gpui_color(surface.border))
         .rounded(px(surface.radius))
         .overflow_hidden()
+        .shadow(glass_shadows())
+        .child(top_specular_rim())
 }
 
 /// The compact-mode root: a full-size, fully transparent container.
@@ -141,7 +262,7 @@ pub fn glass_root() -> Div {
 /// ([`crate::ui_root::compact_shell`]); painting the expanded canvas here
 /// would leave a 474 px tinted rectangle behind the 64 px bar. The OS window
 /// keeps its fixed 750×474 footprint, so this root simply stays empty and the
-/// desktop shows through around the card.
+/// desktop (or the DWM backdrop) shows through around the card.
 pub fn glass_root_compact() -> Div {
     let tokens = Tokens::get();
     div()
@@ -154,14 +275,14 @@ pub fn glass_root_compact() -> Div {
 
 /// Win32 colours for [`platform_glass::apply_glass`], from the tokens:
 /// suppress the solid Win11 DWM border (`DWMWA_COLOR_NONE`) so GPUI's own
-/// `palette.border` hairline paints cleanly, and pass `palette.bg` as the
-/// Win10 fallback `ABGR` gradient. The canvas is opaque, so the DWM
-/// backdrop underneath never shows through.
+/// translucent `palette.border` hairline paints cleanly, and pass the same
+/// translucent canvas tint as the Win10 fallback `ABGR` gradient, so the
+/// acrylic fallback is tinted like the Win11 backdrop instead of opaque.
 pub fn glass_config() -> platform_glass::GlassConfig {
-    let bg = active_palette().bg;
+    let tint = window_tint_translucent(&active_palette());
     platform_glass::GlassConfig::new(
         platform_glass::DWMWA_COLOR_NONE,
-        platform_glass::abgr_from_rgba(bg.r, bg.g, bg.b, bg.a),
+        platform_glass::abgr_from_rgba(tint.r, tint.g, tint.b, tint.a),
     )
 }
 
@@ -253,16 +374,77 @@ mod tests {
     fn surface_is_pinned_for_both_themes() {
         let light_surface = glass_surface_for(&light());
         assert_eq!(light_surface.bg, Rgba::new(0xF4, 0xF7, 0xFC, 0xFF));
+        assert_eq!(light_surface.tint, Rgba::new(0xF4, 0xF7, 0xFC, 0xE0));
         assert_eq!(light_surface.border, Rgba::new(0xD3, 0xDF, 0xEE, 0xFF));
         assert_eq!(light_surface.radius, 12.0);
         assert_eq!(light_surface.border_width, 1.0);
 
         let dark_surface = glass_surface_for(&dark());
         assert_eq!(dark_surface.bg, Rgba::new(0x0B, 0x12, 0x20, 0xFF));
+        assert_eq!(dark_surface.tint, Rgba::new(0x0B, 0x12, 0x20, 0xD1));
         assert_eq!(dark_surface.border, Rgba::new(0x22, 0x33, 0x52, 0xFF));
         assert_eq!(dark_surface.radius, 12.0);
         assert_eq!(light_surface.bg.a, 0xFF);
         assert_eq!(dark_surface.bg.a, 0xFF);
+    }
+
+    #[test]
+    fn canvas_tint_is_translucent_so_the_dwm_backdrop_shows_through() {
+        for palette in [light(), dark()] {
+            let tint = window_tint_translucent(&palette);
+            // Same RGB as the token canvas: only the alpha changes.
+            assert_eq!(
+                (tint.r, tint.g, tint.b),
+                (palette.bg.r, palette.bg.g, palette.bg.b)
+            );
+            assert!(tint.a < 0xFF, "the canvas must not be opaque");
+            assert!(
+                f32::from(tint.a) / 255.0 >= 0.8,
+                "the tint stays readable, not a clear window"
+            );
+            assert_eq!(tint.a, window_tint_alpha(&palette));
+            assert_eq!(glass_surface_for(&palette).tint, tint);
+        }
+        // Zug Midnight Blue lets a little more backdrop through than Crisp Ice.
+        assert!(window_tint_alpha(&dark()) < window_tint_alpha(&light()));
+    }
+
+    #[test]
+    fn top_specular_rim_is_a_blue_hairline_from_the_accent_token() {
+        for palette in [light(), dark()] {
+            let rim = rim_color(&palette);
+            assert_eq!(
+                (rim.r, rim.g, rim.b),
+                (palette.accent.r, palette.accent.g, palette.accent.b),
+                "the rim is the accent colour, never a new literal"
+            );
+            assert!(rim.a < 0xFF && rim.a > 0x40, "a light-catch, not a border");
+        }
+        assert_eq!(rim_height(), hairline_thickness());
+        assert_eq!(rim_color(&dark()).a, RIM_ALPHA_DARK);
+        assert_eq!(rim_color(&light()).a, RIM_ALPHA_LIGHT);
+    }
+
+    #[test]
+    fn shadows_come_from_the_glass_tokens_at_a_scaled_alpha() {
+        let shadows = glass_shadows();
+        assert_eq!(shadows.len(), 2, "outer falloff + inner edge");
+        let glass = &Tokens::get().glass;
+        assert_eq!(shadows[0].offset.y, px(glass.shadow_outer.y));
+        assert_eq!(shadows[0].blur_radius, px(glass.shadow_outer.blur));
+        assert_eq!(shadows[1].offset.y, px(glass.shadow_inner.y));
+        assert_eq!(shadows[1].blur_radius, px(glass.shadow_inner.blur));
+        assert_eq!(shadows[0].spread_radius, px(0.0));
+        for (shadow, token) in shadows
+            .iter()
+            .zip([&glass.shadow_outer, &glass.shadow_inner])
+        {
+            assert!(
+                shadow.color.a < token.color.alpha_f32(),
+                "the in-window copy is lighter than the token shadow"
+            );
+            assert!(shadow.color.a > 0.0, "but it is still painted");
+        }
     }
 
     #[test]
@@ -296,16 +478,21 @@ mod tests {
     }
 
     #[test]
-    fn glass_config_converts_the_token_canvas_to_win32() {
+    fn glass_config_converts_the_translucent_canvas_to_win32() {
         let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Dark);
         let config = glass_config();
-        // DWMWA_COLOR_NONE suppresses the opaque Win11 OS border;
-        // dark canvas #0B1220FF → ABGR 0xFF20120B.
+        // DWMWA_COLOR_NONE suppresses the opaque Win11 OS border; the dark
+        // canvas #0B1220 at the translucent glass alpha → ABGR 0xD120120B.
         assert_eq!(config.border_color, platform_glass::DWMWA_COLOR_NONE);
-        assert_eq!(config.gradient_color, 0xFF20_120B);
+        assert_eq!(config.gradient_color, 0xD120_120B);
         assert_eq!(
             config.gradient_color,
-            platform_glass::abgr_from_rgba(0x0B, 0x12, 0x20, 0xFF)
+            platform_glass::abgr_from_rgba(0x0B, 0x12, 0x20, WINDOW_TINT_ALPHA_DARK)
+        );
+        assert_ne!(
+            config.gradient_color,
+            platform_glass::abgr_from_rgba(0x0B, 0x12, 0x20, 0xFF),
+            "the DWM tint must not be the opaque canvas"
         );
     }
 

@@ -27,17 +27,28 @@
 //!   (`palette.compact_bg`, `radii.modal`, 1 px `palette.border`); the
 //!   expanded canvas behind it belongs to `glass::glass_root`, never here.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gpui::{
     div, img, px, svg, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled,
+    RenderImage, ScrollHandle, StatefulInteractiveElement, Styled,
 };
 use zug_lab::state::{Row, StateSnapshot};
 use zug_lab::LabAppState;
 use zug_ui::{active_palette, ResolvedPalette, Tokens};
 
-use crate::{app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, window_mode};
+use crate::{
+    app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, window_mode, DesktopActionExt,
+};
+
+/// Row index the result list last scrolled to, so the selection is revealed
+/// exactly once per move instead of fighting the user's wheel on every frame.
+static LAST_REVEALED_SELECTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Optical edge of a real extracted app/file icon (`[layout].row_icon` is
+/// 20 px; real shell icons read a hair larger, like Raycast's).
+const REAL_ICON_PX: f32 = 22.0;
 
 /// The token root shell over the window surface: search bar, divider, list,
 /// footer. Full-size relative column so it paints above the absolute glass
@@ -46,11 +57,30 @@ use crate::{app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, wi
 ///
 /// `desktop_state` is `Some` only in `LauncherView::desktop` mode:
 /// rows get their click handler from it (never in lab).
+///
+/// The list tracks a process-lifetime scroll handle (see
+/// [`root_scroll_handle`]) so arrowing past the visible rows reveals the
+/// selection; [`root_shell_scrolled`] is the variant a view that owns its
+/// own handle should call.
 pub fn root_shell(
     snapshot: &StateSnapshot,
     toast_text: &str,
     desktop_state: Option<Arc<LabAppState>>,
 ) -> impl IntoElement {
+    root_shell_scrolled(snapshot, toast_text, desktop_state, &root_scroll_handle())
+}
+
+/// [`root_shell`] with an explicit scroll handle.
+///
+/// The three-argument [`root_shell`] keeps working for every existing
+/// caller; a view that wants to own the handle (and, say, drive its own
+/// reveal) passes its own instead.
+pub fn root_shell_scrolled(
+    snapshot: &StateSnapshot,
+    toast_text: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+    scroll: &ScrollHandle,
+) -> Div {
     let palette = active_palette();
     let selected_row = snapshot.rows.get(snapshot.selection);
     let mut shell = div()
@@ -61,12 +91,58 @@ pub fn root_shell(
         .bg(gpui_color(palette.bg))
         .child(search_bar(snapshot))
         .child(divider())
-        .child(result_list(snapshot, desktop_state))
-        .child(footer(toast_text, selected_row, snapshot.actions_open));
+        .child(result_list_scrolled(
+            snapshot,
+            desktop_state.clone(),
+            Some(scroll),
+        ))
+        .child(footer_interactive(
+            toast_text,
+            selected_row,
+            snapshot.actions_open,
+            desktop_state.clone(),
+        ));
     if snapshot.actions_open {
-        shell = shell.child(ui_actions::action_panel(snapshot, ""));
+        shell = shell.child(ui_actions::action_panel_interactive(
+            snapshot,
+            ui_actions::current_selected_index(),
+            "",
+            desktop_state.as_ref(),
+        ));
     }
     shell
+}
+
+/// The scroll handle [`root_shell`] tracks.
+///
+/// GPUI renders on one thread, so a thread-local keeps the handle (and its
+/// offset) alive across frames without a new field on `LauncherView`, which
+/// is what lets the selection-follow work for callers of the plain
+/// three-argument [`root_shell`].
+fn root_scroll_handle() -> ScrollHandle {
+    thread_local! {
+        static ROOT_SCROLL: ScrollHandle = ScrollHandle::new();
+    }
+    ROOT_SCROLL.with(ScrollHandle::clone)
+}
+
+/// Emits one desktop shell command (`desktop-activate`,
+/// `desktop-toggle-actions`, `desktop-panel-exec:<idx>`) from a click and
+/// asks for the frame that consumes it.
+///
+/// The vocabulary is `lib.rs`'s `DesktopActionExt::trigger_action` →
+/// `request_desktop_action`, whose queue the render pump drains into the real
+/// `desktop_exec` dispatch. The old row click on the selected row called
+/// `press_key("enter")`, which only pushed a lab `Launched:` toast while doing
+/// nothing on Windows. `window.refresh()` guarantees the queue is drained
+/// even if GPUI would not repaint on its own.
+pub(crate) fn click_desktop_action(
+    window: &mut gpui::Window,
+    state: &Arc<LabAppState>,
+    action: &str,
+) {
+    state.trigger_action(action);
+    window.refresh();
 }
 
 /// The compact bar ([`window_mode::WindowMode::Compact`] on an empty
@@ -76,21 +152,38 @@ pub fn root_shell(
 /// giant 474 px tinted box. The OS container stays 750×474; the card paints
 /// at the top and typing switches back to the full [`root_shell`].
 pub fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
+    compact_shell_with_favorites(snapshot, true)
+}
+
+/// [`compact_shell`] with the `Show Favorites in Compact Mode` setting made
+/// explicit (`window_mode::shows_favorites_strip`), so a caller that knows
+/// the setting never has to guess.
+///
+/// The card is always exactly `[layout].compact_height` tall — the height
+/// the OS window is clipped to in compact mode (`visible_clip_height`). The
+/// favorites strip only paints when it actually fits inside that clip: it
+/// does not today (56 px bar + 1 px hairline + 44 px strip > 64 px), and the
+/// old code grew the card past the clip anyway, so the strip painted into a
+/// 7 px sliver nobody could see. Raising `[layout].compact_height` in the
+/// token file makes the strip appear with no change here.
+pub fn compact_shell_with_favorites(
+    snapshot: &StateSnapshot,
+    show_favorites: bool,
+) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let strip = favorites_strip_element();
-    let height = if strip.is_some() {
-        layout.search_bar_height + glass::hairline_thickness() + layout.favorites_strip
-    } else {
-        layout.search_bar_height + glass::hairline_thickness()
-    };
+    let bar_height = layout.search_bar_height + glass::hairline_thickness();
+    let fits_strip = window_mode::compact_height() >= bar_height + layout.favorites_strip;
+    let strip = (show_favorites && fits_strip)
+        .then(favorites_strip_element)
+        .flatten();
     let mut shell = div()
         .relative()
         .flex()
         .flex_col()
         .w_full()
-        .h(px(height))
+        .h(px(window_mode::compact_height()))
         .rounded(px(tokens.radii.modal))
         .bg(gpui_color(palette.compact_bg))
         .border(px(glass::hairline_thickness()))
@@ -99,6 +192,10 @@ pub fn compact_shell(snapshot: &StateSnapshot) -> impl IntoElement {
         .child(search_bar(snapshot));
     if let Some(strip) = strip {
         shell = shell.child(divider()).child(strip);
+    } else {
+        // No strip: the 56 px bar centers in the 64 px card (4 px top and
+        // bottom), which is the compact-bar rhythm `compact_height` names.
+        shell = shell.justify_center();
     }
     shell
 }
@@ -364,6 +461,20 @@ pub fn result_list(
     snapshot: &StateSnapshot,
     desktop_state: Option<Arc<LabAppState>>,
 ) -> impl IntoElement {
+    result_list_scrolled(snapshot, desktop_state, None)
+}
+
+/// [`result_list`] with an optional scroll handle.
+///
+/// With a handle, the list follows the selection: moving the highlight past
+/// the visible rows scrolls it into view (once per move, so wheel scrolling
+/// is never fought). `None` keeps the plain scrollable list lab/standalone
+/// paint today.
+pub fn result_list_scrolled(
+    snapshot: &StateSnapshot,
+    desktop_state: Option<Arc<LabAppState>>,
+    scroll: Option<&ScrollHandle>,
+) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let mut list = div()
@@ -376,11 +487,17 @@ pub fn result_list(
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[0]))
         .overflow_y_scroll();
+    if let Some(scroll) = scroll {
+        list = list.track_scroll(scroll);
+    }
     if snapshot.rows.is_empty() {
         // Never invent a "Commands" header for an empty list.
         return list.child(empty_results(&snapshot.query));
     }
     let mut index = 0_usize;
+    // Child (not row) index: section headers are children too, and
+    // `ScrollHandle::scroll_to_item` counts every painted child.
+    let mut child = 0_usize;
     if snapshot.sections.len() <= 1 {
         let title = snapshot
             .sections
@@ -388,8 +505,10 @@ pub fn result_list(
             .map_or("", |section| section.title.as_str());
         if !title.is_empty() {
             list = list.child(section_header(title));
+            child += 1;
         }
         for row in &snapshot.rows {
+            reveal_selection(scroll, snapshot.selection, index, child);
             list = list.child(list_row(
                 row,
                 index,
@@ -398,6 +517,7 @@ pub fn result_list(
                 desktop_state.clone(),
             ));
             index += 1;
+            child += 1;
         }
         return list;
     }
@@ -420,7 +540,9 @@ pub fn result_list(
         if current != Some(title) {
             list = list.child(section_header(title));
             current = Some(title);
+            child += 1;
         }
+        reveal_selection(scroll, snapshot.selection, index, child);
         list = list.child(list_row(
             row,
             index,
@@ -429,8 +551,31 @@ pub fn result_list(
             desktop_state.clone(),
         ));
         index += 1;
+        child += 1;
     }
     list
+}
+
+/// Scrolls `list` to the selected row, once per selection change.
+///
+/// `scroll_to_item` asks GPUI to reveal that child on prepaint; doing it on
+/// every frame would snap the list back while the user is wheel-scrolling,
+/// so the last revealed index is remembered process-wide (the list is a
+/// singleton) and only a real selection move re-triggers it.
+fn reveal_selection(
+    scroll: Option<&ScrollHandle>,
+    selection: usize,
+    row_index: usize,
+    child_index: usize,
+) {
+    let Some(scroll) = scroll else {
+        return;
+    };
+    if row_index != selection || LAST_REVEALED_SELECTION.load(Ordering::Relaxed) == selection {
+        return;
+    }
+    LAST_REVEALED_SELECTION.store(selection, Ordering::Relaxed);
+    scroll.scroll_to_item(child_index);
 }
 
 /// Calm Archivo empty state: what missed, and the two ways forward.
@@ -599,6 +744,10 @@ pub fn redundant_tag(tag: &str, section: &str) -> bool {
 /// Desktop-only click: an unselected row selects itself, and clicking the
 /// already-selected row runs its primary action.
 ///
+/// The selected click emits `desktop-activate` (the real `desktop_exec`
+/// path in `lib.rs`); it used to call `press_key("enter")`, which only
+/// pushed a lab `Launched: <title>` toast while doing nothing on Windows.
+///
 /// `None` in lab/standalone (handler never attached), so lab layout
 /// dumps and ui-lint keep the rows non-interactive.
 fn with_desktop_click(
@@ -613,14 +762,78 @@ fn with_desktop_click(
     let state = Arc::clone(state);
     let row_div = row_div.id(("zug-row", index));
     if selected {
-        row_div.on_click(move |_, _, _| {
-            let _ = state.press_key("enter");
+        row_div.on_click(move |_, window, _| {
+            click_desktop_action(window, &state, "desktop-activate");
         })
     } else {
-        row_div.on_click(move |_, _, _| {
+        row_div.on_click(move |_, window, _| {
             let _ = state.select(index);
+            window.refresh();
         })
     }
+}
+
+/// Filesystem path behind a `File`/`Folder` row, when the row carries one.
+///
+/// Root File rows keep the full path in their `root-file:<path>` id and in
+/// the subtitle (`desktop_shell::publish_root_files`); File Search rows keep
+/// it in the subtitle. A subtitle without a path separator is a label
+/// (`Documents`), not a path, and any other row kind never asks for a file
+/// icon at all.
+pub fn row_file_path(row: &Row) -> Option<&str> {
+    if let Some(path) = row
+        .id
+        .strip_prefix("root-file:")
+        .filter(|path| !path.trim().is_empty())
+    {
+        return Some(path);
+    }
+    if !is_file_tag(&row.tag) {
+        return None;
+    }
+    let path = row.subtitle.trim();
+    (path.contains('\\') || path.contains('/')).then_some(path)
+}
+
+/// Whether `tag` names a filesystem row (`File`, `Folder`, or the lower-case
+/// search-kind slugs).
+fn is_file_tag(tag: &str) -> bool {
+    matches!(tag, "File" | "files" | "Folder" | "folders")
+}
+
+/// Real Windows file-type icon for a `File`/`Folder` row (cached per
+/// extension by [`app_icons::file_icon`]), or `None` while the extraction
+/// is in flight so the caller keeps the vector tile.
+fn file_row_icon(row: &Row) -> Option<Div> {
+    let path = row_file_path(row)?;
+    let is_dir = row.tag.eq_ignore_ascii_case("folder") || row.tag == "folders";
+    app_icons::file_icon(path, is_dir).map(real_icon_slot)
+}
+
+/// A real extracted icon in its rounded clip.
+///
+/// The slot stays at `[layout].row_icon` (20 px) so the title column never
+/// moves between an app row and a command row; the icon itself paints at
+/// [`REAL_ICON_PX`] inside a `[radii].control` (5 px) clip — a square shell
+/// bitmap reads as a hard square without it, and a real icon reads a hair
+/// larger than the vector tiles, like Raycast's. The 1 px bleed each side
+/// lands in the row's 8 px padding, so nothing clips.
+fn real_icon_slot(image: Arc<RenderImage>) -> Div {
+    let tokens = Tokens::get();
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .size(px(tokens.layout.row_icon))
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(REAL_ICON_PX))
+                .rounded(px(tokens.radii.control))
+                .overflow_hidden()
+                .child(img(image).size(px(REAL_ICON_PX))),
+        )
 }
 
 /// One list row: the live calculator card for `Calculator` rows
@@ -633,12 +846,13 @@ fn list_row(
     desktop_state: Option<Arc<LabAppState>>,
 ) -> gpui::Stateful<Div> {
     if row.tag == "Calculator" {
-        with_desktop_click(
-            ui_calc::calculator_card(row, selected, query),
-            &desktop_state,
-            index,
-            selected,
-        )
+        // The card owns its own click in desktop mode (select, then copy the
+        // answer through `desktop-activate`); a second row-level handler
+        // would dispatch twice.
+        match desktop_state.as_ref() {
+            Some(state) => ui_calc::calculator_card_clickable(row, selected, query, index, state),
+            None => ui_calc::calculator_card(row, selected, query).id(("zug-row", index)),
+        }
     } else {
         with_desktop_click(
             result_row(row, selected, query),
@@ -686,18 +900,14 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         } else {
             app_icons::get(&row.id).0
         };
-        if let Some(image) = extracted {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .size(px(layout.row_icon))
-                .rounded(px(tokens.radii.control))
-                .child(img(image).size(px(layout.row_icon)))
-        } else {
-            icons::row_icon_tile(row)
-        }
+        // Real icons paint at 22 px inside a 5 px rounded clip (a square
+        // shell bitmap would otherwise read as a hard square); the vector
+        // tiles stay at the 20 px `[layout].row_icon` slot.
+        extracted.map_or_else(|| icons::row_icon_tile(row), real_icon_slot)
+    } else if let Some(file_icon) = file_row_icon(row) {
+        // File rows get the real Windows file-type glyph (cached per
+        // extension) instead of a generic page: a `.pdf` reads as a PDF.
+        file_icon
     } else {
         icons::row_icon_tile(row)
     };
@@ -937,12 +1147,34 @@ pub fn footer(
     selected_row: Option<&Row>,
     actions_open: bool,
 ) -> impl IntoElement {
+    footer_interactive(toast_text, selected_row, actions_open, None)
+}
+
+/// [`footer`] with the desktop state, so the primary hint and the `Actions
+/// Ctrl K` hint are real buttons: clicking the left group emits
+/// `desktop-activate` and the right group `desktop-toggle-actions` (while
+/// the panel is open, `Run` emits `desktop-panel-exec:<idx>` and `Close`
+/// toggles it shut). Lab/standalone pass `None` and keep the plain, inert
+/// hints the layout dumps expect.
+fn footer_interactive(
+    toast_text: &str,
+    selected_row: Option<&Row>,
+    actions_open: bool,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> Div {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let style = &tokens.type_.row_subtitle;
     let enabled = selected_row.is_some();
     let label = primary_action_label(selected_row);
+    // With nothing selected there is nothing to open or act on, so the
+    // whole right side stays inert as well as dimmed.
+    let click_state = if enabled {
+        desktop_state.as_ref()
+    } else {
+        None
+    };
     let mut left = div()
         .flex()
         .flex_row()
@@ -972,22 +1204,42 @@ pub fn footer(
         // advertising `Open Command` / `Actions` here would claim Enter
         // twice and offer to open a panel that is already open.
         right
-            .child(footer_label("Run", 600.0, palette.ink))
-            .child(kbd_chip("Enter"))
+            .child(footer_group(
+                "zug-footer-run",
+                format!(
+                    "desktop-panel-exec:{}",
+                    ui_actions::current_selected_index()
+                ),
+                click_state,
+                footer_hint("Run", 600.0, palette.ink, kbd_chip("Enter")),
+            ))
             .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
-            .child(footer_label("Close", 500.0, palette.ink))
-            .child(kbd_chip("Esc"))
+            .child(footer_group(
+                "zug-footer-close",
+                "desktop-toggle-actions",
+                click_state,
+                footer_hint("Close", 500.0, palette.ink, kbd_chip("Esc")),
+            ))
     } else {
         right
-            .child(footer_label(
-                label,
-                600.0,
-                if enabled { palette.ink } else { palette.muted },
+            .child(footer_group(
+                "zug-footer-open",
+                "desktop-activate",
+                click_state,
+                footer_hint(
+                    label,
+                    600.0,
+                    if enabled { palette.ink } else { palette.muted },
+                    kbd_chip("Enter"),
+                ),
             ))
-            .child(kbd_chip("Enter"))
             .child(div().px(px(layout.spacing[0])).child(v_divider(12.0)))
-            .child(footer_label("Actions", 500.0, palette.ink))
-            .child(kbd_combo("Ctrl+K"))
+            .child(footer_group(
+                "zug-footer-actions",
+                "desktop-toggle-actions",
+                click_state,
+                footer_hint("Actions", 500.0, palette.ink, kbd_combo("Ctrl+K")),
+            ))
     };
     if !enabled {
         right = right.opacity(0.45);
@@ -1008,10 +1260,61 @@ pub fn footer(
         .child(right)
 }
 
+/// One footer hint group: the label plus its keycap(s), on the footer's
+/// `spacing[1]` rhythm. The group's own padding is zero, so a hover wash
+/// hugs the label without shifting the keycap column off the footer's
+/// `spacing[3]` gutter.
+fn footer_hint(
+    label: &'static str,
+    weight: f32,
+    color: zug_ui::Rgba,
+    keys: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(Tokens::get().layout.spacing[1]))
+        .child(footer_label(label, weight, color))
+        .child(keys)
+}
+
+/// A footer hint group made clickable when the desktop state is present:
+/// clicking it queues `action` through [`click_desktop_action`]. Lab and
+/// standalone callers keep the same visuals with no handler.
+fn footer_group(
+    id: &'static str,
+    action: impl Into<String>,
+    desktop_state: Option<&Arc<LabAppState>>,
+    content: Div,
+) -> gpui::Stateful<Div> {
+    let tokens = Tokens::get();
+    let palette = active_palette();
+    let action = action.into();
+    let group = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(tokens.layout.spacing[1]))
+        .rounded(px(tokens.radii.control))
+        .child(content);
+    match desktop_state {
+        Some(state) => {
+            let state = Arc::clone(state);
+            group
+                .on_click(move |_, window, _| click_desktop_action(window, &state, &action))
+                .hover(|s| s.bg(gpui_color(palette.row_hover)))
+        }
+        None => group,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zug_lab::state::ScoreBreakdown;
+    use zug_lab::state::{ScoreBreakdown, Section};
 
     fn test_row(id: &str, tag: &str) -> Row {
         Row {
@@ -1025,6 +1328,95 @@ mod tests {
                 frecency: 0.5,
             },
         }
+    }
+
+    fn test_snapshot(rows: Vec<Row>) -> StateSnapshot {
+        StateSnapshot {
+            visible: true,
+            query: String::new(),
+            selection: 0,
+            view: "root".to_owned(),
+            actions_open: false,
+            sections: vec![Section {
+                id: "commands".to_owned(),
+                title: "Commands".to_owned(),
+            }],
+            rows,
+            toasts: Vec::new(),
+            events: Vec::new(),
+            idle: true,
+        }
+    }
+
+    #[test]
+    fn file_rows_resolve_the_real_windows_icon_path() {
+        // Root file rows carry the path in the id *and* the subtitle.
+        let mut root = test_row("root-file:C:\\Users\\dev\\notes.txt", "File");
+        root.subtitle = "C:\\Users\\dev\\notes.txt".to_owned();
+        assert_eq!(row_file_path(&root), Some("C:\\Users\\dev\\notes.txt"));
+        // File Search rows only keep it in the subtitle.
+        let mut hit = test_row("files:1", "File");
+        hit.subtitle = "C:\\Users\\dev\\invoice.pdf".to_owned();
+        assert_eq!(row_file_path(&hit), Some("C:\\Users\\dev\\invoice.pdf"));
+        // A bare label is not a path, and nothing else asks for a file icon.
+        let mut label = test_row("files:2", "Folder");
+        label.subtitle = "Documents".to_owned();
+        assert_eq!(row_file_path(&label), None);
+        assert_eq!(row_file_path(&test_row("toggle-hdr", "Command")), None);
+        // An empty id suffix still falls back to a real path.
+        let mut blank_id = test_row("root-file:   ", "File");
+        blank_id.subtitle = "D:\\shots\\a.png".to_owned();
+        assert_eq!(row_file_path(&blank_id), Some("D:\\shots\\a.png"));
+    }
+
+    #[test]
+    fn root_row_clicks_queue_desktop_intents_instead_of_faking_enter() {
+        // Source scan: the selected-row click used to fake Enter through the
+        // lab state, which only popped a lab `Launched:` toast. Clicks now
+        // queue the `desktop-*` vocabulary lib.rs drains into the real
+        // `desktop_exec` path. Needles are assembled so this test's own text
+        // never satisfies them.
+        const SOURCE: &str = include_str!("ui_root.rs");
+        let fake_enter = concat!("state", ".press_key(");
+        assert!(
+            !SOURCE.contains(fake_enter),
+            "row clicks must queue desktop intents, never fake a lab Enter"
+        );
+        assert!(
+            SOURCE.contains(concat!("click_desktop", "_action")),
+            "the desktop intent helper must stay wired"
+        );
+        assert!(
+            SOURCE.contains(concat!("desktop", "-activate")),
+            "the selected-row click must queue desktop-activate"
+        );
+    }
+
+    #[test]
+    fn footer_groups_and_compact_shells_build_in_every_mode() {
+        let desktop = Arc::new(LabAppState::new());
+        let row = test_row("toggle-hdr", "Command");
+        // Lab/standalone: inert groups.
+        let _ = footer_interactive("Ready", None, false, None);
+        // Desktop: clickable primary + Actions, and the panel-open pair.
+        let _ = footer_interactive(
+            "Launched: Toggle HDR",
+            Some(&row),
+            false,
+            Some(Arc::clone(&desktop)),
+        );
+        let _ = footer_interactive("Actions open", Some(&row), true, Some(Arc::clone(&desktop)));
+        // Nothing selected: no handler is attached even with a desktop state.
+        let _ = footer_interactive("Error: access denied", None, false, Some(desktop));
+
+        let snapshot = test_snapshot(vec![test_row("toggle-hdr", "Command")]);
+        let _ = root_shell(&snapshot, "Ready", None);
+        let _ = root_shell_scrolled(&snapshot, "Ready", None, &ScrollHandle::new());
+        let _ = result_list(&snapshot, None);
+        let _ = result_list_scrolled(&snapshot, None, Some(&ScrollHandle::new()));
+        // Favorites off: the strip is never even requested.
+        let _ = compact_shell_with_favorites(&snapshot, false);
+        let _ = compact_shell(&snapshot);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! | # | Rule | Fails when |
 //! |---|---|---|
 //! | 1 | `text-truncated` | visible text cut where the node is not `truncatable` |
-//! | 2 | `overlap` | two sibling bounds intersect |
+//! | 2 | `overlap` | two *in-flow* sibling bounds intersect (an `overlay` node may cover them) |
 //! | 3 | `grid` | a `padding` component is off the 4 px grid |
 //! | 4 | `contrast` | text below 4.5:1, icons below 3:1 against the effective background |
 //! | 5 | `baseline` | `row-title`/`row-subtitle` baseline offsets differ across rows |
@@ -16,14 +16,20 @@
 //! | 9 | `token` | a color/size/font/window size is not from the design tokens |
 //!
 //! Contrast uses the WCAG ratio with the translucent surfaces composited
-//! over the opaque window RGB (see `zug_lab::contrast_ratio`).
+//! over the theme's opaque canvas. **Both token palettes are linted**: the
+//! dump is checked once against `[color]` (Zug Crisp Ice light) and once
+//! against `[color_dark]` (Zug Midnight Blue, the default theme), with every
+//! `token_source` resolved through that theme's table (`window_tint` → `bg`,
+//! `text_primary` → `ink`, `text_secondary`/`text_tertiary` → `muted`).
+//! A color that only exists in the dark table therefore still gets a real
+//! contrast verdict instead of silently skipping the default theme.
 //!
 //! Small *tertiary chrome* (`section-header`, `type-tag`) is linted at the
 //! 3.0:1 icon threshold rather than 4.5:1, because an 11.5 px label reads as
-//! chrome. Both themes currently clear 4.5:1 with `text_tertiary` (4.82:1 on
-//! Birch Paper, 5.22:1 on Moonlit Pine), so the exemption guards future chrome
-//! tokens rather than excusing today's. Body text (`row-title`, `row-subtitle`,
-//! `search-input`, …) always stays at 4.5:1.
+//! chrome. Both palettes clear 4.5:1 there (`text_tertiary` 7.06:1 on the
+//! Crisp Ice canvas, `muted` 7.30:1 on Midnight Blue), so the exemption
+//! guards future chrome tokens rather than excusing today's. Body text
+//! (`row-title`, `row-subtitle`, `search-input`, …) always stays at 4.5:1.
 //!
 //! CLI:
 //!
@@ -39,15 +45,60 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use zug_lab::layout::{
-    composite_over, contrast_ratio, intersects, on_grid, parse_hex, LayoutNode, WINDOW_RGB,
-};
+use zug_lab::layout::{composite_over, contrast_ratio, intersects, on_grid, parse_hex, LayoutNode};
+
+/// One colour palette the lint resolves token names through.
+///
+/// `[color]` (light) and `[color_dark]` (dark, the default theme) name their
+/// roles differently; `theme_key` bridges the two vocabularies so a dump
+/// that says `color.text_primary` gets a real value in either theme.
+#[derive(Clone, Debug)]
+pub struct Theme {
+    /// Human name used in violation messages (`"[color] light"`).
+    pub name: String,
+    /// The theme's `color.<name>` table, parsed as RGBA.
+    pub palette: HashMap<String, [u8; 4]>,
+    /// Opaque canvas every translucent surface composites over.
+    pub window: [u8; 3],
+}
+
+/// Maps a canonical (light) token name onto a theme's own role name.
+///
+/// `[color_dark]` calls the canvas `bg`, the ink `ink`, and the muted ink
+/// `muted`; the light table calls them `window_tint`, `text_primary` and
+/// `text_secondary`/`text_tertiary`.
+fn theme_key(name: &str) -> &str {
+    match name {
+        "window_tint" | "window_tint_compact" => "bg",
+        "text_primary" => "ink",
+        "text_secondary" | "text_tertiary" => "muted",
+        "glass_border" | "kbd_border" => "border",
+        other => other,
+    }
+}
+
+/// `theme`'s value for canonical token `name`, if the theme defines it.
+fn theme_color(theme: &Theme, name: &str) -> Option<[u8; 4]> {
+    theme
+        .palette
+        .get(name)
+        .or_else(|| theme.palette.get(theme_key(name)))
+        .copied()
+}
+
+/// Opaque RGB of an RGBA colour (alpha composited onto black).
+fn opaque(rgba: [u8; 4]) -> [u8; 3] {
+    composite_over(rgba, [0, 0, 0])
+}
 
 /// Lint thresholds and token tables loaded from `design-tokens.toml`.
 #[derive(Clone, Debug)]
 pub struct TokenPolicy {
     /// `color` table by bare name (`"text_primary"`), parsed as RGBA.
+    #[allow(dead_code)] // retained for unit-test policy assertions alongside `themes`
     pub palette: HashMap<String, [u8; 4]>,
+    /// Every palette the contrast/token rules resolve through, light first.
+    pub themes: Vec<Theme>,
     /// Every numeric size a `font.size` may take (type + layout sizes).
     pub allowed_sizes: Vec<f32>,
     /// `type.family` values a node font may use.
@@ -80,7 +131,14 @@ impl TokenPolicy {
             palette.insert(name.to_owned(), parse_hex(hex).expect("test hex"));
         }
         Self {
-            palette,
+            palette: palette.clone(),
+            // One theme only: the unit tests pin the light palette, and the
+            // two-palette path has its own `test_policy_themed` below.
+            themes: vec![Theme {
+                name: "[color] light".to_owned(),
+                palette,
+                window: [0xF5, 0xF7, 0xF3],
+            }],
             allowed_sizes: vec![
                 17.0, 14.0, 12.5, 11.5, 12.0, 10.0, 8.0, 40.0, 56.0, 20.0, 24.0,
             ],
@@ -91,6 +149,34 @@ impl TokenPolicy {
             min_contrast_icon: 3.0,
             grid: 4.0,
         }
+    }
+
+    /// Light + dark policy for the two-palette tests: the dark theme reuses
+    /// the real `[color_dark]` role names so `theme_key` is exercised.
+    #[cfg(test)]
+    pub fn test_policy_themed() -> Self {
+        let mut light = Self::test_policy();
+        let mut dark = HashMap::new();
+        for (name, hex) in [
+            ("bg", "#0B1220FF"),
+            ("ink", "#F1F5F9FF"),
+            ("muted", "#94A3B8FF"),
+            ("accent", "#60A5FAFF"),
+            ("accent_soft", "#60A5FA24"),
+            ("row_hover", "#18253DFF"),
+            ("tag_bg", "#60A5FA1F"),
+            ("tag_text", "#60A5FAFF"),
+            ("divider", "#1E2E4AFF"),
+            ("border", "#223352FF"),
+        ] {
+            dark.insert(name.to_owned(), parse_hex(hex).expect("test hex"));
+        }
+        light.themes.push(Theme {
+            name: "[color_dark] dark".to_owned(),
+            palette: dark,
+            window: [0x0B, 0x12, 0x20],
+        });
+        light
     }
 }
 
@@ -239,8 +325,56 @@ fn parse_policy(raw: &str, path: &Path) -> Result<TokenPolicy, String> {
     }
 
     let lint_table = where_is("lint")?;
+    let mut themes = vec![Theme {
+        name: "[color] light".to_owned(),
+        palette: palette.clone(),
+        window: palette
+            .get("window_tint")
+            .or_else(|| palette.get("bg"))
+            .map(|rgba| opaque(*rgba))
+            .ok_or_else(|| {
+                format!(
+                    "{}: [color] defines neither window_tint nor bg",
+                    path.display()
+                )
+            })?,
+    }];
+    // `[color_dark]` is the default theme (Zug Midnight Blue). Linting a
+    // single palette let dark-theme contrast regressions merge green.
+    if let Some(dark_table) = table.get("color_dark").and_then(|value| value.as_table()) {
+        let mut dark = HashMap::new();
+        for (name, value) in dark_table {
+            let Some(hex) = value.as_str() else {
+                continue;
+            };
+            let Some(rgba) = parse_hex(hex) else {
+                return Err(format!(
+                    "{}: color_dark.{name} {hex:?} is not a hex color",
+                    path.display()
+                ));
+            };
+            dark.insert(name.clone(), rgba);
+        }
+        let window = dark
+            .get("bg")
+            .or_else(|| dark.get("compact_bg"))
+            .or_else(|| dark.get("card"))
+            .map(|rgba| opaque(*rgba))
+            .ok_or_else(|| {
+                format!(
+                    "{}: [color_dark] defines none of bg/compact_bg/card",
+                    path.display()
+                )
+            })?;
+        themes.push(Theme {
+            name: "[color_dark] dark".to_owned(),
+            palette: dark,
+            window,
+        });
+    }
     Ok(TokenPolicy {
         palette,
+        themes,
         allowed_sizes,
         families,
         window_width: number(layout_table, "window_width", "layout")?,
@@ -263,7 +397,7 @@ fn number_to_f32(value: &toml::Value) -> Option<f32> {
 /// ordered by rule and path so output is stable.
 pub fn lint_tree(root: &LayoutNode, policy: &TokenPolicy) -> Vec<Violation> {
     let mut violations: Vec<Violation> = Vec::new();
-    let flat = collect(root);
+    let flat = collect(root, policy);
     lint_truncated(&flat, &mut violations);
     lint_overlap(root, &mut violations);
     lint_grid(&flat, policy, &mut violations);
@@ -286,7 +420,8 @@ pub fn lint_tree(root: &LayoutNode, policy: &TokenPolicy) -> Vec<Violation> {
 struct Flat<'a> {
     node: LayoutNodeView<'a>,
     path: String,
-    effective_bg: [u8; 3],
+    /// Effective background per `policy.themes` entry (same order).
+    effective_bg: Vec<[u8; 3]>,
 }
 
 /// Borrowed view of one node (avoid cloning the tree for linting).
@@ -303,45 +438,74 @@ impl<'a> std::ops::Deref for LayoutNodeView<'a> {
     }
 }
 
-fn collect(root: &LayoutNode) -> Vec<Flat<'_>> {
+fn collect<'a>(root: &'a LayoutNode, policy: &TokenPolicy) -> Vec<Flat<'a>> {
     let mut out = Vec::new();
-    let mut chain: Vec<[u8; 4]> = Vec::new();
-    collect_node(root, &root.role, &mut chain, &mut out);
+    let mut chain: Vec<(Option<String>, String)> = Vec::new();
+    collect_node(root, &root.role, &mut chain, &mut out, policy);
     out
 }
 
 fn collect_node<'a>(
     node: &'a LayoutNode,
     path: &str,
-    chain: &mut Vec<[u8; 4]>,
+    chain: &mut Vec<(Option<String>, String)>,
     out: &mut Vec<Flat<'a>>,
+    policy: &TokenPolicy,
 ) {
-    // Ancestor backgrounds + this node's own surface composited outermost
-    // first onto the opaque window RGB.
-    let mut effective = WINDOW_RGB;
-    for surface in chain
-        .iter()
-        .chain(node.background.as_deref().and_then(parse_hex).iter())
-    {
-        effective = composite_over(*surface, effective);
+    // Ancestor backgrounds + this node's own surface, re-resolved through
+    // every theme and composited outermost first onto that theme's canvas.
+    let mut surfaces = chain.clone();
+    if let Some(background) = node.background.clone() {
+        surfaces.push((node.background_token_source.clone(), background));
     }
+    let effective_bg = policy
+        .themes
+        .iter()
+        .map(|theme| {
+            let mut effective = theme.window;
+            for (source, hex) in &surfaces {
+                effective =
+                    composite_over(resolve_surface(theme, source.as_deref(), hex), effective);
+            }
+            effective
+        })
+        .collect();
     out.push(Flat {
         node: LayoutNodeView { node },
         path: path.to_owned(),
-        effective_bg: effective,
+        effective_bg,
     });
 
-    let pushed = node.background.as_deref().and_then(parse_hex);
-    if let Some(rgba) = pushed {
-        chain.push(rgba);
+    let pushed = node
+        .background
+        .clone()
+        .map(|hex| (node.background_token_source.clone(), hex));
+    if let Some(entry) = pushed {
+        chain.push(entry);
     }
     for (index, child) in node.children.iter().enumerate() {
         let child_path = format!("{path}/{}[{index}]", child.role);
-        collect_node(child, &child_path, chain, out);
+        collect_node(child, &child_path, chain, out, policy);
     }
-    if pushed.is_some() {
+    if node.background.is_some() {
         chain.pop();
     }
+}
+
+/// Canonical token name of a `token_source` (`"color.text_primary"` →
+/// `"text_primary"`).
+fn canonical_name(source: &str) -> &str {
+    source.strip_prefix("color.").unwrap_or(source)
+}
+
+/// The RGBA a surface paints in `theme`: the theme's value for its token
+/// source, else the dump's literal hex (a hard-coded colour — the `token`
+/// rule reports it).
+fn resolve_surface(theme: &Theme, source: Option<&str>, hex: &str) -> [u8; 4] {
+    source
+        .and_then(|source| theme_color(theme, canonical_name(source)))
+        .or_else(|| parse_hex(hex))
+        .unwrap_or([0, 0, 0, 0])
 }
 
 fn lint_truncated(flat: &[Flat<'_>], out: &mut Vec<Violation>) {
@@ -360,6 +524,11 @@ fn lint_overlap(node: &LayoutNode, out: &mut Vec<Violation>) {
     fn visit(node: &LayoutNode, path: &str, out: &mut Vec<Violation>) {
         for (first_index, first) in node.children.iter().enumerate() {
             for second in &node.children[first_index + 1..] {
+                // An overlay (the Ctrl+K action panel) is painted out of
+                // flow on top of the list; covering a sibling is its job.
+                if first.overlay || second.overlay {
+                    continue;
+                }
                 if intersects(first.bounds, second.bounds) {
                     out.push(Violation::new(
                         "overlap",
@@ -415,20 +584,35 @@ fn lint_contrast(flat: &[Flat<'_>], policy: &TokenPolicy, out: &mut Vec<Violatio
         } else {
             f64::from(policy.min_contrast_text)
         };
-        let ratio = contrast_ratio(rgba, entry.effective_bg);
-        if ratio + 1e-9 < threshold {
-            out.push(Violation::new(
-                "contrast",
-                &entry.path,
-                format!(
-                    "contrast {ratio:.2}:1 is below {threshold:.1}:1 for {}",
-                    if icon || is_chrome(&node.role) {
-                        "icon/chrome"
-                    } else {
-                        "text"
-                    }
-                ),
-            ));
+        for (index, theme) in policy.themes.iter().enumerate() {
+            // Resolve the ink through this theme's table: `color.text_primary`
+            // is `ink` in Midnight Blue. A hard-coded colour (no source, or a
+            // source the theme does not define) is measured literally, so an
+            // untokenised shade cannot hide behind the default theme.
+            let ink = node
+                .token_source
+                .as_deref()
+                .and_then(|source| theme_color(theme, canonical_name(source)))
+                .unwrap_or(rgba);
+            let Some(bg) = entry.effective_bg.get(index).copied() else {
+                continue;
+            };
+            let ratio = contrast_ratio(ink, bg);
+            if ratio + 1e-9 < threshold {
+                out.push(Violation::new(
+                    "contrast",
+                    &entry.path,
+                    format!(
+                        "{}: contrast {ratio:.2}:1 is below {threshold:.1}:1 for {}",
+                        theme.name,
+                        if icon || is_chrome(&node.role) {
+                            "icon/chrome"
+                        } else {
+                            "text"
+                        }
+                    ),
+                ));
+            }
         }
     }
 }
@@ -630,27 +814,41 @@ fn check_token_color(
         ));
         return;
     };
-    let name = source.strip_prefix("color.").unwrap_or(source);
-    let Some(expected) = policy.palette.get(name) else {
+    let name = canonical_name(source);
+    let actual = parse_hex(hex);
+    let mut expected: Vec<String> = Vec::new();
+    let mut matched = false;
+    for theme in &policy.themes {
+        if let Some(value) = theme_color(theme, name) {
+            matched |= actual == Some(value);
+            expected.push(format!("{} {value:?}", theme.name));
+        }
+    }
+    if expected.is_empty() {
         out.push(Violation::new(
             "token",
             path,
-            format!("token_source {source:?} is not in the [color] table"),
+            format!("token_source {source:?} is in neither [color] nor [color_dark]"),
         ));
         return;
-    };
-    match parse_hex(hex) {
-        Some(actual) if &actual == expected => {}
-        Some(_) => out.push(Violation::new(
-            "token",
-            path,
-            format!("color {hex} does not match {source}"),
-        )),
-        None => out.push(Violation::new(
+    }
+    let Some(_actual) = actual else {
+        out.push(Violation::new(
             "token",
             path,
             format!("color {hex:?} is not a hex color"),
-        )),
+        ));
+        return;
+    };
+    if !matched {
+        out.push(Violation::new(
+            "token",
+            path,
+            format!(
+                "color {hex} does not match {source} in any palette (expected {})",
+                expected.join(" | ")
+            ),
+        ));
     }
 }
 
@@ -729,8 +927,16 @@ pub fn main(args: &[String]) -> ExitCode {
 
     let violations = lint_tree(&tree, &policy);
     let count = tree.node_count();
+    let palettes: Vec<&str> = policy
+        .themes
+        .iter()
+        .map(|theme| theme.name.as_str())
+        .collect();
     if violations.is_empty() {
-        println!("ui-lint: clean (9 rules, {count} nodes)");
+        println!(
+            "ui-lint: clean (9 rules, {count} nodes, palettes: {})",
+            palettes.join(" + ")
+        );
         ExitCode::SUCCESS
     } else {
         for violation in &violations {
@@ -740,8 +946,9 @@ pub fn main(args: &[String]) -> ExitCode {
             );
         }
         eprintln!(
-            "ui-lint: FAIL ({} violations, {count} nodes)",
-            violations.len()
+            "ui-lint: FAIL ({} violations, {count} nodes, palettes: {})",
+            violations.len(),
+            palettes.join(" + ")
         );
         ExitCode::from(1)
     }
@@ -808,6 +1015,18 @@ mod tests {
         TokenPolicy::test_policy()
     }
 
+    /// Light policy whose `text_tertiary` token itself is the dim 3.88:1
+    /// shade: contrast resolves `token_source`, so the token has to be the
+    /// thing that fails, not a stray literal.
+    fn dim_tertiary_policy() -> TokenPolicy {
+        let mut policy = policy();
+        policy.themes[0].palette.insert(
+            "text_tertiary".to_owned(),
+            parse_hex("#6E8078FF").expect("hex"),
+        );
+        policy
+    }
+
     fn window() -> LayoutNode {
         let mut node = LayoutNode::leaf("window", Bounds::new(0.0, 0.0, 750.0, 474.0));
         node.background = Some("#F5F7F3FF".to_owned());
@@ -840,6 +1059,12 @@ mod tests {
         assert_eq!(policy.min_contrast_icon, 3.0);
         assert!(policy.palette.contains_key("text_primary"));
         assert!(policy.allowed_sizes.contains(&12.5));
+        // Both palettes are loaded: `[color]` light and the default-theme
+        // `[color_dark]`, each with its own opaque canvas.
+        assert_eq!(policy.themes.len(), 2, "{:?}", policy.themes);
+        assert_eq!(policy.themes[0].window, [0xF4, 0xF7, 0xFC]);
+        assert_eq!(policy.themes[1].window, [0x0B, 0x12, 0x20]);
+        assert!(policy.themes[1].palette.contains_key("ink"));
     }
 
     #[test]
@@ -940,9 +1165,26 @@ mod tests {
     }
 
     #[test]
+    fn overlap_ignores_out_of_flow_overlays() {
+        let mut root = window();
+        let mut panel = leaf("action-panel", Bounds::new(100.0, 40.0, 240.0, 200.0));
+        panel.overlay = true;
+        root.children = vec![leaf("list", Bounds::new(0.0, 40.0, 700.0, 380.0)), panel];
+        assert!(!has_rule(&root, "overlap"));
+
+        // The same geometry without the overlay flag is a real overlap.
+        let mut root = window();
+        root.children = vec![
+            leaf("list", Bounds::new(0.0, 40.0, 700.0, 380.0)),
+            leaf("action-panel", Bounds::new(100.0, 40.0, 240.0, 200.0)),
+        ];
+        assert!(has_rule(&root, "overlap"));
+    }
+
+    #[test]
     fn contrast_fails_for_tertiary_body_text() {
         // 3.88:1 clears the 3.0 icon threshold but must fail 4.5:1 for body
-        // text; the icon/chrome test below reuses this exact hex.
+        // text; the icon/chrome test below reuses this exact token.
         let mut root = window();
         let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
         child.text = Some("Toggle HDR".to_owned());
@@ -950,7 +1192,10 @@ mod tests {
         child.token_source = Some("color.text_tertiary".to_owned());
         child.font = Some(Font::new("Archivo", 14.0, 600));
         root.children = vec![child];
-        assert!(has_rule(&root, "contrast"));
+        let violations = lint_tree(&root, &dim_tertiary_policy());
+        assert!(violations
+            .iter()
+            .any(|violation| violation.rule == "contrast"));
     }
 
     #[test]
@@ -962,9 +1207,13 @@ mod tests {
         icon.color = Some("#6E8078FF".to_owned());
         icon.token_source = Some("color.text_tertiary".to_owned());
         // 3.88:1 clears the 3.0 icon bar that would fail body text.
-        assert!(contrast_ratio([0x6E, 0x80, 0x78, 0xFF], WINDOW_RGB) > 3.0);
+        let light = dim_tertiary_policy();
+        assert!(contrast_ratio([0x6E, 0x80, 0x78, 0xFF], light.themes[0].window) > 3.0);
         root.children = vec![icon];
-        assert!(!has_rule(&root, "contrast"));
+        let violations = lint_tree(&root, &dim_tertiary_policy());
+        assert!(violations
+            .iter()
+            .all(|violation| violation.rule != "contrast"));
 
         let mut root = window();
         let mut header = leaf("section-header", Bounds::new(16.0, 12.0, 200.0, 20.0));
@@ -973,7 +1222,78 @@ mod tests {
         header.token_source = Some("color.text_tertiary".to_owned());
         header.font = Some(Font::new("Archivo", 11.5, 600));
         root.children = vec![header];
-        assert!(!has_rule(&root, "contrast"));
+        let violations = lint_tree(&root, &dim_tertiary_policy());
+        assert!(violations
+            .iter()
+            .all(|violation| violation.rule != "contrast"));
+    }
+
+    #[test]
+    fn contrast_lints_the_dark_palette_too() {
+        // A dump that mirrors the light `[color]` values must still be
+        // measured against Midnight Blue: `color.text_secondary` resolves to
+        // `muted` over `bg` there.
+        let mut root = window();
+        let mut child = leaf("row-subtitle", Bounds::new(12.0, 12.0, 200.0, 14.0));
+        child.text = Some("Switch HDR on/off".to_owned());
+        child.color = Some("#5E7169FF".to_owned());
+        child.token_source = Some("color.text_secondary".to_owned());
+        child.font = Some(Font::new("Archivo", 12.5, 400));
+        root.children = vec![child];
+        let policy = TokenPolicy::test_policy_themed();
+        let clean = lint_tree(&root, &policy);
+        assert!(
+            clean.iter().all(|violation| violation.rule != "contrast"),
+            "{clean:?}"
+        );
+
+        // Dim the dark `muted` ink only: the light pass still passes, so the
+        // violation proves the dark palette was actually evaluated.
+        let mut policy = TokenPolicy::test_policy_themed();
+        policy.themes[1]
+            .palette
+            .insert("muted".to_owned(), parse_hex("#3A4453FF").expect("hex"));
+        let violations = lint_tree(&root, &policy);
+        let contrast: Vec<_> = violations
+            .iter()
+            .filter(|violation| violation.rule == "contrast")
+            .collect();
+        assert_eq!(contrast.len(), 1, "{violations:?}");
+        assert!(
+            contrast[0].message.contains("[color_dark] dark"),
+            "{}",
+            contrast[0].message
+        );
+    }
+
+    #[test]
+    fn token_accepts_a_color_from_either_palette() {
+        let mut root = window();
+        let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
+        child.text = Some("Toggle HDR".to_owned());
+        // #60A5FA is `[color_dark].accent`; the light `[color].accent` is
+        // #236F58, so only a two-palette token rule accepts this dump.
+        child.color = Some("#60A5FAFF".to_owned());
+        child.token_source = Some("color.accent".to_owned());
+        child.font = Some(Font::new("Archivo", 14.0, 600));
+        root.children = vec![child];
+        let policy = TokenPolicy::test_policy_themed();
+        let violations = lint_tree(&root, &policy);
+        assert!(
+            violations.iter().all(|violation| violation.rule != "token"),
+            "{violations:?}"
+        );
+
+        let mut root = window();
+        let mut child = leaf("row-title", Bounds::new(12.0, 12.0, 200.0, 18.0));
+        child.text = Some("Toggle HDR".to_owned());
+        child.color = Some("#123456FF".to_owned());
+        child.token_source = Some("color.accent".to_owned());
+        child.font = Some(Font::new("Archivo", 14.0, 600));
+        root.children = vec![child];
+        assert!(lint_tree(&root, &policy)
+            .iter()
+            .any(|violation| violation.rule == "token"));
     }
 
     #[test]

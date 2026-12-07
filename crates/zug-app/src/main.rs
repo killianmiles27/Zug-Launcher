@@ -23,7 +23,7 @@ use zug_app::{
     desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
     desktop_shell::RootFileSearch,
     game_mode,
-    hotkey::{AppHotkey, HotkeyStatus},
+    hotkey::{AnyTriggerWake, AppHotkey, HotkeyStatus, TriggerNotify},
     lab::LabRuntime,
     placement, taskbar,
     tray_host::{TrayAction, TrayHost},
@@ -38,10 +38,25 @@ use zug_lab::LabAppState;
 /// edits the file.
 const COMMAND_HOTKEY_REFRESH: Duration = Duration::from_secs(2);
 
-// Hook receivers are nonblocking: 12 ms hidden keeps Alt+Space under the
-// 16 ms budget with near-zero idle CPU (just atomic/channel try_recv checks),
-// while visible dismissals and file results stay snappy at 8 ms.
-const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(12);
+// Track 2, fix 3 — event-driven wake. The hotkey thread signals a wake
+// notifier the moment it queues `Alt+Space` / `Alt+PrintScreen`, so the loop
+// below *awaits* those channels instead of re-checking them on a timer: the
+// show path starts on the tick the key was pressed on (no 12 ms queue delay)
+// and a hidden launcher idles instead of waking 83×/s. The same seam now
+// carries the desktop hooks: Win+V, hold-to-show and double-tap signal the
+// controller's token from their own hook threads, and every registered tap
+// chord brings its own. The hidden tick is therefore only a housekeeping
+// sweep for the sources that have no wake channel of their own — tray icon,
+// the bare-Win tap hook, game-mode events and the config re-read — so 100 ms
+// (10 wake-ups/s) is plenty and invisible next to their own latency budgets.
+const HIDDEN_HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(100);
+// Bare-Win tap (CORE-02): `start_menu::try_install` hands back only a polling
+// handle (no notifier), so that one source still rides the sweep. While it is
+// live the sweep runs inside the 16 ms show budget instead of 100 ms; with the
+// replacement off, the lazy interval above applies unchanged.
+const BARE_WIN_TAP_POLL_INTERVAL: Duration = Duration::from_millis(12);
+// Visible stays at 8 ms: dismissals, focus-loss and file results are measured
+// against this cadence, and a visible launcher is expected to be busy.
 const VISIBLE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const QUICK_AI_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
@@ -52,7 +67,65 @@ const FOCUS_LOSS_GRACE: Duration = Duration::from_millis(250);
 /// Debounce after hiding the launcher from an in-window keydown so a
 /// simultaneous in-window `Alt+Space` and global hotkey trigger never
 /// double-toggle the window back open.
-const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(80);
+///
+/// Was 80 ms, which made a fast Alt+Space tap-tap-tap feel sticky: the third
+/// tap landed inside the debounce and was silently dropped. 25 ms is still
+/// comfortably longer than the hole a hide leaves — the duplicate trigger it
+/// queues is handled on the very next wake (timerless, see
+/// [`wait_for_tick`]), so this now only has to outlast the toggle round trip —
+/// while a deliberate reopen is never swallowed
+/// (EVALUATION_VS_RAYCAST.md Track 2, fix 1).
+const HIDE_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(25);
+
+/// Waits for the next poll tick, event-driven while the launcher is hidden.
+///
+/// * **Visible** — the unchanged 8 ms cadence: input, focus-loss and repaint
+///   all run against it, and a visible launcher is expected to be busy.
+/// * **Hidden** — resolves the instant a global hotkey fires: the platform
+///   wake notifier is signalled from the hotkey thread as it queues the
+///   trigger, so `ShowWindow` is never queued behind a poll interval. Win+V
+///   and the SRCH-07 hold/double-tap chords signal the desktop-hook token the
+///   same way. The housekeeping timeout then only covers the sources that
+///   have no wake channel (tray, the bare-Win tap hook, game mode, config
+///   re-read), and it tightens to
+///   [`BARE_WIN_TAP_POLL_INTERVAL`] while that hook is installed.
+async fn wait_for_tick(
+    visible: bool,
+    bare_win_tap_active: bool,
+    wakes: &[TriggerNotify],
+    cx: &AsyncApp,
+) {
+    use gpui::FutureExt;
+
+    if visible {
+        cx.background_executor().timer(VISIBLE_POLL_INTERVAL).await;
+        return;
+    }
+    // `TriggerNotify` is sticky, so a trigger that arrived between two ticks
+    // is still pending and resolves this wait immediately: the relaxed
+    // housekeeping interval can never swallow a hotkey.
+    let _ = AnyTriggerWake::new(wakes.iter().cloned())
+        .with_timeout(
+            hidden_tick_interval(bare_win_tap_active),
+            cx.background_executor(),
+        )
+        .await;
+}
+
+/// The hidden housekeeping interval for this tick.
+///
+/// Every source with a wake channel resolves [`wait_for_tick`] early, so this
+/// only bounds the sources that are polled: the tray host, game-mode events,
+/// the config re-read and the bare-Win tap hook. The Start Menu replacement
+/// has no notifier, so its owner keeps the sweep inside the 16 ms show budget
+/// ([`BARE_WIN_TAP_POLL_INTERVAL`]); otherwise the lazy interval applies.
+fn hidden_tick_interval(bare_win_tap_active: bool) -> Duration {
+    if bare_win_tap_active {
+        BARE_WIN_TAP_POLL_INTERVAL
+    } else {
+        HIDDEN_HOUSEKEEPING_INTERVAL
+    }
+}
 
 fn root_files_enabled(config: &ConfigStore, previous: bool) -> bool {
     config
@@ -131,27 +204,32 @@ fn interface_scale_pct(snapshot: &zug_config::ConfigSnapshot) -> u32 {
 /// interface scale (CORE-04 + CORE-22).
 ///
 /// This is the one placement call every show path runs — boot (`--show` and
-/// the conflict fallback), the `Alt+Space` toggle, tray shows and the
-/// Quick AI screen-capture re-show. `target` and `scale_pct` come from the
-/// config snapshot; a host without a live monitor query (headless tests)
-/// reports `NotFound` and leaves the window alone.
-fn place_and_resize(hwnd: isize, target: zug_platform::monitor::MonitorTarget, scale_pct: u32) {
+/// the conflict fallback), the `Alt+Space` toggle and the Quick AI
+/// screen-capture re-show. `target` and `scale_pct` come from the config
+/// snapshot; a host without a live monitor query (headless tests) reports
+/// `NotFound` and leaves the window alone.
+///
+/// `cache` remembers the last applied bounds, so a show whose screen and zoom
+/// are unchanged skips the positioning `SetWindowPos` entirely
+/// (EVALUATION_VS_RAYCAST.md Track 2, fix 2). A user drag, a monitor move or
+/// a `WM_DPICHANGED` re-pin still moves: the cache checks the live window
+/// rect before skipping. Topmost is *not* pinned here any more — the window
+/// is still hidden at this point and the instant-show sequence
+/// (`set_foreground_window` → `SetWindowPos(HWND_TOPMOST, … SWP_SHOWWINDOW)`)
+/// plus the post-show `set_topmost` calls below do it once the frame is up.
+fn place_and_resize(
+    hwnd: isize,
+    target: zug_platform::monitor::MonitorTarget,
+    scale_pct: u32,
+    cache: &mut placement::PlacementCache,
+) {
     if hwnd == 0 {
         return;
     }
     // DESK-03: pin exact DPI-scaled bounds before showing (no redundant GPUI
     // `window.resize`, which caused a visible jump on launch).
-    if let Err(err) = placement::place_on_target_scaled(hwnd, target, scale_pct) {
-        if err.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("zug: could not place launcher on {:?}: {err}", target);
-        }
-    }
-    let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
-    if !topmost.ok {
-        eprintln!(
-            "zug: could not keep launcher topmost: {}",
-            topmost.effect.detail
-        );
+    if let Err(err) = placement::place_target_scaled_cached(hwnd, target, scale_pct, cache) {
+        eprintln!("zug: could not place launcher on {:?}: {err}", target);
     }
 }
 
@@ -160,13 +238,26 @@ fn place_and_resize(hwnd: isize, target: zug_platform::monitor::MonitorTarget, s
 /// Returns whether the Win32 call actually succeeded, so the caller only
 /// caches a height it really applied — caching a failed one would skip the
 /// retry on the next poll tick and leave the window unclipped.
+///
+/// A compact clip is drawn as a **rounded** region using the design token's
+/// `window_radius` (12 px, DPI-scaled) so the bar keeps the glass card's
+/// rounded bottom corners instead of the flat 90° cut `CreateRectRgn` used to
+/// produce (EVALUATION_VS_RAYCAST.md §1.2).
 fn apply_clip_region(hwnd: isize, clip_px: Option<i32>) -> bool {
     if hwnd == 0 {
         return false;
     }
     let dpi_scale = zug_platform::window_lifecycle::window_dpi_scale(hwnd);
     let width_px = (zug_app::window_mode::container_width() * dpi_scale).round() as i32;
-    let call = zug_platform::window_lifecycle::set_window_clip_rect(hwnd, width_px, clip_px);
+    let call = match clip_px {
+        Some(_) => zug_platform::window_lifecycle::set_window_clip_rect_rounded(
+            hwnd,
+            width_px,
+            clip_px,
+            window_radius_px(dpi_scale),
+        ),
+        None => zug_platform::window_lifecycle::set_window_clip_rect(hwnd, width_px, None),
+    };
     if !call.ok {
         eprintln!(
             "zug: could not apply window clip region ({}): {:?}",
@@ -174,6 +265,14 @@ fn apply_clip_region(hwnd: isize, clip_px: Option<i32>) -> bool {
         );
     }
     call.ok
+}
+
+/// The window's corner radius in physical pixels at `dpi_scale`.
+///
+/// Comes from the design tokens (`[layout].window_radius` = 12 logical px) so
+/// the clipped compact bar and the real window edges share one radius.
+fn window_radius_px(dpi_scale: f32) -> i32 {
+    (zug_ui::Tokens::get().layout.window_radius * dpi_scale).round() as i32
 }
 
 /// The clip region a show is about to land on, so it can be applied *before*
@@ -246,6 +345,15 @@ fn sync_paste_target(
     if let Ok(mut guard) = exec_ctx.lock() {
         guard.target_hwnd = warm.previous_focus().previous();
     }
+}
+
+/// Whether a poll tick should probe `config.toml` for hotkey/settings edits.
+///
+/// `wanted` is set once per show; `since_last` is the time since the previous
+/// probe. Hidden ticks never probe unless a show just asked for it, which is
+/// what keeps an idle launcher off the filesystem (Track 2, fix 1).
+fn config_check_due(visible: bool, since_last: Duration, wanted: bool) -> bool {
+    wanted || (visible && since_last >= COMMAND_HOTKEY_REFRESH)
 }
 
 /// Whether a poll tick's hold-to-show release hides the launcher: only a
@@ -357,29 +465,43 @@ fn main() -> ExitCode {
             // and `warm_up()` parks it hidden for the first hotkey show. The
             // window is never activated at boot: showing happens on the hotkey
             // trigger via `PreWarmWindow::toggle`, which performs the synchronous
-            // `ShowWindow` + `SetForegroundWindow` + `DwmFlush` sequence.
+            // `ShowWindow` + `SetForegroundWindow` sequence (the present hint is
+            // non-blocking: no `DwmFlush` on the hot path).
             // Lab mode returns before this branch, so no hotkey or hook is ever
             // installed while testing (AGENTS.md §2.2).
+            // CORE-22: the very first painted frame already lands on the
+            // configured screen at the configured zoom, instead of the old
+            // hardcoded cursor-screen/100% that the first `place_and_resize`
+            // then visibly snapped out of.
+            let prewarm_target = monitor_target_for(&initial_config.app.show_on_screen);
+            let prewarm_scale_pct = interface_scale_pct(&initial_config);
             let handle = cx
-                .open_window(window_lifecycle::prewarm_window_options(cx), {
-                    let desktop_state = Arc::clone(&desktop_state);
-                    let exec_ctx = Arc::clone(&exec_ctx);
-                    let hide_requested = Arc::clone(&hide_requested);
-                    let quit_requested = Arc::clone(&quit_requested);
-                    let compact_mode = initial_config.app.compact_mode;
-                    move |_, cx| {
-                        cx.new(move |cx| {
-                            LauncherView::desktop(
-                                desktop_state,
-                                exec_ctx,
-                                hide_requested,
-                                quit_requested,
-                                compact_mode,
-                                cx,
-                            )
-                        })
-                    }
-                })
+                .open_window(
+                    window_lifecycle::prewarm_window_options_for(
+                        cx,
+                        prewarm_target,
+                        prewarm_scale_pct,
+                    ),
+                    {
+                        let desktop_state = Arc::clone(&desktop_state);
+                        let exec_ctx = Arc::clone(&exec_ctx);
+                        let hide_requested = Arc::clone(&hide_requested);
+                        let quit_requested = Arc::clone(&quit_requested);
+                        let compact_mode = initial_config.app.compact_mode;
+                        move |_, cx| {
+                            cx.new(move |cx| {
+                                LauncherView::desktop(
+                                    desktop_state,
+                                    exec_ctx,
+                                    hide_requested,
+                                    quit_requested,
+                                    compact_mode,
+                                    cx,
+                                )
+                            })
+                        }
+                    },
+                )
                 .expect("failed to open the pre-warmed Zug launcher window");
             cx.intercept_keystrokes(move |event, window, cx| {
                 if window.window_handle() != handle.into() {
@@ -411,10 +533,14 @@ fn main() -> ExitCode {
             // CORE-22: the settings that pick the screen and the zoom level.
             // Read once here and refreshed whenever the config re-loads below,
             // so every show path (boot, hotkey, tray) uses the current values.
-            let mut monitor_target = monitor_target_for(&initial_config.app.show_on_screen);
-            let mut scale_pct = interface_scale_pct(&initial_config);
+            let mut monitor_target = prewarm_target;
+            let mut scale_pct = prewarm_scale_pct;
+            // Placement cache (Track 2, fix 2): remembers the last applied
+            // bounds so a show on an unchanged screen/zoom skips the
+            // positioning `SetWindowPos`. Shared with the poll loop below.
+            let mut placement_cache = placement::PlacementCache::new();
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
-            place_and_resize(hwnd, monitor_target, scale_pct);
+            place_and_resize(hwnd, monitor_target, scale_pct, &mut placement_cache);
             let hotkey = AppHotkey::try_install_from_config(&initial_config);
             // Lab mode already returned; registration is dry-run gated inside
             // `zug_platform::hotkey::register_hotkey`.
@@ -471,11 +597,21 @@ fn main() -> ExitCode {
             let show_immediately = show_requested || hotkey_conflict.is_some();
             if show_immediately {
                 desktop_state.open();
-                place_and_resize(hwnd, monitor_target, scale_pct);
+                place_and_resize(hwnd, monitor_target, scale_pct, &mut placement_cache);
                 // `show_now` captures the previous foreground itself (CORE-06),
                 // so the paste target is read after the show.
                 let _ = warm.toggle();
                 sync_paste_target(&warm, &exec_ctx);
+                // The boot `--show` / hotkey-conflict path is a show like any
+                // other: pin topmost after the frame is up, or the launcher
+                // can be covered by the window that activated last.
+                let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
+                if !topmost.ok {
+                    eprintln!(
+                        "zug: could not keep launcher topmost: {}",
+                        topmost.effect.detail
+                    );
+                }
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
                     window.activate_window();
@@ -494,6 +630,34 @@ fn main() -> ExitCode {
                 .update(cx, |view, _, _| view.quick_ai_signals())
                 .expect("launcher window is initialized")
                 .expect("desktop launcher supplies Quick AI signals");
+            // Track 2, fix 3: the wake seam for the hidden loop. Every
+            // installed global hotkey contributes one notifier; the loop
+            // awaits all of them at once (`AnyTriggerWake`), so a hidden
+            // launcher reacts to a press instead of to the next tick.
+            // Sources without a notifier (tray, the bare-Win tap hook) stay on
+            // the housekeeping interval inside `wait_for_tick`.
+            let mut hotkey_wakes: Vec<TriggerNotify> = Vec::new();
+            if let Some(notify) = hotkey.notify() {
+                hotkey_wakes.push(notify);
+            }
+            if let Some(handle) = alt_prtsc_hotkey.as_ref() {
+                hotkey_wakes.push(handle.notify());
+            }
+            // DESK-04B: Win+V, hold-to-show and double-tap signal this token
+            // from their own hook threads, and each registered tap chord
+            // carries a platform notifier of its own. Without these a hidden
+            // launcher waited up to one housekeeping tick (100 ms) before
+            // even looking at the trigger.
+            let mut stable_wake_count = hotkey_wakes.len();
+            if let Ok(hooks) = desktop_hooks.lock() {
+                hotkey_wakes.push(hooks.notify());
+                // Entries before this point are stable for the whole run; the
+                // tap-chord entries after it are re-collected whenever the
+                // config reloads (a chord added at runtime must wake the loop
+                // too, not just the chords that existed at boot).
+                stable_wake_count = hotkey_wakes.len();
+                hotkey_wakes.extend(hooks.tap_hotkey_notifiers());
+            }
             cx.spawn(move |cx: &mut AsyncApp| {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
@@ -504,7 +668,20 @@ fn main() -> ExitCode {
                 let mut compact_mode = initial_config.app.compact_mode;
                 // SRCH-07: when the per-command hotkeys were last checked
                 // against `config.toml` (only re-parses when mtime changes).
+                //
+                // Track 2, fix 1: this is no longer an unconditional 2 s timer.
+                // The mtime probe runs only while the launcher is on screen
+                // (that is when a hotkey/command edit is visible to the user)
+                // plus once right after every show (`config_check_wanted`), so
+                // an edit made while Zug was hidden still lands before the
+                // first keystroke. A hidden launcher therefore does zero file
+                // metadata syscalls instead of 0.5/s forever.
+                //
+                // (`zug_config::watcher::ConfigWatcher` would remove the probe
+                // entirely, but its `notify` thread polls every 25 ms — more
+                // idle wake-ups than the lazy probe it would replace.)
                 let mut last_hotkey_refresh = Instant::now();
+                let mut config_check_wanted = true;
                 let config_path = hotkey_config.paths().file(ConfigFile::Config);
                 let mut last_config_mtime = std::fs::metadata(&config_path)
                     .and_then(|meta| meta.modified())
@@ -514,12 +691,22 @@ fn main() -> ExitCode {
                     let mut last_quick_ai_repaint = Instant::now();
                     let mut last_clip_height: Option<Option<i32>> = None;
                     loop {
-                        let interval = if warm.state().is_visible() {
-                            VISIBLE_POLL_INTERVAL
-                        } else {
-                            HIDDEN_POLL_INTERVAL
-                        };
-                        cx.background_executor().timer(interval).await;
+                        // Track 2, fix 3: hidden ticks sleep on the hotkey
+                        // wake seam (sub-millisecond show latency, ≈10
+                        // housekeeping wake-ups/s instead of 83), while the
+                        // visible cadence stays 8 ms. The bare-Win tap hook
+                        // has no notifier, so the sweep tightens while it is
+                        // installed.
+                        let bare_win_tap_active = desktop_hooks
+                            .lock()
+                            .is_ok_and(|hooks| hooks.start_menu_active());
+                        wait_for_tick(
+                            warm.state().is_visible(),
+                            bare_win_tap_active,
+                            &hotkey_wakes,
+                            &cx,
+                        )
+                        .await;
                         if game_monitor.take_foreground_event() {
                             game_monitor.poll();
                         }
@@ -639,11 +826,18 @@ fn main() -> ExitCode {
                             }
                         }
                         // SRCH-07: pick up a config edit (it may add or
-                        // disable per-command chords) every couple of
-                        // seconds. A parse error keeps the last good
-                        // snapshot; `set_command_hotkeys` ignores an
-                        // unchanged set, so no handles churn.
-                        if last_hotkey_refresh.elapsed() >= COMMAND_HOTKEY_REFRESH {
+                        // disable per-command chords) — while visible, and once
+                        // right after a show (see `config_check_wanted`).
+                        // A parse error keeps the last good snapshot;
+                        // `set_command_hotkeys` ignores an unchanged set, so no
+                        // handles churn.
+                        let config_due = config_check_due(
+                            warm.state().is_visible(),
+                            last_hotkey_refresh.elapsed(),
+                            config_check_wanted,
+                        );
+                        if config_due {
+                            config_check_wanted = false;
                             last_hotkey_refresh = Instant::now();
                             let mtime = std::fs::metadata(&config_path)
                                 .and_then(|meta| meta.modified())
@@ -652,6 +846,15 @@ fn main() -> ExitCode {
                                 last_config_mtime = mtime;
                                 if let Ok(snapshot) = hotkey_config.reload() {
                                     apply_command_hotkeys(&desktop_hooks, &snapshot);
+                                    // The tap-chord wakes follow the handles
+                                    // `set_command_hotkeys` just (re)registered:
+                                    // truncating to the stable prefix and
+                                    // re-collecting keeps `hotkey_wakes` in
+                                    // step with the live chords.
+                                    hotkey_wakes.truncate(stable_wake_count);
+                                    if let Ok(hooks) = desktop_hooks.lock() {
+                                        hotkey_wakes.extend(hooks.tap_hotkey_notifiers());
+                                    }
                                     include_root_files =
                                         root_files_enabled(&hotkey_config, include_root_files);
                                     if let Some(host) = tray_host.as_ref() {
@@ -715,6 +918,10 @@ fn main() -> ExitCode {
                                     };
                                 if !warm.state().is_visible() {
                                     desktop_state.open();
+                                    // One lazy config probe per show: an edit
+                                    // made while hidden applies before the
+                                    // first keystroke.
+                                    config_check_wanted = true;
                                     if let Some(clip_px) =
                                         pre_show_clip_px(hwnd, compact_mode, &event)
                                     {
@@ -739,8 +946,15 @@ fn main() -> ExitCode {
                                     // screen at the configured scale before
                                     // showing (no redundant GPUI
                                     // `window.resize`, which caused a visible
-                                    // jump on launch).
-                                    place_and_resize(hwnd, monitor_target, scale_pct);
+                                    // jump on launch). The placement cache
+                                    // skips the `SetWindowPos` when the window
+                                    // already sits exactly there.
+                                    place_and_resize(
+                                        hwnd,
+                                        monitor_target,
+                                        scale_pct,
+                                        &mut placement_cache,
+                                    );
                                     // `show_now` captures the previous foreground
                                     // (CORE-06), so the paste target comes after.
                                     let _ = warm.toggle();
@@ -950,6 +1164,66 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hide_toggle_debounce_stays_short_enough_for_fast_taps() {
+        // Track 2, fix 1: 80 ms swallowed a deliberate re-open (tap-tap-tap
+        // felt sticky). 25 ms still covers the duplicate trigger a hide
+        // queues — which the wake seam now delivers on the next wake, not on
+        // the next interval — while a deliberate fast reopen survives.
+        assert_eq!(HIDE_TOGGLE_DEBOUNCE, Duration::from_millis(25));
+        assert!(HIDE_TOGGLE_DEBOUNCE < Duration::from_millis(80));
+        assert!(HIDE_TOGGLE_DEBOUNCE >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn hidden_idle_wake_ups_stay_at_or_below_ten_per_second() {
+        // Track 2, fix 3: the hidden tick no longer polls the hotkey channel
+        // (that is event-driven now), so it only sweeps the sources without a
+        // wake channel. 100 ms = 10 wake-ups/s, down from 83/s, and the
+        // visible cadence is untouched.
+        assert_eq!(HIDDEN_HOUSEKEEPING_INTERVAL, Duration::from_millis(100));
+        assert!(1_000 / HIDDEN_HOUSEKEEPING_INTERVAL.as_millis() <= 10);
+        assert_eq!(VISIBLE_POLL_INTERVAL, Duration::from_millis(8));
+        // The housekeeping sweep must stay slower than the visible cadence,
+        // or the event-driven wake would be pointless.
+        assert!(HIDDEN_HOUSEKEEPING_INTERVAL > VISIBLE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn bare_win_tap_tightens_the_hidden_sweep_to_the_show_budget() {
+        // Everything with a wake channel resolves `wait_for_tick` early; the
+        // bare-Win tap hook is the one source that can only be polled, so its
+        // sweep has to stay inside the 16 ms show budget. With the replacement
+        // off, the lazy 100 ms interval applies unchanged.
+        assert_eq!(hidden_tick_interval(false), HIDDEN_HOUSEKEEPING_INTERVAL);
+        assert_eq!(hidden_tick_interval(true), BARE_WIN_TAP_POLL_INTERVAL);
+        assert!(BARE_WIN_TAP_POLL_INTERVAL <= Duration::from_millis(16));
+        assert!(BARE_WIN_TAP_POLL_INTERVAL < HIDDEN_HOUSEKEEPING_INTERVAL);
+    }
+
+    #[test]
+    fn config_probe_is_lazy_while_hidden() {
+        // Hidden and nothing asked: never probe `config.toml`.
+        assert!(!config_check_due(false, Duration::ZERO, false));
+        assert!(!config_check_due(false, Duration::from_secs(600), false));
+        // A show sets `wanted`, so the next tick probes exactly once.
+        assert!(config_check_due(false, Duration::ZERO, true));
+        // Visible: the 2 s cadence applies like before.
+        assert!(!config_check_due(true, Duration::ZERO, false));
+        assert!(config_check_due(true, COMMAND_HOTKEY_REFRESH, false));
+    }
+
+    #[test]
+    fn window_radius_scales_with_dpi() {
+        // The token radius is 12 logical px, so the compact clip keeps the
+        // glass card's corner shape at every zoom level.
+        assert_eq!(window_radius_px(1.0), 12);
+        assert_eq!(window_radius_px(1.25), 15);
+        assert_eq!(window_radius_px(1.5), 18);
+        assert_eq!(window_radius_px(2.0), 24);
+        assert_eq!(window_radius_px(0.0), 0);
+    }
 
     #[test]
     fn hold_release_hides_only_a_visible_launcher() {

@@ -42,7 +42,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::matching::normalize;
 
@@ -54,6 +54,21 @@ pub const QUERY_LEARNING_HALF_LIFE_DAYS: f64 = 30.0;
 pub const FRECENCY_CAP: f64 = 0.35;
 /// Maximum query-learning contribution.
 pub const QUERY_LEARNING_CAP: f64 = 0.50;
+/// Row cap for `frecency_uses` (retention pruning).
+///
+/// A launch inserts one row, so 5 000 keeps roughly a year of heavy use
+/// while bounding the per-keystroke `frecency_map` scan: the oldest rows
+/// contribute `0.5^(age/7d)` and are the first to go.
+pub const MAX_FRECENCY_ROWS: usize = 5_000;
+/// Row cap for `query_picks` (one row per non-empty query prefix per
+/// launch, so the cap is looser than [`MAX_FRECENCY_ROWS`]).
+pub const MAX_QUERY_PICK_ROWS: usize = 20_000;
+/// Learned rows older than this are dropped outright.
+///
+/// At that age a frecency row contributes `0.5^(365/7) ~ 0` and a query
+/// pick `0.5^(365/30) ~ 0.0002` of its cap, i.e. it can no longer move a
+/// ranking; keeping it would only slow the bulk maps down.
+pub const SIGNAL_RETENTION_DAYS: i64 = 365;
 /// Search-history ring size (SRCH-11): at most this many root queries
 /// are kept, newest first. The [`SearchHistory`](crate::history::SearchHistory)
 /// navigator applies the same cap, so store and navigator cannot drift.
@@ -116,6 +131,27 @@ fn decay(now_epoch_secs: i64, at_epoch_secs: i64, half_life_days: f64) -> f64 {
     0.5_f64.powf(age_days / half_life_days)
 }
 
+/// Rows removed by one retention sweep ([`Store::prune_signals`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// `frecency_uses` rows deleted (too old, or beyond the row cap).
+    pub frecency_removed: usize,
+    /// `query_picks` rows deleted (too old, or beyond the row cap).
+    pub query_picks_removed: usize,
+}
+
+impl PruneReport {
+    /// Total rows deleted by the sweep.
+    pub fn total(&self) -> usize {
+        self.frecency_removed + self.query_picks_removed
+    }
+
+    /// Whether the sweep deleted nothing.
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
 /// Normalized query text used for prefix expansion and lookups.
 fn normalized_query(query: &str) -> String {
     normalize(query).trim().to_owned()
@@ -133,10 +169,59 @@ fn query_prefixes(query: &str) -> Vec<String> {
         .collect()
 }
 
+/// One retention sweep, inside the caller's transaction.
+///
+/// Two stages: drop rows past [`SIGNAL_RETENTION_DAYS`], then keep only the
+/// newest `max_frecency` / `max_picks` rows. Both feed the per-keystroke
+/// bulk maps, so the caps double as a latency bound.
+fn prune_locked(
+    conn: &Connection,
+    now_epoch_secs: i64,
+    max_frecency: usize,
+    max_picks: usize,
+) -> Result<PruneReport, StoreError> {
+    let cutoff = now_epoch_secs.saturating_sub(SIGNAL_RETENTION_DAYS.saturating_mul(86_400));
+    let mut report = PruneReport::default();
+    report.frecency_removed +=
+        conn.execute("DELETE FROM frecency_uses WHERE used_at < ?1", [cutoff])?;
+    report.query_picks_removed +=
+        conn.execute("DELETE FROM query_picks WHERE picked_at < ?1", [cutoff])?;
+    report.frecency_removed += trim_rows(conn, "frecency_uses", "used_at", max_frecency)?;
+    report.query_picks_removed += trim_rows(conn, "query_picks", "picked_at", max_picks)?;
+    Ok(report)
+}
+
+/// Deletes the oldest rows of `table` beyond `max_rows`, returning the
+/// number removed.
+///
+/// `table` / `order_col` are compile-time literals from [`prune_locked`]
+/// (never user input), so the formatted SQL carries no injection risk.
+fn trim_rows(
+    conn: &Connection,
+    table: &str,
+    order_col: &str,
+    max_rows: usize,
+) -> Result<usize, StoreError> {
+    let rows: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })?;
+    let excess = rows.saturating_sub(max_rows as i64);
+    if excess <= 0 {
+        return Ok(0);
+    }
+    let removed = conn.execute(
+        &format!(
+            "DELETE FROM {table} WHERE rowid IN (\n                 SELECT rowid FROM {table} ORDER BY {order_col} ASC, rowid ASC LIMIT ?1\n             )"
+        ),
+        [excess],
+    )?;
+    Ok(removed)
+}
+
 impl Store {
     fn init(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS frecency_uses (\n                 item_id TEXT NOT NULL,\n                 used_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_frecency_uses_item\n                 ON frecency_uses(item_id);\n             CREATE TABLE IF NOT EXISTS query_picks (\n                 item_id TEXT NOT NULL,\n                 query_prefix TEXT NOT NULL,\n                 picked_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_query_picks_prefix_item\n                 ON query_picks(query_prefix, item_id);
+            "CREATE TABLE IF NOT EXISTS frecency_uses (\n                 item_id TEXT NOT NULL,\n                 used_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_frecency_uses_item\n                 ON frecency_uses(item_id);\n             CREATE INDEX IF NOT EXISTS idx_frecency_uses_used\n                 ON frecency_uses(used_at);\n             CREATE TABLE IF NOT EXISTS query_picks (\n                 item_id TEXT NOT NULL,\n                 query_prefix TEXT NOT NULL,\n                 picked_at INTEGER NOT NULL\n             );\n             CREATE INDEX IF NOT EXISTS idx_query_picks_prefix_item\n                 ON query_picks(query_prefix, item_id);\n             CREATE INDEX IF NOT EXISTS idx_query_picks_picked\n                 ON query_picks(picked_at);
              CREATE TABLE IF NOT EXISTS search_history (
                  query TEXT NOT NULL,
                  query_norm TEXT NOT NULL,
@@ -192,6 +277,14 @@ impl Store {
     /// one frecency use plus one query pick per non-empty prefix.
     ///
     /// Empty/blank queries record frecency only (no query picks).
+    ///
+    /// Track 2: every row for one launch lands in a single
+    /// `BEGIN IMMEDIATE`..`COMMIT` transaction, so a pick is atomic (a
+    /// crash can never leave a frecency row without its query picks) and
+    /// the WAL is fsynced once per launch instead of once per prefix. The
+    /// same transaction trims the learned tables ([`MAX_FRECENCY_ROWS`] /
+    /// [`MAX_QUERY_PICK_ROWS`] and [`SIGNAL_RETENTION_DAYS`]), so
+    /// `frecency_uses` / `query_picks` cannot grow without bound.
     pub fn record_pick(
         &self,
         query: &str,
@@ -205,18 +298,41 @@ impl Store {
             ));
         }
         let prefixes = query_prefixes(query);
-        let conn = self.lock()?;
-        conn.execute(
-            "INSERT INTO frecency_uses (item_id, used_at) VALUES (?1, ?2)",
-            rusqlite::params![item_id, now_epoch_secs],
-        )?;
-        for prefix in prefixes {
-            conn.execute(
+        let mut conn = self.lock()?;
+        // IMMEDIATE takes the write lock up front (no deferred upgrade
+        // failure under a concurrent reader) and batches the WAL commit.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut frecency =
+                tx.prepare_cached("INSERT INTO frecency_uses (item_id, used_at) VALUES (?1, ?2)")?;
+            frecency.execute(rusqlite::params![item_id, now_epoch_secs])?;
+            let mut pick = tx.prepare_cached(
                 "INSERT INTO query_picks (item_id, query_prefix, picked_at)\n                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![item_id, prefix, now_epoch_secs],
             )?;
+            for prefix in &prefixes {
+                pick.execute(rusqlite::params![item_id, prefix, now_epoch_secs])?;
+            }
         }
+        prune_locked(&tx, now_epoch_secs, MAX_FRECENCY_ROWS, MAX_QUERY_PICK_ROWS)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Trims the learned-signal tables (Track 2 retention).
+    ///
+    /// Drops rows older than [`SIGNAL_RETENTION_DAYS`] at
+    /// `now_epoch_secs`, then keeps at most [`MAX_FRECENCY_ROWS`] frecency
+    /// rows and [`MAX_QUERY_PICK_ROWS`] query picks (newest win). Both
+    /// tables feed the per-keystroke bulk maps, so the caps are also a
+    /// latency bound. [`Store::record_pick`] runs the same sweep in its
+    /// own transaction; this entry point is for the shell's periodic
+    /// maintenance tick.
+    pub fn prune_signals(&self, now_epoch_secs: i64) -> Result<PruneReport, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let report = prune_locked(&tx, now_epoch_secs, MAX_FRECENCY_ROWS, MAX_QUERY_PICK_ROWS)?;
+        tx.commit()?;
+        Ok(report)
     }
 
     /// Frecency contribution for `item_id` at `now_epoch_secs` (`0..=FRECENCY_CAP`).
@@ -226,7 +342,8 @@ impl Store {
         now_epoch_secs: i64,
     ) -> Result<f64, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT used_at FROM frecency_uses WHERE item_id = ?1")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT used_at FROM frecency_uses WHERE item_id = ?1")?;
         let rows = stmt.query_map([item_id], |row| row.get::<_, i64>(0))?;
         let mut sum = 0.0;
         for used_at in rows {
@@ -252,7 +369,7 @@ impl Store {
             return Ok(0.0);
         }
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT picked_at FROM query_picks\n             WHERE query_prefix = ?1 AND item_id = ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![prefix, item_id], |row| {
@@ -308,7 +425,10 @@ impl Store {
         cap: f64,
     ) -> Result<HashMap<String, f64>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(sql)?;
+        // `sql` is always one of the two literals the callers pass, so the
+        // per-call cache key is stable (that is what makes the cached
+        // statement reusable at all).
+        let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params)?;
         let mut sums: HashMap<String, f64> = HashMap::new();
         while let Some(row) = rows.next()? {
@@ -362,7 +482,7 @@ impl Store {
     pub fn recent_queries(&self, limit: usize) -> Result<Vec<String>, StoreError> {
         let cap = limit.min(MAX_HISTORY_ENTRIES) as i64;
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT query FROM search_history
              ORDER BY searched_at DESC, rowid DESC LIMIT ?1",
         )?;
@@ -377,8 +497,8 @@ impl Store {
     /// Number of rows in the history ring (`0..=MAX_HISTORY_ENTRIES`).
     pub fn history_count(&self) -> Result<usize, StoreError> {
         let conn = self.lock()?;
-        let count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM search_history", [], |row| row.get(0))?;
+        let mut stmt = conn.prepare_cached("SELECT COUNT(*) FROM search_history")?;
+        let count: i64 = stmt.query_row([], |row| row.get(0))?;
         Ok(count.max(0) as usize)
     }
 
@@ -414,20 +534,16 @@ impl Store {
     /// Whether `command_id` is enabled. Unknown ids default to `true`.
     pub fn command_enabled(&self, command_id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT enabled FROM command_states WHERE command_id = ?1",
-                [command_id.trim()],
-                |row| row.get(0),
-            )
-            .ok();
+        let mut stmt =
+            conn.prepare_cached("SELECT enabled FROM command_states WHERE command_id = ?1")?;
+        let found: Option<i64> = stmt.query_row([command_id.trim()], |row| row.get(0)).ok();
         Ok(found.is_none_or(|enabled| enabled != 0))
     }
 
     /// Ids of commands the user disabled, sorted for stable dumps.
     pub fn disabled_command_ids(&self) -> Result<Vec<String>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT command_id FROM command_states
              WHERE enabled = 0 ORDER BY command_id",
         )?;
@@ -488,7 +604,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT path, name, opened_at FROM file_opens
              ORDER BY opened_at DESC, path LIMIT ?1",
         )?;
@@ -765,5 +881,75 @@ mod tests {
         assert_eq!(store.recent_files(1).unwrap().len(), 1);
         assert!(store.recent_files(0).unwrap().is_empty());
         assert!(store.record_file_open("   ", 0).is_err());
+    }
+
+    /// Track 2 retention: rows past [`SIGNAL_RETENTION_DAYS`] are dropped,
+    /// so the per-keystroke bulk maps stay bounded.
+    #[test]
+    fn prune_signals_drops_rows_past_retention() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("a", "arc", 0).unwrap();
+        let old = (SIGNAL_RETENTION_DAYS + 1) * 86_400;
+        let report = store.prune_signals(old).unwrap();
+        assert_eq!(report.frecency_removed, 1);
+        assert_eq!(report.query_picks_removed, 1);
+        assert_eq!(report.total(), 2);
+        assert!(!report.is_empty());
+        assert!(store.frecency_map(old).unwrap().is_empty());
+        assert!(store.query_learning_map("a", old).unwrap().is_empty());
+        // A sweep with nothing to drop reports empty and deletes nothing.
+        assert!(store.prune_signals(old).unwrap().is_empty());
+    }
+
+    /// Track 2 retention: the row caps keep the newest rows only.
+    #[test]
+    fn prune_locked_caps_rows_and_keeps_newest() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.lock().unwrap();
+        for n in 0..8_i64 {
+            conn.execute(
+                "INSERT INTO frecency_uses (item_id, used_at) VALUES (?1, ?2)",
+                rusqlite::params![format!("i{n}"), n],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO query_picks (item_id, query_prefix, picked_at)\n                 VALUES (?1, 'q', ?2)",
+                rusqlite::params![format!("p{n}"), n],
+            )
+            .unwrap();
+        }
+        let report = prune_locked(&conn, 100, 3, 2).unwrap();
+        assert_eq!(report.frecency_removed, 5);
+        assert_eq!(report.query_picks_removed, 6);
+        let surviving = |table: &str, column: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare_cached(&format!("SELECT {column} FROM {table} ORDER BY 1"))
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        };
+        assert_eq!(surviving("frecency_uses", "item_id"), ["i5", "i6", "i7"]);
+        assert_eq!(surviving("query_picks", "item_id"), ["p6", "p7"]);
+    }
+
+    /// Track 2: `record_pick` runs the sweep inside its own transaction, so
+    /// an aged store is trimmed on the launch path too.
+    #[test]
+    fn record_pick_prunes_expired_rows_in_the_same_transaction() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("", "stale", 0).unwrap();
+        let now = (SIGNAL_RETENTION_DAYS + 1) * 86_400;
+        store.record_pick("", "fresh", now).unwrap();
+        let map = store.frecency_map(now).unwrap();
+        assert!(!map.contains_key("stale"), "aged row pruned: {map:?}");
+        assert!(map.contains_key("fresh"));
+    }
+
+    #[test]
+    fn rejected_pick_writes_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.record_pick("a", "   ", 0).is_err());
+        assert!(store.frecency_map(0).unwrap().is_empty());
+        assert!(store.query_learning_map("a", 0).unwrap().is_empty());
     }
 }

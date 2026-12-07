@@ -16,6 +16,7 @@
 //! layout dumps and ui-lint nodes are bit-identical to pre-DESK-02.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,10 @@ const FILE_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
 
 /// Debounce before a file-search worker touches the pipe/disk, so fast
 /// typing collapses into a single search and only the newest query runs.
+///
+/// This is a *coalescing* delay inside the one long-lived
+/// [`spawn_file_search_worker`] thread: a keystroke never spawns a thread
+/// and never sleeps on the UI thread.
 const FILE_SEARCH_DEBOUNCE: Duration = Duration::from_millis(35);
 
 /// Web search grounding mode for Quick AI.
@@ -895,6 +900,55 @@ where
     Ok((response.text, citations))
 }
 
+// ── UI action queue (clickable desktop chrome) ──────────────────────
+
+/// Process-wide queue of UI action ids emitted by clickable desktop chrome
+/// (the sub-view back chip, list rows, clipboard filter pills, window rows).
+///
+/// The click handlers live in the render helpers ([`crate::ui_subviews`]),
+/// which only hold an `Arc<LabAppState>` and must not mutate the shell; the
+/// view layer drains this queue (`take_ui_actions`) on its next pump/frame
+/// and performs the matching state change. Lab and standalone renders never
+/// attach a handler, so the queue stays empty outside the desktop shell.
+static UI_ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Most action ids kept while nobody drains: a burst of clicks can never
+/// grow this without bound.
+const UI_ACTION_QUEUE_CAP: usize = 32;
+
+/// Queues one UI action id for the view layer.
+///
+/// Ids are stable strings, never indices into a moving list:
+/// * `desktop-subview-back` — leave the active sub-view,
+/// * `desktop-subview-click:<idx>` — select + activate sub-view row `idx`,
+/// * `desktop-clip-filter:<kind>` — set the clipboard kind filter
+///   (`all` / `text` / `images` / `files` / `links` / `emails` / `colors`),
+/// * `desktop-window-action:<id>` — run a Switch Windows action
+///   (`switch-focus`, `switch-minimize`, `switch-close`,
+///   `switch-fullscreen`, `switch-minimize-to-tray`) on the selected window.
+pub fn emit_ui_action(action: &str) {
+    if action.is_empty() {
+        return;
+    }
+    let mut queue = UI_ACTIONS.lock().unwrap_or_else(|mode| mode.into_inner());
+    if queue.len() >= UI_ACTION_QUEUE_CAP {
+        queue.remove(0);
+    }
+    queue.push(action.to_owned());
+}
+
+/// Takes every queued UI action id, oldest first.
+pub fn take_ui_actions() -> Vec<String> {
+    let mut queue = UI_ACTIONS.lock().unwrap_or_else(|mode| mode.into_inner());
+    std::mem::take(&mut *queue)
+}
+
+/// Drops every queued UI action id (a fresh open starts clean).
+pub fn clear_ui_actions() {
+    let mut queue = UI_ACTIONS.lock().unwrap_or_else(|mode| mode.into_inner());
+    queue.clear();
+}
+
 /// Active inline sub-view of the desktop shell (DESK-04B).
 ///
 /// Pure state so the view routing is unit-testable headlessly:
@@ -1139,18 +1193,24 @@ impl SnippetsViewState {
         self.reload();
     }
 
-    /// Loads snippets from `%LOCALAPPDATA%\Zug\snippets.db` (no-op in dry-run).
+    /// Loads snippets from **both** stores (`SNIP-03`):
+    /// `%LOCALAPPDATA%\Zug\snippets.db` first, then the hand-edited
+    /// `%APPDATA%\Zug\snippets.toml` entries.
+    ///
+    /// The two sources used to be alternatives — a `snippets.toml` the
+    /// user edited by hand was invisible in the browser whenever
+    /// `snippets.db` existed. A keyword present in both is shown once, and
+    /// the database row wins (it is the one the expansion hook uses).
     pub fn reload(&mut self) {
         self.snippets.clear();
         if zug_platform::dry_run_enabled() {
             return;
         }
-        let Some(path) = snippets_db_path() else {
-            return;
-        };
-        if let Ok(store) = zug_snip::SnippetStore::open(&path) {
-            self.snippets = store.list().unwrap_or_default();
-        }
+        let stored = snippets_db_path()
+            .and_then(|path| zug_snip::SnippetStore::open(&path).ok())
+            .and_then(|store| store.list().ok())
+            .unwrap_or_default();
+        self.snippets = merge_snippets(stored, config_snippets());
     }
 
     pub fn push_text(&mut self, text: &str) {
@@ -1195,6 +1255,393 @@ fn snippets_db_path() -> Option<std::path::PathBuf> {
     )
 }
 
+/// Merges the two snippet sources: the database rows first (they are what
+/// the expansion hook uses), then every `snippets.toml` entry whose keyword
+/// and id are not already present.
+fn merge_snippets(
+    stored: Vec<zug_snip::Snippet>,
+    configured: Vec<zug_snip::Snippet>,
+) -> Vec<zug_snip::Snippet> {
+    let mut merged = stored;
+    for snippet in configured {
+        let keyword = snippet.keyword.trim().to_ascii_lowercase();
+        let duplicate = merged.iter().any(|existing| {
+            let existing_keyword = existing.keyword.trim().to_ascii_lowercase();
+            (!keyword.is_empty() && existing_keyword == keyword) || (existing.id == snippet.id)
+        });
+        if !duplicate {
+            merged.push(snippet);
+        }
+    }
+    merged
+}
+
+/// The hand-edited `%APPDATA%\Zug\snippets.toml` entries, as snippet
+/// rows (SNIP-03).
+fn config_snippets() -> Vec<zug_snip::Snippet> {
+    zug_config::ConfigStore::from_env()
+        .snapshot()
+        .snippets
+        .iter()
+        .filter(|snippet| !snippet.keyword.trim().is_empty() || !snippet.text.trim().is_empty())
+        .map(config_snippet)
+        .collect()
+}
+
+/// One `snippets.toml` entry as a snippet row.
+///
+/// Stable ids (`toml:<keyword>`) keep the row addressable by the view and
+/// let [`DesktopShell::delete_snippet`] refuse it (the file, not the
+/// database, owns it), and `tags` records where it came from so the browser
+/// can tell the two sources apart.
+fn config_snippet(snippet: &zug_config::Snippet) -> zug_snip::Snippet {
+    let keyword = snippet.keyword.trim().to_owned();
+    let name = if snippet.description.trim().is_empty() {
+        if keyword.is_empty() {
+            "snippets.toml entry".to_owned()
+        } else {
+            keyword.clone()
+        }
+    } else {
+        snippet.description.trim().to_owned()
+    };
+    let id = if keyword.is_empty() {
+        "toml:untitled".to_owned()
+    } else {
+        format!("toml:{}", keyword.to_ascii_lowercase())
+    };
+    zug_snip::Snippet {
+        id,
+        name,
+        keyword,
+        body: snippet.text.clone(),
+        folder: None,
+        tags: vec!["snippets.toml".to_owned()],
+        pinned: false,
+        kind: zug_snip::SnippetKind::Plain,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        use_count: 0,
+    }
+}
+
+// ── Switch Windows (WIN-17) ─────────────────────────────────────────
+
+/// One rendered Switch Windows row: a live top-level window, MRU first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSwitcherRow {
+    /// Window handle (`HWND as isize`); `0` never appears here.
+    pub hwnd: isize,
+    /// Window title (`GetWindowTextW`).
+    pub title: String,
+    /// Owning app display name (`Notepad++`).
+    pub app: String,
+    /// Monitor the window sits on (0 = primary).
+    pub monitor_index: usize,
+    /// Switching restores a minimized window first.
+    pub is_minimized: bool,
+    /// `Fullscreen` is a toggle back to the restored rect.
+    pub is_maximized: bool,
+}
+
+impl WindowSwitcherRow {
+    /// `App · Monitor 2 · Minimized` metadata line.
+    pub fn subtitle(&self) -> String {
+        let mut parts = vec![
+            self.app.clone(),
+            format!("Monitor {}", self.monitor_index + 1),
+        ];
+        if self.is_minimized {
+            parts.push("Minimized".to_owned());
+        } else if self.is_maximized {
+            parts.push("Maximized".to_owned());
+        }
+        parts.join(" \u{00b7} ")
+    }
+
+    /// Whether the title or app contains `needle` (case-insensitive).
+    pub fn matches(&self, needle: &str) -> bool {
+        let needle = needle.trim().to_ascii_lowercase();
+        needle.is_empty()
+            || self.title.to_ascii_lowercase().contains(&needle)
+            || self.app.to_ascii_lowercase().contains(&needle)
+    }
+}
+
+/// Switch Windows sub-view state (WIN-17), backed by `zug_wm::switcher`.
+///
+/// [`Self::refresh`] enumerates the live top-level windows (`EnumWindows`
+/// outside dry-run, the deterministic fixtures inside it), orders them
+/// MRU-first (`zug_wm::switcher::mru_order`) and keeps that model, so
+/// filtering and the per-window actions never re-enumerate per keystroke.
+///
+/// The state is owned by the caller (the view layer): `DesktopShell` stays
+/// field-compatible with its existing constructor while still exposing
+/// [`DesktopShell::refresh_window_switcher`] and
+/// [`DesktopShell::window_switcher_rows`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowSwitcherState {
+    /// Whether the sub-view is mounted.
+    pub open: bool,
+    /// Fuzzy filter over title + app (empty keeps MRU order).
+    pub query: String,
+    /// Selected row index (clamped against the live row count).
+    pub selection: usize,
+    /// The enumerated windows, MRU first.
+    view: crate::desktop_exec::WindowSwitcherView,
+}
+
+impl WindowSwitcherState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mounts the sub-view: clears the query and enumerates live windows.
+    pub fn enter(&mut self) {
+        self.open = true;
+        self.query.clear();
+        self.selection = 0;
+        self.refresh();
+    }
+
+    /// Leaves the sub-view (Esc / after switching).
+    pub fn exit(&mut self) {
+        self.open = false;
+        self.query.clear();
+        self.selection = 0;
+    }
+
+    /// Re-enumerates the windows and keeps the selection in range.
+    pub fn refresh(&mut self) {
+        self.view = crate::desktop_exec::WindowSwitcherView::prepare();
+        let count = self.rows().len();
+        self.selection = if count == 0 {
+            0
+        } else {
+            self.selection.min(count - 1)
+        };
+    }
+
+    /// The rows the view paints for the current query, MRU first.
+    pub fn rows(&self) -> Vec<WindowSwitcherRow> {
+        Self::rows_for(&self.view, &self.query)
+    }
+
+    /// Every listed window, MRU first (no filter).
+    pub fn window_count(&self) -> usize {
+        self.view.len()
+    }
+
+    /// Rows for `query` over a freshly enumerated model.
+    ///
+    /// This is the one call a renderer outside a held state needs; it
+    /// enumerates once and filters, so a repaint never re-enumerates twice.
+    pub fn rows_live(query: &str) -> Vec<WindowSwitcherRow> {
+        let view = crate::desktop_exec::WindowSwitcherView::prepare();
+        Self::rows_for(&view, query)
+    }
+
+    fn rows_for(
+        view: &crate::desktop_exec::WindowSwitcherView,
+        query: &str,
+    ) -> Vec<WindowSwitcherRow> {
+        view.search(query)
+            .into_iter()
+            .map(|hit| WindowSwitcherRow {
+                hwnd: hit.window.hwnd,
+                title: hit.window.title,
+                app: hit.window.app,
+                monitor_index: hit.window.monitor_index,
+                is_minimized: hit.window.is_minimized,
+                is_maximized: hit.window.is_maximized,
+            })
+            .collect()
+    }
+
+    pub fn push_text(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.selection = 0;
+    }
+
+    pub fn pop_char(&mut self) -> bool {
+        let deleted = self.query.pop().is_some();
+        if deleted {
+            self.selection = 0;
+        }
+        deleted
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let count = self.rows().len();
+        if count == 0 {
+            self.selection = 0;
+            return;
+        }
+        let next = self.selection as isize + delta;
+        self.selection = next.clamp(0, count.saturating_sub(1) as isize) as usize;
+    }
+
+    /// The first row / the last row (`Home` / `End`).
+    pub fn select_edge(&mut self, last: bool) {
+        let count = self.rows().len();
+        self.selection = if last { count.saturating_sub(1) } else { 0 };
+    }
+
+    /// The selected window, if any.
+    pub fn selected(&self) -> Option<WindowSwitcherRow> {
+        if !self.open {
+            return None;
+        }
+        let rows = self.rows();
+        rows.get(self.selection).cloned()
+    }
+
+    /// Runs one switcher action on the selected window (dry-run aware).
+    pub fn apply(
+        &self,
+        action: zug_wm::switcher::SwitcherAction,
+    ) -> Result<zug_wm::ApplyOutcome, String> {
+        let row = self
+            .selected()
+            .ok_or_else(|| "no window selected".to_owned())?;
+        self.view
+            .apply(action, row.hwnd)
+            .map_err(|err| err.to_string())
+    }
+}
+
+// ── Inline composers (Ctrl+N: new note / new snippet) ────────────────
+
+/// What a [`DraftEditor`] creates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraftKind {
+    /// A markdown note in the Notes browser.
+    #[default]
+    Note,
+    /// A text-expansion snippet in the Snippets browser.
+    Snippet,
+}
+
+/// Inline “new note / new snippet” composer state (`Ctrl+N`).
+///
+/// Pure data so the composer is unit-testable; the view layer owns one and
+/// paints it above the list. `Tab` cycles between the fields, `Enter`
+/// commits through [`DesktopShell::commit_draft`], `Esc` cancels.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftEditor {
+    /// Note or snippet.
+    pub kind: DraftKind,
+    /// Note title, or snippet name.
+    pub title: String,
+    /// Snippet expansion keyword (unused for notes).
+    pub keyword: String,
+    /// Note body / snippet body.
+    pub body: String,
+    /// Caret field: 0 title, 1 keyword (snippets only), 2 body.
+    pub field: usize,
+    /// Last commit error, painted under the composer.
+    pub error: Option<String>,
+}
+
+impl DraftEditor {
+    /// A new note composer (title + body).
+    pub fn note() -> Self {
+        Self {
+            kind: DraftKind::Note,
+            ..Self::default()
+        }
+    }
+
+    /// A new snippet composer (name + keyword + body).
+    pub fn snippet() -> Self {
+        Self {
+            kind: DraftKind::Snippet,
+            ..Self::default()
+        }
+    }
+
+    /// Number of editable fields (2 for notes, 3 for snippets).
+    pub fn field_count(&self) -> usize {
+        match self.kind {
+            DraftKind::Note => 2,
+            DraftKind::Snippet => 3,
+        }
+    }
+
+    /// Composer header (`"New Note"` / `"New Snippet"`).
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            DraftKind::Note => "New Note",
+            DraftKind::Snippet => "New Snippet",
+        }
+    }
+
+    /// Label of field `index` (the caret line prefix).
+    pub fn field_label(&self, index: usize) -> &'static str {
+        match (self.kind, index) {
+            (DraftKind::Note, 0) => "Title",
+            (DraftKind::Note, _) => "Body",
+            (DraftKind::Snippet, 0) => "Name",
+            (DraftKind::Snippet, 1) => "Keyword",
+            (DraftKind::Snippet, _) => "Body",
+        }
+    }
+
+    /// The value of field `index`.
+    pub fn field_value(&self, index: usize) -> &str {
+        match (self.kind, index) {
+            (DraftKind::Snippet, 1) => &self.keyword,
+            (_, 0) => &self.title,
+            _ => &self.body,
+        }
+    }
+
+    fn field_value_mut(&mut self, index: usize) -> &mut String {
+        match (self.kind, index) {
+            (DraftKind::Snippet, 1) => &mut self.keyword,
+            (_, 0) => &mut self.title,
+            _ => &mut self.body,
+        }
+    }
+
+    /// Jumps the caret to the next field (wraps).
+    pub fn focus_next(&mut self) {
+        let count = self.field_count();
+        self.field = (self.field + 1) % count;
+    }
+
+    /// Jumps the caret to the previous field (wraps).
+    pub fn focus_previous(&mut self) {
+        let count = self.field_count();
+        self.field = (self.field + count - 1) % count;
+    }
+
+    /// Types into the focused field.
+    pub fn push_text(&mut self, text: &str) {
+        let field = self.field;
+        self.field_value_mut(field).push_str(text);
+        self.error = None;
+    }
+
+    /// Deletes the focused field's last character.
+    pub fn pop_char(&mut self) -> bool {
+        let field = self.field;
+        let deleted = self.field_value_mut(field).pop().is_some();
+        if deleted {
+            self.error = None;
+        }
+        deleted
+    }
+
+    /// Whether the composer has enough to commit.
+    pub fn is_valid(&self) -> bool {
+        match self.kind {
+            DraftKind::Note => !self.title.trim().is_empty() || !self.body.trim().is_empty(),
+            DraftKind::Snippet => !self.title.trim().is_empty() && !self.body.trim().is_empty(),
+        }
+    }
+}
+
 /// One rendered Clipboard History row (CLIP-04): the preview title
 /// plus kind + source app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1209,16 +1656,20 @@ pub struct ClipboardRow {
     pub captured_at_ms: i64,
 }
 
-/// Clipboard History sub-view state (CLIP-04/05): the filter query
-/// and the selected row. Rows are derived on demand from the shared
-/// [`zug_clip::ClipboardStore`] via [`clipboard_rows`], so the view
-/// can never show a stale list.
+/// Clipboard History sub-view state (CLIP-04/05): the filter query,
+/// the kind filter and the selected row. Rows are derived on demand from
+/// the shared [`zug_clip::ClipboardStore`] via [`clipboard_rows`], so the
+/// view can never show a stale list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardHistoryState {
     /// Filter text typed in the sub-view search bar.
     pub query: String,
     /// Selected row index (clamped against the live row count).
     pub selection: usize,
+    /// Kind filter behind the `All` / `Text` / `Links` / `Images` pills.
+    /// Stateful (never hard-coded to `All`) so a pill click keeps filtering
+    /// while the user types.
+    pub filter: zug_clip::view::KindFilter,
 }
 
 impl ClipboardHistoryState {
@@ -1228,9 +1679,37 @@ impl ClipboardHistoryState {
 
     /// Enters the sub-view with an empty query (the Win+V /
     /// `history_query_on_trigger` default: everything, newest first).
+    /// The user's kind filter survives re-entry, like Raycast's.
     pub fn enter(&mut self) {
         self.query.clear();
         self.selection = 0;
+    }
+
+    /// Sets the kind filter from the filter pills (`all`, `text`,
+    /// `links`, `images`, `files`, `emails`, `colors`, case-insensitive).
+    ///
+    /// Returns `false` (and keeps the current filter) for an unknown
+    /// string, so a malformed click action can never blank the list.
+    pub fn set_filter(&mut self, kind: &str) -> bool {
+        match zug_clip::view::KindFilter::parse(kind) {
+            Some(filter) => {
+                self.filter = filter;
+                self.selection = 0;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets the kind filter directly.
+    pub fn set_kind_filter(&mut self, filter: zug_clip::view::KindFilter) {
+        self.filter = filter;
+        self.selection = 0;
+    }
+
+    /// The active filter's label (`"All"`, `"Text"`, …).
+    pub fn filter_label(&self) -> &'static str {
+        self.filter.label()
     }
 
     pub fn push_text(&mut self, text: &str) {
@@ -1265,10 +1744,22 @@ impl ClipboardHistoryState {
 /// let rows = clipboard_rows(&store, "hdr");
 /// ```
 pub fn clipboard_rows(store: &zug_clip::ClipboardStore, query: &str) -> Vec<ClipboardRow> {
+    clipboard_rows_with_filter(store, query, zug_clip::view::KindFilter::All)
+}
+
+/// [`clipboard_rows`] narrowed by a stateful kind filter (CLIP-04).
+///
+/// The filter comes from [`ClipboardHistoryState::filter`], so a pill
+/// click narrows the store query itself instead of post-filtering rows.
+pub fn clipboard_rows_with_filter(
+    store: &zug_clip::ClipboardStore,
+    query: &str,
+    filter: zug_clip::view::KindFilter,
+) -> Vec<ClipboardRow> {
     let items = store.list_recent(200).unwrap_or_default();
     let history_query = zug_clip::view::HistoryQuery {
         search: query.to_owned(),
-        kind: zug_clip::view::KindFilter::All,
+        kind: filter,
         source_app: None,
     };
     zug_clip::view::filter_history(&items, &history_query)
@@ -1308,6 +1799,11 @@ pub struct FileSearchState {
     results: Arc<Mutex<Option<SearchHits>>>,
     /// Cached fallback walk snapshot: typing must not re-walk the disk.
     snapshot: Arc<Mutex<SnapshotCache>>,
+    /// Queue of the single reusable search thread
+    /// (see [`spawn_file_search_worker`]). `None` until the first search
+    /// and after the thread stops, so a failed send self-heals instead of
+    /// leaving the view pending forever.
+    worker: Option<mpsc::Sender<FileSearchRequest>>,
 }
 
 /// Background file matches for the root search result list.
@@ -1488,6 +1984,54 @@ struct SearchHits {
     hits: Vec<zug_index::entry::FileEntry>,
 }
 
+/// One query handed to the shared file-search thread.
+///
+/// The snapshot travels with the request: [`FileSearchState::snapshot`] is
+/// replaced when the root search shares its cache, and a request must use
+/// the cache that was current when it was queued.
+struct FileSearchRequest {
+    query: String,
+    generation: u64,
+    limit: usize,
+    snapshot: Arc<Mutex<SnapshotCache>>,
+}
+
+/// Starts the one long-lived file-search thread and hands back its queue.
+///
+/// One thread serves every keystroke (typing never spawns a thread): it
+/// blocks on the channel, sleeps [`FILE_SEARCH_DEBOUNCE`] once per burst and
+/// then keeps only the newest queued query, so a fast typist collapses into
+/// a single search and superseded generations are dropped without touching
+/// the indexer pipe or the disk. The thread exits when the returned sender
+/// is dropped (a closed [`FileSearchState`]).
+fn spawn_file_search_worker(
+    latest: Arc<AtomicU64>,
+    results: Arc<Mutex<Option<SearchHits>>>,
+) -> Result<mpsc::Sender<FileSearchRequest>, std::io::Error> {
+    let (sender, receiver) = mpsc::channel::<FileSearchRequest>();
+    std::thread::Builder::new()
+        .name("zug-file-search".to_owned())
+        .spawn(move || {
+            while let Ok(mut request) = receiver.recv() {
+                // Debounce once per burst, then jump straight to the newest
+                // query: everything queued behind it is already stale.
+                std::thread::sleep(FILE_SEARCH_DEBOUNCE);
+                while let Ok(newer) = receiver.try_recv() {
+                    request = newer;
+                }
+                run_file_search(
+                    &request.query,
+                    request.generation,
+                    &latest,
+                    &results,
+                    &request.snapshot,
+                    request.limit,
+                );
+            }
+        })?;
+    Ok(sender)
+}
+
 /// Cached fallback walk snapshot with its build time.
 #[derive(Debug, Default)]
 struct SnapshotCache {
@@ -1523,6 +2067,7 @@ impl std::fmt::Debug for FileSearchState {
             .field("hits", &self.hits.len())
             .field("generation", &self.generation)
             .field("pending", &self.pending)
+            .field("worker", &self.worker.is_some())
             .finish()
     }
 }
@@ -1544,6 +2089,7 @@ impl FileSearchState {
             latest: Arc::new(AtomicU64::new(0)),
             results: Arc::new(Mutex::new(None)),
             snapshot: Arc::new(Mutex::new(SnapshotCache::new())),
+            worker: None,
         }
     }
 
@@ -1583,24 +2129,52 @@ impl FileSearchState {
         let generation = self.generation;
         self.latest.store(generation, Ordering::Relaxed);
         self.pending = true;
-        let query = self.query.clone();
-        let latest = Arc::clone(&self.latest);
-        let results = Arc::clone(&self.results);
-        let snapshot = Arc::clone(&self.snapshot);
-        let spawned = std::thread::Builder::new()
-            .name("zug-file-search".to_owned())
-            .spawn(move || run_file_search(query, generation, &latest, &results, &snapshot, limit));
-        if let Err(err) = spawned {
-            // No worker thread available: deliver "no hits" for this
-            // generation so the view settles instead of spinning on a
-            // pending state that can never resolve.
-            tracing::warn!(?err, "file search worker could not start");
-            let mut slot = self.results.lock().unwrap_or_else(|mode| mode.into_inner());
-            *slot = Some(SearchHits {
-                generation,
-                hits: Vec::new(),
-            });
+        self.dispatch(limit);
+    }
+
+    /// Hands the current query to the shared worker thread.
+    ///
+    /// The thread is started on first use and then reused for every
+    /// keystroke; a send failure (the thread panicked or exited) resolves
+    /// this generation empty so the view settles instead of spinning on a
+    /// pending state that can never be delivered.
+    fn dispatch(&mut self, limit: usize) {
+        if self.worker.is_none() {
+            match spawn_file_search_worker(Arc::clone(&self.latest), Arc::clone(&self.results)) {
+                Ok(sender) => self.worker = Some(sender),
+                Err(err) => {
+                    tracing::warn!(?err, "file search worker could not start");
+                    self.deliver_empty(self.generation);
+                    return;
+                }
+            }
         }
+        let request = FileSearchRequest {
+            query: self.query.clone(),
+            generation: self.generation,
+            limit,
+            snapshot: Arc::clone(&self.snapshot),
+        };
+        let sent = self
+            .worker
+            .as_ref()
+            .is_some_and(|sender| sender.send(request).is_ok());
+        if !sent {
+            // The thread is gone: drop the dead queue so the next search
+            // starts a fresh one, and settle this query now.
+            self.worker = None;
+            tracing::warn!("file search worker stopped; resolving this query empty");
+            self.deliver_empty(self.generation);
+        }
+    }
+
+    /// Delivers "no hits" for `generation` without a worker.
+    fn deliver_empty(&self, generation: u64) {
+        let mut slot = self.results.lock().unwrap_or_else(|mode| mode.into_inner());
+        *slot = Some(SearchHits {
+            generation,
+            hits: Vec::new(),
+        });
     }
 
     /// Applies the newest worker result, if one is ready.
@@ -1680,28 +2254,28 @@ impl FileSearchState {
     }
 }
 
-/// Body of one file-search worker.
+/// Body of one file-search request, run on the shared worker thread.
 ///
-/// Debounces first (fast typing collapses into one search), skips the
-/// work entirely when a newer query already superseded this generation,
-/// and keeps only the newest generation in the result slot so a worker
-/// that finishes late can never overwrite a fresher result.
+/// The thread has already debounced the burst (see
+/// [`spawn_file_search_worker`]); this skips the work entirely when a newer
+/// query superseded this generation and keeps only the newest generation in
+/// the result slot, so a worker that finishes late can never overwrite a
+/// fresher result.
 fn run_file_search(
-    query: String,
+    query: &str,
     generation: u64,
     latest: &AtomicU64,
     results: &Mutex<Option<SearchHits>>,
     snapshot: &Mutex<SnapshotCache>,
     limit: usize,
 ) {
-    std::thread::sleep(FILE_SEARCH_DEBOUNCE);
     if latest.load(Ordering::Relaxed) != generation {
         return;
     }
     // A panic (bad query, broken pipe) must still resolve the pending
     // generation, otherwise the render loop would repaint forever.
     let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_file_hits_cached(&query, snapshot, limit)
+        query_file_hits_cached(query, snapshot, limit)
     }))
     .unwrap_or_default();
     let mut slot = results.lock().unwrap_or_else(|mode| mode.into_inner());
@@ -1894,6 +2468,224 @@ impl std::fmt::Debug for DesktopShell {
     }
 }
 
+// ── Notes & snippets: create / delete (Ctrl+N, Delete) ──────────────
+
+/// Unix milliseconds, from the one clock the desktop shell already uses.
+fn now_ms() -> i64 {
+    crate::desktop_catalog::now_unix_secs().saturating_mul(1000)
+}
+
+/// Lowercase, dash-separated file stem for a note title (`My Note!` →
+/// `my-note`). Titles with no usable characters fall back to `note`.
+fn note_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+    for ch in title.trim().chars() {
+        if ch.is_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            pending_dash = false;
+            slug.extend(ch.to_lowercase());
+        } else {
+            pending_dash = true;
+        }
+    }
+    let slug: String = slug.chars().take(64).collect();
+    if slug.is_empty() {
+        "note".to_owned()
+    } else {
+        slug
+    }
+}
+
+/// The markdown a new note is written with: a `# Title` heading (when the
+/// body does not already start with a heading) plus the body.
+fn note_markdown(title: &str, body: &str) -> String {
+    let title = title.trim();
+    let body = body.trim_start();
+    if title.is_empty() || body.trim_start().starts_with('#') {
+        return body.to_owned();
+    }
+    if body.is_empty() {
+        return format!("# {title}\n");
+    }
+    format!("# {title}\n\n{body}")
+}
+
+/// Writes `title` + `body` as a new markdown note in `dir`, creating the
+/// folder when missing and picking a unique `<slug>[-n].md` file name.
+///
+/// Returns the path that was written. Never overwrites an existing note.
+pub(crate) fn write_note(
+    dir: &std::path::Path,
+    title: &str,
+    body: &str,
+) -> Result<std::path::PathBuf, String> {
+    if title.trim().is_empty() && body.trim().is_empty() {
+        return Err("a note needs a title or a body".to_owned());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("could not create {}: {err}", dir.display()))?;
+    let stem = note_slug(title);
+    let mut path = dir.join(format!("{stem}.md"));
+    let mut suffix = 2u32;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{suffix}.md"));
+        suffix += 1;
+    }
+    std::fs::write(&path, note_markdown(title, body))
+        .map_err(|err| format!("could not write {}: {err}", path.display()))?;
+    Ok(path)
+}
+
+/// Deletes one `.md` note that lives directly inside `dir`.
+pub(crate) fn remove_note(dir: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+        return Err("only .md notes can be deleted".to_owned());
+    }
+    let inside = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|full| full.parent().map(std::path::Path::to_path_buf))
+        == std::fs::canonicalize(dir).ok();
+    if !inside {
+        return Err(format!(
+            "{} is not a note in {}",
+            path.display(),
+            dir.display()
+        ));
+    }
+    std::fs::remove_file(path).map_err(|err| format!("could not delete {}: {err}", path.display()))
+}
+
+/// Creates one snippet in `store` (the store assigns the id/timestamps).
+fn insert_snippet(
+    store: &zug_snip::SnippetStore,
+    name: &str,
+    keyword: &str,
+    body: &str,
+) -> Result<zug_snip::Snippet, String> {
+    let input = zug_snip::NewSnippet::new(name.trim(), body)
+        .with_keyword(keyword.trim().to_ascii_lowercase());
+    store
+        .create(&input, now_ms())
+        .map_err(|err| err.to_string())
+}
+
+impl DesktopShell {
+    /// Creates a new markdown note in `%LOCALAPPDATA%\Zug\notes` and
+    /// reloads the Notes browser (`Ctrl+N` → [`DraftEditor::note`] →
+    /// [`Self::commit_draft`]).
+    ///
+    /// Returns the written path. Dry-run/lab never writes to the host.
+    pub fn create_note(&mut self, title: &str, body: &str) -> Result<std::path::PathBuf, String> {
+        if zug_platform::dry_run_enabled() {
+            return Err("notes are read-only in dry-run/lab".to_owned());
+        }
+        let dir = notes_dir().ok_or_else(|| "no LOCALAPPDATA for the notes folder".to_owned())?;
+        let path = write_note(&dir, title, body)?;
+        self.notes.reload();
+        Ok(path)
+    }
+
+    /// Deletes one note file and reloads the Notes browser.
+    pub fn delete_note(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if zug_platform::dry_run_enabled() {
+            return Err("notes are read-only in dry-run/lab".to_owned());
+        }
+        let dir = notes_dir().ok_or_else(|| "no LOCALAPPDATA for the notes folder".to_owned())?;
+        remove_note(&dir, path)?;
+        self.notes.reload();
+        Ok(())
+    }
+
+    /// Creates a snippet in `%LOCALAPPDATA%\Zug\snippets.db` and reloads
+    /// the Snippets browser (`Ctrl+N` → [`DraftEditor::snippet`] →
+    /// [`Self::commit_draft`]). Returns the new snippet id.
+    pub fn create_snippet(
+        &mut self,
+        name: &str,
+        keyword: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        if zug_platform::dry_run_enabled() {
+            return Err("snippets are read-only in dry-run/lab".to_owned());
+        }
+        let path =
+            snippets_db_path().ok_or_else(|| "no LOCALAPPDATA for snippets.db".to_owned())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("could not create {}: {err}", parent.display()))?;
+        }
+        let store = zug_snip::SnippetStore::open(&path).map_err(|err| err.to_string())?;
+        let snippet = insert_snippet(&store, name, keyword, body)?;
+        self.snippets.reload();
+        Ok(snippet.id)
+    }
+
+    /// Deletes a snippet from `snippets.db` and reloads the browser.
+    ///
+    /// `snippets.toml` entries (`toml:<keyword>` ids) are configuration, so
+    /// they are refused here instead of half-deleted.
+    pub fn delete_snippet(&mut self, id: &str) -> Result<(), String> {
+        if zug_platform::dry_run_enabled() {
+            return Err("snippets are read-only in dry-run/lab".to_owned());
+        }
+        if id.starts_with("toml:") {
+            return Err(format!(
+                "{} is a snippets.toml entry: edit %APPDATA%\\Zug\\snippets.toml to remove it",
+                id.trim_start_matches("toml:")
+            ));
+        }
+        let path =
+            snippets_db_path().ok_or_else(|| "no LOCALAPPDATA for snippets.db".to_owned())?;
+        let store = zug_snip::SnippetStore::open(&path).map_err(|err| err.to_string())?;
+        store.delete(id).map_err(|err| err.to_string())?;
+        self.snippets.reload();
+        Ok(())
+    }
+
+    /// Commits an inline composer (Ctrl+N): writes the note, or creates the
+    /// snippet, and returns the confirmation line for the footer toast.
+    pub fn commit_draft(&mut self, draft: &DraftEditor) -> Result<String, String> {
+        if !draft.is_valid() {
+            return Err(match draft.kind {
+                DraftKind::Note => "type a title or a body first".to_owned(),
+                DraftKind::Snippet => "a snippet needs a name and a body".to_owned(),
+            });
+        }
+        match draft.kind {
+            DraftKind::Note => self
+                .create_note(&draft.title, &draft.body)
+                .map(|path| format!("Saved {}", path.display())),
+            DraftKind::Snippet => self
+                .create_snippet(&draft.title, &draft.keyword, &draft.body)
+                .map(|id| format!("Saved snippet {id}")),
+        }
+    }
+
+    /// A freshly enumerated Switch Windows model (WIN-17): live top-level
+    /// windows, MRU first, with the fuzzy query and selection state.
+    ///
+    /// The shell owns no switcher field on purpose (its constructor is a
+    /// struct literal in the view layer); the view holds the returned
+    /// [`WindowSwitcherState`] and calls [`WindowSwitcherState::refresh`]
+    /// when the sub-view opens and after each action.
+    pub fn refresh_window_switcher(&self) -> WindowSwitcherState {
+        let mut state = WindowSwitcherState::new();
+        state.enter();
+        state
+    }
+
+    /// The live Switch Windows rows for `query`, MRU first.
+    ///
+    /// Enumerates once per call; a caller that repaints per keystroke should
+    /// hold a [`WindowSwitcherState`] instead and use its cached rows.
+    pub fn window_switcher_rows(&self, query: &str) -> Vec<WindowSwitcherRow> {
+        WindowSwitcherState::rows_live(query)
+    }
+}
+
 /// What a desktopshell keystroke means for [`crate::LauncherView`].
 ///
 /// Pure mapping output: [`map_key_down`] never touches view state, so
@@ -1949,6 +2741,15 @@ pub enum DesktopKeyAction {
 pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
     let key = keystroke.key.to_ascii_lowercase();
     let modifiers = &keystroke.modifiers;
+    // Secondary activation (`Ctrl+Enter` / `Ctrl+Shift+Enter`) is decided
+    // *before* the plain `enter` arm below, so the chord can never be
+    // confused with a plain activation: the enum keeps reporting
+    // `Activate` (its exhaustive matches in the view layer stay valid) and
+    // the caller checks [`is_secondary_activate`] / [`map_subview_key`]
+    // first. AltGr+Enter is a typed character and is not this chord.
+    if is_secondary_activate(keystroke) {
+        return DesktopKeyAction::Activate;
+    }
     match key.as_str() {
         "escape" | "esc" => return DesktopKeyAction::Escape,
         "enter" | "return" => return DesktopKeyAction::Activate,
@@ -2000,13 +2801,16 @@ pub fn map_key_down(keystroke: &gpui::Keystroke) -> DesktopKeyAction {
     DesktopKeyAction::Ignore
 }
 
-/// `Ctrl+Enter`: secondary activation of the selected row (open without
+/// `Enter`: secondary activation of the selected row (open without
 /// hiding the launcher / run in a second window).
 ///
 /// [`map_key_down`] keeps returning [`DesktopKeyAction::Activate`] for it
 /// so the existing exhaustive matches in `lib.rs` stay valid; a view that
 /// supports the secondary action tests this helper **before** dispatching
-/// the plain `Activate`. AltGr+Enter is a typed character, not this.
+/// the plain `Activate` (or checks [`map_subview_key`], which reports
+/// [`SubviewKeyAction::SecondaryActivate`] first for exactly that reason).
+/// `Ctrl+Shift+Enter` is the same chord, and AltGr+Enter is a typed
+/// character, not this.
 pub fn is_secondary_activate(keystroke: &gpui::Keystroke) -> bool {
     let modifiers = &keystroke.modifiers;
     modifiers.control
@@ -2016,6 +2820,133 @@ pub fn is_secondary_activate(keystroke: &gpui::Keystroke) -> bool {
             keystroke.key.to_ascii_lowercase().as_str(),
             "enter" | "return"
         )
+}
+
+/// Sub-view navigation chords that [`map_key_down`] deliberately leaves as
+/// [`DesktopKeyAction::Ignore`].
+///
+/// The 13-variant [`DesktopKeyAction`] is matched exhaustively by the view
+/// layer, so adding variants to it would churn every match arm; the extra
+/// chords live in this side enum instead and are read with
+/// [`map_subview_key`] **before** [`map_key_down`]. Both functions agree on
+/// every key they share: `Ctrl+Enter` is
+/// [`Self::SecondaryActivate`] here and [`DesktopKeyAction::Activate`]
+/// there, so a caller that checks this first can never fall into the plain
+/// activation path by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubviewKeyAction {
+    /// `Ctrl+Enter` / `Ctrl+Shift+Enter`: open without hiding (or run a
+    /// second window).
+    SecondaryActivate,
+    /// `Left`: previous sidebar page / previous clipboard filter pill.
+    Left,
+    /// `Right`: next sidebar page / next clipboard filter pill.
+    Right,
+    /// `Home`: first row.
+    Home,
+    /// `End`: last row.
+    End,
+    /// `PageUp`: move the selection up one page.
+    PageUp,
+    /// `PageDown`: move the selection down one page.
+    PageDown,
+    /// `Ctrl+A`: select all rows (copy every hit / the whole snippet list).
+    SelectAll,
+    /// `Ctrl+N`: start a new note / snippet (an inline composer).
+    NewItem,
+    /// `Ctrl+P`: previous query in the sub-view history.
+    PreviousItem,
+}
+
+/// Rows one `PageUp` / `PageDown` moves: the visible list height over the
+/// 40 px row rhythm (`layout.row_height`), i.e. 8 rows in a 750×474 window.
+pub const SUBVIEW_PAGE_ROWS: isize = 8;
+
+/// Maps the sub-view navigation chords (`Left`/`Right`/`Home`/`End`/
+/// `PageUp`/`PageDown`, `Ctrl+A`/`Ctrl+N`/`Ctrl+P`) plus the secondary
+/// activation chord (`Ctrl+Enter`, `Ctrl+Shift+Enter`).
+///
+/// `None` means "not a sub-view chord": fall through to [`map_key_down`].
+/// Sub-views test this helper first, which is what puts
+/// [`SubviewKeyAction::SecondaryActivate`] **before** the plain
+/// [`DesktopKeyAction::Activate`] arm. AltGr (Windows reports it as
+/// `Ctrl+Alt`) is never a chord here: it types its composed character.
+///
+/// ```ignore
+/// let action = map_subview_key(&event.keystroke)
+///     .map(SubviewKeyAction::into_desktop_action)
+///     .unwrap_or_else(|| map_key_down(&event.keystroke));
+/// ```
+pub fn map_subview_key(keystroke: &gpui::Keystroke) -> Option<SubviewKeyAction> {
+    if is_secondary_activate(keystroke) {
+        return Some(SubviewKeyAction::SecondaryActivate);
+    }
+    let modifiers = &keystroke.modifiers;
+    // AltGr composes a character (`ł`, `€`, `@`): never a chord.
+    if modifiers.control && modifiers.alt && keystroke.key_char.is_some() {
+        return None;
+    }
+    if modifiers.alt || modifiers.platform {
+        return None;
+    }
+    let key = keystroke.key.to_ascii_lowercase();
+    if modifiers.control {
+        return match key.as_str() {
+            "a" => Some(SubviewKeyAction::SelectAll),
+            "n" => Some(SubviewKeyAction::NewItem),
+            "p" => Some(SubviewKeyAction::PreviousItem),
+            _ => None,
+        };
+    }
+    if modifiers.shift {
+        // Shift+Left/Right is a text selection in an input, not a chord.
+        return None;
+    }
+    match key.as_str() {
+        "left" => Some(SubviewKeyAction::Left),
+        "right" => Some(SubviewKeyAction::Right),
+        "home" => Some(SubviewKeyAction::Home),
+        "end" => Some(SubviewKeyAction::End),
+        "pageup" | "page_up" | "prior" => Some(SubviewKeyAction::PageUp),
+        "pagedown" | "page_down" | "next" => Some(SubviewKeyAction::PageDown),
+        _ => None,
+    }
+}
+
+impl SubviewKeyAction {
+    /// The selection delta for the list chords (`Home`/`PageUp` are not
+    /// deltas on their own — see [`Self::selection_edge`]).
+    pub fn selection_delta(self) -> isize {
+        match self {
+            Self::PageUp => -SUBVIEW_PAGE_ROWS,
+            Self::PageDown => SUBVIEW_PAGE_ROWS,
+            _ => 0,
+        }
+    }
+
+    /// The absolute row index a chord jumps to, when it is absolute.
+    pub fn selection_edge(self) -> Option<usize> {
+        match self {
+            Self::Home => Some(0),
+            Self::End => Some(usize::MAX),
+            _ => None,
+        }
+    }
+
+    /// The plain [`DesktopKeyAction`] an unhandled chord degrades to, so a
+    /// sub-view can reuse one match: `Left`/`Right` fall back to
+    /// [`DesktopKeyAction::Ignore`] (no list equivalent), `Home`/`PageUp`
+    /// map to `Up` and `End`/`PageDown` to `Down`.
+    pub fn into_desktop_action(self) -> DesktopKeyAction {
+        match self {
+            Self::SecondaryActivate => DesktopKeyAction::Activate,
+            Self::Left | Self::Right | Self::SelectAll | Self::NewItem | Self::PreviousItem => {
+                DesktopKeyAction::Ignore
+            }
+            Self::Home | Self::PageUp => DesktopKeyAction::Up,
+            Self::End | Self::PageDown => DesktopKeyAction::Down,
+        }
+    }
 }
 
 /// `Ctrl+V`: paste from the clipboard into the focused input.
@@ -2719,5 +3650,374 @@ mod tests {
                 assert_eq!(state.snapshot().query, before);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn subview_keys_map_navigation_secondary_activation_and_new_item() {
+        use SubviewKeyAction::*;
+        assert_eq!(map_subview_key(&ctrl("enter")), Some(SecondaryActivate));
+        assert_eq!(map_subview_key(&ctrl("return")), Some(SecondaryActivate));
+        let mut ctrl_shift_enter = ctrl("enter");
+        ctrl_shift_enter.modifiers.shift = true;
+        assert_eq!(
+            map_subview_key(&ctrl_shift_enter),
+            Some(SecondaryActivate),
+            "Ctrl+Shift+Enter is the same secondary activation"
+        );
+        assert_eq!(map_subview_key(&plain("left")), Some(Left));
+        assert_eq!(map_subview_key(&plain("right")), Some(Right));
+        assert_eq!(map_subview_key(&plain("home")), Some(Home));
+        assert_eq!(map_subview_key(&plain("end")), Some(End));
+        assert_eq!(map_subview_key(&plain("pageup")), Some(PageUp));
+        assert_eq!(map_subview_key(&plain("pagedown")), Some(PageDown));
+        assert_eq!(map_subview_key(&ctrl("a")), Some(SelectAll));
+        assert_eq!(map_subview_key(&ctrl("n")), Some(NewItem));
+        assert_eq!(map_subview_key(&ctrl("p")), Some(PreviousItem));
+        // Everything else falls through to `map_key_down`, unchanged.
+        assert_eq!(map_subview_key(&plain("a")), None);
+        assert_eq!(map_subview_key(&plain("enter")), None);
+        assert_eq!(map_subview_key(&plain("tab")), None);
+        assert_eq!(map_subview_key(&ctrl("k")), None);
+        assert_eq!(
+            map_subview_key(&altgr("a", "\u{0105}")),
+            None,
+            "AltGr+A types, it is not select-all"
+        );
+        // Shift+Left is a text selection, not a chord.
+        assert_eq!(map_subview_key(&shift("left")), None);
+        // The frozen 13-variant contract still holds for the view layer.
+        assert_eq!(map_key_down(&ctrl("enter")), DesktopKeyAction::Activate);
+        assert_eq!(
+            map_key_down(&plain_no_char("home")),
+            DesktopKeyAction::Ignore
+        );
+        assert_eq!(map_key_down(&ctrl("n")), DesktopKeyAction::Ignore);
+        // Page/edge chords resolve to real list movement.
+        assert_eq!(Home.selection_edge(), Some(0));
+        assert_eq!(End.selection_edge(), Some(usize::MAX));
+        assert_eq!(PageUp.selection_delta(), -SUBVIEW_PAGE_ROWS);
+        assert_eq!(PageDown.selection_delta(), SUBVIEW_PAGE_ROWS);
+        assert_eq!(Home.into_desktop_action(), DesktopKeyAction::Up);
+        assert_eq!(PageDown.into_desktop_action(), DesktopKeyAction::Down);
+        assert_eq!(Left.into_desktop_action(), DesktopKeyAction::Ignore);
+        assert_eq!(
+            SecondaryActivate.into_desktop_action(),
+            DesktopKeyAction::Activate
+        );
+    }
+
+    #[test]
+    fn clipboard_kind_filter_is_stateful_and_narrows_the_store_query() {
+        let _guard = crate::lab::lab_test_guard();
+        let mut store = zug_clip::ClipboardStore::in_memory().expect("store");
+        let blob = |text: &str| {
+            zug_clip::item::FormatBlob::new(
+                zug_clip::item::FORMAT_UNICODE_TEXT,
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            )
+        };
+        let link = zug_clip::item::build_item(vec![blob("https://example.com/hdr")], "Arc", 1000)
+            .expect("link item");
+        let text =
+            zug_clip::item::build_item(vec![blob("hdr calibration notes")], "Notepad++", 2000)
+                .expect("text item");
+        store.insert(&link).expect("insert");
+        store.insert(&text).expect("insert");
+
+        // The pills drive a real `KindFilter`, never a hard-coded `All`.
+        let mut state = ClipboardHistoryState::new();
+        assert_eq!(state.filter, zug_clip::view::KindFilter::All);
+        assert!(state.set_filter("links"));
+        assert_eq!(state.filter, zug_clip::view::KindFilter::Links);
+        assert_eq!(state.filter_label(), "Links");
+        assert!(!state.set_filter("nonsense"), "unknown kinds are refused");
+        assert_eq!(state.filter, zug_clip::view::KindFilter::Links);
+        state.set_kind_filter(zug_clip::view::KindFilter::All);
+
+        assert_eq!(
+            clipboard_rows_with_filter(&store, "", state.filter).len(),
+            2
+        );
+        let links = clipboard_rows_with_filter(&store, "", zug_clip::view::KindFilter::Links);
+        assert_eq!(links.len(), 1, "only the link survives the filter");
+        assert!(links[0].subtitle.contains("Links"), "{links:?}");
+        let texts = clipboard_rows_with_filter(&store, "", zug_clip::view::KindFilter::Text);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].title.contains("hdr calibration"));
+        // `clipboard_rows` keeps its `All` contract for existing callers.
+        assert_eq!(clipboard_rows(&store, "hdr").len(), 2);
+    }
+
+    #[test]
+    fn snippets_view_merges_snippets_db_and_snippets_toml() {
+        let stored = zug_snip::Snippet {
+            id: "email-signature".to_owned(),
+            name: "Email signature".to_owned(),
+            keyword: "sig".to_owned(),
+            body: "From the database".to_owned(),
+            folder: None,
+            tags: Vec::new(),
+            pinned: false,
+            kind: zug_snip::SnippetKind::Plain,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            use_count: 0,
+        };
+        let configured = config_snippet(&zug_config::Snippet {
+            keyword: "addr".to_owned(),
+            text: "221B Baker Street".to_owned(),
+            description: "My address".to_owned(),
+        });
+        assert_eq!(configured.id, "toml:addr");
+        assert_eq!(configured.name, "My address");
+        assert_eq!(configured.body, "221B Baker Street");
+        assert_eq!(configured.tags, vec!["snippets.toml".to_owned()]);
+
+        // Both sources are visible: a hand-edited snippets.toml is no
+        // longer hidden behind an existing snippets.db.
+        let merged = merge_snippets(vec![stored.clone()], vec![configured.clone()]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "email-signature");
+        assert_eq!(merged[1].id, "toml:addr");
+
+        // A keyword in both is shown once, and the database row wins.
+        let shadow = config_snippet(&zug_config::Snippet {
+            keyword: "SIG".to_owned(),
+            text: "From snippets.toml".to_owned(),
+            description: "Duplicate".to_owned(),
+        });
+        let merged = merge_snippets(vec![stored], vec![shadow, configured]);
+        assert_eq!(merged.len(), 2, "the duplicate keyword is skipped");
+        assert!(merged.iter().any(|snippet| snippet.id == "toml:addr"));
+    }
+
+    #[test]
+    fn note_writer_and_remover_stay_inside_the_notes_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "zug-notes-crud-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let dir = root.join("Zug").join("notes");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let path = write_note(&dir, "My First Note!", "Some body").expect("note written");
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("my-first-note.md")
+        );
+        let body = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(body, "# My First Note!\n\nSome body");
+        assert_eq!(
+            zug_win::notes::analyze_markdown("my-first-note.md", &body).title,
+            "My First Note!"
+        );
+
+        // A second note with the same title never overwrites the first.
+        let second = write_note(&dir, "My First Note!", "Another").expect("second note");
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("my-first-note-2.md")
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), body);
+
+        // A body that already starts with a heading keeps it.
+        let raw = write_note(&dir, "Ignored", "# Real Title\n\nBody").expect("raw note");
+        assert_eq!(
+            std::fs::read_to_string(&raw).expect("read"),
+            "# Real Title\n\nBody"
+        );
+        assert!(
+            write_note(&dir, "  ", "   ").is_err(),
+            "empty notes are refused"
+        );
+
+        remove_note(&dir, &path).expect("delete");
+        assert!(!path.exists());
+        assert!(remove_note(&dir, &path).is_err(), "deleting twice fails");
+        // Nothing outside the notes folder can be deleted, even when the
+        // caller passes a real `.md` path.
+        let outside = root.join("outside.md");
+        std::fs::write(&outside, "# Outside\n").expect("write outside");
+        assert!(remove_note(&dir, &outside).is_err());
+        assert!(outside.exists(), "the outside file is untouched");
+        assert!(remove_note(&dir, &dir.join("notes.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snippet_creation_writes_a_snippet_the_browser_can_list() {
+        let store = zug_snip::SnippetStore::in_memory().expect("store");
+        let created =
+            insert_snippet(&store, "Address", "ADDR", "221B Baker Street").expect("created");
+        assert_eq!(created.keyword, "addr", "keywords are lowercased");
+        assert_eq!(created.name, "Address");
+        assert_eq!(store.list().expect("list").len(), 1);
+        // Duplicate keywords are the store's business, surfaced as an error.
+        assert!(insert_snippet(&store, "Other", "addr", "x").is_err());
+        assert!(insert_snippet(&store, "", "empty", "x").is_err());
+        assert!(store.delete(&created.id).expect("delete"));
+        assert!(store.list().expect("list").is_empty());
+    }
+
+    #[test]
+    fn draft_editor_edits_only_the_focused_field() {
+        let mut draft = DraftEditor::note();
+        assert_eq!(draft.field_count(), 2);
+        assert!(!draft.is_valid());
+        draft.push_text("Groceries");
+        assert_eq!(draft.title, "Groceries");
+        assert!(draft.is_valid());
+        draft.focus_next();
+        draft.push_text("Milk");
+        assert_eq!(draft.body, "Milk", "the body field owns typing now");
+        assert_eq!(draft.title, "Groceries");
+        assert!(draft.pop_char());
+        assert_eq!(draft.body, "Mil");
+        draft.focus_next();
+        assert_eq!(draft.field, 0, "fields wrap around");
+        draft.focus_previous();
+        assert_eq!(draft.field, 1);
+
+        let mut snippet = DraftEditor::snippet();
+        assert_eq!(snippet.field_count(), 3);
+        assert_eq!(snippet.label(), "New Snippet");
+        assert_eq!(snippet.field_label(1), "Keyword");
+        snippet.push_text("Signature");
+        snippet.focus_next();
+        snippet.push_text("sig");
+        assert_eq!(snippet.keyword, "sig");
+        assert_eq!(snippet.field_value(1), "sig");
+        snippet.focus_next();
+        snippet.push_text("Best regards");
+        assert_eq!(snippet.body, "Best regards");
+        assert!(snippet.is_valid());
+        snippet.pop_char();
+        snippet.error = Some("boom".to_owned());
+        snippet.push_text("!");
+        assert!(snippet.error.is_none(), "typing clears the error line");
+        // Notes commit on a title alone; snippets need a body too.
+        let mut name_only = DraftEditor::snippet();
+        name_only.push_text("Name");
+        assert!(!name_only.is_valid());
+    }
+
+    #[test]
+    fn window_switcher_lists_live_mru_windows_and_filters_them() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+
+        // Dry-run: the switcher model is the deterministic window fixtures.
+        let mut state = WindowSwitcherState::new();
+        assert!(!state.open);
+        state.enter();
+        assert!(state.open);
+        assert!(
+            state.window_count() > 1,
+            "the fixtures list several windows"
+        );
+        let rows = state.rows();
+        assert!(
+            rows.len() > 1,
+            "the fixtures list several windows: {rows:?}"
+        );
+        assert!(rows.iter().any(|row| row.app == "Arc"), "{rows:?}");
+        assert!(rows[0].subtitle().contains("Monitor "));
+
+        // Fuzzy filter over title + app; an empty query restores MRU order.
+        state.push_text("code");
+        let filtered = state.rows();
+        assert!(!filtered.is_empty());
+        assert!(
+            filtered[0].app.to_ascii_lowercase().contains("code")
+                || filtered[0].title.to_ascii_lowercase().contains("code"),
+            "{filtered:?}"
+        );
+        assert!(state.selected().is_some());
+        state.select_edge(true);
+        assert_eq!(state.selection, filtered.len() - 1);
+        state.select_edge(false);
+        assert_eq!(state.selection, 0);
+        state.move_selection(1);
+        assert_eq!(state.selection, 1.min(filtered.len() - 1));
+        state.move_selection(999);
+        assert_eq!(state.selection, filtered.len() - 1, "selection clamps");
+        while state.pop_char() {}
+        assert_eq!(
+            state.rows().len(),
+            rows.len(),
+            "an empty query restores every row"
+        );
+
+        // A real action runs through `zug_wm::switcher` (dry-run: recorded,
+        // never executed).
+        let outcome = state.apply(zug_wm::switcher::SwitcherAction::Minimize);
+        assert!(outcome.is_ok(), "{outcome:?}");
+        state.exit();
+        assert!(!state.open);
+        assert!(state.selected().is_none());
+
+        // The shell-level helpers the view wiring calls.
+        assert!(!WindowSwitcherState::rows_live("").is_empty());
+        zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn ui_action_queue_is_fifo_bounded_and_drainable() {
+        clear_ui_actions();
+        emit_ui_action("");
+        assert!(take_ui_actions().is_empty(), "empty ids are dropped");
+        emit_ui_action("desktop-subview-back");
+        emit_ui_action("desktop-subview-click:2");
+        emit_ui_action("desktop-clip-filter:links");
+        assert_eq!(
+            take_ui_actions(),
+            vec![
+                "desktop-subview-back".to_owned(),
+                "desktop-subview-click:2".to_owned(),
+                "desktop-clip-filter:links".to_owned(),
+            ]
+        );
+        assert!(take_ui_actions().is_empty(), "draining empties the queue");
+        for index in 0..(UI_ACTION_QUEUE_CAP + 5) {
+            emit_ui_action(&format!("desktop-subview-click:{index}"));
+        }
+        let drained = take_ui_actions();
+        assert_eq!(drained.len(), UI_ACTION_QUEUE_CAP, "the queue is bounded");
+        let newest = format!("desktop-subview-click:{}", UI_ACTION_QUEUE_CAP + 4);
+        assert_eq!(
+            drained.last().map(String::as_str),
+            Some(newest.as_str()),
+            "the newest action survives"
+        );
+        clear_ui_actions();
+    }
+
+    #[test]
+    fn file_search_reuses_one_worker_thread_across_keystrokes() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let mut state = FileSearchState::new();
+        assert!(
+            state.worker.is_none(),
+            "no thread is spawned before the first search"
+        );
+        state.enter("invoice");
+        assert!(state.pending());
+        assert!(state.worker.is_some(), "the shared worker started once");
+        drain(&mut state);
+        assert!(!state.hits.is_empty());
+        // Every later keystroke goes to the same queue, never a new thread.
+        state.push_text("2");
+        assert!(state.pending());
+        drain(&mut state);
+        assert_eq!(state.query, "invoice2");
+        state.refresh();
+        drain(&mut state);
+        zug_platform::set_lab_mode(prior_flag);
     }
 }

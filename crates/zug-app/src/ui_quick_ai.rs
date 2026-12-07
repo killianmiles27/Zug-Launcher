@@ -221,6 +221,14 @@ pub fn quick_ai_shell(
                 ),
         );
     }
+    // Conversation history badge: what the footer's Copy / Save `.md`
+    // buttons would persist right now (`QuickAiState::turns`). It is the
+    // visible half of the transcript persistence hook — the footer buttons
+    // are the action half ([`QuickAiState::copy_transcript`],
+    // [`QuickAiState::save_transcript`]).
+    if !turns.is_empty() {
+        trailing = trailing.child(turn_badge(turns.len()));
+    }
     trailing = trailing.child(model_pill);
 
     let header = div()
@@ -1344,6 +1352,44 @@ fn render_citations(citations: &[WebCitation], t_idx: usize) -> impl IntoElement
     row
 }
 
+/// Text of the conversation-history badge (`1 turn`, `4 turns`).
+///
+/// Pure so the wording is unit-testable and the count can never render as
+/// an empty chip. `0` has no badge at all — [`turn_badge`] is only called
+/// with a non-empty transcript.
+pub fn turn_badge_label(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "turn" } else { "turns" })
+}
+
+/// `N turns` badge in the header rail: the size of the conversation the
+/// footer's Copy / Save `.md` buttons persist.
+///
+/// Every colour and size comes from [`active_palette`] / [`Tokens::get`],
+/// like the rest of the panel, so the badge follows a theme switch with no
+/// extra wiring. Muted on purpose: it informs, it never competes with the
+/// model pill.
+fn turn_badge(count: usize) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(tokens.layout.spacing[2]))
+        .rounded(px(tokens.radii.control))
+        .bg(gpui_color(palette.surface))
+        .border(px(1.0))
+        .border_color(gpui_color(palette.border))
+        .font_family(tokens.type_.family_mono.clone())
+        .text_size(px(10.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(palette.muted))
+        .child(turn_badge_label(count))
+}
+
 fn footer_mini_btn(
     id: &'static str,
     label: &'static str,
@@ -1564,6 +1610,13 @@ mod tests {
             !command_line.contains("cmd") && !command_line.contains(" /c "),
             "direct ShellExecute launch, no shell: {command_line}"
         );
+    }
+
+    #[test]
+    fn turn_badge_counts_read_as_words() {
+        assert_eq!(turn_badge_label(1), "1 turn");
+        assert_eq!(turn_badge_label(2), "2 turns");
+        assert_eq!(turn_badge_label(17), "17 turns");
     }
 
     #[test]

@@ -102,6 +102,12 @@ pub struct SettingsState {
     /// root view reads it and latches `settings_open` off, using the same
     /// escape path the keyboard already takes.
     close_requested: Arc<Mutex<bool>>,
+    /// Keyboard focus over the pane's visible rows: `Tab` / `Shift+Tab` move
+    /// it and `Enter` activates it ([`SettingsState::activate_focused`]).
+    /// `None` until the user actually moves it, so a page opens with no
+    /// misleading highlight. Always clamped against the current page (or
+    /// search result) list, so a page switch can never leave it out of range.
+    focused: Arc<Mutex<Option<usize>>>,
 }
 
 /// Pages that carry real, actionable controls in the Settings sidebar.
@@ -154,6 +160,7 @@ impl SettingsState {
             pane_scroll: ScrollHandle::new(),
             ai: crate::ai_settings::AiSettingsState::new(),
             close_requested: Arc::new(Mutex::new(false)),
+            focused: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -198,6 +205,7 @@ impl SettingsState {
             .select_page(page);
         self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Page(page));
+        self.reset_focus();
     }
 
     /// Selects a built-in feature page (info-only, recorded for
@@ -209,6 +217,181 @@ impl SettingsState {
             .select_feature(feature);
         self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Feature(feature));
+        self.reset_focus();
+    }
+
+    /// Clears keyboard focus (every page / search change does this, so a new
+    /// list never opens with a stale highlight).
+    fn reset_focus(&self) {
+        if let Ok(mut focused) = self.focused.lock() {
+            *focused = None;
+        }
+    }
+
+    /// The row the pane paints its focus wash on: `None` until `Tab`,
+    /// `Shift+Tab`, `Enter` or a click has actually moved the focus.
+    pub fn focused_row(&self) -> Option<usize> {
+        let count = self.visible_entries().len();
+        if count == 0 {
+            return None;
+        }
+        // One lock, one read: `focus_index` must not be called here, or the
+        // mutex would be re-entered (std's mutex is not reentrant).
+        let index = (*self.focused.lock().expect("settings focus lock"))?;
+        Some(index.min(count - 1))
+    }
+
+    /// Index of the keyboard-focused row among [`Self::visible_entries`]
+    /// (`0` when nothing is focused yet).
+    ///
+    /// Clamped on read, so a page switch, a shrinking search result set or
+    /// a reload can never point the focus past the last row.
+    pub fn focus_index(&self) -> usize {
+        let count = self.visible_entries().len();
+        if count == 0 {
+            return 0;
+        }
+        let index = self
+            .focused
+            .lock()
+            .expect("settings focus lock")
+            .unwrap_or(0);
+        index.min(count - 1)
+    }
+
+    /// Moves keyboard focus by `delta` rows through the visible list,
+    /// clamped to the list (Tab never wraps past the last row).
+    pub fn step_focus(&self, delta: isize) -> usize {
+        let count = self.visible_entries().len();
+        let current = *self.focused.lock().expect("settings focus lock");
+        let next = match current {
+            // The first Tab lands on the first row; later ones walk the list.
+            None => 0,
+            Some(index) => (index as isize + delta)
+                .clamp(0, count.saturating_sub(1) as isize)
+                .max(0) as usize,
+        };
+        *self.focused.lock().expect("settings focus lock") = Some(next);
+        next
+    }
+
+    /// Puts keyboard focus on `index` (clamped against the visible list),
+    /// the click path for a row body.
+    pub fn set_focus_index(&self, index: usize) -> usize {
+        let count = self.visible_entries().len();
+        let clamped = if count == 0 { 0 } else { index.min(count - 1) };
+        *self.focused.lock().expect("settings focus lock") = Some(clamped);
+        clamped
+    }
+
+    /// Activates the keyboard-focused row exactly like a click on its
+    /// control: booleans flip, choice pills cycle, percentages / pixels /
+    /// seconds step, and a search hit jumps to its page. Returns the short
+    /// status line the footer shows (`None` when there is no row).
+    pub fn activate_focused(&self) -> Option<String> {
+        let entries = self.visible_entries();
+        let index = self.focus_index();
+        // Enter is a focus statement too: it makes the row it acted on the
+        // one the focus wash is on.
+        let _ = self.set_focus_index(index);
+        let entry = *entries.get(index)?;
+        let model = self.model_snapshot();
+        if !model.query.trim().is_empty() {
+            // A search hit is a link: Enter lands on the page that owns it,
+            // with the search cleared so the row is visible.
+            self.set_query(String::new());
+            self.select_page(entry.page);
+            return Some(format!("Opened {}", entry.page.title()));
+        }
+        let current = model.value_text(entry);
+        let value = match entry.key.kind() {
+            SettingKind::Bool => SettingValue::Bool(current != "On"),
+            SettingKind::Percent => {
+                let pct = match entry.key.read(&model.config) {
+                    SettingValue::Percent(pct) => pct,
+                    _ => 100,
+                };
+                SettingValue::Percent(if pct >= 130 {
+                    50
+                } else {
+                    pct.saturating_add(10)
+                })
+            }
+            SettingKind::Pixels => {
+                let gap = match entry.key.read(&model.config) {
+                    SettingValue::Pixels(gap) => gap,
+                    _ => 0,
+                };
+                SettingValue::Pixels(if gap >= 64 { 0 } else { gap.saturating_add(4) })
+            }
+            SettingKind::Seconds => {
+                let secs = match entry.key.read(&model.config) {
+                    SettingValue::Seconds(secs) => secs,
+                    _ => 0,
+                };
+                SettingValue::Seconds(match secs {
+                    0 => 60,
+                    60 => 300,
+                    300 => u32::MAX,
+                    _ => 0,
+                })
+            }
+            SettingKind::Text | SettingKind::List => match next_choice_value(entry.id, &current) {
+                Some(next) => next,
+                None => {
+                    // A free-text value needs a typed value: say so instead
+                    // of pretending Enter edited something.
+                    let message = format!("{} is edited from its row", entry.title);
+                    self.set_notice(message.clone());
+                    return Some(message);
+                }
+            },
+        };
+        match self.apply(entry.id, value) {
+            Ok(()) => {
+                let message = format!(
+                    "{}: {}",
+                    entry.title,
+                    self.model_snapshot().value_text(entry)
+                );
+                self.set_notice(message.clone());
+                Some(message)
+            }
+            Err(err) => Some(err),
+        }
+    }
+
+    /// Resets `entry_id` to the value a fresh `config.toml` carries.
+    pub fn reset_entry(&self, entry_id: &str) -> Result<(), String> {
+        let Some(entry) = entry_by_id(entry_id) else {
+            return Err(format!("unknown setting {entry_id:?}"));
+        };
+        let default = entry.key.read(&zug_config::AppConfig::default());
+        let label = default.clone().display();
+        self.apply(entry_id, default)?;
+        self.set_notice(format!("{} reset to {label}", entry.title));
+        Ok(())
+    }
+
+    /// One Cloud Sync pass ([`crate::desktop_exec::trigger_cloud_sync`]),
+    /// with the engine's own toast mirrored into the footer notice so the
+    /// button always reports what actually happened (including "Cloud Sync
+    /// is off" and "Set a sync folder first").
+    pub fn sync_now(&self) -> Result<(), String> {
+        let outcome = crate::desktop_exec::trigger_cloud_sync();
+        let failed = matches!(&outcome, crate::desktop_exec::ExecOutcome::Failed(_));
+        let message = match outcome {
+            crate::desktop_exec::ExecOutcome::Executed { toast, .. }
+            | crate::desktop_exec::ExecOutcome::NeedsConfirm { toast } => toast,
+            crate::desktop_exec::ExecOutcome::Failed(err) => err,
+            _ => "Cloud Sync finished".to_owned(),
+        };
+        self.set_notice(message.clone());
+        if failed {
+            Err(message)
+        } else {
+            Ok(())
+        }
     }
 
     /// Steps the sidebar selection by `delta` (`+1` Down, `-1` Up) across
@@ -294,6 +477,8 @@ impl SettingsState {
             .write()
             .expect("settings model lock")
             .set_query(query);
+        // A new result set starts on its first row.
+        self.reset_focus();
     }
 
     /// Rows the pane shows right now.
@@ -1445,6 +1630,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         SettingsPage::General => general_pane(state, &model, pane),
         SettingsPage::Launcher => launcher_pane(state, &model, pane),
         SettingsPage::Applications => applications_pane(state, &model, pane),
+        SettingsPage::CloudSync => cloud_sync_pane(state, &model, pane),
         SettingsPage::Ai => ai_pane(state, &model, pane),
         SettingsPage::Extensions => {
             let pane = pane
@@ -1493,42 +1679,57 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
 /// Every row uses this, so descriptions never wrap into the control and
 /// every right edge (toggles, pills, dropdowns, Reset) lands on one column.
 fn row_shell(title: &str, description: &str, control: impl IntoElement) -> impl IntoElement {
+    row_shell_focused(title, description, control, false)
+}
+
+/// [`row_shell`] with the keyboard-focus wash the pane paints on the row
+/// `Tab` / `Up` / `Down` moved onto (the same soft accent pill a selected
+/// launcher row uses, so the two surfaces read as one design).
+fn row_shell_focused(
+    title: &str,
+    description: &str,
+    control: impl IntoElement,
+    focused: bool,
+) -> gpui::Div {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    div()
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(layout.spacing[2]))
         .min_h(px(48.0))
         .px(px(ROW_PADDING_X))
-        .py(px(layout.spacing[0]))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .gap(px(2.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                        .text_color(gpui_color(palette.ink))
-                        .truncate()
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(tokens.type_.row_subtitle.size))
-                        .font_weight(FontWeight(400.0))
-                        .text_color(gpui_color(palette.muted))
-                        .truncate()
-                        .child(description.to_string()),
-                ),
-        )
-        .child(control)
+        .py(px(layout.spacing[0]));
+    if focused {
+        row = row.bg(gpui_color(palette.accent_soft));
+    }
+    row.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .gap(px(2.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_size(px(tokens.type_.row_title.size))
+                    .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                    .text_color(gpui_color(palette.ink))
+                    .truncate()
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_size(px(tokens.type_.row_subtitle.size))
+                    .font_weight(FontWeight(400.0))
+                    .text_color(gpui_color(palette.muted))
+                    .truncate()
+                    .child(description.to_string()),
+            ),
+    )
+    .child(control)
 }
 
 /// Appearance picker: Zug Crisp Ice (light) / Zug Midnight Blue (dark).
@@ -1926,6 +2127,150 @@ fn info_kv_row(label: &str, value: &str, value_color: Rgba) -> impl IntoElement 
 }
 
 /// AI (BYOK) page: Quick AI controls plus live provider connection status.
+/**
+ * Cloud Sync page (DATA-02): the honest status of the sync engine, a real
+ * `Sync now` button wired to [`crate::desktop_exec::trigger_cloud_sync`],
+ * and the two settings that drive it.
+ *
+ * The old copy promised a sync that no control ever started. This page
+ * states exactly what a pass does (`sync_dirs` copies the config files into
+ * the folder, conflicts are backed up, credentials never leave Windows
+ * Credential Manager) and reports the engine's own toast in the footer, so
+ * "off" and "no folder" are visible instead of a dead end.
+ */
+fn cloud_sync_pane(
+    state: &SettingsState,
+    model: &SettingsModel,
+    pane: gpui::Stateful<gpui::Div>,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let on = model.config.cloud_sync_enabled;
+    let folder = model.config.sync_folder.trim().to_owned();
+    let config_dir = state
+        .config_path()
+        .parent()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "Not available".to_owned());
+    let mut pane = pane
+        .child(page_header(
+            SettingsPage::CloudSync.title(),
+            Some(page_lead(SettingsPage::CloudSync)),
+        ))
+        .child(crate::ui_root::divider());
+
+    let click_state = state.clone();
+    let sync_button = div()
+        .id("settings-sync-now")
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(layout.spacing[2]))
+        .rounded(px(tokens.radii.control))
+        .border(px(hairline(tokens)))
+        .border_color(gpui_color(if on {
+            palette.accent_border
+        } else {
+            palette.border
+        }))
+        .bg(gpui_color(if on {
+            palette.accent_soft
+        } else {
+            palette.surface
+        }))
+        .text_size(px(tokens.type_.type_tag.size))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(if on { palette.accent } else { palette.muted }))
+        .hover(|style| style.bg(gpui_color(palette.row_hover)))
+        .child("Sync now")
+        .on_click(move |_, window, _| {
+            let _ = click_state.sync_now();
+            window.refresh();
+        });
+
+    let mut card = grouped_card();
+    let mut first = true;
+    card = card_push(
+        card,
+        &mut first,
+        row_shell(
+            "Sync now",
+            "Copy the config files into the sync folder right now",
+            sync_button,
+        ),
+    );
+    card = card_push(
+        card,
+        &mut first,
+        info_kv_row(
+            "Status",
+            if on {
+                if folder.is_empty() {
+                    "On, but no sync folder is set"
+                } else {
+                    "Ready"
+                }
+            } else {
+                "Off"
+            },
+            if on { palette.success } else { palette.muted },
+        ),
+    );
+    card = card_push(
+        card,
+        &mut first,
+        info_kv_row(
+            "Folder",
+            if folder.is_empty() {
+                "Not set"
+            } else {
+                folder.as_str()
+            },
+            if folder.is_empty() {
+                palette.muted
+            } else {
+                palette.ink
+            },
+        ),
+    );
+    card = card_push(
+        card,
+        &mut first,
+        info_kv_row("Local config", &config_dir, palette.muted),
+    );
+    pane = pane.child(card);
+    pane = pane
+        .child(
+            div()
+                .px(px(ROW_PADDING_X))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .text_color(gpui_color(palette.muted))
+                .child(
+                    "A pass copies the config files into the folder; files already \
+                     there are backed up before they are replaced. API keys live in \
+                     Windows Credential Manager and are never synced."
+                        .to_owned(),
+                ),
+        )
+        .child(section_label("Sync settings"));
+    let mut settings_card = grouped_card();
+    let mut first = true;
+    for (index, entry) in entries_for_page(SettingsPage::CloudSync)
+        .into_iter()
+        .enumerate()
+    {
+        settings_card = card_push(
+            settings_card,
+            &mut first,
+            setting_row(entry, model, state, index),
+        );
+    }
+    pane.child(settings_card)
+}
+
 fn ai_pane(
     state: &SettingsState,
     model: &SettingsModel,
@@ -2385,7 +2730,17 @@ fn setting_row(
         }
         pill.into_any_element()
     };
-    row_shell(entry.title, entry.description, control)
+    // Keyboard focus (Tab / Up / Down) reads as the same soft accent pill a
+    // selected launcher row uses; clicking the row body focuses it too, so
+    // the mouse and the keyboard share one highlight.
+    let focused = state.focused_row() == Some(index);
+    let focus_state = state.clone();
+    row_shell_focused(entry.title, entry.description, control, focused)
+        .id(("setting-row", index))
+        .on_click(move |_, window, _| {
+            focus_state.set_focus_index(index);
+            window.refresh();
+        })
 }
 
 /// A 36x20 pill switch in a 40x24 hit target.
@@ -2701,6 +3056,49 @@ mod tests {
             8,
             "defaults survive"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tab_and_enter_activate_the_focused_settings_row() {
+        let (state, dir) = state_in("focus-enter");
+        state.select_page(SettingsPage::General);
+        assert!(
+            state.focused_row().is_none(),
+            "a fresh page shows no focus wash"
+        );
+        // Tab moves the focus onto the first row, and the pane paints it.
+        assert_eq!(state.step_focus(1), 0);
+        assert_eq!(state.focused_row(), Some(0));
+        assert_eq!(state.step_focus(-1), 0, "Up clamps at the first row");
+        // Enter flips the focused boolean row through the same `apply` path a
+        // click uses (the Reduce motion switch on General).
+        let entries = state.visible_entries();
+        let index = entries
+            .iter()
+            .position(|entry| entry.id == "reduce-motion")
+            .expect("the Reduce motion row is on General");
+        state.set_focus_index(index);
+        let entry = entries[index];
+        let before = state.model_snapshot().value_text(entry);
+        let message = state.activate_focused().expect("Enter activated a row");
+        let after = state.model_snapshot().value_text(entry);
+        assert_ne!(before, after, "{message}");
+        // A page switch clears the highlight, and focus clamps to the list.
+        state.select_page(SettingsPage::Advanced);
+        assert!(state.focused_row().is_none());
+        let count = state.visible_entries().len();
+        assert_eq!(
+            state.step_focus(0),
+            0,
+            "the first Tab of a new page starts at 0"
+        );
+        assert_eq!(state.step_focus(999), count.saturating_sub(1));
+        assert_eq!(state.focused_row(), Some(count.saturating_sub(1)));
+        // Entering a search result lands on its page (never a dead end).
+        state.set_query("gap");
+        assert_eq!(state.activate_focused().as_deref(), Some("Opened General"));
+        assert_eq!(state.model_snapshot().page, SettingsPage::General);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
