@@ -20,7 +20,7 @@ look, instant fuzzy search, and AI that runs on your own API keys (BYOK).
 
 ## Install
 
-1. Download **`Zug-Setup-v0.1.0-win64.exe`** from GitHub Releases.
+1. Download **`Zug-Setup-v0.2.0-win64.exe`** from GitHub Releases.
 2. Double-click it. No administrator rights are needed — Zug installs per
    user, the same way VS Code and Raycast do.
 3. Optional: choose **"Start Zug automatically when Windows starts?"**
@@ -54,8 +54,8 @@ To produce the release installer and portable zip, run:
 powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
 ```
 
-Artifacts are written to `dist\` (`Zug-Setup-v0.1.0-win64.exe`,
-`Zug-v0.1.0-win64-portable.zip`, and `SHA256SUMS.txt`).
+Artifacts are written to `dist\` (`Zug-Setup-v0.2.0-win64.exe`,
+`Zug-v0.2.0-win64-portable.zip`, and `SHA256SUMS.txt`).
 
 ## License
 
