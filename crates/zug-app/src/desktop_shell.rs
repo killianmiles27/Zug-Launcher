@@ -692,7 +692,7 @@ pub fn run_quick_ai(
 
 pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
     let (prompt, session, attachments, web_mode, model, request_id) = {
-        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         if guard.pending {
             return;
         }
@@ -732,7 +732,7 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
         .iter()
         .any(|a| matches!(a, PendingAttachment::Image { .. }));
     {
-        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.streaming_prompt = prompt.clone();
         guard.streaming_text.clear();
         guard.streaming_had_image = had_image;
@@ -740,24 +740,31 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
     }
     let stream_shared = Arc::clone(&shared);
     std::thread::spawn(move || {
-        let outcome =
-            run_quick_ai_streaming(&prompt, &session, &attachments, web_mode, move |chunk| {
-                if !chunk.is_empty() {
-                    let mut guard = stream_shared.lock().expect("quick ai lock poisoned");
-                    // Ctrl+N started a newer chat: drop stale deltas.
-                    if guard.request_id != request_id {
-                        return;
+        // Liveness guard: catch any panic in streaming or block parsing so
+        // `pending` is always cleared and Quick AI can never wedge permanently.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result =
+                run_quick_ai_streaming(&prompt, &session, &attachments, web_mode, move |chunk| {
+                    if !chunk.is_empty() {
+                        let mut guard = stream_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        // Ctrl+N started a newer chat: drop stale deltas.
+                        if guard.request_id != request_id {
+                            return;
+                        }
+                        guard.streaming_text.push_str(chunk);
+                        guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
+                        guard.signals.stream_updated.store(true, Ordering::Relaxed);
                     }
-                    guard.streaming_text.push_str(chunk);
-                    guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
-                    guard.signals.stream_updated.store(true, Ordering::Relaxed);
-                }
-            });
-        let outcome = outcome.map(|(answer, citations)| {
-            let blocks = parse_ui_blocks(&answer);
-            (answer, citations, blocks)
+                });
+            result.map(|(answer, citations)| {
+                let blocks = parse_ui_blocks(&answer);
+                (answer, citations, blocks)
+            })
+        }))
+        .unwrap_or_else(|_| {
+            Err("Quick AI encountered an unexpected error — press Enter to retry.".to_owned())
         });
-        let mut guard = shared.lock().expect("quick ai lock poisoned");
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         // A stream that was superseded by Ctrl+N must not clear the new
         // chat's pending flag or append its answer to the fresh turns.
         if guard.request_id != request_id {
@@ -785,6 +792,14 @@ pub fn submit_quick_ai(shared: Arc<Mutex<QuickAiState>>) {
                 guard.scroll_to_bottom_seq = guard.scroll_to_bottom_seq.wrapping_add(1);
             }
             Err(message) => {
+                // Preserve the failed prompt/attachments if the user hasn't
+                // started typing a replacement so "press Enter to retry" works.
+                if guard.prompt.is_empty() {
+                    guard.prompt = prompt;
+                    if guard.attachments.is_empty() {
+                        guard.attachments = attachments;
+                    }
+                }
                 guard.status = message;
             }
         }

@@ -196,11 +196,19 @@ fn position_bonus(field_norm: &str, at: usize) -> f64 {
     if at > field_norm.len() {
         return 0.0;
     }
-    let before_is_boundary = at == 0
-        || field_norm[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|ch| !ch.is_alphanumeric());
+    let before_is_boundary = if at == 0 {
+        true
+    } else {
+        let prev_byte = field_norm.as_bytes()[at - 1];
+        if prev_byte.is_ascii() {
+            !prev_byte.is_ascii_alphanumeric()
+        } else {
+            field_norm[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_alphanumeric())
+        }
+    };
     let mut bonus = 0.0;
     if at == 0 {
         bonus += 0.25; // prefix of field (spec: prefix-of-title)

@@ -17,8 +17,8 @@ use zug_lab::fixtures::{realistic_pc_apps, FixtureItem, ItemKind as FixtureKind}
 use zug_lab::state::{Row, ScoreBreakdown, SearchEvaluator, SearchResults, Section, StateSnapshot};
 use zug_search::ItemKind;
 use zug_search::{
-    flatten_sections, group_into_sections, matched_alias, rank, split_favorites, FavoriteManager,
-    ScoredItem, SearchItem, MAX_DISPLAY_ROWS,
+    group_into_sections, matched_alias, rank, split_favorites, FavoriteManager, ScoredItem,
+    SearchItem, MAX_DISPLAY_ROWS,
 };
 
 /// The unified catalog: the fixture PC plus the built-ins it lacks.
@@ -164,8 +164,9 @@ pub fn evaluate_for(catalog: &[SearchItem], query: &str) -> SearchResults {
             sections
         }
     };
-    let rows = flatten_sections(&sections)
+    let rows = sections
         .iter()
+        .flat_map(|section| section.rows.iter())
         .map(stored_row)
         .collect::<Vec<_>>();
     SearchResults {
@@ -258,7 +259,7 @@ fn persist_favorites(manager: &FavoriteManager) {
 ///
 /// Hand-rolled so this crate needs no `serde_json` dependency for four
 /// lines of output (`serde_json` is only a dev-dependency here).
-fn encode_favorites(ids: &[String]) -> String {
+pub fn encode_favorites(ids: &[String]) -> String {
     let mut out = String::with_capacity(2 + ids.iter().map(String::len).sum::<usize>() + ids.len());
     out.push('[');
     for (index, id) in ids.iter().enumerate() {
@@ -288,7 +289,7 @@ fn encode_favorites(ids: &[String]) -> String {
 /// Lenient on purpose: a corrupt/partial file yields the ids it can read
 /// instead of failing the launcher, and dedup/cap/trim happen in
 /// [`FavoriteManager::from_ids`].
-fn parse_favorites(text: &str) -> Vec<String> {
+pub fn parse_favorites(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut chars = text.chars().peekable();
     while chars.next().is_some_and(|c| c != '[') {}

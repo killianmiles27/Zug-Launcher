@@ -307,8 +307,12 @@ pub struct LauncherView {
     /// Open Action Panel sub-menu level (`Copy ›`). `None` at the top level.
     action_submenu: Option<ActionSubmenu>,
     /// Armed Enter-to-confirm for a destructive panel verb (`Uninstall`):
-    /// the same id on the next `Enter` runs it, anything else disarms it.
-    pending_confirm: Option<String>,
+    /// `(key, armed_at)` — a second deliberate press on the same id within
+    /// [`CONFIRM_ARM_WINDOW`] runs it; expiry or any other action disarms it.
+    pending_confirm: Option<(String, Instant)>,
+    /// Coyote-time debounce for row activation: prevents a double-click on an
+    /// already-selected row right after opening from launching the same target twice.
+    last_activation: Option<(String, Instant)>,
     /// WIN-17 Switch Windows sub-view: the live MRU windows, its own fuzzy
     /// query and its selection. Owned here (not on `DesktopShell`) because
     /// the shell's constructor is a struct literal and the switcher is the
@@ -373,6 +377,7 @@ impl LauncherView {
             action_query: String::new(),
             action_submenu: None,
             pending_confirm: None,
+            last_activation: None,
             window_switcher: desktop_shell::WindowSwitcherState::new(),
             draft: None,
             desktop_events_seen: 0,
@@ -993,30 +998,31 @@ impl LauncherView {
             .unwrap_or_default()
     }
 
-    /// Appends `text` to the Settings search box.
-    fn push_settings_text(&mut self, text: &str) {
+    /// Applies `mutate` to the Settings search box query when Settings is mounted.
+    fn with_settings_query(&mut self, mutate: impl FnOnce(&mut String)) {
         if let Some(view) = &self.settings {
             let mut query = view.state().model_snapshot().query;
-            query.push_str(text);
+            mutate(&mut query);
             view.state().set_query(query);
         }
     }
 
+    /// Appends `text` to the Settings search box.
+    fn push_settings_text(&mut self, text: &str) {
+        self.with_settings_query(|query| query.push_str(text));
+    }
+
     /// Pops one character from the Settings search box.
     fn pop_settings_char(&mut self) {
-        if let Some(view) = &self.settings {
-            let mut query = view.state().model_snapshot().query;
+        self.with_settings_query(|query| {
             query.pop();
-            view.state().set_query(query);
-        }
+        });
     }
 
     /// Clears the Settings search box (first `Esc` while it is
     /// non-empty; a second `Esc` closes Settings).
     fn clear_settings_query(&mut self) {
-        if let Some(view) = &self.settings {
-            view.state().set_query(String::new());
-        }
+        self.with_settings_query(String::clear);
     }
 
     /// Closes the Action Panel if it is open and resets the
@@ -1049,13 +1055,16 @@ impl LauncherView {
             cx.notify();
             return;
         };
+        if self.is_duplicate_activation(&row.id, Instant::now()) {
+            return;
+        }
         // Quick AI row also opens the inline Quick AI shell
         // (Tab does the same from anywhere in root search).
         if row.id == "quick-ai" {
             crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
             quick_ai
                 .lock()
-                .expect("quick ai lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .enter(&snapshot.query);
             cx.notify();
             return;
@@ -1192,9 +1201,10 @@ impl LauncherView {
         let index = ui_actions::clamp_action_selection(self.action_selection, actions.len());
         let action = actions[index].clone();
         let uninstall_row_id = snapshot.rows.get(snapshot.selection).map(|r| r.id.clone());
+        let now = Instant::now();
         let arming_uninstall = action.id == "uninstall"
             && uninstall_row_id.as_deref().is_some_and(|id| {
-                self.pending_confirm.as_deref() != Some(Self::uninstall_confirm_key(id).as_str())
+                !self.is_confirm_armed_for(&Self::uninstall_confirm_key(id), now)
             });
         if !arming_uninstall && !action.is_submenu() {
             let saved_confirm = self.pending_confirm.clone();
@@ -1247,23 +1257,66 @@ impl LauncherView {
         ))
     }
 
+    /// Expiry window for a destructive two-press confirmation arm (`Uninstall`).
+    const CONFIRM_ARM_WINDOW: Duration = Duration::from_secs(4);
+    /// Coyote-time debounce window against accidental double-activation on the
+    /// same row id (e.g. double-clicking the top row right after opening).
+    const ACTIVATE_DEBOUNCE: Duration = Duration::from_millis(250);
+
     /// Key the Uninstall confirm is armed on: the exact row id.
     fn uninstall_confirm_key(row_id: &str) -> String {
         format!("uninstall:{row_id}")
     }
 
-    /// Handles one Uninstall press for `row_id` and reports whether this is
-    /// the confirming press.
+    /// Currently armed confirm key, if any.
+    #[cfg(test)]
+    fn pending_confirm_key(&self) -> Option<&str> {
+        self.pending_confirm.as_ref().map(|(key, _)| key.as_str())
+    }
+
+    /// Whether `pending_confirm` is currently armed for `key` and has not expired.
+    fn is_confirm_armed_for(&self, key: &str, now: Instant) -> bool {
+        self.pending_confirm.as_ref().is_some_and(|(armed, at)| {
+            armed == key && now.saturating_duration_since(*at) <= Self::CONFIRM_ARM_WINDOW
+        })
+    }
+
+    /// Returns `true` if activating `row_id` at `now` is within the coyote-time
+    /// debounce window for the same row; otherwise records this activation.
+    fn is_duplicate_activation(&mut self, row_id: &str, now: Instant) -> bool {
+        if let Some((last_id, at)) = &self.last_activation {
+            if last_id == row_id && now.saturating_duration_since(*at) < Self::ACTIVATE_DEBOUNCE {
+                return true;
+            }
+        }
+        self.last_activation = Some((row_id.to_owned(), now));
+        false
+    }
+
+    /// Handles one Uninstall press for `row_id` at `now` and reports whether
+    /// this is the confirming press.
     ///
     /// The first press arms `pending_confirm` (the panel stays open); a
-    /// second press on the *same* row confirms and clears it. Arming on App A
-    /// therefore never confirms App B: B's press only arms B, so a stray
-    /// Enter can never uninstall an app the user did not arm.
+    /// second deliberate press on the *same* row within [`Self::CONFIRM_ARM_WINDOW`]
+    /// confirms and clears it. Arming on App A therefore never confirms App B,
+    /// and a stale arm decays safely.
+    fn press_uninstall_at(&mut self, row_id: Option<&str>, now: Instant) -> bool {
+        let Some(key) = row_id.map(Self::uninstall_confirm_key) else {
+            self.pending_confirm = None;
+            return false;
+        };
+        if self.is_confirm_armed_for(&key, now) {
+            self.pending_confirm = None;
+            true
+        } else {
+            self.pending_confirm = Some((key, now));
+            false
+        }
+    }
+
+    /// Handles one Uninstall press for `row_id` using the current wall clock.
     fn press_uninstall(&mut self, row_id: Option<&str>) -> bool {
-        let key = row_id.map(Self::uninstall_confirm_key);
-        let confirmed = key.is_some() && self.pending_confirm == key;
-        self.pending_confirm = if confirmed { None } else { key };
-        confirmed
+        self.press_uninstall_at(row_id, Instant::now())
     }
 
     /// Runs one Action Panel verb for the snapshot's selected row.
@@ -1662,8 +1715,8 @@ impl LauncherView {
             desktop_exec::execute_app_row_action(verb, &row.id, &guard, confirmed)
         };
         if let desktop_exec::ExecOutcome::NeedsConfirm { toast } = &outcome {
-            // Arm the confirm so the next Enter with the same verb runs it.
-            self.pending_confirm = Some(verb.id().to_owned());
+            // Arm the confirm scoped to this exact row and bounded by CONFIRM_ARM_WINDOW.
+            self.pending_confirm = Some((format!("{}:{}", verb.id(), row.id), Instant::now()));
             self.show_desktop_toast(toast.clone(), hud::ToastKind::Info);
             cx.notify();
             return;
@@ -3042,6 +3095,21 @@ impl LauncherView {
     ) {
         use desktop_shell::DesktopKeyAction;
         let action = desktop_shell::map_key_down(&event.keystroke);
+        // Coyote-time / hitstop guard: OS key auto-repeat (`event.is_held`)
+        // may repeat text editing and list navigation, never commit/toggle/
+        // destructive actions (holding Enter must not bypass Uninstall confirm
+        // or spam Run-as-admin / Quit).
+        if event.is_held
+            && !matches!(
+                action,
+                DesktopKeyAction::Backspace
+                    | DesktopKeyAction::Up
+                    | DesktopKeyAction::Down
+                    | DesktopKeyAction::Type(_)
+            )
+        {
+            return;
+        }
         let Some((state, exec, hide_requested, quit_requested, quick_ai)) =
             self.desktop.as_ref().map(|desktop| {
                 (
@@ -3566,13 +3634,15 @@ impl LauncherView {
                 }
             }
             DesktopKeyAction::ToggleActions => {
-                let _ = state.press_key("ctrl+k");
-                // Opening or closing the panel always restarts the
-                // highlight on the primary action and clears any prior filter.
-                self.action_selection = 0;
-                self.action_query.clear();
-                self.action_submenu = None;
-                cx.notify();
+                if !self.settings_open {
+                    let _ = state.press_key("ctrl+k");
+                    // Opening or closing the panel always restarts the
+                    // highlight on the primary action and clears any prior filter.
+                    self.action_selection = 0;
+                    self.action_query.clear();
+                    self.action_submenu = None;
+                    cx.notify();
+                }
             }
             DesktopKeyAction::OpenSettings => {
                 // Handled before the Quick AI / sub-view branches above.
@@ -3727,6 +3797,9 @@ impl Render for LauncherView {
             self.action_submenu = None;
             self.subview_menu = None;
             self.pending_confirm = None;
+            self.last_activation = None;
+            self.draft = None;
+            self.window_switcher.exit();
             // A click queued for the closed window must not fire on reopen.
             desktop_shell::clear_ui_actions();
             let _ = take_desktop_actions();
@@ -4313,14 +4386,12 @@ fn delete_note_file(file_name: &str) -> desktop_exec::ExecOutcome {
             hide_launcher: false,
         };
     }
-    let mut store = zug_win::notes::NoteStore::new(folder.to_string_lossy());
-    if store.delete(file_name) {
-        desktop_exec::ExecOutcome::Executed {
+    match desktop_shell::remove_note(&folder, &folder.join(file_name)) {
+        Ok(()) => desktop_exec::ExecOutcome::Executed {
             toast: format!("Deleted {file_name}"),
             hide_launcher: false,
-        }
-    } else {
-        desktop_exec::ExecOutcome::Failed(format!("could not delete {file_name}"))
+        },
+        Err(err) => desktop_exec::ExecOutcome::Failed(err),
     }
 }
 
@@ -5155,23 +5226,24 @@ mod tests {
         // A, then Ctrl+K > Uninstall on B used to uninstall B unconfirmed).
         let mut view = LauncherView::new();
         assert!(!view.press_uninstall(Some("app-a")), "the first press arms");
-        assert_eq!(view.pending_confirm.as_deref(), Some("uninstall:app-a"));
+        assert_eq!(view.pending_confirm_key(), Some("uninstall:app-a"));
         // A press on another row only arms that row: it is never a confirm.
         assert!(
             !view.press_uninstall(Some("app-b")),
             "arming A must not confirm B"
         );
-        assert_eq!(view.pending_confirm.as_deref(), Some("uninstall:app-b"));
+        assert_eq!(view.pending_confirm_key(), Some("uninstall:app-b"));
         // Coming back to A needs its own arming press before it can confirm.
         assert!(!view.press_uninstall(Some("app-a")));
         assert!(view.press_uninstall(Some("app-a")));
         assert_eq!(
-            view.pending_confirm, None,
+            view.pending_confirm_key(),
+            None,
             "the confirming press clears the guard"
         );
         // No selection (empty list) can never confirm something.
         assert!(!view.press_uninstall(None));
-        assert_eq!(view.pending_confirm, None);
+        assert_eq!(view.pending_confirm_key(), None);
     }
 
     #[test]
@@ -5272,5 +5344,85 @@ mod tests {
             assert_eq!(category_glyph(&r), glyph, "{id}");
             assert!(!glyph.chars().all(|c| c.is_ascii_alphabetic()));
         }
+    }
+
+    /// BUG-01 + Coyote time / Hitstop: exhaustive + seeded state-machine
+    /// property test for row-scoped Uninstall confirmation, 4 s arm expiry,
+    /// and 250 ms double-activation debounce.
+    #[test]
+    fn prop_uninstall_confirm_state_machine_and_coyote_time() {
+        let base = Instant::now();
+        // 1. Exact expiry boundary test.
+        let mut view = LauncherView::new();
+        assert!(!view.press_uninstall_at(Some("app-a"), base));
+        // Still armed at exact boundary.
+        assert!(view.press_uninstall_at(Some("app-a"), base + LauncherView::CONFIRM_ARM_WINDOW));
+        // Re-arm and expire past window: must NOT confirm, must re-arm instead.
+        assert!(!view.press_uninstall_at(Some("app-a"), base));
+        let expired = base + LauncherView::CONFIRM_ARM_WINDOW + Duration::from_millis(1);
+        assert!(!view.press_uninstall_at(Some("app-a"), expired));
+        assert_eq!(view.pending_confirm_key(), Some("uninstall:app-a"));
+
+        // 2. Randomized differential state machine (500 cases × 12 ops).
+        let ids = [Some("app-a"), Some("app-b"), Some("app-c"), None];
+        let mut seed: u64 = 0xB001_0001;
+        let mut next = || -> u64 {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for _case in 0..500 {
+            let mut v = LauncherView::new();
+            let mut model_armed: Option<(String, Instant)> = None;
+            let mut now = base;
+            for _step in 0..12 {
+                now += Duration::from_millis(next() % 5_000);
+                match next() % 5 {
+                    0..=2 => {
+                        let target = ids[(next() as usize) % ids.len()];
+                        let got = v.press_uninstall_at(target, now);
+                        let expected = match target {
+                            None => {
+                                model_armed = None;
+                                false
+                            }
+                            Some(id) => {
+                                let key = format!("uninstall:{id}");
+                                let valid = model_armed.as_ref().is_some_and(|(k, at)| {
+                                    k == &key
+                                        && now.saturating_duration_since(*at)
+                                            <= LauncherView::CONFIRM_ARM_WINDOW
+                                });
+                                if valid {
+                                    model_armed = None;
+                                    true
+                                } else {
+                                    model_armed = Some((key, now));
+                                    false
+                                }
+                            }
+                        };
+                        assert_eq!(got, expected);
+                    }
+                    _ => {
+                        v.clear_panel_menus();
+                        model_armed = None;
+                    }
+                }
+                assert_eq!(
+                    v.pending_confirm_key(),
+                    model_armed.as_ref().map(|(k, _)| k.as_str())
+                );
+            }
+        }
+
+        // 3. Coyote-time double-activation debounce.
+        let mut v = LauncherView::new();
+        assert!(!v.is_duplicate_activation("arc", base));
+        assert!(v.is_duplicate_activation("arc", base + Duration::from_millis(50)));
+        assert!(!v.is_duplicate_activation("vscode", base + Duration::from_millis(50)));
+        assert!(!v.is_duplicate_activation("vscode", base + Duration::from_millis(400)));
     }
 }

@@ -245,7 +245,9 @@ fn rank_catalog(
         })
         .collect();
     let short = parsed.is_short();
-    let whole = normalize(&parsed.tokens.join(" "));
+    // Tokens are already normalized by `parse_query`; joining with ASCII space
+    // stays normalized without re-running `normalize()`.
+    let whole = parsed.tokens.join(" ");
     let mut results = Vec::new();
     for (index, item) in items.iter().enumerate() {
         if (short && item.kind.is_file_tree())
@@ -301,19 +303,23 @@ struct CatalogFields {
 
 impl CatalogFields {
     fn new(items: &[SearchItem]) -> Self {
-        let mut fields = Vec::new();
-        let mut text_positions = HashMap::new();
-        let mut texts = Vec::new();
+        let mut fields = Vec::with_capacity(items.len().saturating_mul(4));
+        let mut text_positions: HashMap<String, usize> =
+            HashMap::with_capacity(items.len().saturating_mul(3));
+        let mut texts = Vec::with_capacity(items.len().saturating_mul(3));
         let mut prepared = Vec::with_capacity(items.len());
         for item in items {
             let start = fields.len();
             let mut push = |kind, raw: &str, text: String| {
                 if !raw.is_empty() {
-                    let text_index = *text_positions.entry(text.clone()).or_insert_with(|| {
-                        let index = texts.len();
-                        texts.push(FieldText::new(text));
+                    let text_index = if let Some(&index) = text_positions.get(&text) {
                         index
-                    });
+                    } else {
+                        let index = texts.len();
+                        texts.push(FieldText::new(text.clone()));
+                        text_positions.insert(text, index);
+                        index
+                    };
                     fields.push(FlatField {
                         kind,
                         text_index,

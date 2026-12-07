@@ -4399,9 +4399,11 @@ mod tests {
     fn ranking_toml_titles_all_covered() {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ranking.toml");
-        if !path.exists() {
-            return;
-        }
+        assert!(
+            path.exists(),
+            "tests/ranking.toml must exist at {} (missing file would make this check vacuously true)",
+            path.display()
+        );
         let raw = std::fs::read_to_string(&path).expect("ranking.toml readable");
         let mut titles: Vec<String> = Vec::new();
         for line in raw.lines() {

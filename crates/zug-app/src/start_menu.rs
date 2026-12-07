@@ -379,23 +379,29 @@ impl StartMenuHook {
 
     /// Explicit shutdown (also happens on drop).
     pub fn close(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
         if let Some(flag) = self.shutdown.take() {
             flag.store(true, Ordering::Relaxed);
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let start = std::time::Instant::now();
+            let deadline = std::time::Duration::from_millis(500);
+            while !thread.is_finished() && start.elapsed() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
 
 impl Drop for StartMenuHook {
     fn drop(&mut self) {
-        if let Some(flag) = self.shutdown.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown_inner();
     }
 }
 
@@ -529,16 +535,17 @@ fn install_windows() -> StartMenuHook {
             }
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            shutdown.store(true, Ordering::Relaxed);
-            StartMenuHook {
+            let mut timed_out = StartMenuHook {
                 status: StartMenuHookStatus::Failed(
                     "hook thread timed out waiting for readiness".to_owned(),
                 ),
                 receiver: None,
                 copilot_receiver: None,
-                shutdown: None,
-                thread: None,
-            }
+                shutdown: Some(shutdown),
+                thread: Some(handle),
+            };
+            timed_out.shutdown_inner();
+            timed_out
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
