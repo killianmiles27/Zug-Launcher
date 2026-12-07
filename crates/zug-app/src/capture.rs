@@ -1,10 +1,47 @@
 //! Lab-only capture of GPUI's D3D11 swapchain before Present.
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use zug_lab::capture::{self, ShotParams, ShotResult};
-use zug_lab::LabInstance;
+use zug_lab::{LabAppState, LabInstance};
+
+/// Ties a capture to the lab state it is supposed to show.
+///
+/// [`LabAppState::version`] advances on every mutation (`type`, `key`,
+/// `action`, `open`, `close`). [`Freshness::sync`] bumps the capture
+/// generation whenever the version it last saw moved, and returns the
+/// generation a shot taken *after* that call must reach. The lab watcher
+/// calls it immediately before `window.refresh()`, so the frame that the
+/// refresh presents is tagged with (at least) the generation the shot is
+/// waiting for — `shot` refuses to answer with an older frame instead of
+/// returning the previous state's pixels with `ok: true`.
+#[derive(Debug)]
+pub struct Freshness {
+    state: Arc<LabAppState>,
+    synced: AtomicU64,
+}
+
+impl Freshness {
+    /// Freshness tracker for `state` (the same `Arc` the pipe mutates).
+    pub fn new(state: Arc<LabAppState>) -> Self {
+        let synced = AtomicU64::new(state.version());
+        Self { state, synced }
+    }
+
+    /// Marks the current state version dirty when it moved, and returns the
+    /// capture generation a new shot must reach.
+    pub fn sync(&self) -> u64 {
+        let version = self.state.version();
+        if self.synced.swap(version, Ordering::AcqRel) != version {
+            mark_dirty();
+        }
+        generation()
+    }
+}
 
 /// Install before GPUI starts rendering, only for a lab instance.
-pub fn install_hook(instance: &Arc<LabInstance>) {
+pub fn install_hook(instance: &Arc<LabInstance>, freshness: Arc<Freshness>) {
     #[cfg(windows)]
     if let Err(error) = windows_capture::install() {
         instance.log().error("capture_hook", &[("error", error)]);
@@ -13,12 +50,16 @@ pub fn install_hook(instance: &Arc<LabInstance>) {
     let _ = instance;
     let instance = instance.clone();
     capture::install_capture_hook(Arc::new(move |params| {
-        let result = shot(params)?;
+        // Never answer a shot with a frame older than the state it should
+        // show: `sync` bumps the generation the present hook tags frames with.
+        let required = freshness.sync();
+        let result = shot(params, required)?;
         instance.log().info(
             "shot",
             &[
                 ("source", result.source.clone()),
                 ("path", result.path.clone()),
+                ("generation", required.to_string()),
             ],
         );
         Ok(result)
@@ -31,19 +72,31 @@ pub fn mark_dirty() {
     windows_capture::mark_dirty();
 }
 
+/// The generation the present hook tags captured frames with.
+pub fn generation() -> u64 {
+    #[cfg(windows)]
+    {
+        windows_capture::generation()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Record the lab window before its first frame.
 pub fn set_window_handle(hwnd: isize) {
     capture::set_window_handle(hwnd);
 }
 
 #[cfg(not(windows))]
-fn shot(_: &ShotParams) -> Result<ShotResult, String> {
+fn shot(_: &ShotParams, _: u64) -> Result<ShotResult, String> {
     Err("window capture is only available on Windows".into())
 }
 
 #[cfg(windows)]
-fn shot(params: &ShotParams) -> Result<ShotResult, String> {
-    windows_capture::shot(params)
+fn shot(params: &ShotParams, required_generation: u64) -> Result<ShotResult, String> {
+    windows_capture::shot(params, required_generation)
 }
 
 #[cfg(windows)]
@@ -110,6 +163,11 @@ mod windows_capture {
 
     pub fn mark_dirty() {
         DIRTY_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Reads the generation the hook is currently tagging frames with.
+    pub fn generation() -> u64 {
+        DIRTY_GEN.load(Ordering::Acquire)
     }
 
     pub fn install() -> Result<(), String> {
@@ -312,24 +370,28 @@ mod windows_capture {
     /// inside the 1 s a `zugctl shot` may reasonably block, and a frozen
     /// window fails loudly instead of writing the same PNG forever.
     const STALE_RETRY_ROUNDS: usize = 5;
+    /// How long one shot waits for the first presented frame at all.
+    const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    pub fn shot(params: &ShotParams) -> Result<ShotResult, String> {
+    pub fn shot(params: &ShotParams, required_generation: u64) -> Result<ShotResult, String> {
         let (width, height) = capture::output_size(params.scale).ok_or("invalid scale")?;
         let cache = frame().0.lock().map_err(|_| "capture cache poisoned")?;
-        let (cache, _) = frame()
+        // Wait for a frame that is no older than the state this shot must
+        // show. `required_generation` came from `Freshness::sync`, which runs
+        // after the state mutation and before the watcher's refresh, so only
+        // a present started after that mutation can satisfy the wait.
+        let (mut cache, _) = frame()
             .1
-            .wait_timeout_while(cache, std::time::Duration::from_secs(5), |frame| {
-                frame.image.is_none()
+            .wait_timeout_while(cache, FIRST_FRAME_WAIT, |frame| {
+                frame.image.is_none() || frame.generation < required_generation
             })
             .map_err(|_| "capture cache poisoned")?;
-        let requested_generation = DIRTY_GEN.load(Ordering::Acquire);
-        let mut cache = cache;
         let mut rounds = 0;
-        while cache.generation < requested_generation {
+        while cache.generation < required_generation {
             if rounds >= STALE_RETRY_ROUNDS {
                 return Err(format!(
-                    "lab capture is stale: frame generation {} < requested {} after {rounds} ",
-                    cache.generation, requested_generation
+                    "lab capture is stale: frame generation {} < requested {required_generation} after {rounds} ",
+                    cache.generation
                 ) + "repaint retries (the window is not presenting new frames)");
             }
             rounds += 1;
@@ -345,9 +407,6 @@ mod windows_capture {
                 })
                 .map_err(|_| "capture cache poisoned")?;
             cache = next;
-            if cache.generation > requested_generation {
-                break;
-            }
         }
         let image = cache.image.clone().ok_or("no presented frame available")?;
         let filter = if width >= image.width() && height >= image.height() {

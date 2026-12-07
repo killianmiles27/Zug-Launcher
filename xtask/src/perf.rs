@@ -21,8 +21,17 @@
 //!
 //! `--smoke` is the `cargo xtask check` form of this command. It is the same
 //! ephemeral run with the same strict grading — it exists mainly so the gate
-//! has a stable, named step; a budget regression fails the probe identically
-//! either way (see the evaluator in `zug-lab`'s `perf` module).
+//! has a stable, named step; a timing-budget regression fails the probe
+//! identically either way (see the evaluator in `zug-lab`'s `perf` module).
+//!
+//! **What the timings mean.** `hotkey_to_visible_ms_p95` and
+//! `keystroke_to_results_ms_p95_10k` are the automation pipe handler's own
+//! durations (`crates/zug-lab/src/rpc.rs`): they are *lab-RPC-only* and
+//! exclude GPUI layout, text shaping and Present, so they are labelled
+//! `(lab-rpc-only, not Win32 show)` in human output and must never be quoted
+//! as real hotkey → show latency. RAM and `cold_start_ms` are real process
+//! measurements; their budgets target the release launcher, so `--smoke`
+//! prints their overruns loudly but does not fail on them.
 
 use serde::Deserialize;
 use std::path::Path;
@@ -35,6 +44,34 @@ use zug_lab::{call_pipe, LabConfig, RpcRequest};
 const DEFAULT_BUDGETS: &str = "docs/spec/perf-budgets.toml";
 /// Instance name for the ephemeral probe run.
 const PROBE_NAME: &str = "selftest-perf-probe";
+
+/// Metrics the lab probe times through the automation pipe. They measure the
+/// `zugctl` RPC handler, **not** the Win32 hotkey → show path: no GPUI layout,
+/// text shaping or Present is inside them (see
+/// `crates/zug-lab/src/rpc.rs`). They must never be reported as real
+/// hotkey-to-visible latency.
+const LAB_RPC_TIMINGS: [&str; 2] = [
+    "hotkey_to_visible_ms_p95",
+    "keystroke_to_results_ms_p95_10k",
+];
+
+/// Label appended to a lab-RPC-only timing in human output.
+const LAB_RPC_LABEL: &str = "(lab-rpc-only, not Win32 show)";
+
+/// Whether `metric` is a lab-RPC timing rather than an end-to-end measure.
+fn is_lab_rpc_timing(metric: &str) -> bool {
+    LAB_RPC_TIMINGS.contains(&metric)
+}
+
+/// The table label for `metric`, tagged so a lab-RPC number can never be
+/// mistaken for real Win32 show latency.
+fn row_label(metric: &str) -> String {
+    if is_lab_rpc_timing(metric) {
+        format!("{metric} {LAB_RPC_LABEL}")
+    } else {
+        metric.to_owned()
+    }
+}
 
 /// Entry point for `cargo xtask perf ...`.
 pub fn main(args: &[String]) -> ExitCode {
@@ -121,31 +158,49 @@ fn run(args: &[String]) -> Result<bool, String> {
     if smoke {
         let timing: Vec<_> = violations
             .iter()
-            .filter(|v| {
-                matches!(
-                    v.metric.as_str(),
-                    "hotkey_to_visible_ms_p95" | "keystroke_to_results_ms_p95_10k"
-                )
-            })
+            .filter(|v| is_lab_rpc_timing(&v.metric))
             .collect();
-        for violation in &violations {
-            if timing.contains(&violation) {
+        let overruns: Vec<_> = violations
+            .iter()
+            .filter(|v| !is_lab_rpc_timing(&v.metric))
+            .collect();
+        for violation in &timing {
+            eprintln!(
+                "perf: OVER BUDGET (smoke) {} {LAB_RPC_LABEL}: measured {:.3} > budget {:.3}",
+                violation.metric, violation.measured, violation.budget
+            );
+        }
+        if !overruns.is_empty() {
+            // Loud, but non-fatal: the 60 MB / 200 ms budgets target the
+            // release launcher, and this smoke runs a debug GPUI binary.
+            eprintln!(
+                "perf: SMOKE NON-FATAL — {} budget(s) over in the debug smoke run (strict in a standalone `cargo xtask perf`):",
+                overruns.len()
+            );
+            for violation in &overruns {
                 eprintln!(
-                    "perf: OVER BUDGET (smoke) {}: measured {:.3} > budget {:.3}",
-                    violation.metric, violation.measured, violation.budget
-                );
-            } else {
-                eprintln!(
-                    "perf: warning (smoke) {}: measured {:.3} > budget {:.3} (debug build; strict in `cargo xtask perf`)",
-                    violation.metric, violation.measured, violation.budget
+                    "perf:   {}: measured {:.1} > budget {:.1} ({:.2}x)",
+                    violation.metric,
+                    violation.measured,
+                    violation.budget,
+                    if violation.budget > 0.0 {
+                        violation.measured / violation.budget
+                    } else {
+                        f64::INFINITY
+                    }
                 );
             }
         }
         return Ok(timing.is_empty());
     }
     for violation in &violations {
+        let label = if is_lab_rpc_timing(&violation.metric) {
+            format!(" {LAB_RPC_LABEL}")
+        } else {
+            String::new()
+        };
         eprintln!(
-            "perf: OVER BUDGET {}: measured {:.3} > budget {:.3}",
+            "perf: OVER BUDGET {}{label}: measured {:.3} > budget {:.3}",
             violation.metric, violation.measured, violation.budget
         );
     }
@@ -155,7 +210,7 @@ fn run(args: &[String]) -> Result<bool, String> {
 fn print_help() {
     println!("usage: cargo xtask perf [--smoke] [--json] [--lab <name>] [--budgets <path>]");
     println!("  default (no --lab): ephemeral instance, driven with open+type, then graded");
-    println!("  --smoke: same run, but gates only on timing budgets (the `cargo xtask check` form; RAM/cold start warn, they target the release build)");
+    println!("  --smoke: same run, but gates only on the lab-RPC timing budgets (the `cargo xtask check` form; RAM/cold start are printed as SMOKE NON-FATAL, they target the release build)");
     println!("  --lab: grade an already-running instance (needs samples first)");
     println!("  budgets default: {DEFAULT_BUDGETS}");
 }
@@ -228,7 +283,7 @@ fn print_table(snapshot: &PerfSnapshot, budgets: &BudgetFile) {
         } else {
             "ok"
         };
-        println!("  {name:<34} measured {measured:>10.3}  budget {budget:>10.3}  {verdict}");
+        println!("  {name:<56} measured {measured:>10.3}  budget {budget:>10.3}  {verdict}");
     }
     println!(
         "perf: pid={} rss={:.1}MiB private={:.1}MiB qpc={} uptime_ms={}",
@@ -238,14 +293,17 @@ fn print_table(snapshot: &PerfSnapshot, budgets: &BudgetFile) {
         snapshot.qpc_frequency,
         snapshot.uptime_ms
     );
+    println!(
+        "perf: timing rows marked {LAB_RPC_LABEL} measure the automation pipe handler — they exclude GPUI layout, text shaping and Present"
+    );
     row(
-        "hotkey_to_visible_ms_p95",
+        &row_label("hotkey_to_visible_ms_p95"),
         snapshot.hotkey_to_visible_ms_p95,
         budgets.hotkey_to_visible_ms_p95,
         snapshot.open_count > 0,
     );
     row(
-        "keystroke_to_results_ms_p95_10k",
+        &row_label("keystroke_to_results_ms_p95_10k"),
         snapshot.keystroke_to_results_ms_p95,
         budgets.keystroke_to_results_ms_p95_10k,
         snapshot.type_count > 0,
@@ -257,15 +315,20 @@ fn print_table(snapshot: &PerfSnapshot, budgets: &BudgetFile) {
         true,
     );
     match snapshot.cold_start_ms {
-        Some(cold_start_ms) => row("cold_start_ms", cold_start_ms, budgets.cold_start_ms, true),
+        Some(cold_start_ms) => row(
+            "cold_start_ms (process start -> ready)",
+            cold_start_ms,
+            budgets.cold_start_ms,
+            true,
+        ),
         None => println!(
-            "  {:<34} measured     (none)   budget {:>10.3}  (no samples)",
-            "cold_start_ms", budgets.cold_start_ms
+            "  {:<56} measured     (none)   budget {:>10.3}  (no samples)",
+            "cold_start_ms (process start -> ready)", budgets.cold_start_ms
         ),
     }
     if !snapshot.frame_times_ms.is_empty() {
         println!(
-            "  frame_p95_ms                       measured {:>10.3}  (informational, no budget)",
+            "  frame_p95_ms                                       measured {:>10.3}  (informational, no budget)",
             snapshot.frame_p95_ms
         );
     }
@@ -277,8 +340,61 @@ fn print_table(snapshot: &PerfSnapshot, budgets: &BudgetFile) {
         "installer_mb",
         "wasm_extension_idle_mb",
     ] {
-        println!("  {name:<34} not measured by the lab probe");
+        println!("  {name:<56} not measured by the lab probe");
     }
+    println!(
+        "  {:<56} not measured by the lab probe (needs a real Alt+Space run)",
+        "win32 hotkey_to_show_ms (real path)"
+    );
+    // Make every overrun explicit: the per-row verdict is easy to miss in a
+    // long table, and RAM / cold start are exactly the rows a reviewer is
+    // tempted to skim because `--smoke` does not fail on them.
+    let overruns = overrun_summary(snapshot, budgets);
+    if !overruns.is_empty() {
+        println!("perf: {} budget(s) over:", overruns.len());
+        for line in overruns {
+            println!("  {line}");
+        }
+    }
+}
+
+/// One `metric: measured > budget` line per overrun, for the human summary.
+fn overrun_summary(snapshot: &PerfSnapshot, budgets: &BudgetFile) -> Vec<String> {
+    let mut over = Vec::new();
+    let mut push = |name: &str, measured: f64, budget: f64| {
+        if measured > budget {
+            over.push(format!(
+                "{name}: measured {measured:.1} > budget {budget:.1}"
+            ));
+        }
+    };
+    if snapshot.open_count > 0 {
+        push(
+            &row_label("hotkey_to_visible_ms_p95"),
+            snapshot.hotkey_to_visible_ms_p95,
+            budgets.hotkey_to_visible_ms_p95,
+        );
+    }
+    if snapshot.type_count > 0 {
+        push(
+            &row_label("keystroke_to_results_ms_p95_10k"),
+            snapshot.keystroke_to_results_ms_p95,
+            budgets.keystroke_to_results_ms_p95_10k,
+        );
+    }
+    push(
+        "idle_ram_mb_total (private)",
+        snapshot.total_private_mb,
+        budgets.idle_ram_mb_total,
+    );
+    if let Some(cold_start_ms) = snapshot.cold_start_ms {
+        push(
+            "cold_start_ms (process start -> ready)",
+            cold_start_ms,
+            budgets.cold_start_ms,
+        );
+    }
+    over
 }
 
 /// Snapshot of an already-running instance, over its pipe.
@@ -407,5 +523,68 @@ mod tests {
         assert_eq!(file.keystroke_to_results_ms_p95_10k, 8.0);
         assert_eq!(file.idle_ram_mb_total, 60.0);
         assert_eq!(file.cold_start_ms, 200.0);
+    }
+
+    #[test]
+    fn rpc_timings_are_labelled_and_ram_is_not() {
+        assert!(is_lab_rpc_timing("hotkey_to_visible_ms_p95"));
+        assert!(is_lab_rpc_timing("keystroke_to_results_ms_p95_10k"));
+        assert!(!is_lab_rpc_timing("idle_ram_mb_total"));
+        assert!(!is_lab_rpc_timing("cold_start_ms"));
+        assert!(row_label("hotkey_to_visible_ms_p95").contains("lab-rpc-only, not Win32 show"));
+        assert_eq!(row_label("idle_ram_mb_total"), "idle_ram_mb_total");
+    }
+
+    #[test]
+    fn overrun_summary_names_every_over_budget_metric() {
+        let budgets = BudgetFile {
+            hotkey_to_visible_ms_p95: 16.0,
+            keystroke_to_results_ms_p95_10k: 8.0,
+            idle_ram_mb_total: 60.0,
+            cold_start_ms: 200.0,
+            ..BudgetFile::default()
+        };
+        let mut snapshot = quiet_snapshot();
+        snapshot.open_count = 1;
+        snapshot.type_count = 1;
+        snapshot.hotkey_to_visible_ms_p95 = 1.0;
+        snapshot.keystroke_to_results_ms_p95 = 0.5;
+        snapshot.total_private_mb = 90.0;
+        snapshot.cold_start_ms = Some(250.0);
+        let over = overrun_summary(&snapshot, &budgets);
+        assert_eq!(over.len(), 2, "{over:?}");
+        assert!(over[0].contains("idle_ram_mb_total"));
+        assert!(over[1].contains("cold_start_ms"));
+
+        // A clean run reports nothing, and an unsampled timing is never an
+        // overrun even when its placeholder value is large.
+        snapshot.total_private_mb = 12.0;
+        snapshot.cold_start_ms = Some(150.0);
+        snapshot.open_count = 0;
+        snapshot.hotkey_to_visible_ms_p95 = f64::MAX;
+        assert!(overrun_summary(&snapshot, &budgets).is_empty());
+    }
+
+    fn quiet_snapshot() -> PerfSnapshot {
+        PerfSnapshot {
+            pid: 4242,
+            rss_mb: 0.0,
+            private_mb: 0.0,
+            total_rss_mb: 0.0,
+            total_private_mb: 0.0,
+            processes: Vec::new(),
+            hotkey_to_present_ms: 0.0,
+            hotkey_to_visible_ms_p95: 0.0,
+            keystroke_to_results_ms: 0.0,
+            keystroke_to_results_ms_p95: 0.0,
+            open_count: 0,
+            type_count: 0,
+            cold_start_ms: None,
+            frame_times_ms: Vec::new(),
+            frame_count: 0,
+            frame_p95_ms: 0.0,
+            qpc_frequency: 10_000_000,
+            uptime_ms: 1,
+        }
     }
 }

@@ -60,6 +60,7 @@ pub fn should_install_unified_search(name: &str) -> bool {
 pub struct LabRuntime {
     instance: Arc<LabInstance>,
     app_state: Arc<LabAppState>,
+    freshness: Arc<crate::capture::Freshness>,
 }
 
 impl LabRuntime {
@@ -141,7 +142,11 @@ impl LabRuntime {
             );
         }
         let instance = Arc::new(instance);
-        crate::capture::install_hook(&instance);
+        // LAB-03 freshness: the shot path and this watcher share one
+        // `Freshness` so a capture can never answer with the frame of a
+        // previous UI state (see `crate::capture::Freshness`).
+        let freshness = Arc::new(crate::capture::Freshness::new(app_state.clone()));
+        crate::capture::install_hook(&instance, freshness.clone());
         let _pipe_thread = spawn_pipe_server(instance.clone(), app_state.clone());
         instance
             .log()
@@ -149,6 +154,7 @@ impl LabRuntime {
         Ok(Self {
             instance,
             app_state,
+            freshness,
         })
     }
 
@@ -213,6 +219,7 @@ impl LabRuntime {
         // keys repaint live (the view only re-snapshots on change).
         let instance = self.instance.clone();
         let watcher_state = self.app_state.clone();
+        let watcher_freshness = self.freshness.clone();
         cx.spawn(move |cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             async move {
@@ -238,6 +245,12 @@ impl LabRuntime {
                     let version = watcher_state.version();
                     if version != last_version {
                         last_version = version;
+                        // Mark the capture generation before the repaint: the
+                        // frame this refresh presents is then guaranteed to
+                        // be new enough for a `shot` requested after the
+                        // state change, so it can never return the previous
+                        // UI state with ok: true.
+                        watcher_freshness.sync();
                         let refreshed = handle
                             .update(&mut cx, |_view, window, _cx| {
                                 window.refresh();

@@ -57,7 +57,7 @@ pub mod window_mode;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     px, size, App, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -73,11 +73,101 @@ pub use desktop_shell::{map_key_down, DesktopKeyAction};
 use ui_quick_ai::quick_ai_shell;
 use ui_root::{compact_shell, root_shell};
 use ui_subviews::{
-    clipboard_rows_for, clipboard_shell, emoji_shell, file_shell, notes_shell, snippets_shell,
+    clipboard_shell, emoji_shell, file_shell, notes_shell, snippets_shell,
 };
 
 /// Window title, also used by the lab layout dump in LAB-02.
 pub const WINDOW_TITLE: &str = "Zug";
+
+/// Desktop intents queued by UI click handlers.
+///
+/// `ui_root`, `ui_actions` and `ui_subviews` render free functions: they can
+/// paint a row and receive a `&mut Window`, but they hold no `LauncherView`,
+/// so a click cannot call `activate_selected_row` directly. Every interactive
+/// element therefore pushes one of the `desktop-*` tokens through
+/// [`request_desktop_action`] (or [`desktop_action`], which also schedules the
+/// repaint), and the next [`LauncherView::render`] drains the queue through
+/// [`LauncherView::pump_desktop_actions`] — the exact same code paths the
+/// keyboard uses. Lab events with a `desktop-` prefix land here too, so a
+/// `zugctl` scenario can drive the same dispatch headlessly.
+static PENDING_DESKTOP_ACTIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Queues one desktop intent (`desktop-activate`, `desktop-toggle-actions`,
+/// `desktop-panel-exec:<idx>`, `desktop-subview-back`,
+/// `desktop-subview-click:<idx>`, `desktop-clip-filter:<kind>`, …).
+pub fn request_desktop_action(action: impl Into<String>) {
+    if let Ok(mut queue) = PENDING_DESKTOP_ACTIONS.lock() {
+        queue.push(action.into());
+    }
+}
+
+/// Takes every queued desktop intent (the render pump calls this).
+pub fn take_desktop_actions() -> Vec<String> {
+    PENDING_DESKTOP_ACTIONS
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
+
+/// Queues `action` and repaints the window: the one-liner a click handler
+/// needs (`on_click(move |_, window, _| desktop_action(window, token))`).
+pub fn desktop_action(window: &mut Window, action: impl Into<String>) {
+    request_desktop_action(action);
+    window.refresh();
+}
+
+/// Lets renderer code that only holds the shared `LabAppState` queue a
+/// desktop intent with the vocabulary the workers were briefed on:
+/// `state.trigger_action("desktop-activate")`.
+pub trait DesktopActionExt {
+    /// Queues one `desktop-*` intent for the next render.
+    fn trigger_action(&self, action: &str);
+}
+
+impl DesktopActionExt for LabAppState {
+    fn trigger_action(&self, action: &str) {
+        request_desktop_action(action.to_owned());
+    }
+}
+
+/// One Action Panel sub-menu level (`Copy ›`).
+///
+/// `Enter` on a parent drills in (rather than guessing a child), and the
+/// level is painted by [`floating_menu_card`] in the panel's own slot.
+#[derive(Clone, Debug)]
+struct ActionSubmenu {
+    /// Id of the parent action the user opened (`copy`, `open-with`, …).
+    parent_id: String,
+    /// Parent label, painted as the level's title.
+    parent_title: String,
+    /// The parent's children, in panel order.
+    children: Vec<zug_search::actions::ActionItem>,
+    /// Highlighted child index.
+    selection: usize,
+}
+
+/// One verb of a sub-view Action Panel (`Ctrl+K` inside Clipboard / Files /
+/// Notes / Snippets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubViewVerb {
+    /// Stable id the pump dispatches on (`pin`, `delete`, `reveal`, …).
+    id: &'static str,
+    /// Row label.
+    title: &'static str,
+    /// Paints in `palette.danger` (destructive verbs).
+    destructive: bool,
+}
+
+/// The `Ctrl+K` Action Panel of the active sub-view.
+#[derive(Clone, Debug)]
+struct SubViewMenu {
+    /// Level title (the selected row's title, or the view name).
+    title: String,
+    /// Verbs the view supports for its selection.
+    verbs: Vec<SubViewVerb>,
+    /// Highlighted verb index.
+    selection: usize,
+}
 
 /// Converts a design-token colour to the `0xRRGGBBAA` form GPUI accepts.
 pub fn gpui_color(color: Rgba) -> gpui::Rgba {
@@ -213,6 +303,20 @@ pub struct LauncherView {
     last_quick_ai_scroll_seq: u64,
     /// Inline filter query for the `Ctrl+K` Action Panel (`Search for actions…`).
     action_query: String,
+    /// Open Action Panel sub-menu level (`Copy ›`). `None` at the top level.
+    action_submenu: Option<ActionSubmenu>,
+    /// Armed Enter-to-confirm for a destructive panel verb (`Uninstall`):
+    /// the same id on the next `Enter` runs it, anything else disarms it.
+    pending_confirm: Option<String>,
+    /// Clipboard History kind filter (`desktop-clip-filter:<kind>` pills).
+    clipboard_kind: zug_clip::view::KindFilter,
+    /// Lab events already pumped into the desktop action queue (separate
+    /// from `events_seen`, which only feeds the shell-reaction table).
+    desktop_events_seen: usize,
+    /// A toast-expiry repaint is already scheduled (never two at once).
+    toast_repaint_pending: bool,
+    /// `Ctrl+K` Action Panel of the active sub-view.
+    subview_menu: Option<SubViewMenu>,
 }
 
 impl Default for LauncherView {
@@ -224,8 +328,12 @@ impl Default for LauncherView {
 
 impl LauncherView {
     fn with_config(compact_mode: bool, reduce_motion: bool) -> Self {
+        // Compact mode is the bar only: the favorites strip is an opt-in
+        // (`Show Favorites in Compact Mode`), so a fresh compact window never
+        // force-enables it - the view mode it starts in is exactly the
+        // `compact_mode` setting from `config.toml`.
         let window_mode = if compact_mode {
-            window_mode::WindowModeConfig::compact_with_favorites()
+            window_mode::WindowModeConfig::compact()
         } else {
             window_mode::WindowModeConfig::expanded()
         };
@@ -255,6 +363,12 @@ impl LauncherView {
             last_view_tag: 0,
             last_quick_ai_scroll_seq: 0,
             action_query: String::new(),
+            action_submenu: None,
+            pending_confirm: None,
+            clipboard_kind: zug_clip::view::KindFilter::All,
+            desktop_events_seen: 0,
+            toast_repaint_pending: false,
+            subview_menu: None,
         }
     }
 
@@ -326,11 +440,21 @@ impl LauncherView {
         self.system_animations = animations::system_animations_enabled();
     }
 
+    /// Closes any floating panel level (Action Panel sub-menu, sub-view
+    /// `Ctrl+K` panel) and disarms the confirm guard: every view switch
+    /// starts from a clean surface.
+    fn clear_panel_menus(&mut self) {
+        self.action_submenu = None;
+        self.subview_menu = None;
+        self.pending_confirm = None;
+    }
+
     /// Opens the Clipboard History sub-view on the desktop shell
     /// (DESK-04B): Enter on `Clipboard History`, or a Win+V hook
     /// trigger from `main.rs`. Leaves inline Quick AI, so the requested
     /// view is the one that renders. No-op for lab/standalone views.
     pub fn open_clipboard_history(&mut self) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::ClipboardHistory;
@@ -343,6 +467,7 @@ impl LauncherView {
     /// thread (see [`desktop_shell::FileSearchState`]). No-op for
     /// lab/standalone views.
     pub fn open_file_search(&mut self, prefill: &str) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::FileSearch;
@@ -352,6 +477,7 @@ impl LauncherView {
 
     /// Opens the inline Emoji & Symbols picker (WINT-09).
     pub fn open_emoji_picker(&mut self) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::EmojiPicker;
@@ -361,6 +487,7 @@ impl LauncherView {
 
     /// Opens the inline Markdown Notes browser (WINT-13).
     pub fn open_notes(&mut self) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::Notes;
@@ -370,6 +497,7 @@ impl LauncherView {
 
     /// Opens the inline Snippets browser (SNIP-03).
     pub fn open_snippets(&mut self) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::Snippets;
@@ -380,6 +508,7 @@ impl LauncherView {
     /// Returns the desktop shell to root search. No-op for
     /// lab/standalone views.
     pub fn enter_root(&mut self) {
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::Root;
@@ -403,6 +532,7 @@ impl LauncherView {
     /// Enters the inline Quick AI prompt (DESK-03) pre-filled with
     /// `prefill`. No-op for lab/standalone views.
     pub fn enter_quick_ai(&mut self, prefill: &str) {
+        self.clear_panel_menus();
         let Some(desktop) = &mut self.desktop else {
             return;
         };
@@ -576,16 +706,37 @@ impl LauncherView {
     }
 
     /// Updates `compact_mode` live from `config.toml`.
+    ///
+    /// The favorites strip keeps whatever [`Self::set_show_favorites_in_compact`]
+    /// last published (off, i.e. the `config.toml` default): switching mode is
+    /// not the same decision as showing the strip.
     pub fn refresh_window_mode(&mut self, compact_mode: bool) {
+        let show_favorites = self.window_mode.show_favorites_in_compact;
         self.window_mode = if compact_mode {
-            window_mode::WindowModeConfig::compact_with_favorites()
+            window_mode::WindowModeConfig::compact()
         } else {
             window_mode::WindowModeConfig::expanded()
         };
+        self.window_mode.show_favorites_in_compact = show_favorites;
+    }
+
+    /// Publishes the `Show Favorites in Compact Mode` setting.
+    pub fn set_show_favorites_in_compact(&mut self, show: bool) {
+        self.window_mode.show_favorites_in_compact = show;
+    }
+
+    /// Whether the compact bar paints the favorites strip.
+    pub fn show_favorites_in_compact(&self) -> bool {
+        self.window_mode.show_favorites_in_compact
     }
 
     /// Logical height (in DIPs) to clip the OS window to for click-through in
     /// Compact mode, or `None` when the full `750×474` window is active.
+    ///
+    /// The snapshot view reads `launcher` (every `LabAppState` snapshot) or
+    /// `root` (older fixture dumps); anything else - the `actions` view, a
+    /// desktop sub-view, or the Settings route - keeps the full window, so the
+    /// Action Panel or the Settings pane is never clipped behind a 64 px bar.
     pub fn visible_clip_height(&self) -> Option<f32> {
         if self.settings_open {
             return None;
@@ -596,7 +747,12 @@ impl LauncherView {
             }
         }
         let snapshot = self.app_state.as_ref().map(|s| s.snapshot())?;
-        if snapshot.view != "root" {
+        if !matches!(snapshot.view.as_str(), "launcher" | "root") {
+            return None;
+        }
+        if snapshot.actions_open {
+            // The Action Panel hangs below the bar: the full window must stay
+            // clickable while it is open.
             return None;
         }
         if window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
@@ -678,6 +834,7 @@ impl LauncherView {
         // Settings is a full window over the shell: leave inline Quick AI and
         // the Clipboard History / File Search sub-views so Settings can never
         // be painted behind them (Ctrl+, works from every surface).
+        self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
             desktop.sub_view = desktop_shell::ActiveSubView::Root;
@@ -940,12 +1097,13 @@ impl LauncherView {
         }
     }
 
-    /// Executes the highlighted Action Panel row on `Enter` and
-    /// closes the panel cleanly. Primary / `run` actions dispatch
-    /// the selected row like a plain `Enter`; `toggle-favorite`
-    /// toggles the favorite; `copy-*` copies to the clipboard
-    /// (dry-run safe / test sink) with a toast; anything else
-    /// reports a clear toast instead of doing nothing.
+    /// Executes the highlighted Action Panel row on `Enter` and closes the
+    /// panel cleanly.
+    ///
+    /// With a sub-menu level open (`Copy ›`) `Enter` runs the highlighted
+    /// child; otherwise the highlighted top-level action is dispatched. The
+    /// panel closes *first* so the outcome paints without the panel still
+    /// overlaying the list.
     #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
     fn execute_selected_action(
         &mut self,
@@ -957,6 +1115,25 @@ impl LauncherView {
         quick_ai: &Arc<Mutex<desktop_shell::QuickAiState>>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(submenu) = self.action_submenu.take() {
+            let index = ui_actions::clamp_action_selection(submenu.selection, submenu.children.len());
+            if let Some(child) = submenu.children.get(index).cloned() {
+                self.close_action_panel(snapshot, state);
+                self.execute_action_verb(
+                    &child,
+                    snapshot,
+                    state,
+                    exec,
+                    hide_requested,
+                    quit_requested,
+                    quick_ai,
+                    cx,
+                );
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         let actions = ui_actions::actions_for_snapshot_filtered(snapshot, &self.action_query);
         if actions.is_empty() {
             self.close_action_panel(snapshot, state);
@@ -965,36 +1142,67 @@ impl LauncherView {
         }
         let index = ui_actions::clamp_action_selection(self.action_selection, actions.len());
         let action = actions[index].clone();
-        // Close first so the dispatch outcome paints without the
-        // panel still overlaying the root list.
         self.close_action_panel(snapshot, state);
+        self.execute_action_verb(
+            &action,
+            snapshot,
+            state,
+            exec,
+            hide_requested,
+            quit_requested,
+            quick_ai,
+            cx,
+        );
+    }
+
+    /// Runs one Action Panel verb for the snapshot's selected row.
+    ///
+    /// A sub-menu parent (`Copy ›`, `Open With… ›`, `Convert To… ›`) drills
+    /// into its children instead of guessing one, and every leaf runs a real
+    /// engine ([`desktop_exec::execute_app_row_action`],
+    /// [`desktop_exec::execute_file_action`], the calculator's own currency
+    /// conversion, or the Settings route). Nothing dead-ends on a
+    /// "isn't available here yet" toast any more.
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
+    fn execute_action_verb(
+        &mut self,
+        action: &zug_search::actions::ActionItem,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        quick_ai: &Arc<Mutex<desktop_shell::QuickAiState>>,
+        cx: &mut Context<Self>,
+    ) {
+        if action.is_submenu() {
+            // Drill in: the children are the real verbs, so the next Enter
+            // runs the highlighted one and Esc comes back to this level.
+            self.action_submenu = Some(ActionSubmenu {
+                parent_id: action.id.clone(),
+                parent_title: action.title.clone(),
+                children: action.children.clone(),
+                selection: 0,
+            });
+            self.show_desktop_toast(
+                format!(
+                    "{}: Up/Down to choose, Enter to run, Esc to go back",
+                    action.title
+                ),
+                hud::ToastKind::Info,
+            );
+            cx.notify();
+            return;
+        }
+        // Any verb other than the armed one disarms the confirm guard, so a
+        // stray Enter can never uninstall something the user forgot about.
+        if action.id != "uninstall" {
+            self.pending_confirm = None;
+        }
+        let row = snapshot.rows.get(snapshot.selection).cloned();
         match action.id.as_str() {
-            "copy" => {
-                // Sub-menu parent ("Copy ›"): execute its primary child so Enter
-                // copies immediately instead of hitting a dead-end toast.
-                let child_id = action
-                    .children
-                    .first()
-                    .map(|c| c.id.as_str())
-                    .unwrap_or("copy-name");
-                let text = ui_actions::copy_text_for_action(snapshot, child_id)
-                    .filter(|text| !text.is_empty())
-                    .or_else(|| {
-                        snapshot
-                            .rows
-                            .get(snapshot.selection)
-                            .map(|row| row.title.clone())
-                    })
-                    .unwrap_or_default();
-                if text.is_empty() {
-                    self.show_desktop_toast("Nothing to copy".to_owned(), hud::ToastKind::Info);
-                } else {
-                    self.copy_action_text(&text, exec);
-                }
-                cx.notify();
-            }
             "toggle-favorite" => {
-                if let Some(row) = snapshot.rows.get(snapshot.selection) {
+                if let Some(row) = &row {
                     let pinned = search::toggle_favorite(&row.id);
                     if state.has_search_evaluator() {
                         let catalog = exec
@@ -1029,6 +1237,227 @@ impl LauncherView {
                 }
                 cx.notify();
             }
+            id if id.starts_with("convert-") => {
+                let target = match id {
+                    "convert-usd" => "USD",
+                    "convert-eur" => "EUR",
+                    "convert-gbp" => "GBP",
+                    _ => "",
+                };
+                match converted_copy_text(&snapshot.query, target) {
+                    Some(text) => self.copy_action_text(&text, exec),
+                    None => self.show_desktop_toast(
+                        format!("No {} conversion for this expression", target),
+                        hud::ToastKind::Info,
+                    ),
+                }
+                cx.notify();
+            }
+            // App verbs: the engines in `desktop_exec` own launch, quit,
+            // uninstall, elevation and Explorer reveal.
+            "open-new-window" => self.run_app_action(
+                desktop_exec::AppAction::OpenNewWindow,
+                false,
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "run-as-admin" => self.run_app_action(
+                desktop_exec::AppAction::RunAsAdmin,
+                false,
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "quit" => self.run_app_action(
+                desktop_exec::AppAction::Quit,
+                false,
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "uninstall" => {
+                // Enter-to-confirm, exactly like a destructive system command:
+                // the first press arms `pending_confirm`, the second runs it.
+                let confirmed = self.pending_confirm.as_deref() == Some("uninstall");
+                self.pending_confirm = (!confirmed).then(|| "uninstall".to_owned());
+                self.run_app_action(
+                    desktop_exec::AppAction::Uninstall,
+                    confirmed,
+                    snapshot,
+                    state,
+                    exec,
+                    hide_requested,
+                    quit_requested,
+                    cx,
+                );
+            }
+            "properties" => self.run_app_action(
+                desktop_exec::AppAction::Properties,
+                false,
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "reveal" => {
+                if row.as_ref().is_some_and(|row| row.tag == "Application") {
+                    self.run_app_action(
+                        desktop_exec::AppAction::Reveal,
+                        false,
+                        snapshot,
+                        state,
+                        exec,
+                        hide_requested,
+                        quit_requested,
+                        cx,
+                    );
+                } else {
+                    self.run_file_action(
+                        "reveal",
+                        snapshot,
+                        state,
+                        exec,
+                        hide_requested,
+                        quit_requested,
+                        cx,
+                    );
+                }
+            }
+            "reveal-in-explorer" => self.run_file_action(
+                "reveal",
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "move-to-bin" => self.run_file_action(
+                "move-to-bin",
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "open-with" => self.run_file_action(
+                "open-with",
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            id @ ("open-with-notepad"
+            | "open-with-vscode"
+            | "open-with-terminal"
+            | "open-with-explorer") => self.run_file_action(
+                id,
+                snapshot,
+                state,
+                exec,
+                hide_requested,
+                quit_requested,
+                cx,
+            ),
+            "rename" => {
+                // A rename needs a name. Instead of a toast that goes nowhere,
+                // reveal the row in Explorer and hand over the F2 chord there.
+                let name = row
+                    .as_ref()
+                    .map(|row| row.title.clone())
+                    .unwrap_or_default();
+                self.show_desktop_toast(
+                    format!("Press F2 in Explorer to rename \u{201C}{name}\u{201D}"),
+                    hud::ToastKind::Info,
+                );
+                self.run_file_action(
+                    "reveal",
+                    snapshot,
+                    state,
+                    exec,
+                    hide_requested,
+                    quit_requested,
+                    cx,
+                );
+            }
+            "edit-command" => {
+                self.open_settings_route();
+                if let Some(view) = &self.settings {
+                    view.state().select_page(SettingsPage::Shortcuts);
+                }
+                self.show_desktop_toast(
+                    "Commands are edited in Settings \u{203A} Shortcuts".to_owned(),
+                    hud::ToastKind::Info,
+                );
+                cx.notify();
+            }
+            "open-setting" => {
+                let page = row
+                    .as_ref()
+                    .and_then(|row| row.id.strip_prefix("settings:"))
+                    .and_then(|rest| rest.split('/').next())
+                    .and_then(SettingsPage::from_id);
+                self.open_settings_route();
+                if let Some(page) = page {
+                    if let Some(view) = &self.settings {
+                        view.state().select_page(page);
+                    }
+                }
+                cx.notify();
+            }
+            "reset-setting" => {
+                let entry = row
+                    .as_ref()
+                    .and_then(|row| row.id.strip_prefix("settings:"))
+                    .and_then(|rest| rest.split('/').nth(1))
+                    .map(str::to_owned);
+                self.open_settings_route();
+                let message = match (self.settings.as_ref(), entry) {
+                    (Some(view), Some(entry)) => match view.state().reset_entry(&entry) {
+                        Ok(()) => format!("Reset {entry} to its default"),
+                        Err(err) => format!("Error: {err}"),
+                    },
+                    _ => "This row has no setting to reset".to_owned(),
+                };
+                self.show_desktop_toast(message, hud::ToastKind::Info);
+                cx.notify();
+            }
+            "open-calculator" => {
+                let outcome = {
+                    let mut guard = exec.lock().expect("desktop exec lock poisoned");
+                    let id = guard
+                        .catalog
+                        .items()
+                        .iter()
+                        .find(|item| {
+                            item.kind == zug_search::ItemKind::App
+                                && item.title.eq_ignore_ascii_case("Calculator")
+                        })
+                        .map(|item| item.id.clone());
+                    match id {
+                        Some(id) => desktop_exec::execute_desktop_row(&id, "", &mut guard),
+                        None => desktop_exec::ExecOutcome::Failed(
+                            "Calculator is not in the app catalog".to_owned(),
+                        ),
+                    }
+                };
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
             _ if action.is_primary() || action.id == "run" => {
                 self.activate_selected_row(
                     snapshot,
@@ -1042,12 +1471,119 @@ impl LauncherView {
             }
             _ => {
                 self.show_desktop_toast(
-                    format!("Action '{}' isn't available here yet", action.title),
+                    format!("Action '{}' is not supported on this row", action.title),
                     hud::ToastKind::Info,
                 );
                 cx.notify();
             }
         }
+    }
+
+    /// Applies one [`desktop_exec::ExecOutcome`] exactly like `Enter` on a
+    /// root row: toasts, launcher hide, Settings / sub-view routes, quit.
+    fn apply_exec_outcome(
+        &mut self,
+        outcome: desktop_exec::ExecOutcome,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_exec::ExecOutcome;
+        match outcome {
+            ExecOutcome::Executed {
+                toast,
+                hide_launcher,
+            } => {
+                if !toast.is_empty() {
+                    self.show_desktop_toast(toast, hud::ToastKind::Success);
+                }
+                if hide_launcher {
+                    state.close();
+                    hide_requested.store(true, Ordering::Relaxed);
+                }
+            }
+            ExecOutcome::NeedsConfirm { toast } => {
+                self.show_desktop_toast(toast, hud::ToastKind::Info);
+            }
+            ExecOutcome::OpenSettings(page) => {
+                self.open_settings_route();
+                if let Some(page) = page {
+                    if let Some(view) = &self.settings {
+                        view.state().select_page(page);
+                    }
+                }
+            }
+            ExecOutcome::OpenClipboardHistory => self.open_clipboard_history(),
+            ExecOutcome::OpenFileSearch => self.open_file_search(""),
+            ExecOutcome::OpenQuickAi => self.enter_quick_ai(""),
+            ExecOutcome::OpenEmojiPicker => self.open_emoji_picker(),
+            ExecOutcome::OpenNotes => self.open_notes(),
+            ExecOutcome::OpenSnippets => self.open_snippets(),
+            ExecOutcome::Quit => quit_requested.store(true, Ordering::Relaxed),
+            ExecOutcome::Failed(err) => {
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Runs one [`desktop_exec::AppAction`] on the selected row's app and
+    /// reports the engine's own outcome (including the uninstall confirm).
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
+    fn run_app_action(
+        &mut self,
+        verb: desktop_exec::AppAction,
+        confirmed: bool,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = snapshot.rows.get(snapshot.selection) else {
+            self.show_desktop_toast("Select a row first".to_owned(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        };
+        let outcome = {
+            let guard = exec.lock().expect("desktop exec lock poisoned");
+            desktop_exec::execute_app_row_action(verb, &row.id, &guard, confirmed)
+        };
+        if let desktop_exec::ExecOutcome::NeedsConfirm { toast } = &outcome {
+            // Arm the confirm so the next Enter with the same verb runs it.
+            self.pending_confirm = Some(verb.id().to_owned());
+            self.show_desktop_toast(toast.clone(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        }
+        self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+    }
+
+    /// Runs one Action Panel file verb on the selected row's real path.
+    #[allow(clippy::too_many_arguments)] // Desktop dispatch splits cloned Arc handles from &mut self.
+    fn run_file_action(
+        &mut self,
+        action_id: &str,
+        snapshot: &StateSnapshot,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let path = selected_row_item(snapshot, exec).and_then(|item| item.path);
+        let Some(path) = path else {
+            self.show_desktop_toast(
+                format!("{} needs a file row", action_id),
+                hud::ToastKind::Info,
+            );
+            cx.notify();
+            return;
+        };
+        let outcome = desktop_exec::execute_file_action(action_id, &path);
+        self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
     }
 
     /// Copies `text` for a `copy-*` Action Panel action: into the
@@ -1093,6 +1629,494 @@ impl LauncherView {
         }
     }
 
+    // ── Desktop click pump (ui_root / ui_actions / ui_subviews) ─────
+
+    /// Runs every desktop intent queued by a UI click handler, plus every
+    /// lab `action` event whose detail starts with `desktop-`.
+    ///
+    /// This is the one place a renderer's click becomes a real action, and
+    /// every token goes through the method the keyboard already uses — so a
+    /// click and a key can never drift apart.
+    fn pump_desktop_actions(&mut self, snapshot: &StateSnapshot, cx: &mut Context<Self>) {
+        // Two sources feed one pump: `ui_root` / `ui_actions` queue through
+        // `request_desktop_action` (with the state's `trigger_action` shim),
+        // and `ui_subviews` queues through `desktop_shell::emit_ui_action`.
+        // Draining both here is what makes every click land.
+        let mut actions = take_desktop_actions();
+        actions.extend(desktop_shell::take_ui_actions());
+        if self.desktop_events_seen < snapshot.events.len() {
+            for event in &snapshot.events[self.desktop_events_seen..] {
+                if event.kind == "action" && event.detail.starts_with("desktop-") {
+                    actions.push(event.detail.clone());
+                }
+            }
+            self.desktop_events_seen = snapshot.events.len();
+        }
+        if actions.is_empty() {
+            return;
+        }
+        let Some((state, exec, hide_requested, quit_requested, quick_ai)) =
+            self.desktop.as_ref().map(|desktop| {
+                (
+                    Arc::clone(&desktop.state),
+                    Arc::clone(&desktop.exec),
+                    Arc::clone(&desktop.hide_requested),
+                    Arc::clone(&desktop.quit_requested),
+                    Arc::clone(&desktop.quick_ai),
+                )
+            })
+        else {
+            return;
+        };
+        for action in actions {
+            if let Some(index) = action
+                .strip_prefix("desktop-subview-click:")
+                .and_then(|index| index.trim().parse::<usize>().ok())
+            {
+                self.select_and_activate_subview_row(index, &state, &exec, &hide_requested, cx);
+                continue;
+            }
+            if let Some(kind) =
+                action.strip_prefix("desktop-clip-filter:").and_then(zug_clip::view::KindFilter::parse)
+            {
+                self.clipboard_kind = kind;
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.selection = 0;
+                }
+                cx.notify();
+                continue;
+            }
+            if let Some(index) = action
+                .strip_prefix("desktop-panel-exec-child:")
+                .and_then(|index| index.trim().parse::<usize>().ok())
+            {
+                // A click on a sub-menu row: highlight it, then run it through
+                // the same path `Enter` on that level takes.
+                if let Some(submenu) = self.action_submenu.as_mut() {
+                    submenu.selection = index;
+                }
+                self.execute_selected_action(
+                    snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
+                );
+                continue;
+            }
+            if let Some(index) = action
+                .strip_prefix("desktop-panel-exec:")
+                .and_then(|index| index.trim().parse::<usize>().ok())
+            {
+                self.action_selection = index;
+                self.execute_selected_action(
+                    snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
+                );
+                continue;
+            }
+            if let Some(index) = action
+                .strip_prefix("desktop-subview-verb:")
+                .and_then(|index| index.trim().parse::<usize>().ok())
+            {
+                self.execute_subview_verb(
+                    index,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    cx,
+                );
+                continue;
+            }
+            match action.as_str() {
+                "desktop-activate" => self.activate_selected_row(
+                    snapshot,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    &quick_ai,
+                    cx,
+                ),
+                "desktop-toggle-actions" => {
+                    let _ = state.press_key("ctrl+k");
+                    self.action_selection = 0;
+                    self.action_query.clear();
+                    self.action_submenu = None;
+                    cx.notify();
+                }
+                "desktop-subview-back" => {
+                    self.subview_menu = None;
+                    self.enter_root();
+                    cx.notify();
+                }
+                "desktop-dismiss-toast" => {
+                    self.toast_manager.dismiss_all();
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Selects sub-view row `index` and runs it: the click path for a
+    /// Clipboard / File / Emoji / Notes / Snippet row, which is exactly the
+    /// `Enter` path once the selection is set.
+    fn select_and_activate_subview_row(
+        &mut self,
+        index: usize,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match self.active_sub_view() {
+            desktop_shell::ActiveSubView::ClipboardHistory => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.clipboard.selection = index;
+                }
+                self.handle_clipboard_key(
+                    &DesktopKeyAction::Activate,
+                    state,
+                    exec,
+                    hide_requested,
+                    cx,
+                );
+            }
+            desktop_shell::ActiveSubView::FileSearch => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.files.selection = index;
+                }
+                self.handle_file_key(&DesktopKeyAction::Activate, state, exec, hide_requested, cx);
+            }
+            desktop_shell::ActiveSubView::EmojiPicker => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.emoji.selection = index;
+                }
+                self.handle_emoji_key(&DesktopKeyAction::Activate, state, exec, hide_requested, cx);
+            }
+            desktop_shell::ActiveSubView::Notes => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.notes.selection = index;
+                }
+                self.handle_notes_key(&DesktopKeyAction::Activate, state, exec, hide_requested, cx);
+            }
+            desktop_shell::ActiveSubView::Snippets => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.snippets.selection = index;
+                }
+                self.handle_snippets_key(
+                    &DesktopKeyAction::Activate,
+                    state,
+                    exec,
+                    hide_requested,
+                    cx,
+                );
+            }
+            desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens the `Ctrl+K` Action Panel of the active sub-view for its
+    /// selected row (clipboard pin/delete/plain-paste/clear, file
+    /// reveal/recycle/copy-path, note and snippet copy/delete).
+    fn open_subview_menu(&mut self, cx: &mut Context<Self>) {
+        use desktop_shell::ActiveSubView;
+        let kind = self.clipboard_kind;
+        // Values are cloned out of the shell first: the toast / setter paths
+        // below need `&mut self`, so no borrow of `self.desktop` may stay live.
+        let menu = self.desktop.as_mut().and_then(|desktop| {
+            let entries: (String, Vec<SubViewVerb>) = match desktop.sub_view {
+                ActiveSubView::ClipboardHistory => {
+                    let rows =
+                        clipboard_rows_for_kind(&desktop.exec, &desktop.clipboard.query, kind);
+                    let title = rows
+                        .get(desktop.clipboard.selection)
+                        .map(|row| row.title.clone())
+                        .unwrap_or_else(|| "Clipboard History".to_owned());
+                    (title, clipboard_menu_verbs())
+                }
+                ActiveSubView::FileSearch => {
+                    desktop.files.poll();
+                    let title = desktop
+                        .files
+                        .selected()
+                        .map(|entry| entry.file_name())
+                        .unwrap_or_else(|| "File Search".to_owned());
+                    (title, file_menu_verbs())
+                }
+                ActiveSubView::Notes => {
+                    let title = desktop
+                        .notes
+                        .filtered()
+                        .get(desktop.notes.selection)
+                        .map(|note| {
+                            if note.title.is_empty() {
+                                note.file_name.clone()
+                            } else {
+                                note.title.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "Notes".to_owned());
+                    (title, notes_menu_verbs())
+                }
+                ActiveSubView::Snippets => {
+                    let title = desktop
+                        .snippets
+                        .filtered()
+                        .get(desktop.snippets.selection)
+                        .map(|snippet| snippet.name.clone())
+                        .unwrap_or_else(|| "Snippets".to_owned());
+                    (title, snippets_menu_verbs())
+                }
+                ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
+                    return None;
+                }
+            };
+            Some(entries)
+        });
+        let Some((title, verbs)) = menu else {
+            self.show_desktop_toast(
+                "Ctrl+K actions: Clipboard, File Search, Notes, Snippets".to_owned(),
+                hud::ToastKind::Info,
+            );
+            cx.notify();
+            return;
+        };
+        self.subview_menu = Some(SubViewMenu {
+            title,
+            verbs,
+            selection: 0,
+        });
+        cx.notify();
+    }
+
+    /// Runs verb `index` of the open sub-view Action Panel.
+    fn execute_subview_verb(
+        &mut self,
+        index: usize,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.subview_menu.take() else {
+            return;
+        };
+        let index = index.min(menu.verbs.len().saturating_sub(1));
+        let Some(verb) = menu.verbs.get(index).cloned() else {
+            cx.notify();
+            return;
+        };
+        self.run_subview_verb(verb.id, state, exec, hide_requested, quit_requested, cx);
+    }
+
+    /// The sub-view verbs themselves. Every one drives a real engine
+    /// ([`desktop_exec::toggle_pin_clipboard_item`],
+    /// [`desktop_exec::execute_file_action`], the notes/snippet stores) and
+    /// reports through [`Self::apply_exec_outcome`].
+    fn run_subview_verb(
+        &mut self,
+        id: &str,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::ActiveSubView;
+        match self.active_sub_view() {
+            ActiveSubView::ClipboardHistory => {
+                let kind = self.clipboard_kind;
+                // The row id is cloned out first: the toast path below needs
+                // `&mut self`, so no borrow of `self.desktop` may stay live.
+                let item_id = self.desktop.as_ref().and_then(|desktop| {
+                    let rows =
+                        clipboard_rows_for_kind(&desktop.exec, &desktop.clipboard.query, kind);
+                    rows.get(desktop.clipboard.selection)
+                        .map(|row| row.id.clone())
+                });
+                let Some(item_id) = item_id else {
+                    self.show_desktop_toast(
+                        "No clipboard item selected".to_owned(),
+                        hud::ToastKind::Info,
+                    );
+                    cx.notify();
+                    return;
+                };
+                let outcome = {
+                    let guard = exec.lock().expect("desktop exec lock poisoned");
+                    match id {
+                        "pin" => desktop_exec::toggle_pin_clipboard_item(&item_id, &guard),
+                        "delete" => desktop_exec::delete_clipboard_item(&item_id, &guard),
+                        "clear" => desktop_exec::clear_clipboard_history(&guard),
+                        "plain-paste" => {
+                            let item = desktop_exec::clipboard_store(&guard).and_then(|store| {
+                                store
+                                    .lock()
+                                    .ok()
+                                    .and_then(|store| store.get(&item_id).ok().flatten())
+                            });
+                            match item {
+                                Some(item) => desktop_exec::paste_clipboard_plain_text(
+                                    &item,
+                                    guard.target_hwnd,
+                                    guard.paste_deps(),
+                                ),
+                                None => desktop_exec::ExecOutcome::Failed(
+                                    "this clipboard item is gone".to_owned(),
+                                ),
+                            }
+                        }
+                        other => desktop_exec::ExecOutcome::Failed(format!(
+                            "unknown clipboard action {other:?}"
+                        )),
+                    }
+                };
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
+            ActiveSubView::FileSearch => {
+                let entry = self.desktop.as_mut().and_then(|desktop| {
+                    desktop.files.poll();
+                    desktop.files.selected().cloned()
+                });
+                let Some(entry) = entry else {
+                    self.show_desktop_toast("No file selected".to_owned(), hud::ToastKind::Info);
+                    cx.notify();
+                    return;
+                };
+                let path = entry.path.to_string_lossy().into_owned();
+                let outcome = match id {
+                    "open" => desktop_exec::open_file(&entry),
+                    "reveal" => desktop_exec::execute_file_action("reveal", &path),
+                    "recycle" => desktop_exec::execute_file_action("move-to-bin", &path),
+                    "copy-path" => {
+                        self.copy_action_text(&path, exec);
+                        cx.notify();
+                        return;
+                    }
+                    other => {
+                        desktop_exec::ExecOutcome::Failed(format!("unknown file action {other:?}"))
+                    }
+                };
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
+            ActiveSubView::Notes => {
+                let picked = self.desktop.as_ref().and_then(|desktop| {
+                    let filtered = desktop.notes.filtered();
+                    filtered
+                        .get(desktop.notes.selection)
+                        .map(|note| (*note).clone())
+                });
+                let Some(note) = picked else {
+                    self.show_desktop_toast("No note selected".to_owned(), hud::ToastKind::Info);
+                    cx.notify();
+                    return;
+                };
+                let title = if note.title.is_empty() {
+                    note.file_name.clone()
+                } else {
+                    note.title.clone()
+                };
+                let outcome = match id {
+                    "copy" => {
+                        let guard = exec.lock().expect("desktop exec lock poisoned");
+                        desktop_exec::copy_text_to_clipboard(&note.body, &title, &guard)
+                    }
+                    "delete" => delete_note_file(&note.file_name),
+                    other => {
+                        desktop_exec::ExecOutcome::Failed(format!("unknown note action {other:?}"))
+                    }
+                };
+                if id == "delete" {
+                    if let Some(desktop) = &mut self.desktop {
+                        desktop.notes.reload();
+                    }
+                }
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
+            ActiveSubView::Snippets => {
+                let picked = self.desktop.as_ref().and_then(|desktop| {
+                    let filtered = desktop.snippets.filtered();
+                    filtered.get(desktop.snippets.selection).cloned()
+                });
+                let Some(snippet) = picked else {
+                    self.show_desktop_toast("No snippet selected".to_owned(), hud::ToastKind::Info);
+                    cx.notify();
+                    return;
+                };
+                let outcome = match id {
+                    "copy" => {
+                        let mut context = zug_snip::PlaceholderContext::default();
+                        let expanded = zug_snip::expand_text(&snippet.body, &mut context)
+                            .unwrap_or_else(|_| snippet.body.clone());
+                        let guard = exec.lock().expect("desktop exec lock poisoned");
+                        desktop_exec::copy_text_to_clipboard(&expanded, &snippet.name, &guard)
+                    }
+                    "delete" => delete_snippet_record(&snippet.id),
+                    other => desktop_exec::ExecOutcome::Failed(format!(
+                        "unknown snippet action {other:?}"
+                    )),
+                };
+                if id == "delete" {
+                    if let Some(desktop) = &mut self.desktop {
+                        desktop.snippets.reload();
+                    }
+                }
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
+            ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Steps the Settings row focus (`Tab` / `Shift+Tab` behind Settings).
+    fn step_settings_focus(&mut self, delta: isize) {
+        if let Some(view) = &self.settings {
+            view.state().step_focus(delta);
+        }
+    }
+
+    /// Repaints when the live toast expires, so a finished toast can never
+    /// stay painted (the footer only shows the toast that is still running).
+    fn schedule_toast_expiry_repaint(&mut self, cx: &mut Context<Self>) {
+        let now = self.toast_now_ms();
+        let Some(remaining_ms) = self
+            .toast_manager
+            .current(now)
+            .and_then(|toast| toast.remaining_ms(now))
+        else {
+            return;
+        };
+        if self.toast_repaint_pending {
+            return;
+        }
+        self.toast_repaint_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(remaining_ms.saturating_add(16)))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.toast_repaint_pending = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Clipboard History sub-view keys (DESK-04B, CLIP-04/05).
     ///
     /// Desktop-only: only reached when `sub_view` is
@@ -1111,7 +2135,9 @@ impl LauncherView {
             .as_ref()
             .map(|desktop| desktop.clipboard.query.clone())
             .unwrap_or_default();
-        let rows = clipboard_rows_for(exec, &clip_query);
+        // The same kind-filtered rows the list paints, so `Enter` pastes the
+        // row the user sees (never a row a kind pill has hidden).
+        let rows = clipboard_rows_for_kind(exec, &clip_query, self.clipboard_kind);
         match action {
             DesktopKeyAction::Escape => {
                 self.enter_root();
@@ -1290,20 +2316,34 @@ impl LauncherView {
                     Some(row)
                 });
                 if let Some(row) = picked {
+                    // WINT-09: Enter pastes the glyph into the window the
+                    // launcher was opened over when there is a live target;
+                    // without one it copies, so the picker is never a no-op.
                     let outcome = {
                         let guard = exec.lock().expect("desktop exec lock poisoned");
-                        desktop_exec::copy_text_to_clipboard(
-                            &row.glyph,
-                            &format!("{} {}", row.glyph, row.name),
-                            &guard,
-                        )
+                        match (text_clipboard_item(&row.glyph), guard.target_hwnd) {
+                            (Some(item), Some(hwnd)) if hwnd > 0 => {
+                                desktop_exec::paste_clipboard_item(
+                                    &item,
+                                    Some(hwnd),
+                                    guard.paste_deps(),
+                                )
+                            }
+                            _ => desktop_exec::copy_text_to_clipboard(
+                                &row.glyph,
+                                &format!("{} {}", row.glyph, row.name),
+                                &guard,
+                            ),
+                        }
                     };
                     if let desktop_exec::ExecOutcome::Executed {
                         toast,
                         hide_launcher,
                     } = outcome
                     {
-                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if !toast.is_empty() {
+                            self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        }
                         if hide_launcher {
                             state.close();
                             hide_requested.store(true, Ordering::Relaxed);
@@ -1426,16 +2466,34 @@ impl LauncherView {
                     let mut ctx = zug_snip::PlaceholderContext::default();
                     let expanded = zug_snip::expand_text(&snippet.body, &mut ctx)
                         .unwrap_or_else(|_| snippet.body.clone());
+                    // SNIP-03: Enter pastes the expanded snippet into the
+                    // window the launcher was opened over when there is a live
+                    // target; without one it stays a copy.
                     let outcome = {
                         let guard = exec.lock().expect("desktop exec lock poisoned");
-                        desktop_exec::copy_text_to_clipboard(&expanded, &snippet.name, &guard)
+                        match (text_clipboard_item(&expanded), guard.target_hwnd) {
+                            (Some(item), Some(hwnd)) if hwnd > 0 => {
+                                desktop_exec::paste_clipboard_item(
+                                    &item,
+                                    Some(hwnd),
+                                    guard.paste_deps(),
+                                )
+                            }
+                            _ => desktop_exec::copy_text_to_clipboard(
+                                &expanded,
+                                &snippet.name,
+                                &guard,
+                            ),
+                        }
                     };
                     if let desktop_exec::ExecOutcome::Executed {
                         toast,
                         hide_launcher,
                     } = outcome
                     {
-                        self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        if !toast.is_empty() {
+                            self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        }
                         if hide_launcher {
                             state.close();
                             hide_requested.store(true, Ordering::Relaxed);
@@ -1511,6 +2569,7 @@ impl LauncherView {
             }
             self.settings_open = false;
             self.action_selection = 0;
+            self.clear_panel_menus();
             state.close();
             hide_requested.store(true, Ordering::Relaxed);
             cx.notify();
@@ -1525,6 +2584,111 @@ impl LauncherView {
             self.open_settings_route();
             cx.notify();
             return;
+        }
+        // An open Action Panel sub-menu level (`Copy ›`) owns the arrows,
+        // Enter and Esc even though the parent panel is closed: Enter runs
+        // the highlighted child, Esc returns to the parent level.
+        if self.action_submenu.is_some() {
+            match &action {
+                DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                    if let Some(submenu) = self.action_submenu.as_mut() {
+                        submenu.selection = submenu.selection.saturating_sub(1);
+                    }
+                    cx.notify();
+                }
+                DesktopKeyAction::Down => {
+                    if let Some(submenu) = self.action_submenu.as_mut() {
+                        submenu.selection = (submenu.selection + 1)
+                            .min(submenu.children.len().saturating_sub(1));
+                    }
+                    cx.notify();
+                }
+                DesktopKeyAction::Activate => {
+                    let snapshot = state.snapshot();
+                    self.execute_selected_action(
+                        &snapshot,
+                        &state,
+                        &exec,
+                        &hide_requested,
+                        &quit_requested,
+                        &quick_ai,
+                        cx,
+                    );
+                }
+                DesktopKeyAction::Escape => {
+                    // Back to the parent level: reopen the panel with the
+                    // parent row highlighted.
+                    let parent_id = self
+                        .action_submenu
+                        .take()
+                        .map(|submenu| submenu.parent_id)
+                        .unwrap_or_default();
+                    let parent_snapshot = state.snapshot();
+                    let _ = state.press_key("ctrl+k");
+                    let actions = ui_actions::actions_for_snapshot_filtered(&parent_snapshot, "");
+                    self.action_selection = actions
+                        .iter()
+                        .position(|candidate| candidate.id == parent_id)
+                        .unwrap_or(0);
+                    self.action_query.clear();
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The `Ctrl+K` panel of a sub-view owns the arrows, Enter and Esc
+        // while it is open (`desktop-subview-verb:<idx>` runs a verb).
+        if self.subview_menu.is_some() {
+            let activate = matches!(action, DesktopKeyAction::Activate);
+            let escape = matches!(action, DesktopKeyAction::Escape);
+            if let Some(menu) = self.subview_menu.as_mut() {
+                match &action {
+                    DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                        menu.selection = menu.selection.saturating_sub(1);
+                    }
+                    DesktopKeyAction::Down => {
+                        menu.selection =
+                            (menu.selection + 1).min(menu.verbs.len().saturating_sub(1));
+                    }
+                    _ => {}
+                }
+            }
+            if escape {
+                self.subview_menu = None;
+                cx.notify();
+                return;
+            }
+            if activate {
+                let index = self.subview_menu.as_ref().map(|menu| menu.selection).unwrap_or(0);
+                self.execute_subview_verb(
+                    index,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    cx,
+                );
+                return;
+            }
+            cx.notify();
+            return;
+        }
+        // `Ctrl+K` inside a sub-view opens *that view's* Action Panel
+        // (clipboard pin/delete/plain-paste/clear, file reveal/recycle/
+        // copy-path, note and snippet copy/delete) instead of doing nothing.
+        if matches!(action, DesktopKeyAction::ToggleActions) && !self.settings_open {
+            let has_view_menu = matches!(
+                self.active_sub_view(),
+                desktop_shell::ActiveSubView::ClipboardHistory
+                    | desktop_shell::ActiveSubView::FileSearch
+                    | desktop_shell::ActiveSubView::Notes
+                    | desktop_shell::ActiveSubView::Snippets
+            );
+            if has_view_menu {
+                self.open_subview_menu(cx);
+                return;
+            }
         }
         // DESK-03: inline Quick AI owns keys while active. Typing edits
         // the prompt, Backspace deletes, Enter dispatches async, and
@@ -1661,6 +2825,13 @@ impl LauncherView {
         let snapshot = state.snapshot();
         match action {
             DesktopKeyAction::QuickAi => {
+                if self.settings_open {
+                    // Settings is a full window over the shell: Tab moves the
+                    // Settings row focus instead of opening Quick AI behind it.
+                    self.step_settings_focus(1);
+                    cx.notify();
+                    return;
+                }
                 quick_ai
                     .lock()
                     .expect("quick ai lock poisoned")
@@ -1695,6 +2866,12 @@ impl LauncherView {
             }
             DesktopKeyAction::Activate => {
                 if self.settings_open {
+                    // Enter activates the keyboard-focused Settings row: the
+                    // toggle flips, the choice pill cycles, the percentage
+                    // steps, or a search hit jumps to its page.
+                    if let Some(view) = &self.settings {
+                        let _ = view.state().activate_focused();
+                    }
                     cx.notify();
                     return;
                 }
@@ -1751,7 +2928,13 @@ impl LauncherView {
             DesktopKeyAction::Up | DesktopKeyAction::Down | DesktopKeyAction::ShiftTab => {
                 if self.settings_open {
                     match action {
-                        DesktopKeyAction::Up | DesktopKeyAction::ShiftTab => {
+                        // Tab / Shift+Tab walk the page's rows; Up/Down keep
+                        // switching the sidebar page (the Raycast muscle
+                        // memory for a settings rail).
+                        DesktopKeyAction::ShiftTab => {
+                            self.step_settings_focus(-1);
+                        }
+                        DesktopKeyAction::Up => {
                             self.cycle_settings_page(false);
                         }
                         DesktopKeyAction::Down => {
@@ -1793,6 +2976,7 @@ impl LauncherView {
                 // highlight on the primary action and clears any prior filter.
                 self.action_selection = 0;
                 self.action_query.clear();
+                self.action_submenu = None;
                 cx.notify();
             }
             DesktopKeyAction::OpenSettings => {
@@ -1943,6 +3127,12 @@ impl Render for LauncherView {
             self.opened_at = None;
             self.view_transition_at = None;
             self.actions_opened_at = None;
+            self.action_submenu = None;
+            self.subview_menu = None;
+            self.pending_confirm = None;
+            // A click queued for the closed window must not fire on reopen.
+            desktop_shell::clear_ui_actions();
+            let _ = take_desktop_actions();
             ui_actions::set_open_progress(1.0);
             return root;
         }
@@ -1951,6 +3141,9 @@ impl Render for LauncherView {
         }
         self.last_visible = true;
         self.sync_shell_state(&snapshot, window);
+        // Clicks queued by `ui_root` / `ui_actions` / `ui_subviews` run here,
+        // through the same methods the keyboard uses.
+        self.pump_desktop_actions(&snapshot, cx);
         let current_view_tag: u8 = if let Some(desktop) = &self.desktop {
             if desktop
                 .quick_ai
@@ -1981,22 +3174,38 @@ impl Render for LauncherView {
         self.last_view_tag = current_view_tag;
 
         // Compute smooth cubic ease-out open & view transition progress (0% idle GPU once settled).
-        let open_ms = Tokens::get().motion.open_ms.max(1) as f32;
+        //
+        // Both curves are the `[motion]` token curves themselves
+        // ([`animations::open_alpha`] / [`animations::open_scale`]): the fade is
+        // the alpha GPUI can paint directly, and because gpui 0.2.2 has no
+        // `div` transform, the 0.98 → 1.0 scale is applied as the same eased
+        // inset glide (`open_scale_from` → 6 px at t=0, 0 px at t=1). Reduced
+        // motion (the in-app flag or Windows client-area animations off) snaps
+        // both to their settled values, which is why `animate` gates the clock.
+        let open_elapsed_ms = self
+            .opened_at
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(u64::MAX);
         let open_eased = if animate {
-            if let Some(started) = self.opened_at {
-                let t = (started.elapsed().as_secs_f32() * 1000.0 / open_ms).clamp(0.0, 1.0);
-                if t < 1.0 {
-                    window.request_animation_frame();
-                } else {
-                    self.opened_at = None;
-                }
-                1.0 - (1.0 - t).powi(3)
+            let alpha = animations::open_alpha(open_elapsed_ms);
+            if alpha < 1.0 {
+                window.request_animation_frame();
             } else {
-                1.0
+                self.opened_at = None;
             }
+            alpha
+        } else {
+            self.opened_at = None;
+            1.0
+        };
+        let open_scale_now = if animate {
+            animations::open_scale(open_elapsed_ms)
         } else {
             1.0
         };
+        let scale_span = (1.0 - animations::open_scale_from()).max(f32::EPSILON);
+        // The glide is the scale curve expressed in pixels: 6 px at t = 0.
+        let open_glide = ((1.0 - open_scale_now) / scale_span) * 6.0;
         let view_eased = if animate {
             if let Some(started) = self.view_transition_at {
                 let t = (started.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
@@ -2012,19 +3221,17 @@ impl Render for LauncherView {
         } else {
             1.0
         };
-        let root = if animate && open_eased < 1.0 {
-            root.opacity(open_eased)
+        let root = if animate && (open_eased < 1.0 || open_glide > 0.0) {
+            root.opacity(open_eased).mt(px(open_glide))
         } else {
             root
         };
         let wrap_content = |child: gpui::AnyElement| -> gpui::AnyElement {
             if animate && (open_eased < 1.0 || view_eased < 1.0) {
                 let alpha = (0.45 + 0.55 * view_eased).min(1.0);
-                let glide = (1.0 - open_eased) * 4.0;
                 gpui::div()
                     .size_full()
                     .opacity(alpha)
-                    .mt(px(glide))
                     .child(child)
                     .into_any_element()
             } else {
@@ -2055,15 +3262,32 @@ impl Render for LauncherView {
         }
         // DESK-04B: Clipboard History / File Search replace the shell
         // while active (desktop-only, like Quick AI above).
+        //
+        // The floating panel cards (a `Ctrl+K` sub-view panel) ride on top of
+        // whichever surface is active, so they are cloned out before the
+        // mutable borrow of the desktop shell below.
+        let submenu_card = self.action_submenu.clone();
+        let subview_card = self.subview_menu.clone();
         if let Some(desktop) = &mut self.desktop {
             match desktop.sub_view {
                 desktop_shell::ActiveSubView::ClipboardHistory => {
-                    let rows = clipboard_rows_for(&desktop.exec, &desktop.clipboard.query);
+                    // CLIP-04: the kind pills (`desktop-clip-filter:<kind>`)
+                    // are part of the row query, so the selection can never
+                    // point at a row the filter hides.
+                    let rows = clipboard_rows_for_kind(
+                        &desktop.exec,
+                        &desktop.clipboard.query,
+                        self.clipboard_kind,
+                    );
                     let query = desktop.clipboard.query.clone();
                     let selection = desktop.clipboard.selection;
-                    return root.child(wrap_content(
-                        clipboard_shell(rows, &query, selection).into_any_element(),
-                    ));
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            clipboard_shell(rows, &query, selection).into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
                 }
                 desktop_shell::ActiveSubView::FileSearch => {
                     // FILE-01..10: the hits arrive from a background
@@ -2079,33 +3303,49 @@ impl Render for LauncherView {
                     let query = desktop.files.query.clone();
                     let selection = desktop.files.selection;
                     let pending = desktop.files.pending();
-                    return root.child(wrap_content(
-                        file_shell(hits, &query, selection, pending).into_any_element(),
-                    ));
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            file_shell(hits, &query, selection, pending).into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
                 }
                 desktop_shell::ActiveSubView::EmojiPicker => {
                     let rows = desktop.emoji.rows();
                     let query = desktop.emoji.query.clone();
                     let selection = desktop.emoji.selection;
-                    return root.child(wrap_content(
-                        emoji_shell(&rows, &query, selection).into_any_element(),
-                    ));
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            emoji_shell(&rows, &query, selection).into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
                 }
                 desktop_shell::ActiveSubView::Notes => {
                     let filtered = desktop.notes.filtered();
                     let query = desktop.notes.query.clone();
                     let selection = desktop.notes.selection;
-                    return root.child(wrap_content(
-                        notes_shell(&filtered, &query, selection).into_any_element(),
-                    ));
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            notes_shell(&filtered, &query, selection).into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
                 }
                 desktop_shell::ActiveSubView::Snippets => {
                     let filtered = desktop.snippets.filtered();
                     let query = desktop.snippets.query.clone();
                     let selection = desktop.snippets.selection;
-                    return root.child(wrap_content(
-                        snippets_shell(&filtered, &query, selection).into_any_element(),
-                    ));
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            snippets_shell(&filtered, &query, selection).into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
                 }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
             }
@@ -2126,6 +3366,10 @@ impl Render for LauncherView {
             window.request_animation_frame();
         }
         if compact && !snapshot.actions_open {
+            // The bar-only surface has no room for a floating panel: close any
+            // open level so the next expansion never resurrects it.
+            self.action_submenu = None;
+            self.subview_menu = None;
             return root.child(wrap_content(compact_shell(&snapshot).into_any_element()));
         }
         // CORE-07: the footer shows the live toast only. An expired toast
@@ -2138,6 +3382,9 @@ impl Render for LauncherView {
                 .map(|toast| toast.title.clone())
                 .unwrap_or_default()
         };
+        // A toast that expires between frames would otherwise stay painted
+        // until the next input: repaint exactly when it runs out.
+        self.schedule_toast_expiry_repaint(cx);
         let desktop_state = self
             .desktop
             .as_ref()
@@ -2180,10 +3427,422 @@ impl Render for LauncherView {
         ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
         ui_actions::set_action_query(&self.action_query);
-        root.child(wrap_content(
-            root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
-        ))
+        with_menu_cards(
+            root.child(wrap_content(
+                root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
+            )),
+            submenu_card.as_ref(),
+            subview_card.as_ref(),
+        )
     }
+}
+
+// ── Action Panel / sub-view menu plumbing ──────────────────────────
+
+/// The selected row as a catalog item, so an Action Panel verb can read the
+/// real `path` / `exe` behind it.
+///
+/// The desktop catalog is the source of truth; a fixture row (legacy lab,
+/// tests) falls back to a kind-only item built from its tag.
+fn selected_row_item(
+    snapshot: &StateSnapshot,
+    exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+) -> Option<zug_search::SearchItem> {
+    let row = snapshot.rows.get(snapshot.selection)?;
+    let catalog_item = {
+        let guard = exec.lock().expect("desktop exec lock poisoned");
+        guard
+            .catalog
+            .items()
+            .iter()
+            .find(|item| item.id == row.id)
+            .cloned()
+    };
+    Some(catalog_item.unwrap_or_else(|| {
+        zug_search::SearchItem::new(
+            row.id.clone(),
+            row.title.clone(),
+            search::kind_for_tag(&row.tag),
+        )
+        .subtitle(row.subtitle.clone())
+    }))
+}
+
+/// `query` re-targeted to `target` (`100 eur` → `100 eur in USD`) and
+/// formatted by the calculator's own currency engine.
+///
+/// Pure, so the `Convert To… ›` verbs are unit-testable without touching the
+/// clipboard.
+fn converted_copy_text(query: &str, target: &str) -> Option<String> {
+    if target.is_empty() {
+        return None;
+    }
+    // Drop an existing `in …` / `to …` clause so re-targeting never builds
+    // `100 eur in usd in gbp`.
+    let base: String = query
+        .split_whitespace()
+        .take_while(|word| !word.eq_ignore_ascii_case("in") && !word.eq_ignore_ascii_case("to"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if base.is_empty() {
+        return None;
+    }
+    let rewritten = format!("{base} in {target}");
+    zug_calc::currency::convert_query(&rewritten, zug_calc::currency::bundled_rates())
+        .map(|result| result.copy_text)
+}
+
+/// Clipboard History rows for `query` + `kind`, built from the live store.
+///
+/// The same shape [`desktop_shell::clipboard_rows`] produces, but with the
+/// kind pills' filter applied — so `desktop-clip-filter:<kind>` changes what
+/// the list (and therefore the selection) actually contains.
+fn clipboard_rows_for_kind(
+    exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+    query: &str,
+    kind: zug_clip::view::KindFilter,
+) -> Vec<desktop_shell::ClipboardRow> {
+    let store = {
+        let guard = exec.lock().expect("desktop exec lock poisoned");
+        desktop_exec::clipboard_store(&guard)
+    };
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let store = store.lock().unwrap_or_else(|error| error.into_inner());
+    let items = store.list_recent(200).unwrap_or_default();
+    let filter = zug_clip::view::HistoryQuery {
+        search: query.to_owned(),
+        kind,
+        source_app: None,
+    };
+    zug_clip::view::filter_history(&items, &filter)
+        .into_iter()
+        .map(|item| desktop_shell::ClipboardRow {
+            id: item.id.clone(),
+            title: item.display_title(),
+            subtitle: format!("{} | {}", item.source_app, item.kind.label()),
+            captured_at_ms: item.captured_at_ms,
+        })
+        .collect()
+}
+
+/// Verbs of the Clipboard History `Ctrl+K` panel (CLIP-04/05/08).
+fn clipboard_menu_verbs() -> Vec<SubViewVerb> {
+    vec![
+        SubViewVerb {
+            id: "pin",
+            title: "Pin / Unpin",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "plain-paste",
+            title: "Paste as Plain Text",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "delete",
+            title: "Delete from History",
+            destructive: true,
+        },
+        SubViewVerb {
+            id: "clear",
+            title: "Clear History (pinned kept)",
+            destructive: true,
+        },
+    ]
+}
+
+/// Verbs of the File Search `Ctrl+K` panel (FILE-01..10).
+fn file_menu_verbs() -> Vec<SubViewVerb> {
+    vec![
+        SubViewVerb {
+            id: "open",
+            title: "Open",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "reveal",
+            title: "Reveal in Explorer",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "copy-path",
+            title: "Copy Path",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "recycle",
+            title: "Move to Recycle Bin",
+            destructive: true,
+        },
+    ]
+}
+
+/// Verbs of the Notes `Ctrl+K` panel (WINT-13).
+fn notes_menu_verbs() -> Vec<SubViewVerb> {
+    vec![
+        SubViewVerb {
+            id: "copy",
+            title: "Copy Note",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "delete",
+            title: "Delete Note",
+            destructive: true,
+        },
+    ]
+}
+
+/// Verbs of the Snippets `Ctrl+K` panel (SNIP-03).
+fn snippets_menu_verbs() -> Vec<SubViewVerb> {
+    vec![
+        SubViewVerb {
+            id: "copy",
+            title: "Copy Snippet",
+            destructive: false,
+        },
+        SubViewVerb {
+            id: "delete",
+            title: "Delete Snippet",
+            destructive: true,
+        },
+    ]
+}
+
+/// A one-format `CF_UNICODETEXT` clipboard item for text Zug owns (an emoji
+/// glyph, an expanded snippet), so [`desktop_exec::paste_clipboard_item`]
+/// can paste it into the previous window.
+fn text_clipboard_item(text: &str) -> Option<zug_clip::ClipboardItem> {
+    let mut data: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    data.extend_from_slice(&[0, 0]);
+    zug_clip::build_item(
+        vec![zug_clip::FormatBlob::new(
+            zug_clip::item::FORMAT_UNICODE_TEXT,
+            data,
+        )],
+        "Zug",
+        0,
+    )
+}
+
+/// Notes folder (`%LOCALAPPDATA%\Zug\notes`), the one `NotesViewState` reads.
+fn notes_folder() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())?;
+    Some(std::path::PathBuf::from(local).join("Zug").join("notes"))
+}
+
+/// Deletes one Markdown note (dry-run gated) and reports the outcome.
+fn delete_note_file(file_name: &str) -> desktop_exec::ExecOutcome {
+    let Some(folder) = notes_folder() else {
+        return desktop_exec::ExecOutcome::Failed("notes folder is unavailable".to_owned());
+    };
+    if zug_platform::skip_if_dry_run(
+        "delete-note",
+        format!("file={file_name:?} dir={}", folder.display()),
+    ) {
+        return desktop_exec::ExecOutcome::Executed {
+            toast: format!("Dry run: Deleted {file_name}"),
+            hide_launcher: false,
+        };
+    }
+    let mut store = zug_win::notes::NoteStore::new(folder.to_string_lossy());
+    if store.delete(file_name) {
+        desktop_exec::ExecOutcome::Executed {
+            toast: format!("Deleted {file_name}"),
+            hide_launcher: false,
+        }
+    } else {
+        desktop_exec::ExecOutcome::Failed(format!("could not delete {file_name}"))
+    }
+}
+
+/// Deletes one snippet from `snippets.db` (dry-run gated) and reports it.
+fn delete_snippet_record(id: &str) -> desktop_exec::ExecOutcome {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) else {
+        return desktop_exec::ExecOutcome::Failed("snippets folder is unavailable".to_owned());
+    };
+    let path = std::path::PathBuf::from(local)
+        .join("Zug")
+        .join("snippets.db");
+    if zug_platform::skip_if_dry_run("delete-snippet", format!("id={id:?} db={}", path.display())) {
+        return desktop_exec::ExecOutcome::Executed {
+            toast: format!("Dry run: Deleted snippet {id}"),
+            hide_launcher: false,
+        };
+    }
+    match zug_snip::SnippetStore::open(&path) {
+        Ok(store) => match store.delete(id) {
+            Ok(true) => desktop_exec::ExecOutcome::Executed {
+                toast: format!("Deleted snippet {id}"),
+                hide_launcher: false,
+            },
+            Ok(false) => desktop_exec::ExecOutcome::Failed("snippet is already gone".to_owned()),
+            Err(err) => desktop_exec::ExecOutcome::Failed(format!("delete failed: {err}")),
+        },
+        Err(err) => desktop_exec::ExecOutcome::Failed(format!("snippets.db is unavailable: {err}")),
+    }
+}
+
+/// One floating card of verbs in the Action Panel's own slot (bottom-right).
+///
+/// Used for two surfaces that share the same look: an Action Panel sub-menu
+/// level (`Copy ›` → Copy Name / Copy Exe) and a sub-view's `Ctrl+K` panel
+/// (Clipboard / File Search / Notes / Snippets). Rows are real hit targets:
+/// a click queues `action_prefix<index>` through [`desktop_action`], the same
+/// dispatcher the keyboard uses.
+fn floating_menu_card(
+    title: &str,
+    rows: &[(String, bool)],
+    selected: usize,
+    id_prefix: &'static str,
+    action_prefix: &'static str,
+) -> gpui::Div {
+    let palette = zug_ui::active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let mut card = gpui::div()
+        .absolute()
+        .bottom(px(layout.footer_height + layout.spacing[1]))
+        .right(px(layout.spacing[2]))
+        .w(px(320.0))
+        .flex()
+        .flex_col()
+        .rounded(px(tokens.radii.modal))
+        .bg(gpui_color(palette.card))
+        .border(px(glass::hairline_thickness()))
+        .border_color(gpui_color(palette.border))
+        .overflow_hidden()
+        .child(
+            gpui::div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(layout.spacing[2]))
+                .px(px(layout.spacing[2]))
+                .py(px(layout.spacing[1]))
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(13.0))
+                        .font_weight(gpui::FontWeight(600.0))
+                        .text_color(gpui_color(palette.ink))
+                        .truncate()
+                        .child(title.to_owned()),
+                )
+                .child(
+                    gpui::div()
+                        .flex_shrink_0()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_weight(gpui::FontWeight(500.0))
+                        .text_color(gpui_color(palette.muted))
+                        .child("Actions"),
+                ),
+        )
+        .child(
+            gpui::div()
+                .h(px(glass::hairline_thickness()))
+                .bg(gpui_color(palette.divider)),
+        );
+    for (index, (label, destructive)) in rows.iter().enumerate() {
+        let is_selected = index == selected;
+        let text_color = if *destructive {
+            palette.danger
+        } else {
+            palette.ink
+        };
+        let mut row = gpui::div()
+            .id((id_prefix, index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(layout.spacing[1]))
+            .h(px(28.0))
+            .mx(px(layout.spacing[1]))
+            .px(px(layout.spacing[1]))
+            .rounded(px(tokens.radii.card))
+            .font_family(tokens.type_.family.clone())
+            .text_size(px(12.5))
+            .font_weight(gpui::FontWeight(500.0))
+            .text_color(gpui_color(text_color))
+            .child(
+                gpui::div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(label.clone()),
+            );
+        row = if is_selected {
+            row.bg(gpui_color(palette.accent_soft))
+        } else {
+            row.hover(|state| state.bg(gpui_color(palette.row_hover)))
+        };
+        let token = format!("{action_prefix}{index}");
+        use gpui::StatefulInteractiveElement as _;
+        card = card.child(row.on_click(move |_, window, _| {
+            desktop_action(window, token.clone());
+        }));
+    }
+    card.child(
+        gpui::div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(layout.spacing[2]))
+            .px(px(layout.spacing[2]))
+            .py(px(layout.spacing[1]))
+            .font_family(tokens.type_.family.clone())
+            .text_size(px(tokens.type_.type_tag.size))
+            .font_weight(gpui::FontWeight(500.0))
+            .text_color(gpui_color(palette.muted))
+            .child("Enter to run")
+            .child("Esc to go back"),
+    )
+}
+
+/// Appends the floating panel cards (an Action Panel sub-menu level and/or a
+/// sub-view `Ctrl+K` panel) on top of `container`, so every surface — root,
+/// Clipboard, Files, Emoji, Notes, Snippets — can show them.
+fn with_menu_cards(
+    container: gpui::Div,
+    submenu: Option<&ActionSubmenu>,
+    menu: Option<&SubViewMenu>,
+) -> gpui::Div {
+    let mut container = container;
+    if let Some(submenu) = submenu {
+        let rows: Vec<(String, bool)> = submenu
+            .children
+            .iter()
+            .map(|child| (child.title.clone(), ui_actions::is_destructive_action(child)))
+            .collect();
+        container = container.child(floating_menu_card(
+            &submenu.parent_title,
+            &rows,
+            submenu.selection,
+            "action-submenu-row",
+            "desktop-panel-exec-child:",
+        ));
+    }
+    if let Some(menu) = menu {
+        let rows: Vec<(String, bool)> = menu
+            .verbs
+            .iter()
+            .map(|verb| (verb.title.to_owned(), verb.destructive))
+            .collect();
+        container = container.child(floating_menu_card(
+            &menu.title,
+            &rows,
+            menu.selection,
+            "subview-menu-row",
+            "desktop-subview-verb:",
+        ));
+    }
+    container
 }
 
 /// Leaves inline Quick AI, if it is active. Sub-view switches go
@@ -2700,6 +4359,109 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&config_dir);
         zug_platform::set_lab_mode(prior_flag);
+    }
+
+    #[test]
+    fn compact_clip_height_accepts_the_launcher_view_and_ignores_the_action_panel() {
+        // CORE-07: the snapshot view reads `launcher` (not `root`), which is
+        // why the compact clip used to never apply. It must clip the bar only,
+        // and never while the Action Panel / Settings covers the window.
+        let state = Arc::new(LabAppState::new());
+        let mut view = LauncherView::with_app_state(Arc::clone(&state));
+        view.window_mode = window_mode::WindowModeConfig::compact();
+        state.open();
+        assert_eq!(state.snapshot().view, "launcher");
+        assert!(
+            view.visible_clip_height().is_some(),
+            "a compact launcher with an empty query clips to the bar"
+        );
+        state.press_key("ctrl+k").expect("open the action panel");
+        assert_eq!(
+            view.visible_clip_height(),
+            None,
+            "the Action Panel hangs below the bar: keep the full window live"
+        );
+        state.press_key("ctrl+k").expect("close the action panel");
+        state.type_text("hdr").expect("type a query");
+        assert_eq!(
+            view.visible_clip_height(),
+            None,
+            "a typed query expands the list, so nothing is clipped"
+        );
+        view.settings_open = true;
+        assert_eq!(view.visible_clip_height(), None, "Settings owns the window");
+    }
+
+    #[test]
+    fn compact_mode_starts_without_forcing_the_favorites_strip() {
+        let view = LauncherView::with_config(true, false);
+        assert_eq!(view.window_mode.mode, window_mode::WindowMode::Compact);
+        assert!(
+            !view.show_favorites_in_compact(),
+            "Show Favorites in Compact Mode is opt-in, never forced"
+        );
+        let mut view = view;
+        view.set_show_favorites_in_compact(true);
+        assert!(view.show_favorites_in_compact());
+        view.refresh_window_mode(true);
+        assert!(
+            view.show_favorites_in_compact(),
+            "a config reload keeps the strip choice"
+        );
+        view.refresh_window_mode(false);
+        assert_eq!(view.window_mode.mode, window_mode::WindowMode::Expanded);
+    }
+
+    #[test]
+    fn convert_to_verbs_re_target_the_calculator_query() {
+        // `Convert To… ›` copies the same amount in another currency.
+        let eur = converted_copy_text("100 usd", "EUR").expect("bundled rates convert usd");
+        assert!(eur.contains('\u{20AC}') || eur.contains("EUR"), "{eur}");
+        // Re-targeting an existing clause never builds `… in usd in gbp`.
+        assert_eq!(
+            converted_copy_text("100 usd in gbp", "EUR"),
+            converted_copy_text("100 usd", "EUR")
+        );
+        assert_eq!(converted_copy_text("", "EUR"), None);
+        assert_eq!(converted_copy_text("100 usd", ""), None);
+    }
+
+    #[test]
+    fn sub_view_menus_offer_real_verbs() {
+        assert!(clipboard_menu_verbs().iter().any(|verb| verb.id == "pin"));
+        assert!(clipboard_menu_verbs().iter().any(|verb| verb.id == "clear"));
+        assert!(file_menu_verbs().iter().any(|verb| verb.id == "recycle"));
+        assert!(notes_menu_verbs().iter().any(|verb| verb.id == "delete"));
+        assert!(snippets_menu_verbs()
+            .iter()
+            .any(|verb| verb.id == "copy"));
+        // A destructive verb paints in the danger colour, never silently.
+        assert!(clipboard_menu_verbs()
+            .iter()
+            .any(|verb| verb.id == "delete" && verb.destructive));
+    }
+
+    #[test]
+    fn floating_cards_paint_a_submenu_level_and_a_subview_menu() {
+        use zug_search::actions::{ActionItem, ActionSlot};
+        let submenu = ActionSubmenu {
+            parent_id: "copy".to_owned(),
+            parent_title: "Copy".to_owned(),
+            children: vec![
+                ActionItem::new("copy-name", "Copy Name", ActionSlot::Secondary),
+                ActionItem::new("copy-exe", "Copy Exe Name", ActionSlot::Secondary),
+            ],
+            selection: 1,
+        };
+        let menu = SubViewMenu {
+            title: "Clipboard item".to_owned(),
+            verbs: clipboard_menu_verbs(),
+            selection: 0,
+        };
+        // Building the cards touches every palette/token lookup they use; a
+        // panic or a missing token is a render bug.
+        let _ = with_menu_cards(gpui::div(), Some(&submenu), Some(&menu)).into_any_element();
+        let _ = with_menu_cards(gpui::div(), None, None).into_any_element();
     }
 
     #[test]
