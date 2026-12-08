@@ -887,6 +887,13 @@ pub fn open_browser_entry(entry: &BrowserEntry) -> io::Result<()> {
             "browser entry has no URL",
         ));
     }
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "browser entry URL must use http:// or https://",
+        ));
+    }
     zug_platform::run_system_command(url, "")
 }
 

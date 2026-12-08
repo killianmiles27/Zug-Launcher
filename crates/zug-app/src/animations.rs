@@ -634,11 +634,11 @@ impl LiveMotion {
         self.rim = animate.then_some(now_ms);
     }
 
-    /// A close was requested. Returns `true` when the 80 ms glide now owns
-    /// the hide (the caller must **not** clear state or set the hide flag
-    /// yet — see [`MotionFrame::close_finished`]); `false` means close
-    /// immediately, exactly as before (lab, reduced motion, or a close
-    /// already in flight).
+    /// A close was requested. Returns `true` when the 80 ms glide owns the
+    /// hide (either newly started or already in flight — the caller must
+    /// **not** clear state or set the hide flag yet; see
+    /// [`MotionFrame::close_finished`]); `false` means close immediately
+    /// (lab or reduced motion).
     pub fn begin_close(&mut self, now_ms: u64, animate: bool) -> bool {
         if !animate {
             self.close = None;

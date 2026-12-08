@@ -1,6 +1,12 @@
 # Current Progress State
 
-- **Updated:** 2026-12-07
+- **Updated:** 2026-12-08
+- **Raycast Parity, Animations, Extensions, Virtualization & Refactor (`feat/raycast-parity-polish-refactor`):**
+  - **Wave 1 — Live Motion (`b9e7b78`):** Wired `SelectionAnimator` (sliding spring selection pill), `HeightAnimator` (compact ↔ expanded spring height + staggered list fade), 80 ms close fade/glide with safe mid-close reopen cancel, and 450 ms specular rim sweep (zero static strip, zero idle frames, lab/reduced-motion instant snap).
+  - **Wave 2a — Core Bridges (`5ecbcaa`):** Added `zug-ext` to `zug-app`, built `shell/ext_runtime.rs` (WASM extensions + Script Commands bridge), `shell/indexer_client.rs` (live `zug-indexer` MFT+USN named-pipe client with cooldown & in-process fallback), and `views/virtual_list.rs` (O(visible) windowed list renderer).
+  - **Wave 3 — Built-in Views & Wiring (`0a092c5`, `577ba39`, `68e68ff`):** Built and mounted Standalone AI Chat, AI Commands / Quick Fix, Floating Notes, Translator, Calendar, Focus Sessions, Dictation, Browser Tabs/Bookmarks/History (with `http://`/`https://` allowlist), Games Launcher, Screenshots OCR, File Quick Look (`Ctrl+Y`), Drag Files Out, virtualized sub-view lists, and live Settings Extensions summary.
+  - **Wave 4 — Refactor (`bd43cd3`):** Reorganized 33 flat modules in `crates/zug-app/src/` into `views/`, `shell/`, and `platform/` with `SubViewMeta` trait and backward-compatible re-exports in `lib.rs`.
+  - **Wave 5 — Verified (`2026-12-08`):** `RUST_TEST_THREADS=1 cargo xtask check` (`fmt`, `clippy -D warnings`, workspace tests including 613 `zug-app` lib tests, `spec check`, `perf` 0.020 ms, 170/170 `lab-selftest`, `ui-lint` clean), `cargo build --release -p zug-app` (`target/release/zug.exe`, 36.4 MiB), plus cross-family Diff Verifier (`claude-sonnet`, PASS WITH NOTES) and Visual QA Critic (`claude-sonnet`, 7/8 PASS).
 - **CORE-08 follow-up (2026-12-07):** Removed the separate blue top strip from the expanded launcher on `feat/core-08-clean-top-edge`. Dark and light CORE-08 lab scenarios passed and the frame comparison isolated the change to the former strip.
 - **Current phase:** Blue Raycast Overhaul (`feat/blue-raycast-overhaul` merged to `main`) — Zug Midnight Blue (dark default) + Zug Crisp Ice (light), first-launch placement & DPI fixes, Action Panel inline search, Settings overhaul, sub-views upgrade, and 29 official Raycast HQ reference screenshots (`OVERHAUL.md`).
 - **Recent work (2026-12-06):**
