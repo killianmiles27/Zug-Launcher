@@ -71,7 +71,7 @@ use zug_ui::{Rgba, Tokens};
 
 pub use desktop_shell::{map_key_down, DesktopKeyAction};
 use ui_quick_ai::quick_ai_shell;
-use ui_root::{compact_shell_with_favorites, root_shell};
+use ui_root::{compact_shell_with_favorites, root_shell_motion};
 use ui_subviews::{
     clipboard_shell_interactive, emoji_shell_interactive, file_shell_interactive,
     notes_shell_interactive, snippets_shell_interactive, window_switcher_view,
@@ -281,6 +281,21 @@ pub struct LauncherView {
     toast_manager: hud::ToastManager,
     /// Wall-clock origin for `ToastManager` virtual times.
     started: Instant,
+    /// Origin of [`Self::motion_now_ms`]: the clock every live-motion frame is
+    /// advanced to. `animations` never reads the wall clock itself, it only
+    /// takes the `now_ms` this origin produces.
+    motion_origin: Instant,
+    /// The desktop shell's live-motion clocks (CORE-09): the close glide, the
+    /// compact ↔ expanded travel, the selection slide and the open rim sweep.
+    /// One [`animations::LiveMotion::frame`] call per render advances them, and
+    /// lab / reduced motion advance it with `animate == false`, which snaps
+    /// every clock to its settled value.
+    motion: animations::LiveMotion,
+    /// Scroll handle the root list tracks, so arrowing past the visible rows
+    /// reveals the selection. Owned by the view (instead of `ui_root`'s
+    /// thread-local) because the motion-aware shell paints from it: the same
+    /// handle then survives across the animated frames.
+    root_scroll: gpui::ScrollHandle,
     /// Window mode from `config.toml` (`compact_mode`).
     window_mode: window_mode::WindowModeConfig,
     /// In-app `reduce_motion` setting from `config.toml` (CORE-09).
@@ -363,6 +378,12 @@ impl LauncherView {
             last_toast_text: "Ready".to_owned(),
             toast_manager: hud::ToastManager::new(),
             started: Instant::now(),
+            // A fresh window paints the height its mode wants right now, so
+            // the first frame starts no travel and the shell never expands
+            // out of the wrong height.
+            motion_origin: Instant::now(),
+            motion: animations::LiveMotion::new(window_mode::target_height_for(&window_mode)),
+            root_scroll: gpui::ScrollHandle::new(),
             window_mode,
             reduce_motion,
             system_animations: animations::system_animations_enabled(),
@@ -454,10 +475,61 @@ impl LauncherView {
         self.system_animations = animations::system_animations_enabled();
     }
 
+    /// Whether live motion is allowed in this window (CORE-09): a desktop
+    /// window, the in-app `reduce_motion` setting off **and** Windows
+    /// client-area animations on. Lab and standalone views never animate, so
+    /// their paint stays byte-identical to the pre-animation shell.
+    fn animate_motion(&self) -> bool {
+        self.desktop.is_some()
+            && !animations::is_reduced_motion(self.reduce_motion, self.system_animations)
+    }
+
+    /// Milliseconds since this view was created: the one clock every
+    /// [`animations::LiveMotion`] call is advanced to.
+    fn motion_now_ms(&self) -> u64 {
+        u64::try_from(self.motion_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Closes the shared snapshot and asks the `main.rs` poll loop for the
+    /// Win32 hide + focus restore.
+    fn hide_now(state: &Arc<LabAppState>, hide_requested: &Arc<AtomicBool>) {
+        state.close();
+        hide_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Closes the launcher: the 80 ms fade when motion is allowed, the
+    /// immediate hide otherwise.
+    ///
+    /// Returns `true` when the glide owns the hide. The caller must then leave
+    /// the shared state and `hide_requested` alone: the frame that reports
+    /// [`animations::MotionFrame::close_finished`] finalises both through
+    /// [`Self::hide_now`]. `false` means the window is already on its way out,
+    /// exactly like the pre-animation close (lab, reduced motion, or a close
+    /// already in flight).
+    fn request_close(
+        &mut self,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now_ms = self.motion_now_ms();
+        if self.motion.begin_close(now_ms, self.animate_motion()) {
+            // The glide's first step is painted on the next frame.
+            cx.notify();
+            return true;
+        }
+        Self::hide_now(state, hide_requested);
+        false
+    }
+
     /// Closes any floating panel level (Action Panel sub-menu, sub-view
     /// `Ctrl+K` panel) and disarms the confirm guard: every view switch
     /// starts from a clean surface.
     fn clear_panel_menus(&mut self) {
+        // Any surface entry cancels a close glide that is still painting: the
+        // user asked for something else, so the shell must stay up (a reopen
+        // mid-close is never left half-faded).
+        self.motion.cancel_close();
         self.action_submenu = None;
         self.subview_menu = None;
         self.pending_confirm = None;
@@ -685,8 +757,7 @@ impl LauncherView {
                 hide_launcher,
             } => {
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(&state, &hide_requested, cx);
                 }
                 (!hide_launcher, Some((toast, hud::ToastKind::Success)))
             }
@@ -788,6 +859,12 @@ impl LauncherView {
             if desktop.sub_view != desktop_shell::ActiveSubView::Root {
                 return None;
             }
+        }
+        // A compact ↔ expanded travel needs the whole window: cropping to the
+        // bar mid-travel would chop the shell it is growing into, so the OS
+        // clip is applied on the frame after the travel settles.
+        if self.motion.height_in_flight() {
+            return None;
         }
         let snapshot = self.app_state.as_ref().map(|s| s.snapshot())?;
         if !matches!(snapshot.view.as_str(), "launcher" | "root") {
@@ -1089,8 +1166,7 @@ impl LauncherView {
             } => {
                 self.show_desktop_toast(toast, hud::ToastKind::Success);
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(state, hide_requested, cx);
                 }
                 cx.notify();
             }
@@ -1662,8 +1738,7 @@ impl LauncherView {
                     self.show_desktop_toast(toast, hud::ToastKind::Success);
                 }
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(state, hide_requested, cx);
                 }
             }
             ExecOutcome::NeedsConfirm { toast } => {
@@ -2108,8 +2183,7 @@ impl LauncherView {
                     format!("Switched to {}", row.title)
                 };
                 self.window_switcher.exit();
-                state.close();
-                hide_requested.store(true, Ordering::Relaxed);
+                self.request_close(state, hide_requested, cx);
                 self.show_desktop_toast(toast, hud::ToastKind::Success);
             }
             Err(err) => {
@@ -2732,8 +2806,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                     Some(desktop_exec::ExecOutcome::Failed(err)) => {
@@ -2808,8 +2881,7 @@ impl LauncherView {
                     } => {
                         self.show_desktop_toast(toast, hud::ToastKind::Success);
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                     desktop_exec::ExecOutcome::Failed(err) => {
@@ -2893,8 +2965,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -2960,8 +3031,7 @@ impl LauncherView {
                     {
                         self.show_desktop_toast(toast, hud::ToastKind::Success);
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -3043,8 +3113,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -3133,8 +3202,9 @@ impl LauncherView {
             self.settings_open = false;
             self.action_selection = 0;
             self.clear_panel_menus();
-            state.close();
-            hide_requested.store(true, Ordering::Relaxed);
+            // Alt+Space fades the launcher out where it stands (80 ms) and
+            // finalises the hide on the frame that reports it finished.
+            self.request_close(&state, &hide_requested, cx);
             cx.notify();
             return;
         }
@@ -3522,8 +3592,7 @@ impl LauncherView {
                     cx.notify();
                 } else {
                     self.action_selection = 0;
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(&state, &hide_requested, cx);
                     cx.notify();
                 }
             }
@@ -3768,10 +3837,58 @@ impl Render for LauncherView {
         let compact = !self.window_switcher.open
             && window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
                 == window_mode::WindowMode::Compact;
-        let root = if compact {
-            glass::glass_root_compact()
+        // CORE-09: motion needs BOTH the in-app setting off and Windows
+        // client-area animations on. Both are read at construction (and
+        // refreshed on a config reload), never hard-coded.
+        let animate = self.animate_motion();
+        let now_ms = self.motion_now_ms();
+        // A show starts the open fade and the one-time rim sweep, and the same
+        // call drops a close glide a previous hide left behind — a reopen can
+        // therefore never paint a half-faded shell.
+        if snapshot.visible && animate && !self.last_visible {
+            self.opened_at = Some(Instant::now());
+            self.motion.begin_open(now_ms, animate);
+        }
+        // The height the effective window mode wants right now: the target the
+        // compact ↔ expanded travel runs toward.
+        let target_height = if compact {
+            window_mode::compact_height()
         } else {
+            window_mode::expanded_height()
+        };
+        // The root result list is the only surface whose highlight slides: a
+        // sub-view, the Settings route and the Switch Windows list pass `0`
+        // rows, which snaps the pill instead of sliding it over a list that is
+        // not painted (`0` also covers an empty result list).
+        let root_list = !self.settings_open
+            && !self.window_switcher.open
+            && self
+                .desktop
+                .as_ref()
+                .is_none_or(|desktop| desktop.sub_view == desktop_shell::ActiveSubView::Root);
+        // One advance of every live-motion clock per render. `animate == false`
+        // (lab, reduced motion) snaps all of them, which is what keeps a lab
+        // capture and `ui-lint` on the settled frame.
+        let frame = self.motion.frame(animations::FrameRequest {
+            now_ms,
+            animate,
+            selection: snapshot.selection,
+            rows: if root_list { snapshot.rows.len() } else { 0 },
+            target_height,
+        });
+        // Zero idle frames: the motion clocks ask for the next frame only while
+        // something is actually moving (open fade, rim sweep, height travel,
+        // row reveal, selection slide, close glide).
+        if frame.wants_frame {
+            window.request_animation_frame();
+        }
+        // A compact ↔ expanded travel needs the glass canvas behind it, so the
+        // transparent compact root waits for the travel to settle.
+        let expanded_canvas = !compact || frame.height.is_some();
+        let root = if expanded_canvas {
             glass::glass_root()
+        } else {
+            glass::glass_root_compact()
         };
         let root = if let Some(desktop) = &self.desktop {
             let listener = cx.listener(Self::handle_desktop_key_down);
@@ -3779,12 +3896,15 @@ impl Render for LauncherView {
         } else {
             root
         };
-        // CORE-09: motion needs BOTH the in-app setting off and Windows
-        // client-area animations on. Both are read at construction (and
-        // refreshed on a config reload), never hard-coded.
-        let animate = self.desktop.is_some()
-            && !animations::is_reduced_motion(self.reduce_motion, self.system_animations);
-        if !snapshot.visible {
+        // The close glide finished on this frame: finalise the hide exactly like
+        // the immediate close always did, so the poll loop restores focus on its
+        // next tick.
+        if frame.close_finished {
+            if let Some(desktop) = &self.desktop {
+                Self::hide_now(&desktop.state, &desktop.hide_requested);
+            }
+        }
+        if !snapshot.visible || frame.close_finished {
             // Closed launcher: the bare window (the dump does the same).
             // Closing also exits the Settings route, so the next open
             // always starts on the root shell.
@@ -3800,14 +3920,21 @@ impl Render for LauncherView {
             self.last_activation = None;
             self.draft = None;
             self.window_switcher.exit();
+            // Snap every clock to the height the next open starts from, so a
+            // glide cut short by an outside hide can never leak into it.
+            self.motion.reset(target_height);
             // A click queued for the closed window must not fire on reopen.
             desktop_shell::clear_ui_actions();
             let _ = take_desktop_actions();
             ui_actions::set_open_progress(1.0);
-            return root;
-        }
-        if animate && !self.last_visible {
-            self.opened_at = Some(Instant::now());
+            return if frame.close_finished {
+                // The finished glide paints one fully transparent frame, so the
+                // shell never flashes back at full opacity before the Win32
+                // hide lands.
+                root.opacity(frame.opacity).mt(px(frame.glide))
+            } else {
+                root
+            };
         }
         self.last_visible = true;
         self.sync_shell_state(&snapshot, window);
@@ -3843,39 +3970,41 @@ impl Render for LauncherView {
         }
         self.last_view_tag = current_view_tag;
 
-        // Compute smooth cubic ease-out open & view transition progress (0% idle GPU once settled).
+        // Open fade and view-transition progress (0 % idle GPU once settled).
         //
         // Both curves are the `[motion]` token curves themselves
-        // ([`animations::open_alpha`] / [`animations::open_scale`]): the fade is
+        // ([`animations::open_alpha`] / [`animations::open_glide`]): the fade is
         // the alpha GPUI can paint directly, and because gpui 0.2.2 has no
         // `div` transform, the 0.98 → 1.0 scale is applied as the same eased
         // inset glide (`open_scale_from` → 6 px at t=0, 0 px at t=1). Reduced
         // motion (the in-app flag or Windows client-area animations off) snaps
         // both to their settled values, which is why `animate` gates the clock.
+        //
+        // The open curve rides the live-motion frame loop rather than asking for
+        // frames itself: it can never outlive the clocks, so a fade that would
+        // otherwise freeze half-painted snaps to settled instead.
         let open_elapsed_ms = self
             .opened_at
-            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(u64::MAX);
-        let open_eased = if animate {
-            let alpha = animations::open_alpha(open_elapsed_ms);
-            if alpha < 1.0 {
-                window.request_animation_frame();
-            } else {
-                self.opened_at = None;
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let open_alpha = match open_elapsed_ms {
+            Some(elapsed) if animate && frame.wants_frame => {
+                let alpha = animations::open_alpha(elapsed);
+                if alpha < 1.0 {
+                    alpha
+                } else {
+                    self.opened_at = None;
+                    1.0
+                }
             }
-            alpha
-        } else {
-            self.opened_at = None;
-            1.0
+            _ => {
+                self.opened_at = None;
+                1.0
+            }
         };
-        let open_scale_now = if animate {
-            animations::open_scale(open_elapsed_ms)
-        } else {
-            1.0
+        let open_glide = match open_elapsed_ms {
+            Some(elapsed) if animate && open_alpha < 1.0 => animations::open_glide(elapsed),
+            _ => 0.0,
         };
-        let scale_span = (1.0 - animations::open_scale_from()).max(f32::EPSILON);
-        // The glide is the scale curve expressed in pixels: 6 px at t = 0.
-        let open_glide = ((1.0 - open_scale_now) / scale_span) * 6.0;
         let view_eased = if animate {
             if let Some(started) = self.view_transition_at {
                 let t = (started.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
@@ -3891,13 +4020,34 @@ impl Render for LauncherView {
         } else {
             1.0
         };
-        let root = if animate && (open_eased < 1.0 || open_glide > 0.0) {
-            root.opacity(open_eased).mt(px(open_glide))
+        // CORE-09: one root paint for every clock. The open fade (110 ms) and
+        // the close glide (80 ms) are mutually exclusive, so the lower opacity
+        // and the larger glide are the curve that is actually moving. A settled
+        // frame adds neither, which keeps lab, reduced motion and the idle
+        // shell pixel-identical to the pre-animation window.
+        let opacity = open_alpha.min(frame.opacity);
+        let glide = open_glide.max(frame.glide);
+        let root = if animate && (opacity < 1.0 || glide > 0.0) {
+            root.opacity(opacity).mt(px(glide))
         } else {
             root
         };
+        // The specular rim sweep paints only while it is actually running, and
+        // only over the expanded glass canvas: `rim_ms` is `None` once it
+        // finished (or in lab / reduced motion) and `rim_sweep_layer` answers
+        // `None` then, so a settled shell paints no strip at all.
+        let root = match frame.rim_ms {
+            Some(elapsed) if expanded_canvas => {
+                let progress = animations::rim_sweep_progress(elapsed, false, false);
+                match glass::rim_sweep_layer(progress, animations::rim_sweep_opacity()) {
+                    Some(sweep) => root.child(sweep),
+                    None => root,
+                }
+            }
+            _ => root,
+        };
         let wrap_content = |child: gpui::AnyElement| -> gpui::AnyElement {
-            if animate && (open_eased < 1.0 || view_eased < 1.0) {
+            if animate && (open_alpha < 1.0 || view_eased < 1.0) {
                 let alpha = (0.45 + 0.55 * view_eased).min(1.0);
                 gpui::div()
                     .size_full()
@@ -4074,7 +4224,7 @@ impl Render for LauncherView {
         {
             window.request_animation_frame();
         }
-        if compact && !snapshot.actions_open {
+        if compact && !snapshot.actions_open && frame.height.is_none() {
             // The bar-only surface has no room for a floating panel: close any
             // open level so the next expansion never resurrects it.
             self.action_submenu = None;
@@ -4142,10 +4292,33 @@ impl Render for LauncherView {
         ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
         ui_actions::set_action_query(&self.action_query);
+        // The motion-aware root shell: the sliding selection pill
+        // (`frame.selection_y`) and the compact → expanded row reveal
+        // (`frame.list_fade_ms`) are the only two things it adds, and both are
+        // `None` on a settled frame — which is exactly what lab and reduced
+        // motion pass, so their tree is the one `ui_root` tests pin.
+        let shell = root_shell_motion(
+            &snapshot,
+            &toast_text,
+            desktop_state,
+            &self.root_scroll,
+            &frame,
+        );
+        // A compact ↔ expanded travel paints that shell clipped to the
+        // travelling height, so it grows out of (and collapses back into) the
+        // bar instead of snapping between two heights. A settled frame paints
+        // the full-height shell with no wrapper at all.
+        let shell: gpui::AnyElement = match frame.height {
+            Some(height) => gpui::div()
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .child(shell)
+                .into_any_element(),
+            None => shell.into_any_element(),
+        };
         with_menu_cards(
-            root.child(wrap_content(
-                root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
-            )),
+            root.child(wrap_content(shell)),
             submenu_card.as_ref(),
             subview_card.as_ref(),
         )

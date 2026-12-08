@@ -123,6 +123,52 @@ pub fn rim_sweep_enabled() -> bool {
     Tokens::get().glass.rim_fade_fraction > 0.0
 }
 
+// ── Specular rim sweep (CORE-09) ──
+
+/// Whether the sweep paints on this frame: a live progress strictly inside
+/// the travel and a positive peak opacity.
+///
+/// Settled (`progress >= 1.0`), not started (`progress < 0.0`, NaN) and off
+/// (`opacity <= 0.0`) all answer `false`, which is what keeps a settled shell
+/// from painting a static blue strip along the top edge.
+pub fn rim_sweep_paints(progress: f32, opacity: f32) -> bool {
+    progress.is_finite() && (0.0..1.0).contains(&progress) && opacity > 0.0
+}
+
+/// The specular rim sweep layer: one hairline-thin band of `palette.accent`
+/// travelling down the `[glass].rim_fade_fraction` of the surface the rim
+/// gradient fades over.
+///
+/// Driven by `[motion].rim_sweep_ms` / `rim_sweep_opacity` through
+/// [`crate::animations::rim_sweep_progress`]: `progress` is where the band is
+/// (0 = the top edge, 1 = the end of the rim) and `opacity` its peak alpha.
+/// `None` whenever the sweep is off or finished — the settled shell, lab
+/// captures and reduced motion paint nothing at all, never a static strip.
+/// Absolutely positioned, so the caller must sit it in a `relative` root.
+pub fn rim_sweep_layer(progress: f32, opacity: f32) -> Option<Div> {
+    if !rim_sweep_paints(progress, opacity) {
+        return None;
+    }
+    let palette = active_palette();
+    let tint = palette.accent;
+    let alpha = (opacity.clamp(0.0, 1.0) * f32::from(u8::MAX)).round() as u8;
+    let travel = window_height() * rim_fade_fraction() - hairline_thickness();
+    Some(
+        div()
+            .absolute()
+            .top(px(progress * travel))
+            .left_0()
+            .right_0()
+            .h(px(hairline_thickness()))
+            .bg(gpui_color(Rgba::new(tint.r, tint.g, tint.b, alpha))),
+    )
+}
+
+/// Canvas height the sweep travels over (`[layout].window_height`, 474 px).
+fn window_height() -> f32 {
+    Tokens::get().layout.window_height
+}
+
 // ── Drop shadow ──
 
 /// One `[glass]` shadow, with its token alpha scaled for an in-window draw.
@@ -406,6 +452,27 @@ mod tests {
         assert_eq!(glass.rim_fade_fraction, 0.25);
         assert_eq!(glass.sheen_angle_deg, 135.0);
         assert_eq!(glass.noise_opacity, 0.02);
+    }
+
+    #[test]
+    fn the_rim_sweep_paints_only_while_it_is_actually_running() {
+        // Start, middle: a band exists and its alpha comes from the token.
+        assert!(rim_sweep_paints(0.0, 0.08));
+        assert!(rim_sweep_paints(0.5, 0.08));
+        let layer = rim_sweep_layer(0.5, 0.08).expect("mid-sweep paints one band");
+        let _ = layer;
+        // Settled / finished / off / not started: nothing at all is painted.
+        assert!(
+            !rim_sweep_paints(1.0, 0.08),
+            "a finished sweep is invisible"
+        );
+        assert!(!rim_sweep_paints(1.5, 0.08));
+        assert!(!rim_sweep_paints(0.5, 0.0), "the setting is off");
+        assert!(!rim_sweep_paints(-0.1, 0.08));
+        assert!(!rim_sweep_paints(f32::NAN, 0.08));
+        assert!(rim_sweep_layer(1.0, 0.08).is_none());
+        assert!(rim_sweep_layer(0.5, 0.0).is_none());
+        assert!(rim_sweep_layer(0.0, -1.0).is_none());
     }
 
     #[test]

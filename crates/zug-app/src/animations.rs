@@ -19,6 +19,13 @@
 //!   0.06`, off by default behind a settings toggle
 //!   ([`rim_sweep_enabled`] is `false`).
 //!
+//! [`LiveMotion`] is the one clock the desktop shell paints from: it holds the
+//! close glide, the compact ↔ expanded travel, the selection slide and the
+//! open rim sweep, and every method takes an explicit `now_ms` plus an
+//! `animate` flag. `animate == false` (lab, reduced motion) makes every clock
+//! snap, so lab captures and `ui-lint` stay exactly as deterministic as before.
+//! Nothing here reads the wall clock either: the caller supplies `now_ms`.
+//!
 //! **Reduced motion & lab mode.** Motion is allowed only when *both* the
 //! in-app `reduce_motion` setting is off *and* Windows says client-area
 //! animations are on. The platform half lives in
@@ -35,6 +42,8 @@
 //! no background ticks run while the launcher is idle (idle CPU/GPU 0%).
 
 use zug_ui::Tokens;
+
+use crate::window_mode::HeightAnimator;
 
 // ── Token accessors (the only way to read a value) ──
 
@@ -183,6 +192,29 @@ pub fn close_alpha(elapsed_ms: u64) -> f32 {
 pub fn close_scale(elapsed_ms: u64) -> f32 {
     let start = open_scale_from();
     1.0 - (1.0 - start) * ease_out_cubic(progress_of(elapsed_ms, close_duration_ms()))
+}
+
+/// The open scale (`open_scale_from` → 1) expressed as an inset glide in
+/// logical px: [`GLIDE_PX`] at `t = 0`, `0` at `t = 1`. GPUI 0.2.2 has no
+/// `div` transform, so the shell paints the scale as this inset instead.
+pub const GLIDE_PX: f32 = 6.0;
+
+/// Inset glide in px for a paint scale (`0.97` → 6 px, `1.0` → 0 px).
+pub fn glide_for_scale(scale: f32) -> f32 {
+    let span = (1.0 - open_scale_from()).max(f32::EPSILON);
+    ((1.0 - scale) / span) * GLIDE_PX
+}
+
+/// Open glide in px after `elapsed_ms` ([`GLIDE_PX`] at 0, `0` at/after
+/// [`open_duration_ms`]).
+pub fn open_glide(elapsed_ms: u64) -> f32 {
+    glide_for_scale(open_scale(elapsed_ms))
+}
+
+/// Close glide in px after `elapsed_ms` (`0` at 0, [`GLIDE_PX`] at/after
+/// [`close_duration_ms`]): the reverse of [`open_glide`].
+pub fn close_glide(elapsed_ms: u64) -> f32 {
+    glide_for_scale(close_scale(elapsed_ms))
 }
 
 // ── Reduced-motion gate ──
@@ -437,6 +469,353 @@ impl SelectionAnimator {
 /// result as constructing a [`SelectionAnimator`] and advancing once.
 pub fn y_at(from: f32, to: f32, elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
     SelectionAnimator::new(from, to, reduced_motion, fake_clock).advance(elapsed_ms)
+}
+
+// ── Live desktop motion ──
+
+/// What the desktop shell paints on one frame of live motion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionFrame {
+    /// Root opacity: the open fade and the close fade, whichever is lower.
+    /// `1.0` when settled.
+    pub opacity: f32,
+    /// Reverse glide in px ([`close_glide`]). `0.0` when settled.
+    pub glide: f32,
+    /// Shell height while a compact ↔ expanded travel is in flight.
+    /// `None` once the travel settled (the shell paints the token height).
+    pub height: Option<f32>,
+    /// Milliseconds since an expansion started, while the result rows are
+    /// still fading in (`row_alpha` / [`list_fade_delay_ms`]).
+    pub list_fade_ms: Option<u64>,
+    /// Selection pill top inside the row band while the highlight slides
+    /// (see [`y_for_row`]). `None` when the highlight rides the row itself.
+    pub selection_y: Option<f32>,
+    /// Milliseconds since the open started, while the specular rim sweep
+    /// runs. `None` once it finished: the settled shell paints nothing.
+    pub rim_ms: Option<u64>,
+    /// The close glide finished on this frame: clear shell state and hide
+    /// the window now. Reported exactly once.
+    pub close_finished: bool,
+    /// This frame still needs another animation frame. `false` once every
+    /// clock settled, which is what keeps idle GPU/CPU at zero frames.
+    pub wants_frame: bool,
+}
+
+impl MotionFrame {
+    /// The settled frame: opacity 1, nothing moving, no frame wanted.
+    pub fn settled() -> Self {
+        Self {
+            opacity: 1.0,
+            glide: 0.0,
+            height: None,
+            list_fade_ms: None,
+            selection_y: None,
+            rim_ms: None,
+            close_finished: false,
+            wants_frame: false,
+        }
+    }
+}
+
+impl Default for MotionFrame {
+    fn default() -> Self {
+        Self::settled()
+    }
+}
+
+/// Everything one frame of live motion depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameRequest {
+    /// Wall milliseconds since the view was created (monotonic).
+    pub now_ms: u64,
+    /// Live motion allowed: desktop mode and reduced motion off. `false`
+    /// snaps every clock (lab, reduced motion).
+    pub animate: bool,
+    /// The root list's selection index.
+    pub selection: usize,
+    /// Row count the pill may travel over; `0` (no list, a sub-view, a
+    /// calculator card) snaps the highlight instead of sliding it.
+    pub rows: usize,
+    /// Shell height the effective window mode wants right now
+    /// (`window_mode::target_height`).
+    pub target_height: f32,
+}
+
+/// An in-flight close: the wall time it started at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CloseTravel {
+    start_ms: u64,
+}
+
+/// An in-flight compact ↔ expanded travel.
+#[derive(Clone, Debug, PartialEq)]
+struct HeightTravel {
+    animator: HeightAnimator,
+    start_ms: u64,
+    /// `true` when this travel grows the shell (the rows fade in).
+    expanding: bool,
+}
+
+/// An in-flight selection slide.
+#[derive(Clone, Debug, PartialEq)]
+struct SelectionTravel {
+    animator: SelectionAnimator,
+    start_ms: u64,
+    to_row: usize,
+}
+
+/// Heights closer than this are the same height (`0.5` px, well under the
+/// 4 px layout grid, so it can never hide a real travel).
+const HEIGHT_EPSILON: f32 = 0.5;
+
+/// The four live-motion clocks the desktop shell paints (CORE-07 / CORE-09).
+///
+/// One `frame` call per render advances whatever is in flight, and
+/// [`MotionFrame::wants_frame`] is `false` the moment everything settled —
+/// the shell then requests no animation frame, which is what keeps the idle
+/// launcher at zero frames. Lab and reduced motion (`animate == false`) snap
+/// every clock, so a capture can never land on an intermediate frame.
+///
+/// The clocks are started by [`Self::begin_open`], [`Self::begin_close`] and
+/// [`Self::cancel_close`] (the view's own events) and are otherwise pure
+/// functions of `now_ms`, the selection and the target height.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveMotion {
+    /// Close glide in flight.
+    close: Option<CloseTravel>,
+    /// Compact ↔ expanded travel in flight.
+    height: Option<HeightTravel>,
+    /// The height the shell last painted when nothing was in flight.
+    painted_height: f32,
+    /// Selection slide in flight.
+    selection: Option<SelectionTravel>,
+    /// Last selection index this clock saw (a change starts a slide).
+    last_selection: usize,
+    /// Expansion clock start, while rows are still fading in.
+    list_fade: Option<u64>,
+    /// Open clock start, while the specular rim sweep runs.
+    rim: Option<u64>,
+}
+
+impl LiveMotion {
+    /// A settled clock whose shell already paints `settled_height`.
+    pub fn new(settled_height: f32) -> Self {
+        Self {
+            close: None,
+            height: None,
+            painted_height: settled_height,
+            selection: None,
+            last_selection: 0,
+            list_fade: None,
+            rim: None,
+        }
+    }
+
+    /// The height the shell paints with no travel in flight.
+    pub fn painted_height(&self) -> f32 {
+        self.painted_height
+    }
+
+    /// `true` while the close glide is still painting.
+    pub fn is_closing(&self) -> bool {
+        self.close.is_some()
+    }
+
+    /// `true` while a compact ↔ expanded travel is in flight (the OS clip
+    /// must stay off it, or the travel would be cropped mid-frame).
+    pub fn height_in_flight(&self) -> bool {
+        self.height.is_some()
+    }
+
+    /// A show started: drop any close glide and start the rim sweep when
+    /// motion is allowed.
+    pub fn begin_open(&mut self, now_ms: u64, animate: bool) {
+        self.close = None;
+        self.rim = animate.then_some(now_ms);
+    }
+
+    /// A close was requested. Returns `true` when the 80 ms glide now owns
+    /// the hide (the caller must **not** clear state or set the hide flag
+    /// yet — see [`MotionFrame::close_finished`]); `false` means close
+    /// immediately, exactly as before (lab, reduced motion, or a close
+    /// already in flight).
+    pub fn begin_close(&mut self, now_ms: u64, animate: bool) -> bool {
+        if !animate {
+            self.close = None;
+            return false;
+        }
+        if self.close.is_none() {
+            self.close = Some(CloseTravel { start_ms: now_ms });
+        }
+        true
+    }
+
+    /// Re-opened mid-close: cancels the glide and starts the open curve
+    /// again. Returns `true` when a close was actually cancelled.
+    pub fn cancel_close(&mut self) -> bool {
+        let cancelled = self.close.take().is_some();
+        if cancelled {
+            self.rim = None;
+        }
+        cancelled
+    }
+
+    /// Snap every clock to its settled value (hidden window, lab, reduced
+    /// motion) with `target_height` as the painted height.
+    pub fn reset(&mut self, target_height: f32) {
+        self.close = None;
+        self.height = None;
+        self.selection = None;
+        self.list_fade = None;
+        self.rim = None;
+        self.painted_height = target_height;
+    }
+
+    /// Advance every in-flight clock to `request.now_ms` and return what
+    /// this frame paints.
+    pub fn frame(&mut self, request: FrameRequest) -> MotionFrame {
+        if !request.animate {
+            self.reset(request.target_height);
+            return MotionFrame::settled();
+        }
+        let mut frame = MotionFrame::settled();
+
+        // ── Close glide (takes over the whole frame) ──
+        if let Some(close) = self.close {
+            let elapsed = request.now_ms.saturating_sub(close.start_ms);
+            if elapsed >= u64::from(close_duration_ms()) {
+                self.close = None;
+                frame.opacity = 0.0;
+                frame.glide = GLIDE_PX;
+                frame.close_finished = true;
+                return frame;
+            }
+            frame.opacity = close_alpha(elapsed);
+            frame.glide = close_glide(elapsed);
+            frame.wants_frame = true;
+            return frame;
+        }
+
+        // ── Rim sweep ──
+        if let Some(started) = self.rim {
+            let elapsed = request.now_ms.saturating_sub(started);
+            if elapsed >= u64::from(rim_sweep_duration_ms()) {
+                self.rim = None;
+            } else {
+                frame.rim_ms = Some(elapsed);
+                frame.wants_frame = true;
+            }
+        }
+
+        // ── Compact ↔ expanded travel ──
+        self.advance_height(&request, &mut frame);
+
+        // ── Row fade-in, riding the expansion clock ──
+        self.advance_list_fade(&request, &mut frame);
+
+        // ── Selection slide ──
+        self.advance_selection(&request, &mut frame);
+
+        frame
+    }
+
+    /// Advances (or starts / retargets) the compact ↔ expanded travel.
+    fn advance_height(&mut self, request: &FrameRequest, frame: &mut MotionFrame) {
+        let target = request.target_height;
+        if let Some(travel) = &mut self.height {
+            if (travel.animator.to() - target).abs() >= HEIGHT_EPSILON {
+                // Query toggled back mid-travel: continue from where the
+                // shell is instead of jumping to the other end.
+                let from = travel.animator.height();
+                travel.animator = HeightAnimator::new(from, target, false, false);
+                travel.start_ms = request.now_ms;
+                travel.expanding = target > from;
+                if travel.expanding {
+                    self.list_fade = Some(request.now_ms);
+                }
+            }
+        } else if (self.painted_height - target).abs() >= HEIGHT_EPSILON {
+            let from = self.painted_height;
+            self.height = Some(HeightTravel {
+                animator: HeightAnimator::new(from, target, false, false),
+                start_ms: request.now_ms,
+                expanding: target > from,
+            });
+            if target > from {
+                self.list_fade = Some(request.now_ms);
+            }
+        }
+        let Some(mut travel) = self.height.take() else {
+            self.painted_height = target;
+            return;
+        };
+        let elapsed = request.now_ms.saturating_sub(travel.start_ms);
+        let step = elapsed.saturating_sub(travel.animator.elapsed_ms());
+        travel.animator.advance(step);
+        if travel.animator.is_settled() {
+            self.painted_height = travel.animator.to();
+        } else {
+            frame.height = Some(travel.animator.height());
+            frame.wants_frame = true;
+            self.height = Some(travel);
+        }
+    }
+
+    /// Advances the row fade clock, clearing it once every row is opaque.
+    fn advance_list_fade(&mut self, request: &FrameRequest, frame: &mut MotionFrame) {
+        let Some(started) = self.list_fade else {
+            return;
+        };
+        let elapsed = request.now_ms.saturating_sub(started);
+        let stagger = request.rows.saturating_sub(1) as u64 * ANIMATION_FRAME_MS;
+        let done = u64::from(list_fade_delay_ms()) + stagger + u64::from(open_duration_ms());
+        if elapsed >= done {
+            self.list_fade = None;
+            return;
+        }
+        frame.list_fade_ms = Some(elapsed);
+        frame.wants_frame = true;
+    }
+
+    /// Advances (or starts / retargets) the selection slide.
+    fn advance_selection(&mut self, request: &FrameRequest, frame: &mut MotionFrame) {
+        let selection = request.selection;
+        let previous = self.last_selection;
+        self.last_selection = selection;
+        if request.rows == 0 || selection >= request.rows || previous >= request.rows {
+            // No list to slide over (sub-view, empty list, a card row) or a
+            // filtered list that shrank under the highlight: snap.
+            self.selection = None;
+            return;
+        }
+        if let Some(travel) = &mut self.selection {
+            if travel.to_row != selection {
+                // A second move mid-slide continues from the current y.
+                travel.animator =
+                    SelectionAnimator::new(travel.animator.y(), y_for_row(selection), false, false);
+                travel.start_ms = request.now_ms;
+                travel.to_row = selection;
+            }
+        } else if selection != previous {
+            self.selection = Some(SelectionTravel {
+                animator: SelectionAnimator::for_rows(previous, selection, false, false),
+                start_ms: request.now_ms,
+                to_row: selection,
+            });
+        }
+        let Some(mut travel) = self.selection.take() else {
+            return;
+        };
+        let elapsed = request.now_ms.saturating_sub(travel.start_ms);
+        let step = elapsed.saturating_sub(travel.animator.elapsed_ms());
+        travel.animator.advance(step);
+        if travel.animator.is_settled() {
+            return;
+        }
+        frame.selection_y = Some(travel.animator.y());
+        frame.wants_frame = true;
+        self.selection = Some(travel);
+    }
 }
 
 #[cfg(test)]
@@ -714,5 +1093,333 @@ mod tests {
         let _ = y;
         assert_eq!(animator.y(), y_for_row(2));
         assert!(animator.is_settled());
+    }
+
+    // ── LiveMotion: the desktop shell's one clock ──
+
+    fn request(now_ms: u64, target_height: f32) -> FrameRequest {
+        FrameRequest {
+            now_ms,
+            animate: true,
+            selection: 0,
+            rows: 6,
+            target_height,
+        }
+    }
+
+    fn compact() -> f32 {
+        crate::window_mode::compact_height()
+    }
+
+    fn expanded() -> f32 {
+        crate::window_mode::expanded_height()
+    }
+
+    #[test]
+    fn open_and_close_glide_share_the_scale_curve() {
+        assert!(approx(open_glide(0), GLIDE_PX));
+        assert!(approx(open_glide(u64::from(open_duration_ms())), 0.0));
+        assert!(approx(close_glide(0), 0.0));
+        assert!(approx(
+            close_glide(u64::from(close_duration_ms())),
+            GLIDE_PX
+        ));
+        // Mid curves are strictly between the endpoints.
+        let mid_open = open_glide(55);
+        assert!(
+            mid_open > 0.0 && mid_open < GLIDE_PX,
+            "open glide {mid_open}"
+        );
+        let mid_close = close_glide(40);
+        assert!(
+            mid_close > 0.0 && mid_close < GLIDE_PX,
+            "close glide {mid_close}"
+        );
+        assert!(approx(glide_for_scale(1.0), 0.0));
+        assert!(approx(glide_for_scale(open_scale_from()), GLIDE_PX));
+    }
+
+    #[test]
+    fn close_glide_fades_over_its_budget_and_finishes_exactly_once() {
+        let mut motion = LiveMotion::new(expanded());
+        let mut req = request(1_000, expanded());
+        assert!(!motion.is_closing());
+        assert!(motion.begin_close(1_000, true), "live motion animates");
+        assert!(motion.is_closing());
+        // A second close request during the glide never restarts it.
+        assert!(motion.begin_close(1_030, true));
+
+        let first = motion.frame(req);
+        assert!(approx(first.opacity, 1.0));
+        assert!(approx(first.glide, 0.0));
+        assert!(first.wants_frame);
+        assert!(!first.close_finished);
+
+        req.now_ms = 1_040;
+        let middle = motion.frame(req);
+        assert!(
+            middle.opacity > 0.0 && middle.opacity < 1.0,
+            "{}",
+            middle.opacity
+        );
+        assert!(middle.glide > 0.0 && middle.glide < GLIDE_PX);
+        assert!(middle.wants_frame);
+        assert!(!middle.close_finished);
+
+        // The glide ends at close_ms (80 ms from the *first* request).
+        req.now_ms = 1_000 + u64::from(close_duration_ms());
+        let end = motion.frame(req);
+        assert!(approx(end.opacity, 0.0));
+        assert!(approx(end.glide, GLIDE_PX));
+        assert!(end.close_finished, "the hide is finalised on this frame");
+        assert!(!end.wants_frame, "a finished close asks for no more frames");
+        assert!(!motion.is_closing());
+
+        // Finished exactly once, and the shell is idle afterwards.
+        req.now_ms += ANIMATION_FRAME_MS;
+        let after = motion.frame(req);
+        assert!(!after.close_finished);
+        assert!(!after.wants_frame);
+        assert!(approx(after.opacity, 1.0));
+    }
+
+    #[test]
+    fn reopening_mid_close_cancels_the_glide() {
+        let mut motion = LiveMotion::new(expanded());
+        let mut req = request(2_000, expanded());
+        assert!(motion.begin_close(2_000, true));
+        req.now_ms = 2_040;
+        let closing = motion.frame(req);
+        assert!(closing.opacity < 1.0);
+
+        // Alt+Space again while the fade is still painting.
+        assert!(motion.cancel_close(), "the reopen cancels the glide");
+        assert!(!motion.is_closing());
+        assert!(!motion.cancel_close(), "nothing left to cancel");
+        let reopened = motion.frame(req);
+        assert!(
+            approx(reopened.opacity, 1.0),
+            "the shell is back at full opacity"
+        );
+        assert!(approx(reopened.glide, 0.0));
+        assert!(!reopened.close_finished, "the hide was never finalised");
+        assert!(!reopened.wants_frame);
+    }
+
+    #[test]
+    fn lab_and_reduced_motion_snap_every_clock() {
+        let mut motion = LiveMotion::new(compact());
+        let mut req = FrameRequest {
+            now_ms: 10_000,
+            animate: false,
+            selection: 4,
+            rows: 6,
+            target_height: expanded(),
+        };
+        // No motion: the close is immediate, never a glide.
+        assert!(!motion.begin_close(10_000, false));
+        assert!(!motion.is_closing());
+        motion.begin_open(10_000, false);
+
+        let frame = motion.frame(req);
+        assert_eq!(frame, MotionFrame::settled());
+        assert!(!frame.wants_frame);
+        assert!(frame.height.is_none(), "lab never animates the height");
+        assert!(frame.selection_y.is_none(), "lab never slides the pill");
+        assert!(frame.list_fade_ms.is_none());
+        assert!(frame.rim_ms.is_none(), "no rim sweep in lab");
+        // The painted height follows the target, so a later animated frame
+        // has no stale travel to replay.
+        assert!(approx(motion.painted_height(), expanded()));
+        assert!(!motion.height_in_flight());
+
+        // And the height snaps back when the query empties again.
+        req.target_height = compact();
+        let back = motion.frame(req);
+        assert!(back.height.is_none());
+        assert!(approx(motion.painted_height(), compact()));
+    }
+
+    #[test]
+    fn compact_to_expanded_height_travel_settles_at_the_token_height() {
+        let mut motion = LiveMotion::new(compact());
+        let mut req = request(0, expanded());
+        req.selection = 0;
+        // 0 ms: the shell paints the compact height and asks for a frame.
+        let first = motion.frame(req);
+        let start = first.height.expect("the travel starts on this frame");
+        assert!(approx(start, compact()));
+        assert!(first.wants_frame);
+        assert!(motion.height_in_flight());
+
+        req.now_ms = 90;
+        let middle = motion.frame(req);
+        let height = middle.height.expect("mid-travel");
+        assert!(
+            height > compact() && height < expanded(),
+            "mid-travel height {height}"
+        );
+        assert!(middle.wants_frame);
+
+        req.now_ms = u64::from(expand_duration_ms());
+        let end = motion.frame(req);
+        assert!(end.height.is_none(), "settled at the token height");
+        assert!(approx(motion.painted_height(), expanded()));
+        assert!(!motion.height_in_flight());
+
+        // Back down again, and a query toggled mid-travel retargets from
+        // wherever the shell is instead of jumping to an endpoint.
+        req.now_ms += ANIMATION_FRAME_MS;
+        req.target_height = compact();
+        let collapsing = motion.frame(req);
+        assert!(collapsing.height.is_some());
+        req.now_ms += 60;
+        let mid = motion.frame(req);
+        let mid_height = mid.height.expect("still collapsing");
+        req.target_height = expanded();
+        let retargeted = motion.frame(req);
+        let retarget_height = retargeted.height.expect("retargeted travel");
+        assert!(
+            (retarget_height - mid_height).abs() < 1e-3,
+            "retarget continues from {mid_height}, got {retarget_height}"
+        );
+        req.now_ms += u64::from(expand_duration_ms());
+        assert!(motion.frame(req).height.is_none());
+        assert!(approx(motion.painted_height(), expanded()));
+    }
+
+    #[test]
+    fn expansion_fades_the_rows_in_and_stops_once_every_row_is_opaque() {
+        let mut motion = LiveMotion::new(compact());
+        let mut req = request(0, expanded());
+        req.rows = 3;
+        let first = motion.frame(req);
+        assert_eq!(first.list_fade_ms, Some(0));
+        // Row 0 is still invisible for the whole `list_fade_delay_ms`.
+        assert!(approx(row_alpha(0, 0, false, false), 0.0));
+        assert!(approx(
+            row_alpha(0, u64::from(list_fade_delay_ms()), false, false),
+            0.0
+        ));
+
+        req.now_ms = 120;
+        let later = motion.frame(req);
+        assert_eq!(later.list_fade_ms, Some(120));
+        assert!(row_alpha(0, 120, false, false) > 0.0);
+
+        // Every row is opaque at delay + stagger + open_ms; the clock then
+        // goes quiet so no frame is requested for a finished fade.
+        req.now_ms = u64::from(list_fade_delay_ms()) + 2 * ANIMATION_FRAME_MS + 110;
+        let done = motion.frame(req);
+        assert!(done.list_fade_ms.is_none(), "the fade clock went quiet");
+        assert!(
+            !motion.height_in_flight(),
+            "the 180 ms travel settled first"
+        );
+        assert!(approx(done.height.unwrap_or(expanded()), expanded()));
+        for index in 0..3 {
+            assert!(approx(row_alpha(index, req.now_ms, false, false), 1.0));
+        }
+    }
+
+    #[test]
+    fn selection_slide_tracks_selection_changes_and_settles() {
+        let mut motion = LiveMotion::new(expanded());
+        let mut req = request(0, expanded());
+        req.selection = 0;
+        assert_eq!(
+            motion.frame(req).selection_y,
+            None,
+            "row 0 rides its own fill"
+        );
+
+        // Down one row: the slide starts at row 0's y on the same frame.
+        req.selection = 1;
+        req.now_ms = 16;
+        let start = motion.frame(req).selection_y.expect("slide started");
+        assert!(approx(start, y_for_row(0)));
+
+        req.now_ms = 40;
+        let middle = motion.frame(req).selection_y.expect("mid-slide");
+        assert!(
+            middle > y_for_row(0) && middle <= y_for_row(1) + 0.05 * y_for_row(1),
+            "mid-slide y {middle}"
+        );
+
+        // A second move mid-slide continues from the current y.
+        req.selection = 2;
+        req.now_ms = 48;
+        let retarget = motion.frame(req).selection_y.expect("retargeted");
+        assert!((retarget - middle).abs() < 1e-3, "{retarget} vs {middle}");
+
+        req.now_ms += u64::from(expand_duration_ms());
+        let settled = motion.frame(req);
+        assert!(settled.selection_y.is_none(), "the row paints its own fill");
+        assert!(!motion.frame(req).wants_frame);
+
+        // No list to slide over (a sub-view) snaps the highlight.
+        req.rows = 0;
+        req.selection = 1;
+        req.now_ms += ANIMATION_FRAME_MS;
+        assert!(motion.frame(req).selection_y.is_none());
+    }
+
+    #[test]
+    fn rim_sweep_runs_for_its_budget_then_paints_nothing() {
+        let mut motion = LiveMotion::new(expanded());
+        let mut req = request(500, expanded());
+        motion.begin_open(500, true);
+        let start = motion.frame(req);
+        assert_eq!(start.rim_ms, Some(0));
+        assert!(start.wants_frame, "the sweep keeps asking for frames");
+        assert!(rim_sweep_opacity() > 0.0);
+
+        req.now_ms = 500 + u64::from(rim_sweep_duration_ms()) - 1;
+        let tail = motion.frame(req);
+        assert!(tail.rim_ms.is_some());
+        assert!(
+            rim_sweep_progress(tail.rim_ms.unwrap(), false, false) > 0.99,
+            "the sweep is almost done"
+        );
+
+        req.now_ms = 500 + u64::from(rim_sweep_duration_ms());
+        let done = motion.frame(req);
+        assert!(done.rim_ms.is_none(), "settled: nothing to paint");
+        assert!(!done.wants_frame);
+    }
+
+    #[test]
+    fn settled_motion_requests_zero_frames() {
+        let mut motion = LiveMotion::new(expanded());
+        let mut req = request(0, expanded());
+        req.rows = 6;
+        // Everything at once: open sweep, a height travel and a selection
+        // slide. All of it must go quiet on its own.
+        motion.begin_open(0, true);
+        req.target_height = compact();
+        let _ = motion.frame(req);
+        req.now_ms = 20;
+        req.target_height = expanded();
+        req.selection = 3;
+        let _ = motion.frame(req);
+
+        let mut now = 20;
+        for _ in 0..120 {
+            now += ANIMATION_FRAME_MS;
+            req.now_ms = now;
+            let frame = motion.frame(req);
+            if !frame.wants_frame {
+                assert!(frame.height.is_none());
+                assert!(frame.rim_ms.is_none());
+                assert!(frame.selection_y.is_none());
+                assert!(frame.list_fade_ms.is_none());
+                assert!(!frame.close_finished);
+                // Idle: every further frame is settled too.
+                req.now_ms += 1_000;
+                assert_eq!(motion.frame(req), MotionFrame::settled());
+                return;
+            }
+        }
+        panic!("motion never settled within two seconds of virtual time");
     }
 }

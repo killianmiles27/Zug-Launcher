@@ -39,7 +39,8 @@ use zug_lab::LabAppState;
 use zug_ui::{active_palette, ResolvedPalette, Tokens};
 
 use crate::{
-    app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, window_mode, DesktopActionExt,
+    animations, app_icons, glass, gpui_color, icons, search, ui_actions, ui_calc, window_mode,
+    DesktopActionExt,
 };
 
 /// Row index the result list last scrolled to, so the selection is revealed
@@ -81,6 +82,30 @@ pub fn root_shell_scrolled(
     desktop_state: Option<Arc<LabAppState>>,
     scroll: &ScrollHandle,
 ) -> Div {
+    root_shell_motion(
+        snapshot,
+        toast_text,
+        desktop_state,
+        scroll,
+        &animations::MotionFrame::settled(),
+    )
+}
+
+/// [`root_shell_scrolled`] painted from one live [`animations::MotionFrame`].
+///
+/// This is the desktop shell's entry point: the sliding selection pill
+/// (`frame.selection_y`) and the compact → expanded row fade
+/// (`frame.list_fade_ms`) are the only two things it can add, and both are
+/// `None` on [`animations::MotionFrame::settled`] — which is exactly what lab
+/// and reduced motion pass through [`root_shell_scrolled`], so a lab capture
+/// and `ui-lint` never see an animated frame.
+pub fn root_shell_motion(
+    snapshot: &StateSnapshot,
+    toast_text: &str,
+    desktop_state: Option<Arc<LabAppState>>,
+    scroll: &ScrollHandle,
+    motion: &animations::MotionFrame,
+) -> Div {
     let palette = active_palette();
     let selected_row = snapshot.rows.get(snapshot.selection);
     let mut shell = div()
@@ -91,10 +116,11 @@ pub fn root_shell_scrolled(
         .bg(gpui_color(palette.bg))
         .child(search_bar(snapshot))
         .child(divider())
-        .child(result_list_scrolled(
+        .child(result_list_motion(
             snapshot,
             desktop_state.clone(),
             Some(scroll),
+            motion,
         ))
         .child(footer_interactive(
             toast_text,
@@ -475,6 +501,35 @@ pub fn result_list_scrolled(
     desktop_state: Option<Arc<LabAppState>>,
     scroll: Option<&ScrollHandle>,
 ) -> impl IntoElement {
+    result_list_motion(
+        snapshot,
+        desktop_state,
+        scroll,
+        &animations::MotionFrame::settled(),
+    )
+}
+
+/// [`result_list_scrolled`] with the live-motion frame the shell is painting.
+///
+/// The list is the only surface that slides, so both motion outputs land here:
+///
+/// * `motion.selection_y` — the [`animations::SelectionAnimator`] offset in
+///   row-band pixels. While it is `Some` the highlight is one shared pill
+///   riding a fractional offset inside the row band that hosts it
+///   ([`selection_pill`]) and no row paints its own `accent_soft` fill, so the
+///   highlight can never double up. `None` (settled) puts the fill back on the
+///   selected row, pixel-identically to the pre-animation shell.
+/// * `motion.list_fade_ms` — the compact → expanded reveal clock: every row
+///   fades in on its own [`animations::row_alpha`] stagger.
+///
+/// Both are `None` on a settled frame, so lab (`FakeClock`) and reduced motion
+/// keep the exact tree they always had.
+pub fn result_list_motion(
+    snapshot: &StateSnapshot,
+    desktop_state: Option<Arc<LabAppState>>,
+    scroll: Option<&ScrollHandle>,
+    motion: &animations::MotionFrame,
+) -> impl IntoElement {
     let tokens = Tokens::get();
     let layout = &tokens.layout;
     let mut list = div()
@@ -494,6 +549,10 @@ pub fn result_list_scrolled(
         // Never invent a "Commands" header for an empty list.
         return list.child(empty_results(&snapshot.query));
     }
+    let pill = motion
+        .selection_y
+        .and_then(|y| selection_pill(y, snapshot.rows.len()));
+    let fade_ms = motion.list_fade_ms;
     let mut index = 0_usize;
     // Child (not row) index: section headers are children too, and
     // `ScrollHandle::scroll_to_item` counts every painted child.
@@ -515,6 +574,7 @@ pub fn result_list_scrolled(
                 index == snapshot.selection,
                 &snapshot.query,
                 desktop_state.clone(),
+                RowPaint::for_row(index, index == snapshot.selection, pill, fade_ms),
             ));
             index += 1;
             child += 1;
@@ -549,11 +609,52 @@ pub fn result_list_scrolled(
             index == snapshot.selection,
             &snapshot.query,
             desktop_state.clone(),
+            RowPaint::for_row(index, index == snapshot.selection, pill, fade_ms),
         ));
         index += 1;
         child += 1;
     }
     list
+}
+
+/// The sliding selection highlight, anchored to the row band that hosts it.
+///
+/// Rows are laid out on an exact [`animations::y_for_row`] grid (one
+/// `[layout].row_height` band per row, no gaps), so the animator's offset in
+/// row-band pixels maps straight onto a row index and a top offset inside it.
+/// The pill is then painted *inside* that row as its first child, never as a
+/// list-level overlay: everything painted later (the row's own text, and the
+/// rows below it) stays on top of it, which is what keeps a moving highlight
+/// from washing out a line of text mid-slide — and it needs no section-header
+/// geometry at all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionPill {
+    /// Row index the pill is anchored in.
+    pub row: usize,
+    /// Top offset inside that row's band (`0.0..=row_height`).
+    pub offset: f32,
+}
+
+/// Maps an [`animations::SelectionAnimator`] offset (row-band pixels) onto the
+/// row band that hosts it. `None` for an empty list or a non-finite offset.
+///
+/// The row index is clamped into the list and the offset into one row band, so
+/// a spring overshoot at either end can never paint a pill outside the rows
+/// (at most it rides one band past the last one, which is the overshoot itself).
+pub fn selection_pill(selection_y: f32, rows: usize) -> Option<SelectionPill> {
+    if rows == 0 || !selection_y.is_finite() {
+        return None;
+    }
+    let row_height = Tokens::get().layout.row_height;
+    if row_height <= 0.0 {
+        return None;
+    }
+    let last = (rows - 1) as f32;
+    // The band the pill is in, clamped into the list: a spring that overshoots
+    // past the last row still anchors to it (its offset carries the overshoot).
+    let row = (selection_y / row_height).floor().clamp(0.0, last) as usize;
+    let offset = (selection_y - animations::y_for_row(row)).clamp(0.0, row_height);
+    Some(SelectionPill { row, offset })
 }
 
 /// Scrolls `list` to the selected row, once per selection change.
@@ -836,6 +937,40 @@ fn real_icon_slot(image: Arc<RenderImage>) -> Div {
         )
 }
 
+/// How one result row paints its selection and its reveal fade this frame.
+///
+/// [`Self::for_row`] with a settled pill (`None`) and no fade clock is the
+/// pre-animation row: `fill` equals `selected` and `alpha` is `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowPaint {
+    /// The row paints its own `accent_soft` selection fill. Off while the
+    /// sliding pill owns the highlight, so the two can never stack.
+    fill: bool,
+    /// Top of the sliding pill inside this row's band, when the pill is
+    /// anchored here (see [`selection_pill`]).
+    pill: Option<f32>,
+    /// Reveal opacity (`animations::row_alpha`); `None` paints opaque.
+    alpha: Option<f32>,
+}
+
+impl RowPaint {
+    /// The paint for `index` from the list-wide pill and fade clock.
+    fn for_row(
+        index: usize,
+        selected: bool,
+        pill: Option<SelectionPill>,
+        fade_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            fill: selected && pill.is_none(),
+            pill: pill
+                .filter(|pill| pill.row == index)
+                .map(|pill| pill.offset),
+            alpha: fade_ms.map(|elapsed| animations::row_alpha(index, elapsed, false, false)),
+        }
+    }
+}
+
 /// One list row: the live calculator card for `Calculator` rows
 /// (CALC-01..04), a regular row otherwise.
 fn list_row(
@@ -844,23 +979,46 @@ fn list_row(
     selected: bool,
     query: &str,
     desktop_state: Option<Arc<LabAppState>>,
+    paint: RowPaint,
 ) -> gpui::Stateful<Div> {
     if row.tag == "Calculator" {
         // The card owns its own click in desktop mode (select, then copy the
         // answer through `desktop-activate`); a second row-level handler
-        // would dispatch twice.
-        match desktop_state.as_ref() {
+        // would dispatch twice. The card also paints its own selection, so it
+        // never takes the sliding pill — it only shares the reveal fade.
+        let card = match desktop_state.as_ref() {
             Some(state) => ui_calc::calculator_card_clickable(row, selected, query, index, state),
             None => ui_calc::calculator_card(row, selected, query).id(("zug-row", index)),
-        }
-    } else {
-        with_desktop_click(
-            result_row(row, selected, query),
-            &desktop_state,
-            index,
-            selected,
-        )
+        };
+        return match paint.alpha {
+            Some(alpha) => card.opacity(alpha),
+            None => card,
+        };
     }
+    let row_div = result_row(row, selected, query, paint);
+    let row_div = match paint.alpha {
+        Some(alpha) => row_div.opacity(alpha),
+        None => row_div,
+    };
+    with_desktop_click(row_div, &desktop_state, index, selected)
+}
+
+/// The sliding highlight, painted inside the row band that hosts it.
+///
+/// Absolutely positioned against its own row (`relative`), spanning the row's
+/// full width with the same `radii.card` pill as the settled fill, so the
+/// highlight looks identical before, during and after a slide.
+fn selection_pill_layer(offset: f32) -> Div {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    div()
+        .absolute()
+        .top(px(offset))
+        .left_0()
+        .right_0()
+        .h(px(tokens.layout.row_height))
+        .rounded(px(tokens.radii.card))
+        .bg(gpui_color(palette.accent_soft))
 }
 
 /// One 40 px result row: single horizontal line (DESK-03, Raycast
@@ -871,7 +1029,11 @@ fn list_row(
 /// never an outline). Hover is the separate `palette.row_hover` wash, so the
 /// two states can never be confused, and both boxes stay exactly the same
 /// size because neither adds a border.
-fn result_row(row: &Row, selected: bool, query: &str) -> Div {
+///
+/// While the highlight is sliding (CORE-09), [`RowPaint::pill`] puts that same
+/// pill inside this row at a fractional offset and [`RowPaint::fill`] drops the
+/// row's own fill, so exactly one highlight is ever painted.
+fn result_row(row: &Row, selected: bool, query: &str, paint: RowPaint) -> Div {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -885,10 +1047,14 @@ fn result_row(row: &Row, selected: bool, query: &str) -> Div {
         .h(px(layout.row_height))
         .px(px(layout.spacing[2]))
         .rounded(px(tokens.radii.card));
-    if selected {
+    if let Some(offset) = paint.pill {
+        // First child, so the row's icon and text always paint above it.
+        row_div = row_div.relative().child(selection_pill_layer(offset));
+    }
+    if paint.fill {
         // Soft translucent blue pill, no border: the highlight is the fill.
         row_div = row_div.bg(gpui_color(palette.accent_soft));
-    } else {
+    } else if !selected {
         row_div = row_div.hover(|s| s.bg(gpui_color(palette.row_hover)));
     }
     let icon = if row.tag == "Application" {
@@ -1420,6 +1586,93 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_takes_a_live_motion_frame_and_a_settled_one_is_the_lab_frame() {
+        let snapshot = test_snapshot(vec![
+            test_row("toggle-hdr", "Command"),
+            test_row("search-files", "Command"),
+        ]);
+        // Settled: no pill, no fade — the lab/standalone shell exactly.
+        let settled = animations::MotionFrame::settled();
+        let _ = root_shell_motion(&snapshot, "Ready", None, &ScrollHandle::new(), &settled);
+        let _ = result_list_motion(&snapshot, None, Some(&ScrollHandle::new()), &settled);
+
+        // A mid-slide, mid-reveal frame builds too (desktop only; the fade is
+        // half-way through row 0's stagger and the pill sits between rows).
+        let animated = animations::MotionFrame {
+            selection_y: Some(animations::y_for_row(0) + 17.5),
+            list_fade_ms: Some(u64::from(animations::list_fade_delay_ms()) + 8),
+            ..animations::MotionFrame::settled()
+        };
+        let _ = root_shell_motion(&snapshot, "Ready", None, &ScrollHandle::new(), &animated);
+        let _ = result_list_motion(&snapshot, None, Some(&ScrollHandle::new()), &animated);
+    }
+
+    #[test]
+    fn the_selection_pill_rides_the_row_band_that_hosts_it() {
+        let row_height = Tokens::get().layout.row_height;
+        // Exactly on a row: the pill is the row's own fill, offset 0.
+        assert_eq!(
+            selection_pill(animations::y_for_row(2), 6),
+            Some(SelectionPill {
+                row: 2,
+                offset: 0.0
+            })
+        );
+        // Mid-slide: still anchored in row 2, 17.5 px down its band.
+        let pill = selection_pill(animations::y_for_row(2) + 17.5, 6).expect("pill");
+        assert_eq!(pill.row, 2);
+        assert!((pill.offset - 17.5).abs() < 1e-3, "{}", pill.offset);
+        // A spring overshoot past the last row clamps into it.
+        let overshoot = selection_pill(animations::y_for_row(9), 3).expect("pill");
+        assert_eq!(overshoot.row, 2);
+        assert!((overshoot.offset - row_height).abs() < 1e-3);
+        // Negative overshoot above row 0 clamps to its top.
+        assert_eq!(
+            selection_pill(-4.0, 3),
+            Some(SelectionPill {
+                row: 0,
+                offset: 0.0
+            })
+        );
+        // No list (sub-view, empty list), no pill; non-finite never panics.
+        assert_eq!(selection_pill(animations::y_for_row(1), 0), None);
+        assert_eq!(selection_pill(f32::NAN, 4), None);
+        assert_eq!(selection_pill(f32::INFINITY, 4), None);
+    }
+
+    #[test]
+    fn rows_hand_the_highlight_to_the_pill_only_while_it_slides() {
+        let settled = RowPaint::for_row(0, true, None, None);
+        assert!(settled.fill, "a settled selected row paints its own fill");
+        assert_eq!(settled.pill, None);
+        assert_eq!(settled.alpha, None);
+
+        let pill = SelectionPill {
+            row: 0,
+            offset: 12.0,
+        };
+        let sliding = RowPaint::for_row(0, true, Some(pill), None);
+        assert!(!sliding.fill, "the pill owns the highlight, not the row");
+        assert_eq!(sliding.pill, Some(12.0));
+        // The row below the pill keeps no fill and no pill.
+        let other = RowPaint::for_row(1, false, Some(pill), None);
+        assert!(!other.fill);
+        assert_eq!(other.pill, None);
+
+        // The reveal stagger is per row (`row_alpha`), so row 0 leads.
+        let fade = Some(u64::from(animations::list_fade_delay_ms()) + 20);
+        let first = RowPaint::for_row(0, false, None, fade).alpha.expect("fade");
+        let second = RowPaint::for_row(1, false, None, fade).alpha.expect("fade");
+        assert!(
+            first > second,
+            "row 0 leads the stagger: {first} vs {second}"
+        );
+        // An unselected row still paints no selection fill on its own.
+        let unselected = RowPaint::for_row(0, false, None, None);
+        assert!(!unselected.fill);
+    }
+
+    #[test]
     fn long_text_is_fitted_with_an_ellipsis() {
         assert_eq!(fit_text("hdr", 560.0, 17.0), "hdr");
         let long = fit_text(
@@ -1474,8 +1727,8 @@ mod tests {
         // empty string for a row that has a tag at all.
         let row = test_row("glaze", "Application");
         assert_eq!(tag_label(&row.tag), "Application");
-        let _ = result_row(&row, true, "");
-        let _ = result_row(&row, false, "");
+        let _ = result_row(&row, true, "", RowPaint::for_row(0, true, None, None));
+        let _ = result_row(&row, false, "", RowPaint::for_row(0, false, None, None));
     }
 
     #[test]
