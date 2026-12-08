@@ -467,6 +467,26 @@ impl LauncherView {
                 emoji: desktop_shell::EmojiPickerState::new(),
                 notes: desktop_shell::NotesViewState::new(),
                 snippets: desktop_shell::SnippetsViewState::new(),
+                // EXT-01 / AI-02 / AI-03 / WINT: the newer sub-views own
+                // their live state on the shell. Wave 3b-2 paints them.
+                ext_host: crate::ext_runtime::ExtensionsHost::from_env(),
+                ext_view: None,
+                ai_chat: crate::views_ai_notes::AiChatViewState::new(),
+                ai_commands: crate::views_ai_notes::AiCommandsViewState::new(),
+                floating_note: None,
+                translator: crate::views_win_tools::TranslatorViewState::new(),
+                calendar: crate::views_win_tools::CalendarViewState::new(
+                    crate::desktop_catalog::now_unix_millis(),
+                    "Offline",
+                ),
+                focus_session: crate::views_win_tools::FocusSessionViewState::new(
+                    u64::try_from(crate::desktop_catalog::now_unix_millis()).unwrap_or(0),
+                ),
+                dictation: crate::views_win_tools::DictationViewState::new(),
+                browser: crate::views_media_browser::BrowserViewState::new(),
+                games: crate::views_media_browser::GamesViewState::new(),
+                screenshots: desktop_shell::initial_screenshots_view(),
+                quick_look: crate::views_media_browser::QuickLookState::new(),
             }),
             ..Self::with_window_mode(compact_mode)
         }
@@ -799,6 +819,20 @@ impl LauncherView {
             }
             ExecOutcome::OpenSnippets => {
                 self.open_snippets();
+                (true, None)
+            }
+            // EXT-01 / AI-02 / AI-03 / WINT: the shell owns these views; the
+            // outcome only names them (Wave 3b-2 paints them).
+            ExecOutcome::OpenSubView(view) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+                (true, None)
+            }
+            ExecOutcome::OpenExtension(state) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
                 (true, None)
             }
             ExecOutcome::Quit => {
@@ -1223,6 +1257,20 @@ impl LauncherView {
             desktop_exec::ExecOutcome::OpenSnippets => {
                 crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_snippets();
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenSubView(view) => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenExtension(state) => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
                 cx.notify();
             }
             desktop_exec::ExecOutcome::Quit => {
@@ -1764,6 +1812,18 @@ impl LauncherView {
             ExecOutcome::OpenEmojiPicker => self.open_emoji_picker(),
             ExecOutcome::OpenNotes => self.open_notes(),
             ExecOutcome::OpenSnippets => self.open_snippets(),
+            // EXT-01 / AI-02 / AI-03 / WINT: open the named view; its state
+            // already lives on the shell.
+            ExecOutcome::OpenSubView(view) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+            }
+            ExecOutcome::OpenExtension(state) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
+            }
             ExecOutcome::Quit => quit_requested.store(true, Ordering::Relaxed),
             ExecOutcome::Failed(err) => {
                 self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
@@ -2091,6 +2151,11 @@ impl LauncherView {
                 );
             }
             desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {
+                cx.notify();
+            }
+            // EXT-01 / AI-02 / AI-03 / WINT: row clicks in the newer views
+            // land here until Wave 3b-2 routes their keys; repaint only.
+            _ => {
                 cx.notify();
             }
         }
@@ -2490,6 +2555,12 @@ impl LauncherView {
                 ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
                     return None;
                 }
+                // EXT-01 / AI-02 / AI-03 / WINT: the newer views have no
+                // Ctrl+K verbs yet (Wave 3b-2 adds them), so show no menu
+                // instead of a panel over an unowned list.
+                _ => {
+                    return None;
+                }
             };
             Some(entries)
         });
@@ -2705,6 +2776,10 @@ impl LauncherView {
                 self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
             }
             ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
+                cx.notify();
+            }
+            // EXT-01 / AI-02 / AI-03 / WINT: no Ctrl+K verbs yet; repaint.
+            _ => {
                 cx.notify();
             }
         }
@@ -4213,6 +4288,9 @@ impl Render for LauncherView {
                     );
                 }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
+                // EXT-01 / AI-02 / AI-03 / WINT: root search keeps painting
+                // under these views until Wave 3b-2 adds their renderers.
+                _ => {}
             }
         }
         if self.settings_open {

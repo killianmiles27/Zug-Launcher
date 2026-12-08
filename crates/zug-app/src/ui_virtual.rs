@@ -174,8 +174,8 @@ pub fn compute(
     let visible = rows_fitting(viewport_height, row_height).min(total_rows);
     // The last page can never be scrolled past the top edge: clamping here is
     // what keeps a huge list from painting a near-empty band at its own end.
-    let first_visible = ((scroll_offset_y / row_height).floor() as usize)
-        .min(total_rows.saturating_sub(visible));
+    let first_visible =
+        ((scroll_offset_y / row_height).floor() as usize).min(total_rows.saturating_sub(visible));
     let start = first_visible.saturating_sub(overscan);
     let end = first_visible
         .saturating_add(visible)

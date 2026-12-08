@@ -154,8 +154,12 @@ impl DesktopCatalog {
     /// * preset quicklinks plus the user's `quicklinks.toml` entries;
     /// * built-ins (`open-settings`, `toggle-game-mode`,
     ///   `clipboard-history`, `quick-ai`, `search-files`,
-    ///   `check-updates`, `quit-zug`);
-    /// * Settings page deep links (`settings:<page>`).
+    ///   `check-updates`, `quit-zug` and the AI / tool / media sub-view
+    ///   rows — see [`builtin_items`]);
+    /// * Settings page deep links (`settings:<page>`);
+    /// * every installed extension command and Script Command
+    ///   (`ext:<extension>:<command>`, `script:<slug>`), appended last
+    ///   through [`DesktopCatalog::with_extension_items`].
     pub fn build(configured_quicklinks: &[zug_config::Quicklink]) -> Self {
         let apps = discover(&[], true);
         let system_commands = sys_catalog();
@@ -173,6 +177,19 @@ impl DesktopCatalog {
         // (`win-setting:<slug>`, ItemKind::Setting, popularity_prior 0.02 so it
         // never crowds empty-query top rows).
         settings_pages.extend(zug_win::settings::search_items());
+        // EXT-01: installed extensions and Script Commands are discovered
+        // folders, not part of the app/system/window catalogs, so their rows
+        // are merged after assembly. `from_env()` resolves the real config
+        // dir (or the lab instance's) and never writes to the host.
+        let extensions = crate::ext_runtime::ExtensionsHost::from_env();
+        let extension_items = extensions.search_items();
+        if !extension_items.is_empty() {
+            tracing::debug!(
+                extensions = extensions.catalog().extensions().len(),
+                scripts = extensions.catalog().scripts().len(),
+                "extension rows joined the desktop catalog"
+            );
+        }
         Self::assemble(
             apps,
             system_commands,
@@ -181,6 +198,32 @@ impl DesktopCatalog {
             builtins,
             settings_pages,
         )
+        .with_extension_items(extension_items)
+    }
+
+    /// Appends `ext:` / `script:` rows discovered by
+    /// [`crate::ext_runtime::ExtensionsHost`].
+    ///
+    /// Extension and Script Command rows are discovered from disk rather than
+    /// from the app/system/window catalogs, so they are merged after
+    /// [`Self::assemble`]. Ids already present win (first wins, exactly like
+    /// `assemble`), so a re-discovery — or a shell that mounts its own host —
+    /// can never double a row. The prepared field index is rebuilt only when
+    /// something was actually added (startup cost, never per keystroke).
+    pub fn with_extension_items(mut self, items: impl IntoIterator<Item = SearchItem>) -> Self {
+        let mut all = self.search.items().to_vec();
+        let mut seen: HashSet<String> = all.iter().map(|item| item.id.clone()).collect();
+        let mut added = 0usize;
+        for item in items {
+            if seen.insert(item.id.clone()) {
+                all.push(item);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.search = PreparedCatalog::new(all);
+        }
+        self
     }
 
     /// The unified rankable items, in catalog order.
@@ -689,6 +732,210 @@ pub(crate) fn builtin_items() -> Vec<SearchItem> {
             )
             .frecency(0.75)
             .popularity_prior(0.05),
+        // AI-02: the full conversation surface behind inline Quick AI.
+        SearchItem::new("ai-chat", "AI Chat", ItemKind::Command)
+            .subtitle("Chat with your own AI models")
+            .keywords(
+                [
+                    "ai chat",
+                    "chat",
+                    "ai",
+                    "assistant",
+                    "conversation",
+                    "ask ai",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["open chat", "start chat", "ai conversation"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.70)
+            .popularity_prior(0.05),
+        // AI-03: AI Commands / Quick Fix on the current selection.
+        SearchItem::new("ai-commands", "AI Commands", ItemKind::Command)
+            .subtitle("Explain, fix, summarize or rewrite text")
+            .keywords(
+                [
+                    "ai commands",
+                    "ai",
+                    "quick fix",
+                    "fix",
+                    "explain",
+                    "summarize",
+                    "rewrite",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["fix this", "explain this", "summarize this", "ai actions"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.66)
+            .popularity_prior(0.05),
+        // WINT: Translate Text (the translator sub-view).
+        SearchItem::new("translator", "Translate Text", ItemKind::Command)
+            .subtitle("Translate between languages")
+            .keywords(
+                ["translate", "translation", "translator", "language"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["translate this", "to english", "to german", "to spanish"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.60)
+            .popularity_prior(0.04),
+        // WINT: My Schedule / Calendar (join the next meeting).
+        SearchItem::new("calendar", "My Schedule", ItemKind::Command)
+            .subtitle("Join your next meeting")
+            .keywords(
+                [
+                    "calendar",
+                    "schedule",
+                    "meetings",
+                    "events",
+                    "agenda",
+                    "my schedule",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["next meeting", "join meeting", "what is next"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.64)
+            .popularity_prior(0.05),
+        // WINT: Focus Session (Pomodoro + app blocklist).
+        SearchItem::new("focus-session", "Focus Session", ItemKind::Command)
+            .subtitle("Start a Pomodoro and block distractions")
+            .keywords(
+                [
+                    "focus",
+                    "focus session",
+                    "pomodoro",
+                    "timer",
+                    "deep work",
+                    "block apps",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["start focus", "start timer", "pomodoro timer"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.58)
+            .popularity_prior(0.04),
+        // WINT: Dictation (speech to text).
+        SearchItem::new("dictation", "Dictation", ItemKind::Command)
+            .subtitle("Turn speech into text")
+            .keywords(
+                [
+                    "dictation",
+                    "dictate",
+                    "speech",
+                    "voice",
+                    "transcribe",
+                    "speech to text",
+                ]
+                .iter()
+                .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["start dictation", "voice typing", "speech to text"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.56)
+            .popularity_prior(0.04),
+        // WINT: browser tabs / bookmarks / history search.
+        SearchItem::new(
+            "browser-search",
+            "Search Browser Tabs & Bookmarks",
+            ItemKind::Command,
+        )
+        .subtitle("Jump to an open tab, bookmark or history entry")
+        .keywords(
+            [
+                "browser",
+                "tabs",
+                "bookmarks",
+                "history",
+                "browser search",
+                "chrome",
+                "edge",
+                "firefox",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .aliases(
+            [
+                "search tabs",
+                "open tabs",
+                "search bookmarks",
+                "search history",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .frecency(0.60)
+        .popularity_prior(0.04),
+        // WINT: games launcher (Steam / Epic / Xbox libraries).
+        SearchItem::new("games-launcher", "Search Games", ItemKind::Command)
+            .subtitle("Launch a game from Steam, Epic or Xbox")
+            .keywords(
+                ["games", "game", "launcher", "steam", "epic", "xbox", "play"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .aliases(
+                ["play a game", "launch game", "search games"]
+                    .iter()
+                    .map(|word| (*word).to_owned()),
+            )
+            .frecency(0.55)
+            .popularity_prior(0.04),
+        // WINT: screenshots OCR search.
+        SearchItem::new(
+            "screenshots-search",
+            "Search Screenshots",
+            ItemKind::Command,
+        )
+        .subtitle("Find screenshots by their OCR text")
+        .keywords(
+            [
+                "screenshots",
+                "screenshot",
+                "screen capture",
+                "ocr",
+                "images",
+                "snips",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .aliases(
+            [
+                "find screenshot",
+                "search screenshots",
+                "search screen captures",
+            ]
+            .iter()
+            .map(|word| (*word).to_owned()),
+        )
+        .frecency(0.54)
+        .popularity_prior(0.04),
         SearchItem::new("check-updates", "Check for Updates", ItemKind::Command)
             .subtitle("Update Zug via Velopack")
             .keywords(
@@ -1076,6 +1323,92 @@ mod tests {
             !titles.contains(&"Raise Volume"),
             "volume commands must not crowd the first eight: {titles:?}"
         );
+    }
+
+    /// EXT-01: installed extension and Script Command rows are searchable
+    /// from root search, and a duplicate id never doubles a row.
+    #[test]
+    fn extension_rows_join_the_catalog() {
+        let ext = SearchItem::new("ext:gh-prs:open-issues", "Open Issues", ItemKind::Command)
+            .keywords(["github".to_owned(), "issues".to_owned()]);
+        let script = SearchItem::new(
+            "script:toggle-dark-mode",
+            "Toggle Dark Mode",
+            ItemKind::Command,
+        )
+        .keywords(["script".to_owned(), "dark".to_owned()]);
+        let catalog = DesktopCatalog::empty_catalog_for_test().with_extension_items(vec![
+            ext.clone(),
+            ext,
+            script,
+        ]);
+        assert_eq!(catalog.items().len(), 2, "duplicate ids collapse");
+        assert!(catalog
+            .items()
+            .iter()
+            .any(|item| item.id == "ext:gh-prs:open-issues"));
+        assert!(catalog
+            .items()
+            .iter()
+            .any(|item| item.id == "script:toggle-dark-mode"));
+        // They rank from root search exactly like a built-in command row.
+        let evaluator = DesktopCatalog::evaluator(Arc::new(catalog));
+        assert_eq!(
+            evaluator("issues").rows.first().map(|row| row.id.as_str()),
+            Some("ext:gh-prs:open-issues")
+        );
+    }
+
+    /// AI-02/AI-03/WINT: the newer sub-view built-ins are real catalog rows
+    /// (the executor routes them) and they reach their own row by keyword.
+    #[test]
+    fn feature_builtins_are_searchable() {
+        let items = builtin_items();
+        let expected = [
+            "ai-chat",
+            "ai-commands",
+            "translator",
+            "calendar",
+            "focus-session",
+            "dictation",
+            "browser-search",
+            "games-launcher",
+            "screenshots-search",
+        ];
+        for id in expected {
+            assert!(
+                items.iter().any(|item| item.id == id),
+                "{id} must be a built-in row: {:?}",
+                items
+                    .iter()
+                    .map(|item| item.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let catalog =
+            DesktopCatalog::assemble(vec![], vec![], vec![], vec![], builtin_items(), vec![]);
+        let evaluator = DesktopCatalog::evaluator(Arc::new(catalog));
+        for (query, id) in [
+            ("ai chat", "ai-chat"),
+            ("quick fix", "ai-commands"),
+            ("translate", "translator"),
+            ("my schedule", "calendar"),
+            ("pomodoro", "focus-session"),
+            ("dictation", "dictation"),
+            ("bookmarks", "browser-search"),
+            ("games", "games-launcher"),
+            ("ocr screenshots", "screenshots-search"),
+        ] {
+            let rows = evaluator(query);
+            assert!(
+                rows.rows.iter().any(|row| row.id == id),
+                "{query:?} must reach {id}: {:?}",
+                rows.rows
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

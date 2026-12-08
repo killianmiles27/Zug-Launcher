@@ -26,6 +26,7 @@ use zug_ai::{ChatRequest, Message, ModelRef, QuickAiSession};
 use zug_lab::LabAppState;
 
 use crate::desktop_exec::DesktopExecContext;
+use crate::indexer_client::{IndexerClient, IndexerStatus};
 
 /// How long a `walk_roots` fallback snapshot is reused before it is
 /// rebuilt (FILE-01..10). The indexer pipe is the primary source; this
@@ -988,6 +989,27 @@ pub enum ActiveSubView {
     Notes,
     /// Snippets browser (SNIP-03).
     Snippets,
+    /// An extension command view (`ext:…` / `script:…`, EXT-01). The view
+    /// state lives in [`DesktopShell::ext_view`].
+    Extension,
+    /// AI Chat (AI-02).
+    AiChat,
+    /// AI Commands / Quick Fix (AI-03).
+    AiCommands,
+    /// Translate Text.
+    Translator,
+    /// My Schedule / Calendar.
+    Calendar,
+    /// Focus Session (Pomodoro + blocklist).
+    FocusSession,
+    /// Dictation (speech to text).
+    Dictation,
+    /// Browser tabs, bookmarks and history.
+    Browser,
+    /// Games launcher.
+    Games,
+    /// Screenshots OCR search.
+    Screenshots,
 }
 
 /// One rendered Emoji & Symbols row (WINT-09).
@@ -1819,6 +1841,10 @@ pub struct FileSearchState {
     /// and after the thread stops, so a failed send self-heals instead of
     /// leaving the view pending forever.
     worker: Option<mpsc::Sender<FileSearchRequest>>,
+    /// Live `zug-indexer` client (FILE-01): the named pipe answers first and
+    /// the cached in-process snapshot is the fallback. Shared with
+    /// [`RootFileSearch`] so the sub-view and the root rows see one cooldown.
+    indexer: Arc<Mutex<IndexerClient>>,
 }
 
 /// Background file matches for the root search result list.
@@ -1853,6 +1879,10 @@ impl RootFileSearch {
                         && !crate::search::is_calculator_query(&query)
                     {
                         self.worker.snapshot = Arc::clone(&desktop.files.snapshot);
+                        // One indexer link for the root rows and the File
+                        // Search sub-view: a dead pipe pays one cooldown,
+                        // not one per surface.
+                        self.worker.indexer = Arc::clone(&desktop.files.indexer);
                         self.worker.enter_with_limit(&query, ROOT_FILE_LIMIT);
                     } else {
                         publish_root_files(state, revision, &[], cx);
@@ -2009,6 +2039,9 @@ struct FileSearchRequest {
     generation: u64,
     limit: usize,
     snapshot: Arc<Mutex<SnapshotCache>>,
+    /// The indexer link, captured when the query was queued so the worker
+    /// uses the same client (and cooldown) as the state that queued it.
+    indexer: Arc<Mutex<IndexerClient>>,
 }
 
 /// Starts the one long-lived file-search thread and hands back its queue.
@@ -2040,6 +2073,7 @@ fn spawn_file_search_worker(
                     &latest,
                     &results,
                     &request.snapshot,
+                    &request.indexer,
                     request.limit,
                 );
             }
@@ -2105,7 +2139,23 @@ impl FileSearchState {
             results: Arc::new(Mutex::new(None)),
             snapshot: Arc::new(Mutex::new(SnapshotCache::new())),
             worker: None,
+            indexer: Arc::new(Mutex::new(IndexerClient::new())),
         }
+    }
+
+    /// The indexer link this state searches through (shared with
+    /// [`RootFileSearch`]).
+    pub fn indexer(&self) -> Arc<Mutex<IndexerClient>> {
+        Arc::clone(&self.indexer)
+    }
+
+    /// Where the last file answer came from (`live-service` vs
+    /// `in-process-fallback`) and how healthy the link is, for diagnostics.
+    pub fn indexer_status(&self) -> IndexerStatus {
+        self.indexer
+            .lock()
+            .unwrap_or_else(|mode| mode.into_inner())
+            .status()
     }
 
     /// Enters the sub-view, pre-filling `prefill` (the root query) and
@@ -2169,6 +2219,7 @@ impl FileSearchState {
             generation: self.generation,
             limit,
             snapshot: Arc::clone(&self.snapshot),
+            indexer: Arc::clone(&self.indexer),
         };
         let sent = self
             .worker
@@ -2282,6 +2333,7 @@ fn run_file_search(
     latest: &AtomicU64,
     results: &Mutex<Option<SearchHits>>,
     snapshot: &Mutex<SnapshotCache>,
+    indexer: &Mutex<IndexerClient>,
     limit: usize,
 ) {
     if latest.load(Ordering::Relaxed) != generation {
@@ -2290,7 +2342,7 @@ fn run_file_search(
     // A panic (bad query, broken pipe) must still resolve the pending
     // generation, otherwise the render loop would repaint forever.
     let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_file_hits_cached(query, snapshot, limit)
+        query_file_hits_cached(query, snapshot, indexer, limit)
     }))
     .unwrap_or_default();
     let mut slot = results.lock().unwrap_or_else(|mode| mode.into_inner());
@@ -2315,48 +2367,45 @@ fn run_file_search(
 /// [`FileSearchState::refresh`], which runs this on a worker thread.
 pub fn query_file_hits(query: &str) -> Vec<zug_index::entry::FileEntry> {
     let cache = Mutex::new(SnapshotCache::new());
-    query_file_hits_cached(query, &cache, 50)
+    let indexer = Mutex::new(IndexerClient::new());
+    query_file_hits_cached(query, &cache, &indexer, 50)
 }
 
-/// [`query_file_hits`] over a shared, TTL-cached fallback snapshot.
+/// [`query_file_hits`] over a shared, TTL-cached fallback snapshot and the
+/// [`IndexerClient`] the caller owns.
+///
+/// The client asks the live `zug-indexer` service first (FILE-01) and
+/// returns `None` - without touching the pipe while its cooldown is armed -
+/// when the in-process snapshot owns this query. A successful service
+/// answer is authoritative even with zero hits (see [`prefer_index_hits`]).
 fn query_file_hits_cached(
     query: &str,
     cache: &Mutex<SnapshotCache>,
+    indexer: &Mutex<IndexerClient>,
     limit: usize,
 ) -> Vec<zug_index::entry::FileEntry> {
-    prefer_index_hits(pipe_index_hits(query, limit), || {
+    prefer_index_hits(service_index_hits(indexer, query, limit), || {
         fallback_file_hits(query, cache, limit)
     })
 }
 
-/// The indexer's answer, or `None` when the service is unavailable.
+/// One `zug-indexer` exchange, or `None` when the in-process snapshot owns
+/// this query: a blank/oversize query, dry-run/lab, an armed cooldown, or a
+/// failed exchange (which also arms the cooldown) - see
+/// [`IndexerClient::query_service`].
 ///
-/// Dry-run/lab never opens the pipe (that is a host side effect), so a
-/// lab search goes straight to the fixture snapshot.
-fn pipe_index_hits(query: &str, limit: usize) -> Option<Vec<zug_index::entry::FileEntry>> {
-    if zug_platform::dry_run_enabled() {
-        return None;
-    }
-    let request = zug_index::protocol::IndexRequest::new(query, limit);
-    let response =
-        zug_index::protocol::pipe_client_query(zug_index::protocol::PIPE_NAME, &request).ok()?;
-    Some(
-        response
-            .hits
-            .into_iter()
-            .map(|hit| {
-                zug_index::entry::FileEntry::new(
-                    std::path::Path::new(&hit.path),
-                    if hit.is_dir {
-                        zug_index::entry::EntryKind::Folder
-                    } else {
-                        zug_index::entry::EntryKind::File
-                    },
-                    hit.size_bytes,
-                )
-            })
-            .collect(),
-    )
+/// The lock is held for the single blocking exchange. Callers are the one
+/// search worker thread ([`spawn_file_search_worker`]), never the GPUI
+/// thread.
+fn service_index_hits(
+    indexer: &Mutex<IndexerClient>,
+    query: &str,
+    limit: usize,
+) -> Option<Vec<zug_index::entry::FileEntry>> {
+    indexer
+        .lock()
+        .unwrap_or_else(|mode| mode.into_inner())
+        .query_service(query, limit)
 }
 
 /// Picks the indexer's answer over the disk fallback.
@@ -2427,6 +2476,25 @@ fn fallback_snapshot() -> zug_index::entry::IndexSnapshot {
     zug_index::entry::IndexSnapshot::new(entries, "C:")
 }
 
+/// The initial Screenshots view (WINT: screenshot OCR search).
+///
+/// Lab/dry-run starts from the crate's fixture index (two labelled
+/// screenshots) so the view renders and QA can capture it; a live run starts
+/// empty and scans when the view opens, so the launcher never walks the
+/// Pictures folders at startup.
+pub fn initial_screenshots_view() -> crate::views_media_browser::ScreenshotsViewState {
+    if zug_platform::dry_run_enabled() {
+        return crate::views_media_browser::ScreenshotsViewState::fixture();
+    }
+    let profile = std::env::var_os("USERPROFILE")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    crate::views_media_browser::ScreenshotsViewState::new(
+        zug_win::screenshots::ScreenshotIndex::from_listing(&[]),
+        profile,
+    )
+}
+
 /// GPUI-side desktop state owned by [`crate::LauncherView`].
 ///
 /// `state` is the `LabAppState` the view snapshots for rendering and
@@ -2462,6 +2530,35 @@ pub struct DesktopShell {
     pub notes: NotesViewState,
     /// Snippets browser state (SNIP-03).
     pub snippets: SnippetsViewState,
+    /// Installed extensions and Script Commands (EXT-01). Discovered once
+    /// from `<config dir>/extensions` + `<config dir>/scripts`
+    /// (`ExtensionsHost::from_env`, which honours the lab config dir), so
+    /// every `ext:…` / `script:…` row can run from root search.
+    pub ext_host: crate::ext_runtime::ExtensionsHost,
+    /// The open extension view, when [`ActiveSubView::Extension`] shows one.
+    pub ext_view: Option<crate::ext_runtime::ExtensionViewState>,
+    /// AI Chat conversation state (AI-02).
+    pub ai_chat: crate::views_ai_notes::AiChatViewState,
+    /// AI Commands / Quick Fix state (AI-03).
+    pub ai_commands: crate::views_ai_notes::AiCommandsViewState,
+    /// The floating markdown note card, when one is open (WINT-13).
+    pub floating_note: Option<crate::views_ai_notes::FloatingNoteState>,
+    /// Translate Text state.
+    pub translator: crate::views_win_tools::TranslatorViewState,
+    /// My Schedule / Calendar state.
+    pub calendar: crate::views_win_tools::CalendarViewState,
+    /// Focus Session state (Pomodoro presets, run clock, blocklist).
+    pub focus_session: crate::views_win_tools::FocusSessionViewState,
+    /// Dictation state (push-to-talk, live buffer, transcript ring).
+    pub dictation: crate::views_win_tools::DictationViewState,
+    /// Browser tabs / bookmarks / history state.
+    pub browser: crate::views_media_browser::BrowserViewState,
+    /// Games launcher state (library, platform tabs).
+    pub games: crate::views_media_browser::GamesViewState,
+    /// Screenshots OCR search state.
+    pub screenshots: crate::views_media_browser::ScreenshotsViewState,
+    /// The Quick Look file preview overlay.
+    pub quick_look: crate::views_media_browser::QuickLookState,
 }
 
 impl std::fmt::Debug for DesktopShell {
@@ -2698,6 +2795,118 @@ impl DesktopShell {
     /// hold a [`WindowSwitcherState`] instead and use its cached rows.
     pub fn window_switcher_rows(&self, query: &str) -> Vec<WindowSwitcherRow> {
         WindowSwitcherState::rows_live(query)
+    }
+
+    // ── New sub-view entry (EXT-01, AI-02/03, WINT tools & media) ──
+
+    /// Returns to root search from any sub-view (`Esc`/back).
+    ///
+    /// Per-view state stays in place, so reopening a view resumes where it
+    /// was left instead of reloading.
+    pub fn back_to_root(&mut self) {
+        self.sub_view = ActiveSubView::Root;
+    }
+
+    /// Enters one of the newer sub-views: the single entry point the
+    /// executor routes [`crate::desktop_exec::ExecOutcome::OpenSubView`]
+    /// through.
+    ///
+    /// Each arm uses its typed opener, so the clocks a view compares against
+    /// are advanced to now when it opens.
+    pub fn open_sub_view(&mut self, view: ActiveSubView) {
+        match view {
+            ActiveSubView::AiChat => self.open_ai_chat(),
+            ActiveSubView::AiCommands => self.open_ai_commands(),
+            ActiveSubView::Translator => self.open_translator(),
+            ActiveSubView::Calendar => self.open_calendar(),
+            ActiveSubView::FocusSession => self.open_focus_session(),
+            ActiveSubView::Dictation => self.open_dictation(),
+            ActiveSubView::Browser => self.open_browser(),
+            ActiveSubView::Games => self.open_games(),
+            ActiveSubView::Screenshots => self.open_screenshots(),
+            other => {
+                self.sub_view = other;
+            }
+        }
+    }
+
+    /// AI Chat (AI-02), conversation clock at now.
+    pub fn open_ai_chat(&mut self) {
+        self.ai_chat.set_now(now_ms());
+        self.sub_view = ActiveSubView::AiChat;
+    }
+
+    /// AI Commands / Quick Fix on the selection (AI-03).
+    pub fn open_ai_commands(&mut self) {
+        self.sub_view = ActiveSubView::AiCommands;
+    }
+
+    /// Translate Text; the last translation stays on screen.
+    pub fn open_translator(&mut self) {
+        self.sub_view = ActiveSubView::Translator;
+    }
+
+    /// My Schedule / Calendar, panel clock at now.
+    pub fn open_calendar(&mut self) {
+        self.calendar.set_now(now_ms());
+        self.sub_view = ActiveSubView::Calendar;
+    }
+
+    /// Focus Session: the preset picker (nothing starts until `Enter`).
+    pub fn open_focus_session(&mut self) {
+        self.sub_view = ActiveSubView::FocusSession;
+    }
+
+    /// Dictation, elapsed clock at now.
+    pub fn open_dictation(&mut self) {
+        self.dictation.set_now(u64::try_from(now_ms()).unwrap_or(0));
+        self.sub_view = ActiveSubView::Dictation;
+    }
+
+    /// Browser tabs, bookmarks and history.
+    pub fn open_browser(&mut self) {
+        self.sub_view = ActiveSubView::Browser;
+    }
+
+    /// The games launcher (Steam / Epic / Xbox libraries).
+    pub fn open_games(&mut self) {
+        self.sub_view = ActiveSubView::Games;
+    }
+
+    /// Screenshots OCR search.
+    pub fn open_screenshots(&mut self) {
+        self.sub_view = ActiveSubView::Screenshots;
+    }
+
+    /// Runs one `ext:…` / `script:…` row through the live host (EXT-01).
+    ///
+    /// A view outcome opens [`ActiveSubView::Extension`] with the produced
+    /// state and returns `None`; a toast outcome (silent/compact script,
+    /// failure, or an id this catalog does not know) stays in root search
+    /// and returns the footer message.
+    pub fn open_extension(&mut self, id: &str, query: &str) -> Option<String> {
+        match crate::ext_runtime::execute_extension_or_script(id, query, &self.ext_host) {
+            Some(crate::ext_runtime::ExtensionCommandOutcome::OpenView(state)) => {
+                self.open_extension_view(state);
+                None
+            }
+            Some(crate::ext_runtime::ExtensionCommandOutcome::Toast(toast)) => {
+                self.sub_view = ActiveSubView::Root;
+                Some(toast)
+            }
+            None => Some(format!("unknown extension row: {id:?}")),
+        }
+    }
+
+    /// Paints extension view `state` (the executor already ran the command).
+    pub fn open_extension_view(&mut self, state: crate::ext_runtime::ExtensionViewState) {
+        self.ext_view = Some(state);
+        self.sub_view = ActiveSubView::Extension;
+    }
+
+    /// The open extension view, when [`ActiveSubView::Extension`] is showing.
+    pub fn extension_view(&self) -> Option<&crate::ext_runtime::ExtensionViewState> {
+        self.ext_view.as_ref()
     }
 }
 
