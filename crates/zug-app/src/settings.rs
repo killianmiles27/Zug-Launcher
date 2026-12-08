@@ -39,6 +39,7 @@ use zug_config::{
 use zug_search::{ItemKind, SearchItem};
 use zug_ui::{active_palette, set_active_theme, Rgba, ThemeMode, Tokens};
 
+use crate::ext_runtime::{ExtensionsHost, InstalledExtensionSummary, FOLDER_TAG};
 use crate::gpui_color;
 
 /// One Settings navigation destination for the `<` / `>` history
@@ -81,6 +82,93 @@ struct SettingsHistory {
     index: usize,
 }
 
+/// Live inventory of what Zug discovered under `<config dir>/extensions` and
+/// `<config dir>/scripts`, the numbers the Extensions page prints.
+///
+/// It is a plain snapshot of one [`ExtensionsHost`] discovery pass: the same
+/// catalog root search ranks, so the page can never advertise an extension
+/// that search would not find (and never hides one it would).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExtensionsSummary {
+    /// Installed extensions, id order.
+    extensions: Vec<InstalledExtensionSummary>,
+    /// Discovered Script Commands.
+    script_commands: usize,
+    /// Folders that were skipped (bad manifest, unreadable module, …).
+    warnings: usize,
+}
+
+impl ExtensionsSummary {
+    /// Snapshots a host that already scanned both folders (no I/O here).
+    fn from_host(host: &ExtensionsHost) -> Self {
+        Self {
+            extensions: host.installed_extensions(),
+            script_commands: host.catalog().scripts().len(),
+            warnings: host.warnings().len(),
+        }
+    }
+
+    /// How many extensions are installed.
+    fn extension_count(&self) -> usize {
+        self.extensions.len()
+    }
+
+    /// Every row the page counts: extension commands plus Script Commands.
+    fn command_count(&self) -> usize {
+        self.extensions
+            .iter()
+            .map(InstalledExtensionSummary::command_count)
+            .sum::<usize>()
+            + self.script_commands
+    }
+
+    /// Whether both folders are empty.
+    fn is_empty(&self) -> bool {
+        self.extensions.is_empty() && self.script_commands == 0
+    }
+
+    /// The one-line inventory (`2 extensions \u{00B7} 6 commands`), or just the
+    /// Script Commands when no extension is installed.
+    fn headline(&self) -> String {
+        if self.is_empty() {
+            return "No extensions or Script Commands installed".to_owned();
+        }
+        if self.extensions.is_empty() {
+            return count_label(self.script_commands, "Script Command", "Script Commands");
+        }
+        format!(
+            "{} \u{00B7} {}",
+            count_label(self.extension_count(), "extension", "extensions"),
+            count_label(self.command_count(), "command", "commands")
+        )
+    }
+
+    /// The muted line under the installed card: the inventory plus where it
+    /// was read from, so `None installed` never looks like a broken page.
+    fn note(&self) -> String {
+        if self.is_empty() {
+            "Zug reads the extensions and scripts folders in your config \
+             directory when this page opens."
+                .to_owned()
+        } else {
+            format!(
+                "{} \u{2014} read from the extensions and scripts folders in \
+                 your config directory.",
+                self.headline()
+            )
+        }
+    }
+}
+
+/// `"1 extension"` / `"3 extensions"` for the counts the page prints.
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
 /// Live state behind the Settings window: the store, the view-model, and
 /// the last-save outcome the footer reports.
 ///
@@ -98,6 +186,10 @@ pub struct SettingsState {
     sidebar_scroll: ScrollHandle,
     pane_scroll: ScrollHandle,
     ai: crate::ai_settings::AiSettingsState,
+    /// Cached Extensions page inventory. `None` until the page is first
+    /// rendered, so opening Settings never scans the extension folders; the
+    /// cache is refreshed whenever the page is selected again.
+    extensions: Arc<Mutex<Option<ExtensionsSummary>>>,
     /// Set by the header `×` (and the footer `Esc` hint). The window's
     /// root view reads it and latches `settings_open` off, using the same
     /// escape path the keyboard already takes.
@@ -159,6 +251,7 @@ impl SettingsState {
             sidebar_scroll: ScrollHandle::new(),
             pane_scroll: ScrollHandle::new(),
             ai: crate::ai_settings::AiSettingsState::new(),
+            extensions: Arc::new(Mutex::new(None)),
             close_requested: Arc::new(Mutex::new(false)),
             focused: Arc::new(Mutex::new(None)),
         }
@@ -185,6 +278,25 @@ impl SettingsState {
         self.ai.reload();
     }
 
+    /// The Extensions page inventory, discovered once and cached.
+    ///
+    /// [`ExtensionsHost::from_env`] is read-only and follows the lab config
+    /// dir, so a lab run with no extension folders shows the calm empty state
+    /// instead of the user's real installs.
+    pub(crate) fn extensions_summary(&self) -> ExtensionsSummary {
+        let mut cached = self.extensions.lock().expect("settings extensions lock");
+        cached
+            .get_or_insert_with(|| ExtensionsSummary::from_host(&ExtensionsHost::from_env()))
+            .clone()
+    }
+
+    /// Re-reads both folders, so an extension dropped in while Settings is
+    /// open appears the next time the page is selected (no restart).
+    pub(crate) fn refresh_extensions(&self) {
+        let summary = ExtensionsSummary::from_host(&ExtensionsHost::from_env());
+        *self.extensions.lock().expect("settings extensions lock") = Some(summary);
+    }
+
     /// The `config.toml` this window edits.
     pub fn config_path(&self) -> PathBuf {
         self.store.file_path(zug_config::ConfigFile::Config)
@@ -199,6 +311,11 @@ impl SettingsState {
         self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Page(page));
         self.reset_focus();
+        if page == SettingsPage::Extensions {
+            // The folder can change while Settings is open; re-read it on
+            // every visit so the counts are never stale.
+            self.refresh_extensions();
+        }
     }
 
     /// Selects a built-in feature page (info-only, recorded for
@@ -1419,88 +1536,241 @@ const BUILTIN_PACKS: &[BuiltinPack] = &[
     },
 ];
 
-/// `Extensions` page: the honest overview of what Zug already ships.
-///
-/// Built-in packs are compiled into the binary, so there is nothing to
-/// install or toggle here; the card lists each active pack with its glyph,
-/// and the note under it says exactly that.
-fn extensions_pane(pane: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+/// One built-in pack row: the embedded glyph, the pack name and the honest
+/// one-line description of what it does.
+fn builtin_pack_row(pack: &BuiltinPack) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .min_h(px(44.0))
+        .px(px(ROW_PADDING_X))
+        .py(px(layout.spacing[1]))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(layout.row_icon))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.surface))
+                .child(
+                    svg()
+                        .path(pack.icon)
+                        .size(px(14.0))
+                        .text_color(gpui_color(palette.accent)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(2.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
+                        .truncate()
+                        .child(pack.name),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .text_color(gpui_color(palette.muted))
+                        .truncate()
+                        .child(pack.detail),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .h(px(20.0))
+                .px(px(layout.spacing[1]))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.accent_soft))
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(palette.accent_border))
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(palette.accent))
+                .child("Built in"),
+        )
+}
+
+/// One discovered extension: glyph, id, version + install tag, and how many
+/// commands it contributes to root search.
+fn extension_row(extension: &InstalledExtensionSummary) -> impl IntoElement {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let source = if extension.tag == FOLDER_TAG {
+        "local folder".to_owned()
+    } else if extension.tag == extension.version {
+        "verified install".to_owned()
+    } else {
+        extension.tag.clone()
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .min_h(px(44.0))
+        .px(px(ROW_PADDING_X))
+        .py(px(layout.spacing[1]))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .size(px(layout.row_icon))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.surface))
+                .child(
+                    svg()
+                        .path(page_icon_path(SettingsPage::Extensions))
+                        .size(px(14.0))
+                        .text_color(gpui_color(palette.accent)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .gap(px(2.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
+                        .text_color(gpui_color(palette.ink))
+                        .truncate()
+                        .child(extension.id.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .text_color(gpui_color(palette.muted))
+                        .truncate()
+                        .child(format!("v{} \u{00B7} {source}", extension.version)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .h(px(20.0))
+                .px(px(layout.spacing[1]))
+                .rounded(px(tokens.radii.control))
+                .bg(gpui_color(palette.tag_bg))
+                .text_size(px(tokens.type_.type_tag.size))
+                .font_weight(FontWeight(500.0))
+                .text_color(gpui_color(palette.tag_text))
+                .child(count_label(
+                    extension.command_count(),
+                    "command",
+                    "commands",
+                )),
+        )
+}
+
+/// `Extensions` page: what is actually installed, then what ships inside Zug.
+///
+/// The installed card is read from [`ExtensionsSummary`] — the same discovery
+/// root search ranks — so it lists real folders and Script Commands, or the
+/// calm empty state when both folders are absent. The built-in packs below are
+/// compiled into the binary and always active.
+fn extensions_pane(
+    pane: gpui::Stateful<gpui::Div>,
+    summary: &ExtensionsSummary,
+) -> gpui::Stateful<gpui::Div> {
+    let palette = active_palette();
+    let tokens = Tokens::get();
+    let mut installed = grouped_card();
+    let mut first = true;
+    if summary.extensions.is_empty() {
+        installed = card_push(
+            installed,
+            &mut first,
+            info_kv_row("Extensions", "None installed", palette.muted),
+        );
+    } else {
+        for extension in &summary.extensions {
+            installed = card_push(installed, &mut first, extension_row(extension));
+        }
+    }
+    let scripts = if summary.script_commands == 0 {
+        "None installed".to_owned()
+    } else {
+        count_label(summary.script_commands, "script", "scripts")
+    };
+    installed = card_push(
+        installed,
+        &mut first,
+        info_kv_row(
+            "Script Commands",
+            &scripts,
+            if summary.script_commands == 0 {
+                palette.muted
+            } else {
+                palette.ink
+            },
+        ),
+    );
+    if summary.warnings > 0 {
+        installed = card_push(
+            installed,
+            &mut first,
+            info_kv_row(
+                "Skipped",
+                &count_label(
+                    summary.warnings,
+                    "folder with a problem",
+                    "folders with problems",
+                ),
+                palette.warning,
+            ),
+        );
+    }
+    let pane = pane
+        .child(section_label(&format!(
+            "Installed \u{00B7} {}",
+            count_label(summary.extension_count(), "extension", "extensions")
+        )))
+        .child(installed)
+        .child(
+            div()
+                .px(px(ROW_PADDING_X))
+                .text_size(px(tokens.type_.row_subtitle.size))
+                .text_color(gpui_color(palette.muted))
+                .child(summary.note()),
+        );
     let mut packs = grouped_card();
     let mut first = true;
     for pack in BUILTIN_PACKS {
-        packs = card_push(
-            packs,
-            &mut first,
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[2]))
-                .min_h(px(44.0))
-                .px(px(ROW_PADDING_X))
-                .py(px(layout.spacing[1]))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .size(px(layout.row_icon))
-                        .rounded(px(tokens.radii.control))
-                        .bg(gpui_color(palette.surface))
-                        .child(
-                            svg()
-                                .path(pack.icon)
-                                .size(px(14.0))
-                                .text_color(gpui_color(palette.accent)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .text_size(px(tokens.type_.row_title.size))
-                                .font_weight(FontWeight(tokens.type_.row_title.weight as f32))
-                                .text_color(gpui_color(palette.ink))
-                                .truncate()
-                                .child(pack.name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(tokens.type_.row_subtitle.size))
-                                .text_color(gpui_color(palette.muted))
-                                .truncate()
-                                .child(pack.detail),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .h(px(20.0))
-                        .px(px(layout.spacing[1]))
-                        .rounded(px(tokens.radii.control))
-                        .bg(gpui_color(palette.accent_soft))
-                        .border(px(hairline(tokens)))
-                        .border_color(gpui_color(palette.accent_border))
-                        .text_size(px(tokens.type_.type_tag.size))
-                        .font_weight(FontWeight(600.0))
-                        .text_color(gpui_color(palette.accent))
-                        .child("Built in"),
-                ),
-        );
+        packs = card_push(packs, &mut first, builtin_pack_row(pack));
     }
-    pane.child(packs).child(
+    pane.child(section_label(&format!(
+        "Built in \u{00B7} {}",
+        count_label(BUILTIN_PACKS.len(), "pack", "packs")
+    )))
+    .child(packs)
+    .child(
         div()
             .px(px(ROW_PADDING_X))
             .text_size(px(tokens.type_.row_subtitle.size))
@@ -1528,7 +1798,9 @@ fn page_lead(page: SettingsPage) -> &'static str {
         SettingsPage::CloudSync => "Keep your Zug settings in step across machines.",
         SettingsPage::Advanced => "Low-level window and search knobs for power users.",
         SettingsPage::Browser => "How Zug hands links to your browser.",
-        SettingsPage::Extensions => "The command packs that ship inside Zug.",
+        SettingsPage::Extensions => {
+            "The packs that ship inside Zug, plus any extensions you have installed."
+        }
     }
 }
 
@@ -1632,7 +1904,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                     Some(page_lead(SettingsPage::Extensions)),
                 ))
                 .child(crate::ui_root::divider());
-            extensions_pane(pane)
+            extensions_pane(pane, &state.extensions_summary())
         }
         SettingsPage::About => about_pane(state, pane),
         page => {
@@ -2628,7 +2900,7 @@ fn page_info(page: SettingsPage) -> Option<&'static str> {
             "Browser behaviour is managed by the system. Zug only opens links in your default browser.",
         ),
         SettingsPage::Extensions => Some(
-            "Every pack below is compiled into Zug and always on. Custom extensions are not supported yet.",
+            "Built-in packs are compiled into Zug; installed extensions and Script Commands are read from your config folder.",
         ),
         _ => None,
     }
@@ -3308,6 +3580,65 @@ mod tests {
         assert!(state.history_can_back());
         assert!(state.history_back());
         assert!(state.history_can_forward());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extensions_summary_counts_installed_extensions_and_scripts() {
+        // The summary is the Extensions page's only data source: it must
+        // count exactly what a discovery pass found, and stay empty (not
+        // panic) when both folders are missing.
+        let (_, dir) = temp_store("extensions-summary");
+        let extension = dir.join("extensions/gh-prs");
+        std::fs::create_dir_all(extension.join("commands")).expect("commands dir");
+        std::fs::write(
+            extension.join("manifest.toml"),
+            "id = \"gh-prs\"\nversion = \"1.2.0\"\n",
+        )
+        .expect("manifest");
+        for module in ["open-issues.wat", "review-prs.wat"] {
+            std::fs::write(extension.join("commands").join(module), "(module)\n").expect("module");
+        }
+        let scripts = dir.join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts dir");
+        std::fs::write(
+            scripts.join("toggle-dark-mode.ps1"),
+            "// @raycast.title Toggle Dark Mode\n\
+             // @raycast.mode silent\n\
+             Write-Output done\n",
+        )
+        .expect("script");
+
+        let host = ExtensionsHost::discover(dir.join("extensions"), &scripts);
+        let summary = ExtensionsSummary::from_host(&host);
+        assert_eq!(summary.extension_count(), 1);
+        assert_eq!(
+            summary.command_count(),
+            3,
+            "two extension commands + one script"
+        );
+        assert!(!summary.is_empty());
+        assert_eq!(summary.warnings, 0, "a clean folder pair has no warnings");
+        assert_eq!(summary.headline(), "1 extension \u{00B7} 3 commands");
+        assert_eq!(summary.extensions[0].id, "gh-prs");
+        assert_eq!(summary.extensions[0].version, "1.2.0");
+        assert_eq!(summary.extensions[0].command_count(), 2);
+        assert_eq!(summary.extensions[0].tag, FOLDER_TAG);
+        assert_eq!(summary.script_commands, 1);
+
+        // A missing folder pair is the calm empty state, never an error.
+        let empty = ExtensionsSummary::from_host(&ExtensionsHost::discover(
+            dir.join("no-extensions"),
+            dir.join("no-scripts"),
+        ));
+        assert!(empty.is_empty());
+        assert_eq!(empty.extension_count(), 0);
+        assert_eq!(empty.command_count(), 0);
+        assert_eq!(
+            empty.headline(),
+            "No extensions or Script Commands installed"
+        );
+        assert!(empty.note().contains("config directory"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
