@@ -42,7 +42,7 @@ const TRAY_UID: u32 = 1;
 const NIN_KEYSELECT: u32 = 1;
 
 /// The bundled Zug icon (multi-size ICO with PNG entries).
-const ZUG_ICO: &[u8] = include_bytes!("../../../assets/zug.ico");
+const ZUG_ICO: &[u8] = include_bytes!("../../../../assets/zug.ico");
 
 /// What a tray click means for the shell poll loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

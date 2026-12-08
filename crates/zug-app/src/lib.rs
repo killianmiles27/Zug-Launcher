@@ -15,51 +15,39 @@ pub mod a11y;
 pub mod ai_settings;
 pub mod animations;
 pub mod app_icons;
-pub mod appearance;
 pub mod assets;
-pub mod autostart;
 pub mod capture;
-pub mod clipboard_self_write;
 pub mod deeplink;
-pub mod desktop_catalog;
-pub mod desktop_exec;
-pub mod desktop_hooks;
-pub mod desktop_shell;
 pub mod diagnostics;
-pub mod ext_runtime;
-pub mod focus;
-pub mod game_mode;
-pub mod glass;
-pub mod hotkey;
 pub mod hud;
-pub mod hyper_hook;
 pub mod icons;
-pub mod ime;
 pub mod inactivity;
-pub mod indexer_client;
 pub mod lab;
-pub mod placement;
-pub mod restore_focus;
-pub mod scale;
+pub mod platform;
 pub mod search;
 pub mod settings;
-pub mod start_menu;
-pub mod taskbar;
-pub mod tray;
-pub mod tray_host;
-pub mod ui_actions;
-pub mod ui_calc;
-pub mod ui_quick_ai;
-pub mod ui_root;
-pub mod ui_subviews;
-pub mod ui_virtual;
+pub mod shell;
 pub mod update;
-pub mod views_ai_notes;
-pub mod views_media_browser;
-pub mod views_win_tools;
+pub mod views;
 pub mod watchdog;
-pub mod window_lifecycle;
-pub mod window_mode;
+
+// Backward-compatible re-exports so internal and external callers (`main.rs`,
+// `xtask`, integration tests) keep working while modules live in `views/`,
+// `shell/`, and `platform/`.
+pub use platform::{
+    appearance, autostart, clipboard_self_write, focus, game_mode, glass, hotkey, hyper_hook, ime,
+    placement, restore_focus, scale, start_menu, taskbar, tray, tray_host, window_lifecycle,
+    window_mode,
+};
+pub use shell::{
+    catalog as desktop_catalog, exec as desktop_exec, ext_runtime, hooks as desktop_hooks,
+    indexer_client, state as desktop_shell,
+};
+pub use views::{
+    actions as ui_actions, ai_notes as views_ai_notes, calc as ui_calc,
+    media_browser as views_media_browser, quick_ai as ui_quick_ai, root as ui_root,
+    subviews as ui_subviews, virtual_list as ui_virtual, win_tools as views_win_tools,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -4824,26 +4812,12 @@ impl Render for LauncherView {
             {
                 1
             } else {
-                // One tag per surface: a tag change restarts the 90 ms view
-                // cross-fade, so two different sub-views must never share one.
-                match desktop.sub_view {
-                    desktop_shell::ActiveSubView::ClipboardHistory => 2,
-                    desktop_shell::ActiveSubView::FileSearch => 3,
-                    desktop_shell::ActiveSubView::EmojiPicker => 5,
-                    desktop_shell::ActiveSubView::Notes => 6,
-                    desktop_shell::ActiveSubView::Snippets => 7,
-                    desktop_shell::ActiveSubView::Extension => 8,
-                    desktop_shell::ActiveSubView::AiChat => 9,
-                    desktop_shell::ActiveSubView::AiCommands => 10,
-                    desktop_shell::ActiveSubView::Translator => 11,
-                    desktop_shell::ActiveSubView::Calendar => 12,
-                    desktop_shell::ActiveSubView::FocusSession => 13,
-                    desktop_shell::ActiveSubView::Dictation => 14,
-                    desktop_shell::ActiveSubView::Browser => 15,
-                    desktop_shell::ActiveSubView::Games => 16,
-                    desktop_shell::ActiveSubView::Screenshots => 17,
-                    _ if self.settings_open => 4,
-                    _ => 0,
+                // One tag per surface via `SubViewMeta`: a tag change restarts
+                // the 90 ms view cross-fade, so two different sub-views never share one.
+                if desktop.sub_view == desktop_shell::ActiveSubView::Root && self.settings_open {
+                    4
+                } else {
+                    crate::views::subview::SubViewMeta::view_tag(desktop.sub_view)
                 }
             }
         } else if self.settings_open {

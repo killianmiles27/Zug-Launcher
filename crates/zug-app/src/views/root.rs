@@ -1542,7 +1542,7 @@ mod tests {
         // queue the `desktop-*` vocabulary lib.rs drains into the real
         // `desktop_exec` path. Needles are assembled so this test's own text
         // never satisfies them.
-        const SOURCE: &str = include_str!("ui_root.rs");
+        const SOURCE: &str = include_str!("root.rs");
         let fake_enter = concat!("state", ".press_key(");
         assert!(
             !SOURCE.contains(fake_enter),
