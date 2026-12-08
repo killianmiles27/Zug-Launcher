@@ -8809,6 +8809,7 @@ dependencies = [
  "zug-calc",
  "zug-clip",
  "zug-config",
+ "zug-ext",
  "zug-index",
  "zug-lab",
  "zug-links",
