@@ -30,6 +30,7 @@ zug-sys = { workspace = true }
 zug-win = { workspace = true }
 zug-wm = { workspace = true }
 zug-ai = { workspace = true }
+zug-ext = { workspace = true }
 tracing = "0.1"
 velopack = "1.2"
 # DESK-01: calculator `Enter to copy` writes the formatted answer via

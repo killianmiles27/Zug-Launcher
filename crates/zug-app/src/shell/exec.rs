@@ -62,9 +62,14 @@ use zug_wm::{ExecContext, FullscreenTracker, RestoreStack, WmCommand};
 use crate::clipboard_self_write::SelfWriteGuard;
 use crate::desktop_catalog::DesktopCatalog;
 use crate::desktop_hooks::{join_with_deadline, DesktopHooks};
+use crate::desktop_shell::ActiveSubView;
 
 /// What one `Enter` on a desktop row did (or would do).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Eq` is deliberately absent: [`ExecOutcome::OpenExtension`] carries an
+/// [`ExtensionViewState`](crate::ext_runtime::ExtensionViewState), whose
+/// declarative rows hold floats. [`PartialEq`] is what the tests compare.
+#[derive(Clone, Debug, PartialEq)]
 pub enum ExecOutcome {
     /// The action ran; show `toast` in the footer and hide the
     /// launcher when `hide_launcher` is set.
@@ -89,6 +94,16 @@ pub enum ExecOutcome {
     OpenNotes,
     /// Open the inline Snippets sub-view (SNIP-03).
     OpenSnippets,
+    /// Open one of the newer inline sub-views (AI Chat, AI Commands,
+    /// Translate, Calendar, Focus Session, Dictation, Browser, Games,
+    /// Screenshots). The shell owns each view's state and paints it, exactly
+    /// like `OpenClipboardHistory` above.
+    OpenSubView(ActiveSubView),
+    /// Paint an extension view that the host just produced for an
+    /// `ext:…` / `script:…` row (EXT-01). Boxed because the state holds the
+    /// declarative view plus its cached match rows, and the outcome is
+    /// cloned on the key path.
+    OpenExtension(Box<crate::ext_runtime::ExtensionViewState>),
     /// The row could not run; `0` shows why in the footer.
     Failed(String),
 }
@@ -129,6 +144,10 @@ pub struct DesktopExecContext {
     pub self_writes: Arc<SelfWriteGuard>,
     /// Paste worker threads, joined with a bounded wait on shutdown.
     pub paste_workers: Arc<PasteWorkers>,
+    /// Live extension host (EXT-01): `ext:…` / `script:…` rows run through
+    /// it. `None` in tests, lab, and whenever the shell has not shared its
+    /// host - those rows then report why instead of running.
+    pub ext_host: Option<Arc<crate::ext_runtime::ExtensionsHost>>,
     /// The GitHub release the last `check-updates` press found and is waiting
     /// to install: the next `check-updates` press (or
     /// [`execute_apply_pending_update`]) downloads it, launches the swap helper
@@ -154,8 +173,18 @@ impl DesktopExecContext {
             paste_results: Arc::new(Mutex::new(Vec::new())),
             self_writes: SelfWriteGuard::shared(),
             paste_workers: Arc::new(PasteWorkers::default()),
+            ext_host: None,
             pending_update: None,
         }
+    }
+
+    /// Shares an extension host so `ext:…` / `script:…` rows can run from the
+    /// executor (the shell's own
+    /// [`DesktopShell::open_extension`](crate::desktop_shell::DesktopShell::open_extension)
+    /// is the same path without an exec context).
+    pub fn with_extensions(mut self, host: Arc<crate::ext_runtime::ExtensionsHost>) -> Self {
+        self.ext_host = Some(host);
+        self
     }
 
     /// The shared state one paste needs, cloned out so the paste can run
@@ -229,6 +258,18 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
         "emoji-picker" => ExecOutcome::OpenEmojiPicker,
         "notes" => ExecOutcome::OpenNotes,
         "snippets" => ExecOutcome::OpenSnippets,
+        // EXT-01 / AI-02 / AI-03 / WINT: the newer inline sub-views. Like
+        // Clipboard History above, the executor only names the view - the
+        // shell owns its state and paints it.
+        "ai-chat" => ExecOutcome::OpenSubView(ActiveSubView::AiChat),
+        "ai-commands" => ExecOutcome::OpenSubView(ActiveSubView::AiCommands),
+        "translator" => ExecOutcome::OpenSubView(ActiveSubView::Translator),
+        "calendar" => ExecOutcome::OpenSubView(ActiveSubView::Calendar),
+        "focus-session" => ExecOutcome::OpenSubView(ActiveSubView::FocusSession),
+        "dictation" => ExecOutcome::OpenSubView(ActiveSubView::Dictation),
+        "browser-search" => ExecOutcome::OpenSubView(ActiveSubView::Browser),
+        "games-launcher" => ExecOutcome::OpenSubView(ActiveSubView::Games),
+        "screenshots-search" => ExecOutcome::OpenSubView(ActiveSubView::Screenshots),
         "toggle-start-menu" => {
             execute_hook_toggle(ctx, "Replace Start Menu", |hooks| hooks.toggle_start_menu())
         }
@@ -255,6 +296,15 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
             if let Some(slug) = id.strip_prefix("win-setting:") {
                 return execute_win_setting(slug);
             }
+            // EXT-01: installed extension commands and Script Commands are
+            // discovered rows, not catalog lookups, so they dispatch before
+            // the app/system/window/quicklink maps (their ids cannot collide
+            // with those prefixes, but the order documents the intent).
+            if id.starts_with(crate::ext_runtime::EXTENSION_ID_PREFIX)
+                || id.starts_with(crate::ext_runtime::SCRIPT_ID_PREFIX)
+            {
+                return execute_extension_row(id, query, ctx);
+            }
             if let Some(command) = ctx.catalog.system_command_by_id(id) {
                 execute_system(command, ctx)
             } else if let Some(command) = ctx.catalog.wm_command_by_id(id) {
@@ -267,6 +317,34 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
                 ExecOutcome::Failed(format!("unknown row id: {id:?}"))
             }
         }
+    }
+}
+
+/// Runs one `ext:…` / `script:…` row through the mounted
+/// [`ExtensionsHost`](crate::ext_runtime::ExtensionsHost) (EXT-01).
+///
+/// A view outcome returns [`ExecOutcome::OpenExtension`] so the shell paints
+/// it; a toast outcome (silent/compact script, failure) returns
+/// [`ExecOutcome::Executed`] and stays in root search. A context without a
+/// mounted host reports why instead of failing silently - the shell's own
+/// [`crate::desktop_shell::DesktopShell::open_extension`] is the in-shell
+/// path for the same rows.
+pub fn execute_extension_row(id: &str, query: &str, ctx: &DesktopExecContext) -> ExecOutcome {
+    let Some(host) = ctx.ext_host.as_deref() else {
+        return ExecOutcome::Failed(format!(
+            "extensions are not mounted in {} mode: {id:?}",
+            mode_label()
+        ));
+    };
+    match crate::ext_runtime::execute_extension_or_script(id, query, host) {
+        Some(crate::ext_runtime::ExtensionCommandOutcome::OpenView(state)) => {
+            ExecOutcome::OpenExtension(Box::new(state))
+        }
+        Some(crate::ext_runtime::ExtensionCommandOutcome::Toast(toast)) => ExecOutcome::Executed {
+            toast,
+            hide_launcher: false,
+        },
+        None => ExecOutcome::Failed(format!("unknown extension row: {id:?}")),
     }
 }
 
@@ -2134,6 +2212,56 @@ mod tests {
 
     fn test_ctx(catalog: Arc<DesktopCatalog>) -> DesktopExecContext {
         DesktopExecContext::new(catalog).with_clipboard_sink(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// AI-02/AI-03/WINT: every newer built-in routes to its sub-view, and
+    /// the id is a real catalog row so `Enter` can reach it.
+    #[test]
+    fn feature_builtins_open_their_sub_views() {
+        let mut ctx = test_ctx(test_catalog());
+        for (id, view) in [
+            ("ai-chat", ActiveSubView::AiChat),
+            ("ai-commands", ActiveSubView::AiCommands),
+            ("translator", ActiveSubView::Translator),
+            ("calendar", ActiveSubView::Calendar),
+            ("focus-session", ActiveSubView::FocusSession),
+            ("dictation", ActiveSubView::Dictation),
+            ("browser-search", ActiveSubView::Browser),
+            ("games-launcher", ActiveSubView::Games),
+            ("screenshots-search", ActiveSubView::Screenshots),
+        ] {
+            assert!(
+                ctx.catalog.items().iter().any(|item| item.id == id),
+                "{id} must be a catalog row"
+            );
+            assert_eq!(
+                execute_desktop_row(id, "", &mut ctx),
+                ExecOutcome::OpenSubView(view),
+                "{id} must open its sub-view"
+            );
+        }
+    }
+
+    /// EXT-01: `ext:` / `script:` ids route through the extension host; an
+    /// unmounted host reports why instead of dead-ending.
+    #[test]
+    fn extension_rows_route_through_the_host() {
+        let mut ctx = test_ctx(test_catalog());
+        assert_eq!(
+            execute_desktop_row("ext:gh-prs:open-issues", "", &mut ctx),
+            ExecOutcome::Failed(format!(
+                "extensions are not mounted in {} mode: \"ext:gh-prs:open-issues\"",
+                mode_label()
+            ))
+        );
+        // An empty host knows no such row, so the mounted host says so.
+        let host =
+            crate::ext_runtime::ExtensionsHost::new(crate::ext_runtime::ExtensionsCatalog::empty());
+        let mut ctx = test_ctx(test_catalog()).with_extensions(Arc::new(host));
+        assert_eq!(
+            execute_desktop_row("script:no-such-script", "", &mut ctx),
+            ExecOutcome::Failed("unknown extension row: \"script:no-such-script\"".to_owned())
+        );
     }
 
     fn force_dry_run() -> bool {

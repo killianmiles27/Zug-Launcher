@@ -15,45 +15,39 @@ pub mod a11y;
 pub mod ai_settings;
 pub mod animations;
 pub mod app_icons;
-pub mod appearance;
 pub mod assets;
-pub mod autostart;
 pub mod capture;
-pub mod clipboard_self_write;
 pub mod deeplink;
-pub mod desktop_catalog;
-pub mod desktop_exec;
-pub mod desktop_hooks;
-pub mod desktop_shell;
 pub mod diagnostics;
-pub mod focus;
-pub mod game_mode;
-pub mod glass;
-pub mod hotkey;
 pub mod hud;
-pub mod hyper_hook;
 pub mod icons;
-pub mod ime;
 pub mod inactivity;
 pub mod lab;
-pub mod placement;
-pub mod restore_focus;
-pub mod scale;
+pub mod platform;
 pub mod search;
 pub mod settings;
-pub mod start_menu;
-pub mod taskbar;
-pub mod tray;
-pub mod tray_host;
-pub mod ui_actions;
-pub mod ui_calc;
-pub mod ui_quick_ai;
-pub mod ui_root;
-pub mod ui_subviews;
+pub mod shell;
 pub mod update;
+pub mod views;
 pub mod watchdog;
-pub mod window_lifecycle;
-pub mod window_mode;
+
+// Backward-compatible re-exports so internal and external callers (`main.rs`,
+// `xtask`, integration tests) keep working while modules live in `views/`,
+// `shell/`, and `platform/`.
+pub use platform::{
+    appearance, autostart, clipboard_self_write, focus, game_mode, glass, hotkey, hyper_hook, ime,
+    placement, restore_focus, scale, start_menu, taskbar, tray, tray_host, window_lifecycle,
+    window_mode,
+};
+pub use shell::{
+    catalog as desktop_catalog, exec as desktop_exec, ext_runtime, hooks as desktop_hooks,
+    indexer_client, state as desktop_shell,
+};
+pub use views::{
+    actions as ui_actions, ai_notes as views_ai_notes, calc as ui_calc,
+    media_browser as views_media_browser, quick_ai as ui_quick_ai, root as ui_root,
+    subviews as ui_subviews, virtual_list as ui_virtual, win_tools as views_win_tools,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -71,9 +65,9 @@ use zug_ui::{Rgba, Tokens};
 
 pub use desktop_shell::{map_key_down, DesktopKeyAction};
 use ui_quick_ai::quick_ai_shell;
-use ui_root::{compact_shell_with_favorites, root_shell};
+use ui_root::{compact_shell_with_favorites, root_shell_motion};
 use ui_subviews::{
-    clipboard_shell_interactive, emoji_shell_interactive, file_shell_interactive,
+    clipboard_shell_interactive, emoji_shell_interactive, file_shell_with_quick_look,
     notes_shell_interactive, snippets_shell_interactive, window_switcher_view,
 };
 
@@ -281,6 +275,21 @@ pub struct LauncherView {
     toast_manager: hud::ToastManager,
     /// Wall-clock origin for `ToastManager` virtual times.
     started: Instant,
+    /// Origin of [`Self::motion_now_ms`]: the clock every live-motion frame is
+    /// advanced to. `animations` never reads the wall clock itself, it only
+    /// takes the `now_ms` this origin produces.
+    motion_origin: Instant,
+    /// The desktop shell's live-motion clocks (CORE-09): the close glide, the
+    /// compact ↔ expanded travel, the selection slide and the open rim sweep.
+    /// One [`animations::LiveMotion::frame`] call per render advances them, and
+    /// lab / reduced motion advance it with `animate == false`, which snaps
+    /// every clock to its settled value.
+    motion: animations::LiveMotion,
+    /// Scroll handle the root list tracks, so arrowing past the visible rows
+    /// reveals the selection. Owned by the view (instead of `ui_root`'s
+    /// thread-local) because the motion-aware shell paints from it: the same
+    /// handle then survives across the animated frames.
+    root_scroll: gpui::ScrollHandle,
     /// Window mode from `config.toml` (`compact_mode`).
     window_mode: window_mode::WindowModeConfig,
     /// In-app `reduce_motion` setting from `config.toml` (CORE-09).
@@ -363,6 +372,12 @@ impl LauncherView {
             last_toast_text: "Ready".to_owned(),
             toast_manager: hud::ToastManager::new(),
             started: Instant::now(),
+            // A fresh window paints the height its mode wants right now, so
+            // the first frame starts no travel and the shell never expands
+            // out of the wrong height.
+            motion_origin: Instant::now(),
+            motion: animations::LiveMotion::new(window_mode::target_height_for(&window_mode)),
+            root_scroll: gpui::ScrollHandle::new(),
             window_mode,
             reduce_motion,
             system_animations: animations::system_animations_enabled(),
@@ -440,6 +455,26 @@ impl LauncherView {
                 emoji: desktop_shell::EmojiPickerState::new(),
                 notes: desktop_shell::NotesViewState::new(),
                 snippets: desktop_shell::SnippetsViewState::new(),
+                // EXT-01 / AI-02 / AI-03 / WINT: the newer sub-views own
+                // their live state on the shell. Wave 3b-2 paints them.
+                ext_host: crate::ext_runtime::ExtensionsHost::from_env(),
+                ext_view: None,
+                ai_chat: crate::views_ai_notes::AiChatViewState::new(),
+                ai_commands: crate::views_ai_notes::AiCommandsViewState::new(),
+                floating_note: None,
+                translator: crate::views_win_tools::TranslatorViewState::new(),
+                calendar: crate::views_win_tools::CalendarViewState::new(
+                    crate::desktop_catalog::now_unix_millis(),
+                    "Offline",
+                ),
+                focus_session: crate::views_win_tools::FocusSessionViewState::new(
+                    u64::try_from(crate::desktop_catalog::now_unix_millis()).unwrap_or(0),
+                ),
+                dictation: crate::views_win_tools::DictationViewState::new(),
+                browser: crate::views_media_browser::BrowserViewState::new(),
+                games: crate::views_media_browser::GamesViewState::new(),
+                screenshots: desktop_shell::initial_screenshots_view(),
+                quick_look: crate::views_media_browser::QuickLookState::new(),
             }),
             ..Self::with_window_mode(compact_mode)
         }
@@ -454,10 +489,61 @@ impl LauncherView {
         self.system_animations = animations::system_animations_enabled();
     }
 
+    /// Whether live motion is allowed in this window (CORE-09): a desktop
+    /// window, the in-app `reduce_motion` setting off **and** Windows
+    /// client-area animations on. Lab and standalone views never animate, so
+    /// their paint stays byte-identical to the pre-animation shell.
+    fn animate_motion(&self) -> bool {
+        self.desktop.is_some()
+            && !animations::is_reduced_motion(self.reduce_motion, self.system_animations)
+    }
+
+    /// Milliseconds since this view was created: the one clock every
+    /// [`animations::LiveMotion`] call is advanced to.
+    fn motion_now_ms(&self) -> u64 {
+        u64::try_from(self.motion_origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Closes the shared snapshot and asks the `main.rs` poll loop for the
+    /// Win32 hide + focus restore.
+    fn hide_now(state: &Arc<LabAppState>, hide_requested: &Arc<AtomicBool>) {
+        state.close();
+        hide_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// Closes the launcher: the 80 ms fade when motion is allowed, the
+    /// immediate hide otherwise.
+    ///
+    /// Returns `true` when the glide owns the hide. The caller must then leave
+    /// the shared state and `hide_requested` alone: the frame that reports
+    /// [`animations::MotionFrame::close_finished`] finalises both through
+    /// [`Self::hide_now`]. `false` means the window is already on its way out,
+    /// exactly like the pre-animation close (lab, reduced motion, or a close
+    /// already in flight).
+    fn request_close(
+        &mut self,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now_ms = self.motion_now_ms();
+        if self.motion.begin_close(now_ms, self.animate_motion()) {
+            // The glide's first step is painted on the next frame.
+            cx.notify();
+            return true;
+        }
+        Self::hide_now(state, hide_requested);
+        false
+    }
+
     /// Closes any floating panel level (Action Panel sub-menu, sub-view
     /// `Ctrl+K` panel) and disarms the confirm guard: every view switch
     /// starts from a clean surface.
     fn clear_panel_menus(&mut self) {
+        // Any surface entry cancels a close glide that is still painting: the
+        // user asked for something else, so the shell must stay up (a reopen
+        // mid-close is never left half-faded).
+        self.motion.cancel_close();
         self.action_submenu = None;
         self.subview_menu = None;
         self.pending_confirm = None;
@@ -550,10 +636,12 @@ impl LauncherView {
     /// lab/standalone views.
     pub fn enter_root(&mut self) {
         // Esc always lands on a clean root search: the composer is dropped and
-        // the switcher closed by `clear_panel_menus`.
+        // the switcher closed by `clear_panel_menus`, and a FILE-07 Quick Look
+        // overlay never outlives the File Search list it previews.
         self.clear_panel_menus();
         if let Some(desktop) = &mut self.desktop {
             exit_quick_ai(desktop);
+            desktop.quick_look.close();
             desktop.sub_view = desktop_shell::ActiveSubView::Root;
         }
     }
@@ -685,8 +773,7 @@ impl LauncherView {
                 hide_launcher,
             } => {
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(&state, &hide_requested, cx);
                 }
                 (!hide_launcher, Some((toast, hud::ToastKind::Success)))
             }
@@ -722,6 +809,20 @@ impl LauncherView {
             }
             ExecOutcome::OpenSnippets => {
                 self.open_snippets();
+                (true, None)
+            }
+            // EXT-01 / AI-02 / AI-03 / WINT: the shell owns these views; the
+            // outcome only names them (Wave 3b-2 paints them).
+            ExecOutcome::OpenSubView(view) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+                (true, None)
+            }
+            ExecOutcome::OpenExtension(state) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
                 (true, None)
             }
             ExecOutcome::Quit => {
@@ -788,6 +889,12 @@ impl LauncherView {
             if desktop.sub_view != desktop_shell::ActiveSubView::Root {
                 return None;
             }
+        }
+        // A compact ↔ expanded travel needs the whole window: cropping to the
+        // bar mid-travel would chop the shell it is growing into, so the OS
+        // clip is applied on the frame after the travel settles.
+        if self.motion.height_in_flight() {
+            return None;
         }
         let snapshot = self.app_state.as_ref().map(|s| s.snapshot())?;
         if !matches!(snapshot.view.as_str(), "launcher" | "root") {
@@ -1089,8 +1196,7 @@ impl LauncherView {
             } => {
                 self.show_desktop_toast(toast, hud::ToastKind::Success);
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(state, hide_requested, cx);
                 }
                 cx.notify();
             }
@@ -1141,6 +1247,20 @@ impl LauncherView {
             desktop_exec::ExecOutcome::OpenSnippets => {
                 crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
                 self.open_snippets();
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenSubView(view) => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenExtension(state) => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
                 cx.notify();
             }
             desktop_exec::ExecOutcome::Quit => {
@@ -1662,8 +1782,7 @@ impl LauncherView {
                     self.show_desktop_toast(toast, hud::ToastKind::Success);
                 }
                 if hide_launcher {
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(state, hide_requested, cx);
                 }
             }
             ExecOutcome::NeedsConfirm { toast } => {
@@ -1683,6 +1802,18 @@ impl LauncherView {
             ExecOutcome::OpenEmojiPicker => self.open_emoji_picker(),
             ExecOutcome::OpenNotes => self.open_notes(),
             ExecOutcome::OpenSnippets => self.open_snippets(),
+            // EXT-01 / AI-02 / AI-03 / WINT: open the named view; its state
+            // already lives on the shell.
+            ExecOutcome::OpenSubView(view) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_sub_view(view);
+                }
+            }
+            ExecOutcome::OpenExtension(state) => {
+                if let Some(desktop) = &mut self.desktop {
+                    desktop.open_extension_view(*state);
+                }
+            }
             ExecOutcome::Quit => quit_requested.store(true, Ordering::Relaxed),
             ExecOutcome::Failed(err) => {
                 self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
@@ -2012,6 +2143,11 @@ impl LauncherView {
             desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {
                 cx.notify();
             }
+            // EXT-01 / AI-02 / AI-03 / WINT: row clicks in the newer views
+            // land here until Wave 3b-2 routes their keys; repaint only.
+            _ => {
+                cx.notify();
+            }
         }
     }
 
@@ -2108,8 +2244,7 @@ impl LauncherView {
                     format!("Switched to {}", row.title)
                 };
                 self.window_switcher.exit();
-                state.close();
-                hide_requested.store(true, Ordering::Relaxed);
+                self.request_close(state, hide_requested, cx);
                 self.show_desktop_toast(toast, hud::ToastKind::Success);
             }
             Err(err) => {
@@ -2410,6 +2545,12 @@ impl LauncherView {
                 ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
                     return None;
                 }
+                // EXT-01 / AI-02 / AI-03 / WINT: the newer views have no
+                // Ctrl+K verbs yet (Wave 3b-2 adds them), so show no menu
+                // instead of a panel over an unowned list.
+                _ => {
+                    return None;
+                }
             };
             Some(entries)
         });
@@ -2627,6 +2768,10 @@ impl LauncherView {
             ActiveSubView::Root | ActiveSubView::QuickAi | ActiveSubView::EmojiPicker => {
                 cx.notify();
             }
+            // EXT-01 / AI-02 / AI-03 / WINT: no Ctrl+K verbs yet; repaint.
+            _ => {
+                cx.notify();
+            }
         }
     }
 
@@ -2732,8 +2877,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                     Some(desktop_exec::ExecOutcome::Failed(err)) => {
@@ -2808,8 +2952,7 @@ impl LauncherView {
                     } => {
                         self.show_desktop_toast(toast, hud::ToastKind::Success);
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                     desktop_exec::ExecOutcome::Failed(err) => {
@@ -2893,8 +3036,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -2960,8 +3102,7 @@ impl LauncherView {
                     {
                         self.show_desktop_toast(toast, hud::ToastKind::Success);
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -3043,8 +3184,7 @@ impl LauncherView {
                             self.show_desktop_toast(toast, hud::ToastKind::Success);
                         }
                         if hide_launcher {
-                            state.close();
-                            hide_requested.store(true, Ordering::Relaxed);
+                            self.request_close(state, hide_requested, cx);
                         }
                     }
                 }
@@ -3072,6 +3212,724 @@ impl LauncherView {
                 }
             }
             _ => {}
+        }
+        cx.notify();
+    }
+
+    // ── Newer sub-views (EXT-01, AI-02/03, WINT tools, media) ──
+
+    /// The AI panels' [`crate::views_ai_notes::ViewKey`] for one shell action.
+    ///
+    /// `Escape` is deliberately absent: in every sub-view Esc is the shell's
+    /// "back to root search" ([`Self::enter_root`]) and is handled before the
+    /// view's own key map. `Ctrl`-chords are read off the keystroke because
+    /// [`desktop_shell::map_key_down`] folds every unclaimed Ctrl chord into
+    /// [`desktop_shell::DesktopKeyAction::Ignore`].
+    fn ai_view_key(
+        keystroke: &gpui::Keystroke,
+        action: &desktop_shell::DesktopKeyAction,
+    ) -> Option<crate::views_ai_notes::ViewKey> {
+        use crate::views_ai_notes::ViewKey;
+        use desktop_shell::DesktopKeyAction as Key;
+        let modifiers = &keystroke.modifiers;
+        if modifiers.control && !modifiers.alt && !modifiers.platform {
+            let key = keystroke.key.to_ascii_lowercase();
+            let mut chars = key.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ViewKey::Ctrl(ch)),
+                _ => None,
+            };
+        }
+        Some(match action {
+            Key::Activate => ViewKey::Enter,
+            Key::Backspace => ViewKey::Backspace,
+            Key::Up | Key::ShiftTab => ViewKey::Up,
+            Key::Down => ViewKey::Down,
+            Key::QuickAi => ViewKey::Tab,
+            _ => return None,
+        })
+    }
+
+    /// The WINT tools' [`crate::views_win_tools::ToolKey`] for one shell action.
+    ///
+    /// `space_toggles` is `true` on the panels where Space is a chord (Focus
+    /// Session start / pause, Dictation record) and `false` where Space is only
+    /// ever a character in a text field (the translator's input).
+    fn tool_key(
+        keystroke: &gpui::Keystroke,
+        action: &desktop_shell::DesktopKeyAction,
+        space_toggles: bool,
+    ) -> Option<crate::views_win_tools::ToolKey> {
+        use crate::views_win_tools::ToolKey;
+        use desktop_shell::DesktopKeyAction as Key;
+        let modifiers = &keystroke.modifiers;
+        if modifiers.control && !modifiers.alt && !modifiers.platform {
+            let key = keystroke.key.to_ascii_lowercase();
+            let mut chars = key.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(ch), None) => Some(ToolKey::Ctrl(ch)),
+                _ => None,
+            };
+        }
+        Some(match action {
+            Key::Activate => ToolKey::Enter,
+            Key::Backspace => ToolKey::Backspace,
+            Key::Up | Key::ShiftTab => ToolKey::Up,
+            Key::Down => ToolKey::Down,
+            Key::QuickAi => ToolKey::Tab,
+            Key::Type(text) if space_toggles && text.as_str() == " " => ToolKey::Space,
+            _ => return None,
+        })
+    }
+
+    /// The multi-character tail of [`desktop_shell::DesktopKeyAction::Type`].
+    ///
+    /// A keystroke types at most one composed character in practice, but a
+    /// layout (or AltGr chord) can hand over more than one, and every one of
+    /// them belongs in the same text field.
+    fn typed_chars(action: &desktop_shell::DesktopKeyAction) -> Vec<char> {
+        match action {
+            desktop_shell::DesktopKeyAction::Type(text) => text.chars().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Extension command view keys (EXT-01, EXT-03).
+    ///
+    /// Typing filters the view's rows, Up/Down move the selection, `Enter` runs
+    /// the selected row's activation and `Esc` returns to root search.
+    fn handle_extension_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use desktop_shell::DesktopKeyAction;
+        match action {
+            DesktopKeyAction::Escape => self.enter_root(),
+            DesktopKeyAction::Activate => {
+                self.activate_extension_row(state, exec, hide_requested, quit_requested, cx);
+                return;
+            }
+            DesktopKeyAction::Backspace => {
+                if let Some(view) = self
+                    .desktop
+                    .as_mut()
+                    .and_then(|desktop| desktop.ext_view.as_mut())
+                {
+                    let mut query = view.query().to_owned();
+                    query.pop();
+                    view.set_query(query);
+                }
+            }
+            DesktopKeyAction::Up => {
+                if let Some(view) = self
+                    .desktop
+                    .as_mut()
+                    .and_then(|desktop| desktop.ext_view.as_mut())
+                {
+                    view.move_selection(-1);
+                }
+            }
+            DesktopKeyAction::Down => {
+                if let Some(view) = self
+                    .desktop
+                    .as_mut()
+                    .and_then(|desktop| desktop.ext_view.as_mut())
+                {
+                    view.move_selection(1);
+                }
+            }
+            DesktopKeyAction::Type(text) => {
+                if let Some(view) = self
+                    .desktop
+                    .as_mut()
+                    .and_then(|desktop| desktop.ext_view.as_mut())
+                {
+                    let mut query = view.query().to_owned();
+                    query.push_str(text);
+                    view.set_query(query);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// `Enter` in an extension view: copy / run / submit the selected row.
+    ///
+    /// The host exposes no per-row command channel yet, so a run or a form
+    /// submit reports what the row is instead of pretending it executed.
+    fn activate_extension_row(
+        &mut self,
+        state: &Arc<LabAppState>,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        hide_requested: &Arc<AtomicBool>,
+        quit_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::ext_runtime::ExtensionActivation;
+        let activation = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.ext_view.as_ref())
+            .and_then(|view| view.activate_selected());
+        let Some(activation) = activation else {
+            self.show_desktop_toast("No extension row selected".to_owned(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        };
+        match activation {
+            ExtensionActivation::Copy { title, text } => {
+                let outcome = {
+                    let guard = exec.lock().expect("desktop exec lock poisoned");
+                    desktop_exec::copy_text_to_clipboard(&text, &title, &guard)
+                };
+                self.apply_exec_outcome(outcome, state, hide_requested, quit_requested, cx);
+            }
+            ExtensionActivation::Run { title, detail } => {
+                let message = if detail.trim().is_empty() {
+                    title
+                } else {
+                    format!("{title} · {detail}")
+                };
+                self.show_desktop_toast(message, hud::ToastKind::Info);
+                cx.notify();
+            }
+            ExtensionActivation::Submit { title, fields } => {
+                self.show_desktop_toast(
+                    format!("{title}: {} field(s)", fields.len()),
+                    hud::ToastKind::Info,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// AI Chat keys (AI-02): typing edits the composer, Up/Down walk the
+    /// history sidebar, `Ctrl+N` starts a chat, `Ctrl+C` copies the answer.
+    fn handle_ai_chat_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_ai_notes::ChatOutbound;
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        let mut copied = None;
+        let mut notice = None;
+        if let Some(desktop) = &mut self.desktop {
+            let mut keys: Vec<crate::views_ai_notes::ViewKey> =
+                Self::ai_view_key(keystroke, action).into_iter().collect();
+            keys.extend(
+                Self::typed_chars(action)
+                    .into_iter()
+                    .map(crate::views_ai_notes::ViewKey::Char),
+            );
+            for key in keys {
+                let Some(chat_action) = desktop.ai_chat.handle_key(key) else {
+                    continue;
+                };
+                match chat_action {
+                    // A send / regenerate needs the live provider request path,
+                    // which this shell does not carry yet. Nothing is applied,
+                    // so the composer and the thread stay intact instead of
+                    // showing a request that can never finish.
+                    crate::views_ai_notes::ChatAction::Send
+                    | crate::views_ai_notes::ChatAction::Regenerate => {
+                        notice = Some("Quick AI (Tab) answers prompts on your keys".to_owned());
+                    }
+                    other => {
+                        if let Some(ChatOutbound::Copy(text)) = desktop.ai_chat.apply(other) {
+                            copied = Some(text);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(text) = copied {
+            self.copy_action_text(&text, exec);
+        }
+        if let Some(message) = notice {
+            self.show_desktop_toast(message, hud::ToastKind::Info);
+        }
+        cx.notify();
+    }
+
+    /// AI Commands / Quick Fix keys (AI-03, AI-08): typing filters the command
+    /// list, Up/Down move the cursor, `Ctrl+F` plans a fix, `Ctrl+R` re-reads
+    /// the foreground selection and `Ctrl+C` copies the rendered prompt.
+    fn handle_ai_commands_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_ai_notes::{CommandsAction, CommandsOutbound, ViewKey};
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        let mut copied = None;
+        let mut refresh = false;
+        let mut notice = None;
+        if let Some(desktop) = &mut self.desktop {
+            let mut keys: Vec<ViewKey> = Self::ai_view_key(keystroke, action).into_iter().collect();
+            keys.extend(Self::typed_chars(action).into_iter().map(ViewKey::Char));
+            for key in keys {
+                let Some(commands_action) = desktop.ai_commands.handle_key(key) else {
+                    continue;
+                };
+                match commands_action {
+                    // Run / Quick Fix need the live model path; the rendered
+                    // prompt stays on screen so nothing is lost.
+                    CommandsAction::Run | CommandsAction::QuickFix => {
+                        notice = Some("Quick AI (Tab) runs prompts on your keys".to_owned());
+                    }
+                    other => match desktop.ai_commands.apply(other) {
+                        Some(CommandsOutbound::Copy(text)) => copied = Some(text),
+                        Some(CommandsOutbound::RefreshSelection) => refresh = true,
+                        _ => {}
+                    },
+                }
+            }
+            if refresh {
+                // Dry-run gated inside the provider, so a lab instance never
+                // reads the developer's real selection.
+                desktop
+                    .ai_commands
+                    .capture_selection(&zug_win::selection::UiaTextSelection);
+            }
+        }
+        if let Some(text) = copied {
+            self.copy_action_text(&text, exec);
+        }
+        if let Some(message) = notice {
+            self.show_desktop_toast(message, hud::ToastKind::Info);
+        }
+        cx.notify();
+    }
+
+    /// Translator keys (WINT-10): typing edits the source text, `Enter`
+    /// translates (or copies an existing translation), `Ctrl+S` swaps the
+    /// direction, `Ctrl+P` pins it, `Ctrl+C` copies the result and `Tab`
+    /// applies the highlighted pinned pair.
+    fn handle_translator_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_win_tools::{ToolKey, TranslatorAction};
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        let mut copied = None;
+        if let Some(desktop) = &mut self.desktop {
+            let mut keys: Vec<ToolKey> = Self::tool_key(keystroke, action, false)
+                .into_iter()
+                .collect();
+            keys.extend(Self::typed_chars(action).into_iter().map(ToolKey::Char));
+            for key in keys {
+                match key {
+                    // The panel maps `ToolKey::Backspace` for the views that
+                    // own a text field; here the input string is the field.
+                    ToolKey::Char(ch) => {
+                        let mut input = desktop.translator.input().to_owned();
+                        input.push(ch);
+                        desktop.translator.set_input(input);
+                    }
+                    ToolKey::Backspace => {
+                        let mut input = desktop.translator.input().to_owned();
+                        input.pop();
+                        desktop.translator.set_input(input);
+                    }
+                    other => {
+                        if let Some(TranslatorAction::CopyOutput) =
+                            desktop.translator.handle_key(other)
+                        {
+                            copied = desktop.translator.last_copied().map(str::to_owned);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(text) = copied {
+            self.copy_action_text(&text, exec);
+        }
+        cx.notify();
+    }
+
+    /// Calendar keys (WINT-12): Up/Down walk the events, `Enter` opens the
+    /// selected join link, `Ctrl+C` copies it and `Ctrl+R` re-reads the feed.
+    fn handle_calendar_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_win_tools::CalendarAction;
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        let mut open_url = None;
+        let mut copied = None;
+        let mut refresh = false;
+        if let Some(desktop) = &mut self.desktop {
+            // The panel compares against its own clock: advance it to now so
+            // "next event" is what the user sees, not what it was at open.
+            desktop
+                .calendar
+                .set_now(crate::desktop_catalog::now_unix_millis());
+            let keys: Vec<crate::views_win_tools::ToolKey> =
+                Self::tool_key(keystroke, action, false)
+                    .into_iter()
+                    .collect();
+            for key in keys {
+                match desktop.calendar.handle_key(key) {
+                    Some(CalendarAction::OpenJoin) => open_url = desktop.calendar.join_url(),
+                    Some(CalendarAction::CopyLink) => {
+                        copied = desktop.calendar.last_copied().map(str::to_owned);
+                    }
+                    Some(CalendarAction::Refresh) => refresh = true,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(text) = copied {
+            self.copy_action_text(&text, exec);
+        }
+        if let Some(url) = open_url {
+            self.open_web_url(&url, state, hide_requested, cx);
+            return;
+        }
+        if refresh {
+            self.show_desktop_toast(
+                "Calendar: no provider feed attached".to_owned(),
+                hud::ToastKind::Info,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Focus Session keys (WINT-11): Space starts / pauses / resumes, `Enter`
+    /// stops, Up/Down walk the presets. The panel's clock is advanced to now
+    /// first, so a running session measures real elapsed time.
+    fn handle_focus_session_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        if let Some(desktop) = &mut self.desktop {
+            let now_ms = u64::try_from(crate::desktop_catalog::now_unix_millis()).unwrap_or(0);
+            desktop.focus_session.tick(now_ms);
+            if let Some(key) = Self::tool_key(keystroke, action, true) {
+                desktop.focus_session.handle_key(key);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Dictation keys (WINT-15): Space starts / stops recording, `Enter` pastes
+    /// the transcript into the window the launcher was opened over and `Ctrl+C`
+    /// copies it.
+    fn handle_dictation_key(
+        &mut self,
+        action: &desktop_shell::DesktopKeyAction,
+        keystroke: &gpui::Keystroke,
+        exec: &Arc<Mutex<desktop_exec::DesktopExecContext>>,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_win_tools::DictationAction;
+        if matches!(action, desktop_shell::DesktopKeyAction::Escape) {
+            self.enter_root();
+            cx.notify();
+            return;
+        }
+        let mut copied = None;
+        let mut pasted = None;
+        if let Some(desktop) = &mut self.desktop {
+            desktop
+                .dictation
+                .set_now(u64::try_from(crate::desktop_catalog::now_unix_millis()).unwrap_or(0));
+            if let Some(key) = Self::tool_key(keystroke, action, true) {
+                match desktop.dictation.handle_key(key) {
+                    Some(DictationAction::CopyTranscript) => {
+                        copied = desktop.dictation.last_copied().map(str::to_owned);
+                    }
+                    Some(DictationAction::PasteTranscript) => {
+                        pasted = desktop.dictation.last_pasted().map(str::to_owned);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(text) = copied {
+            self.copy_action_text(&text, exec);
+        }
+        if let Some(text) = pasted {
+            // Same rule as the Emoji picker: paste into the window the launcher
+            // was opened over, and copy when there is no live target, so Enter
+            // is never a no-op.
+            let outcome = {
+                let guard = exec.lock().expect("desktop exec lock poisoned");
+                match (text_clipboard_item(&text), guard.target_hwnd) {
+                    (Some(item), Some(hwnd)) if hwnd > 0 => {
+                        desktop_exec::paste_clipboard_item(&item, Some(hwnd), guard.paste_deps())
+                    }
+                    _ => desktop_exec::copy_text_to_clipboard(&text, "transcript", &guard),
+                }
+            };
+            if let desktop_exec::ExecOutcome::Executed {
+                toast,
+                hide_launcher,
+            } = outcome
+            {
+                if !toast.is_empty() {
+                    self.show_desktop_toast(toast, hud::ToastKind::Success);
+                }
+                if hide_launcher {
+                    self.request_close(state, hide_requested, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Browser / Games / Screenshots keys.
+    ///
+    /// Those views read raw keystrokes through their own tested key map (mode
+    /// tabs on `←`/`→`, Home/End/PageUp/PageDown, typing, `Ctrl+Enter`), and
+    /// hand back one action to run. `Esc` comes back as their `Back`.
+    fn handle_media_key(
+        &mut self,
+        view: desktop_shell::ActiveSubView,
+        keystroke: &gpui::Keystroke,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views_media_browser::{BrowserAction, GamesAction, ScreenshotsAction};
+        use desktop_shell::ActiveSubView;
+        let mut back = false;
+        let mut ran: Option<(String, bool)> = None;
+        let mut failed = None;
+        if let Some(desktop) = &mut self.desktop {
+            match view {
+                ActiveSubView::Browser => match desktop.browser.handle_key(keystroke) {
+                    None => {}
+                    Some(action) => match &action {
+                        BrowserAction::Back => back = true,
+                        BrowserAction::Open { entry, focus } => {
+                            let toast = if *focus {
+                                format!("Focused {}", entry.title)
+                            } else {
+                                format!("Opened {}", entry.title)
+                            };
+                            match action.execute() {
+                                Ok(()) => ran = Some((toast, !*focus)),
+                                Err(err) => failed = Some(err.to_string()),
+                            }
+                        }
+                    },
+                },
+                ActiveSubView::Games => match desktop.games.handle_key(keystroke) {
+                    None => {}
+                    Some(action) => match &action {
+                        GamesAction::Back => back = true,
+                        GamesAction::Launch(game) => match action.execute() {
+                            Ok(()) => ran = Some((format!("Launched {}", game.title), true)),
+                            Err(err) => failed = Some(err.to_string()),
+                        },
+                    },
+                },
+                ActiveSubView::Screenshots => match desktop.screenshots.handle_key(keystroke) {
+                    None => {}
+                    Some(action) => match &action {
+                        ScreenshotsAction::Back => back = true,
+                        ScreenshotsAction::CopyText { name, .. } => match action.execute() {
+                            Ok(()) => ran = Some((format!("Copied text from {name}"), true)),
+                            Err(err) => failed = Some(err),
+                        },
+                        ScreenshotsAction::Reveal { path } => match action.execute() {
+                            Ok(()) => ran = Some((format!("Revealed {path}"), true)),
+                            Err(err) => failed = Some(err),
+                        },
+                    },
+                },
+                _ => {}
+            }
+        }
+        if let Some((toast, hide)) = ran {
+            self.show_desktop_toast(toast, hud::ToastKind::Success);
+            if hide {
+                self.request_close(state, hide_requested, cx);
+            }
+        }
+        if let Some(err) = failed {
+            self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+        }
+        if back {
+            self.enter_root();
+        }
+        cx.notify();
+    }
+
+    /// `Ctrl+Y`: the FILE-07 Quick Look toggle.
+    fn is_quick_look_chord(keystroke: &gpui::Keystroke) -> bool {
+        let modifiers = &keystroke.modifiers;
+        modifiers.control
+            && !modifiers.alt
+            && !modifiers.shift
+            && !modifiers.platform
+            && keystroke.key.eq_ignore_ascii_case("y")
+    }
+
+    /// `Ctrl+Y` in File Search: opens / closes Quick Look on the highlighted
+    /// hit (`Esc` and the close chip close it again).
+    fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
+        let entry = self.desktop.as_mut().and_then(|desktop| {
+            // A result that landed since the last frame must be the row that
+            // previews, exactly like `Enter` opens the visible row.
+            desktop.files.poll();
+            desktop.files.selected().cloned()
+        });
+        let Some(entry) = entry else {
+            self.show_desktop_toast("No file selected".to_owned(), hud::ToastKind::Info);
+            cx.notify();
+            return;
+        };
+        let path = entry.path_string();
+        if let Some(desktop) = &mut self.desktop {
+            if desktop.quick_look.is_open() && desktop.quick_look.path == path {
+                desktop.quick_look.close();
+            } else {
+                desktop.quick_look.open_entry(&entry);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The open Quick Look overlay owns `Esc` / `Enter` / `Ctrl+Enter`.
+    ///
+    /// Returns `true` when it consumed the key, so File Search never also acts
+    /// on the same press: Esc closes the preview before a second Esc leaves the
+    /// list. Any other key (typing, Up/Down) falls through to the list behind
+    /// the overlay.
+    fn handle_quick_look_key(
+        &mut self,
+        keystroke: &gpui::Keystroke,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::views_media_browser::QuickLookAction;
+        let action = self
+            .desktop
+            .as_mut()
+            .and_then(|desktop| desktop.quick_look.handle_key(keystroke));
+        let Some(action) = action else {
+            return false;
+        };
+        match action {
+            // `QuickLookState::handle_key` already closed the overlay.
+            QuickLookAction::Close => cx.notify(),
+            QuickLookAction::OpenInApp { path } => {
+                match desktop_exec::execute_file_action("open", &path) {
+                    desktop_exec::ExecOutcome::Executed {
+                        toast,
+                        hide_launcher,
+                    } => {
+                        if !toast.is_empty() {
+                            self.show_desktop_toast(toast, hud::ToastKind::Success);
+                        }
+                        if hide_launcher {
+                            self.request_close(state, hide_requested, cx);
+                        }
+                    }
+                    desktop_exec::ExecOutcome::Failed(err) => {
+                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                    }
+                    _ => {}
+                }
+            }
+            QuickLookAction::BeginDrag { payload } => {
+                match zug_index::drag::begin_drag(&payload) {
+                    Ok(()) => {
+                        self.show_desktop_toast("Drag started".to_owned(), hud::ToastKind::Info);
+                    }
+                    Err(err) => {
+                        self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+                    }
+                }
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// Opens `url` in the user's browser and reports through the footer.
+    ///
+    /// Only `http(s)` links are launched: a provider feed (or an extension)
+    /// must never make the shell hand an arbitrary scheme to the OS.
+    fn open_web_url(
+        &mut self,
+        url: &str,
+        state: &Arc<LabAppState>,
+        hide_requested: &Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            self.show_desktop_toast(
+                format!("Refused a non-web link: {trimmed}"),
+                hud::ToastKind::Failure,
+            );
+            cx.notify();
+            return;
+        }
+        match zug_links::launch_url(
+            &zug_links::PlatformRunner,
+            trimmed,
+            &zug_links::LaunchTarget::SystemUrl,
+        ) {
+            Ok(zug_links::LaunchOutcome::DryRun) => {
+                self.show_desktop_toast(format!("Dry run: open {trimmed}"), hud::ToastKind::Info);
+            }
+            Ok(zug_links::LaunchOutcome::Started) => {
+                self.show_desktop_toast(format!("Opened {trimmed}"), hud::ToastKind::Success);
+                self.request_close(state, hide_requested, cx);
+            }
+            Err(err) => {
+                self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
+            }
         }
         cx.notify();
     }
@@ -3133,8 +3991,9 @@ impl LauncherView {
             self.settings_open = false;
             self.action_selection = 0;
             self.clear_panel_menus();
-            state.close();
-            hide_requested.store(true, Ordering::Relaxed);
+            // Alt+Space fades the launcher out where it stands (80 ms) and
+            // finalises the hide on the frame that reports it finished.
+            self.request_close(&state, &hide_requested, cx);
             cx.notify();
             return;
         }
@@ -3400,6 +4259,17 @@ impl LauncherView {
             return;
         }
         if self.active_sub_view() == desktop_shell::ActiveSubView::FileSearch {
+            // FILE-07: `Ctrl+Y` toggles the Quick Look overlay on the
+            // highlighted hit, and an open overlay owns Esc / Enter /
+            // `Ctrl+Enter` before the list does (Esc closes the preview first,
+            // a second Esc leaves File Search).
+            if Self::is_quick_look_chord(&event.keystroke) {
+                self.toggle_quick_look(cx);
+                return;
+            }
+            if self.handle_quick_look_key(&event.keystroke, &state, &hide_requested, cx) {
+                return;
+            }
             self.handle_file_key(&action, &state, &exec, &hide_requested, cx);
             return;
         }
@@ -3414,6 +4284,68 @@ impl LauncherView {
         if self.active_sub_view() == desktop_shell::ActiveSubView::Snippets {
             self.handle_snippets_key(&action, &state, &exec, &hide_requested, cx);
             return;
+        }
+        // EXT-01 / AI-02 / AI-03 / WINT tools / media: every newer sub-view
+        // owns its keys through its own tested key map, so a keystroke can
+        // never filter root search from behind a full-window view.
+        let sub_view = self.active_sub_view();
+        match sub_view {
+            desktop_shell::ActiveSubView::Extension => {
+                self.handle_extension_key(
+                    &action,
+                    &state,
+                    &exec,
+                    &hide_requested,
+                    &quit_requested,
+                    cx,
+                );
+                return;
+            }
+            desktop_shell::ActiveSubView::AiChat => {
+                self.handle_ai_chat_key(&action, &event.keystroke, &exec, cx);
+                return;
+            }
+            desktop_shell::ActiveSubView::AiCommands => {
+                self.handle_ai_commands_key(&action, &event.keystroke, &exec, cx);
+                return;
+            }
+            desktop_shell::ActiveSubView::Translator => {
+                self.handle_translator_key(&action, &event.keystroke, &exec, cx);
+                return;
+            }
+            desktop_shell::ActiveSubView::Calendar => {
+                self.handle_calendar_key(
+                    &action,
+                    &event.keystroke,
+                    &exec,
+                    &state,
+                    &hide_requested,
+                    cx,
+                );
+                return;
+            }
+            desktop_shell::ActiveSubView::FocusSession => {
+                self.handle_focus_session_key(&action, &event.keystroke, cx);
+                return;
+            }
+            desktop_shell::ActiveSubView::Dictation => {
+                self.handle_dictation_key(
+                    &action,
+                    &event.keystroke,
+                    &exec,
+                    &state,
+                    &hide_requested,
+                    cx,
+                );
+                return;
+            }
+            desktop_shell::ActiveSubView::Browser
+            | desktop_shell::ActiveSubView::Games
+            | desktop_shell::ActiveSubView::Screenshots => {
+                self.handle_media_key(sub_view, &event.keystroke, &state, &hide_requested, cx);
+                return;
+            }
+            _ => {}
         }
         // `Ctrl+V` in root search (and Settings) pastes the clipboard's text
         // into the query. `map_key_down` maps it to `Ignore`, and lab/dry-run
@@ -3522,8 +4454,7 @@ impl LauncherView {
                     cx.notify();
                 } else {
                     self.action_selection = 0;
-                    state.close();
-                    hide_requested.store(true, Ordering::Relaxed);
+                    self.request_close(&state, &hide_requested, cx);
                     cx.notify();
                 }
             }
@@ -3768,10 +4699,58 @@ impl Render for LauncherView {
         let compact = !self.window_switcher.open
             && window_mode::effective_mode(&self.window_mode, snapshot.query.is_empty())
                 == window_mode::WindowMode::Compact;
-        let root = if compact {
-            glass::glass_root_compact()
+        // CORE-09: motion needs BOTH the in-app setting off and Windows
+        // client-area animations on. Both are read at construction (and
+        // refreshed on a config reload), never hard-coded.
+        let animate = self.animate_motion();
+        let now_ms = self.motion_now_ms();
+        // A show starts the open fade and the one-time rim sweep, and the same
+        // call drops a close glide a previous hide left behind — a reopen can
+        // therefore never paint a half-faded shell.
+        if snapshot.visible && animate && !self.last_visible {
+            self.opened_at = Some(Instant::now());
+            self.motion.begin_open(now_ms, animate);
+        }
+        // The height the effective window mode wants right now: the target the
+        // compact ↔ expanded travel runs toward.
+        let target_height = if compact {
+            window_mode::compact_height()
         } else {
+            window_mode::expanded_height()
+        };
+        // The root result list is the only surface whose highlight slides: a
+        // sub-view, the Settings route and the Switch Windows list pass `0`
+        // rows, which snaps the pill instead of sliding it over a list that is
+        // not painted (`0` also covers an empty result list).
+        let root_list = !self.settings_open
+            && !self.window_switcher.open
+            && self
+                .desktop
+                .as_ref()
+                .is_none_or(|desktop| desktop.sub_view == desktop_shell::ActiveSubView::Root);
+        // One advance of every live-motion clock per render. `animate == false`
+        // (lab, reduced motion) snaps all of them, which is what keeps a lab
+        // capture and `ui-lint` on the settled frame.
+        let frame = self.motion.frame(animations::FrameRequest {
+            now_ms,
+            animate,
+            selection: snapshot.selection,
+            rows: if root_list { snapshot.rows.len() } else { 0 },
+            target_height,
+        });
+        // Zero idle frames: the motion clocks ask for the next frame only while
+        // something is actually moving (open fade, rim sweep, height travel,
+        // row reveal, selection slide, close glide).
+        if frame.wants_frame {
+            window.request_animation_frame();
+        }
+        // A compact ↔ expanded travel needs the glass canvas behind it, so the
+        // transparent compact root waits for the travel to settle.
+        let expanded_canvas = !compact || frame.height.is_some();
+        let root = if expanded_canvas {
             glass::glass_root()
+        } else {
+            glass::glass_root_compact()
         };
         let root = if let Some(desktop) = &self.desktop {
             let listener = cx.listener(Self::handle_desktop_key_down);
@@ -3779,12 +4758,15 @@ impl Render for LauncherView {
         } else {
             root
         };
-        // CORE-09: motion needs BOTH the in-app setting off and Windows
-        // client-area animations on. Both are read at construction (and
-        // refreshed on a config reload), never hard-coded.
-        let animate = self.desktop.is_some()
-            && !animations::is_reduced_motion(self.reduce_motion, self.system_animations);
-        if !snapshot.visible {
+        // The close glide finished on this frame: finalise the hide exactly like
+        // the immediate close always did, so the poll loop restores focus on its
+        // next tick.
+        if frame.close_finished {
+            if let Some(desktop) = &self.desktop {
+                Self::hide_now(&desktop.state, &desktop.hide_requested);
+            }
+        }
+        if !snapshot.visible || frame.close_finished {
             // Closed launcher: the bare window (the dump does the same).
             // Closing also exits the Settings route, so the next open
             // always starts on the root shell.
@@ -3800,14 +4782,21 @@ impl Render for LauncherView {
             self.last_activation = None;
             self.draft = None;
             self.window_switcher.exit();
+            // Snap every clock to the height the next open starts from, so a
+            // glide cut short by an outside hide can never leak into it.
+            self.motion.reset(target_height);
             // A click queued for the closed window must not fire on reopen.
             desktop_shell::clear_ui_actions();
             let _ = take_desktop_actions();
             ui_actions::set_open_progress(1.0);
-            return root;
-        }
-        if animate && !self.last_visible {
-            self.opened_at = Some(Instant::now());
+            return if frame.close_finished {
+                // The finished glide paints one fully transparent frame, so the
+                // shell never flashes back at full opacity before the Win32
+                // hide lands.
+                root.opacity(frame.opacity).mt(px(frame.glide))
+            } else {
+                root
+            };
         }
         self.last_visible = true;
         self.sync_shell_state(&snapshot, window);
@@ -3823,14 +4812,12 @@ impl Render for LauncherView {
             {
                 1
             } else {
-                match desktop.sub_view {
-                    desktop_shell::ActiveSubView::ClipboardHistory => 2,
-                    desktop_shell::ActiveSubView::FileSearch => 3,
-                    desktop_shell::ActiveSubView::EmojiPicker => 5,
-                    desktop_shell::ActiveSubView::Notes => 6,
-                    desktop_shell::ActiveSubView::Snippets => 7,
-                    _ if self.settings_open => 4,
-                    _ => 0,
+                // One tag per surface via `SubViewMeta`: a tag change restarts
+                // the 90 ms view cross-fade, so two different sub-views never share one.
+                if desktop.sub_view == desktop_shell::ActiveSubView::Root && self.settings_open {
+                    4
+                } else {
+                    crate::views::subview::SubViewMeta::view_tag(desktop.sub_view)
                 }
             }
         } else if self.settings_open {
@@ -3843,39 +4830,41 @@ impl Render for LauncherView {
         }
         self.last_view_tag = current_view_tag;
 
-        // Compute smooth cubic ease-out open & view transition progress (0% idle GPU once settled).
+        // Open fade and view-transition progress (0 % idle GPU once settled).
         //
         // Both curves are the `[motion]` token curves themselves
-        // ([`animations::open_alpha`] / [`animations::open_scale`]): the fade is
+        // ([`animations::open_alpha`] / [`animations::open_glide`]): the fade is
         // the alpha GPUI can paint directly, and because gpui 0.2.2 has no
         // `div` transform, the 0.98 → 1.0 scale is applied as the same eased
         // inset glide (`open_scale_from` → 6 px at t=0, 0 px at t=1). Reduced
         // motion (the in-app flag or Windows client-area animations off) snaps
         // both to their settled values, which is why `animate` gates the clock.
+        //
+        // The open curve rides the live-motion frame loop rather than asking for
+        // frames itself: it can never outlive the clocks, so a fade that would
+        // otherwise freeze half-painted snaps to settled instead.
         let open_elapsed_ms = self
             .opened_at
-            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(u64::MAX);
-        let open_eased = if animate {
-            let alpha = animations::open_alpha(open_elapsed_ms);
-            if alpha < 1.0 {
-                window.request_animation_frame();
-            } else {
-                self.opened_at = None;
+            .map(|started| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let open_alpha = match open_elapsed_ms {
+            Some(elapsed) if animate && frame.wants_frame => {
+                let alpha = animations::open_alpha(elapsed);
+                if alpha < 1.0 {
+                    alpha
+                } else {
+                    self.opened_at = None;
+                    1.0
+                }
             }
-            alpha
-        } else {
-            self.opened_at = None;
-            1.0
+            _ => {
+                self.opened_at = None;
+                1.0
+            }
         };
-        let open_scale_now = if animate {
-            animations::open_scale(open_elapsed_ms)
-        } else {
-            1.0
+        let open_glide = match open_elapsed_ms {
+            Some(elapsed) if animate && open_alpha < 1.0 => animations::open_glide(elapsed),
+            _ => 0.0,
         };
-        let scale_span = (1.0 - animations::open_scale_from()).max(f32::EPSILON);
-        // The glide is the scale curve expressed in pixels: 6 px at t = 0.
-        let open_glide = ((1.0 - open_scale_now) / scale_span) * 6.0;
         let view_eased = if animate {
             if let Some(started) = self.view_transition_at {
                 let t = (started.elapsed().as_secs_f32() * 1000.0 / 90.0).clamp(0.0, 1.0);
@@ -3891,13 +4880,34 @@ impl Render for LauncherView {
         } else {
             1.0
         };
-        let root = if animate && (open_eased < 1.0 || open_glide > 0.0) {
-            root.opacity(open_eased).mt(px(open_glide))
+        // CORE-09: one root paint for every clock. The open fade (110 ms) and
+        // the close glide (80 ms) are mutually exclusive, so the lower opacity
+        // and the larger glide are the curve that is actually moving. A settled
+        // frame adds neither, which keeps lab, reduced motion and the idle
+        // shell pixel-identical to the pre-animation window.
+        let opacity = open_alpha.min(frame.opacity);
+        let glide = open_glide.max(frame.glide);
+        let root = if animate && (opacity < 1.0 || glide > 0.0) {
+            root.opacity(opacity).mt(px(glide))
         } else {
             root
         };
+        // The specular rim sweep paints only while it is actually running, and
+        // only over the expanded glass canvas: `rim_ms` is `None` once it
+        // finished (or in lab / reduced motion) and `rim_sweep_layer` answers
+        // `None` then, so a settled shell paints no strip at all.
+        let root = match frame.rim_ms {
+            Some(elapsed) if expanded_canvas => {
+                let progress = animations::rim_sweep_progress(elapsed, false, false);
+                match glass::rim_sweep_layer(progress, animations::rim_sweep_opacity()) {
+                    Some(sweep) => root.child(sweep),
+                    None => root,
+                }
+            }
+            _ => root,
+        };
         let wrap_content = |child: gpui::AnyElement| -> gpui::AnyElement {
-            if animate && (open_eased < 1.0 || view_eased < 1.0) {
+            if animate && (open_alpha < 1.0 || view_eased < 1.0) {
                 let alpha = (0.45 + 0.55 * view_eased).min(1.0);
                 gpui::div()
                     .size_full()
@@ -4003,8 +5013,15 @@ impl Render for LauncherView {
                     let state = Some(Arc::clone(&desktop.state));
                     return with_menu_cards(
                         root.child(wrap_content(
-                            file_shell_interactive(hits, &query, selection, pending, state)
-                                .into_any_element(),
+                            file_shell_with_quick_look(
+                                hits,
+                                &query,
+                                selection,
+                                pending,
+                                &desktop.quick_look,
+                                state,
+                            )
+                            .into_any_element(),
                         )),
                         None,
                         subview_card.as_ref(),
@@ -4056,6 +5073,125 @@ impl Render for LauncherView {
                         subview_card.as_ref(),
                     );
                 }
+                // EXT-01 / EXT-03: the extension view the host produced for
+                // an `ext:…` / `script:…` row. `open_extension_view` always
+                // stores the state together with the sub-view, so a missing
+                // one falls back to root search instead of an empty pane.
+                desktop_shell::ActiveSubView::Extension => {
+                    if let Some(view) = desktop.ext_view.as_ref() {
+                        return with_menu_cards(
+                            root.child(wrap_content(
+                                ui_subviews::render_extension_view(view).into_any_element(),
+                            )),
+                            None,
+                            subview_card.as_ref(),
+                        );
+                    }
+                    desktop.sub_view = desktop_shell::ActiveSubView::Root;
+                }
+                // AI-02: standalone AI Chat (history sidebar, thread, composer).
+                desktop_shell::ActiveSubView::AiChat => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_ai_notes::render_ai_chat_view(&desktop.ai_chat)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // AI-03 / AI-08: command picker with the rendered prompt preview.
+                desktop_shell::ActiveSubView::AiCommands => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_ai_notes::render_ai_commands_view(&desktop.ai_commands)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // WINT-10: Translate Text (input, direction, result).
+                desktop_shell::ActiveSubView::Translator => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_win_tools::render_translator_view(&desktop.translator)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // WINT-12: My Schedule / Calendar.
+                desktop_shell::ActiveSubView::Calendar => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_win_tools::render_calendar_view(&desktop.calendar)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // WINT-11: Focus Session (presets, timer, blocklist).
+                desktop_shell::ActiveSubView::FocusSession => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_win_tools::render_focus_session_view(
+                                &desktop.focus_session,
+                            )
+                            .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // WINT-15: Dictation (live buffer, transcript ring).
+                desktop_shell::ActiveSubView::Dictation => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_win_tools::render_dictation_view(&desktop.dictation)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // Browser tabs / bookmarks / history.
+                desktop_shell::ActiveSubView::Browser => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_media_browser::render_browser_view(&desktop.browser)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // Games launcher (platform tabs, installed library).
+                desktop_shell::ActiveSubView::Games => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_media_browser::render_games_view(&desktop.games)
+                                .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
+                // Screenshots OCR search.
+                desktop_shell::ActiveSubView::Screenshots => {
+                    return with_menu_cards(
+                        root.child(wrap_content(
+                            crate::views_media_browser::render_screenshots_view(
+                                &desktop.screenshots,
+                            )
+                            .into_any_element(),
+                        )),
+                        None,
+                        subview_card.as_ref(),
+                    );
+                }
                 desktop_shell::ActiveSubView::Root | desktop_shell::ActiveSubView::QuickAi => {}
             }
         }
@@ -4074,7 +5210,7 @@ impl Render for LauncherView {
         {
             window.request_animation_frame();
         }
-        if compact && !snapshot.actions_open {
+        if compact && !snapshot.actions_open && frame.height.is_none() {
             // The bar-only surface has no room for a floating panel: close any
             // open level so the next expansion never resurrects it.
             self.action_submenu = None;
@@ -4142,10 +5278,33 @@ impl Render for LauncherView {
         ui_actions::set_open_progress(action_progress);
         ui_actions::set_selected_index(self.action_selection);
         ui_actions::set_action_query(&self.action_query);
+        // The motion-aware root shell: the sliding selection pill
+        // (`frame.selection_y`) and the compact → expanded row reveal
+        // (`frame.list_fade_ms`) are the only two things it adds, and both are
+        // `None` on a settled frame — which is exactly what lab and reduced
+        // motion pass, so their tree is the one `ui_root` tests pin.
+        let shell = root_shell_motion(
+            &snapshot,
+            &toast_text,
+            desktop_state,
+            &self.root_scroll,
+            &frame,
+        );
+        // A compact ↔ expanded travel paints that shell clipped to the
+        // travelling height, so it grows out of (and collapses back into) the
+        // bar instead of snapping between two heights. A settled frame paints
+        // the full-height shell with no wrapper at all.
+        let shell: gpui::AnyElement = match frame.height {
+            Some(height) => gpui::div()
+                .w_full()
+                .h(px(height))
+                .overflow_hidden()
+                .child(shell)
+                .into_any_element(),
+            None => shell.into_any_element(),
+        };
         with_menu_cards(
-            root.child(wrap_content(
-                root_shell(&snapshot, &toast_text, desktop_state).into_any_element(),
-            )),
+            root.child(wrap_content(shell)),
             submenu_card.as_ref(),
             subview_card.as_ref(),
         )

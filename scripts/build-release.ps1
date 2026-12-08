@@ -8,8 +8,8 @@
   2. Packages them with assets/zug.ico into target/release/zug-payload.zip.
   3. Builds zug-setup.exe with that payload embedded (via ZUG_SETUP_PAYLOAD).
   4. Writes the release artifacts to dist/:
-       Zug-Setup-v0.2.0-win64.exe            (single-click installer)
-       Zug-v0.2.0-win64-portable.zip         (zug.exe, zug-indexer.exe, zug.ico, README.md)
+       Zug-Setup-v0.3.0-win64.exe            (single-click installer)
+       Zug-v0.3.0-win64-portable.zip         (zug.exe, zug-indexer.exe, zug.ico, README.md)
        SHA256SUMS.txt                          (SHA-256 of both artifacts)
 
 .EXAMPLE
@@ -19,7 +19,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$version = '0.2.0'
+$version = '0.3.0'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $releaseDir = Join-Path $root 'target/release'
 $distDir = Join-Path $root 'dist'

@@ -27,8 +27,8 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, img, px, svg, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled,
+    div, img, px, svg, AnyElement, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Stateful, StatefulInteractiveElement, Styled,
 };
 use zug_lab::LabAppState;
 use zug_ui::{active_palette, Rgba, Tokens};
@@ -50,6 +50,94 @@ fn hairline() -> impl IntoElement {
 /// 1 px vertical rule in the active palette's `divider` colour.
 fn vertical_hairline(height_px: f32) -> impl IntoElement {
     crate::ui_root::v_divider(height_px)
+}
+
+// ── Virtualized list plumbing (this module's long lists) ──
+
+/// Gutter between two list rows: the hand-built loops painted a 2 px gap, and
+/// the virtualized rows keep it as a bottom pad so the row pitch stays
+/// `[layout].row_height + ROW_GAP` inside the virtual column.
+const ROW_GAP: f32 = 2.0;
+
+/// The list height the virtualizer falls back to before GPUI has measured the
+/// real scroll container (first frame of a window, and every headless / lab
+/// render): the token window minus the 56 px top bar, the 40 px footer and
+/// their two 1 px rules.
+fn list_viewport_height() -> f32 {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    (layout.window_height - layout.search_bar_height - layout.footer_height - 2.0 * hairline_px())
+        .max(layout.row_height)
+}
+
+/// One virtualized row cell: the row plus the [`ROW_GAP`] gutter, so the pitch
+/// the column lays out matches the pitch the window maths assumes.
+fn virtual_row_cell(row: impl IntoElement) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .pb(px(ROW_GAP))
+        .child(row)
+        .into_any_element()
+}
+
+/// Keeps the selection inside the viewport of a virtualized list.
+///
+/// A virtualized list cannot lean on `ScrollHandle::scroll_to_item`: the
+/// child index of a row changes as the window moves, so the reveal goes
+/// through [`crate::ui_virtual::reveal_offset`] and then the scroll offset
+/// itself. An unmeasured handle (first frame, lab) is left alone, because
+/// [`crate::ui_virtual::virtual_column`] then paints the selection-anchored
+/// window anyway — which also keeps lab captures deterministic.
+fn reveal_virtual_selection(
+    scroll: &gpui::ScrollHandle,
+    total_rows: usize,
+    selection: usize,
+    row_height: f32,
+) {
+    let measured = f32::from(scroll.bounds().size.height);
+    if measured <= 0.0 {
+        return;
+    }
+    let offset_y = -f32::from(scroll.offset().y);
+    let wanted =
+        crate::ui_virtual::reveal_offset(total_rows, selection, row_height, measured, offset_y);
+    if (wanted - offset_y).abs() > 0.5 {
+        scroll.set_offset(gpui::point(px(0.0), px(-wanted)));
+    }
+}
+
+/// The Clipboard History list's scroll handle, process-wide like
+/// `ui_root`'s root list: the surface is a singleton, and the handle has to
+/// outlive one render for the virtual window to follow the real offset.
+fn clipboard_list_scroll() -> gpui::ScrollHandle {
+    thread_local! {
+        static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    }
+    SCROLL.with(gpui::ScrollHandle::clone)
+}
+
+/// File Search's scroll handle (see [`clipboard_list_scroll`]).
+fn file_list_scroll() -> gpui::ScrollHandle {
+    thread_local! {
+        static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    }
+    SCROLL.with(gpui::ScrollHandle::clone)
+}
+
+/// Emoji & Symbols' scroll handle (see [`clipboard_list_scroll`]).
+fn emoji_list_scroll() -> gpui::ScrollHandle {
+    thread_local! {
+        static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    }
+    SCROLL.with(gpui::ScrollHandle::clone)
+}
+
+/// Extension view's scroll handle (see [`clipboard_list_scroll`]).
+fn extension_list_scroll() -> gpui::ScrollHandle {
+    thread_local! {
+        static SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
+    }
+    SCROLL.with(gpui::ScrollHandle::clone)
 }
 
 /// Embedded SVG tinted from the active palette (the shared
@@ -718,19 +806,38 @@ pub fn clipboard_shell_interactive(
             .py(px(layout.spacing[2]))
             .child(empty_guidance(title, guidance))
     } else {
+        // CLIP-04: history is unbounded, so the pane builds only the rows the
+        // viewport shows (`ui_virtual::virtual_column`) at the same
+        // `row_height + ROW_GAP` pitch, with the same tokens and selection fill.
+        let scroll = clipboard_list_scroll();
+        let pitch = layout.row_height + ROW_GAP;
+        reveal_virtual_selection(&scroll, count, clamped, pitch);
         let mut left_pane = div()
             .id("clipboard-history-list")
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(layout.window_width * 0.42))
-            .gap(px(2.0))
             .px(px(layout.spacing[1]))
             .py(px(layout.spacing[1]))
-            .overflow_y_scroll();
-        for (index, row) in rows.iter().enumerate() {
-            left_pane = left_pane.child(clipboard_list_row(row, index == clamped, index, enabled));
-        }
+            .overflow_y_scroll()
+            .track_scroll(&scroll);
+        left_pane = left_pane.child(crate::ui_virtual::virtual_column(
+            count,
+            pitch,
+            list_viewport_height(),
+            clamped,
+            crate::ui_virtual::DEFAULT_OVERSCAN,
+            Some(&scroll),
+            |index| {
+                virtual_row_cell(clipboard_list_row(
+                    &rows[index],
+                    index == clamped,
+                    index,
+                    enabled,
+                ))
+            },
+        ));
         let selected = &rows[clamped];
         let (source, kind) = clipboard_source_and_kind(&selected.subtitle);
         let characters = selected.title.chars().count().to_string();
@@ -998,15 +1105,20 @@ pub fn file_shell_interactive(
     );
     let left_text = format!("Search Files · {}", match_badge_label(count, "item"));
     let footer = subview_footer(UiIcon::Folder, left_text, "Open");
+    // FILE-01..10: one query can match tens of thousands of files, so the list
+    // builds only the rows the viewport shows (`ui_virtual::virtual_column`)
+    // at the same `row_height + ROW_GAP` pitch the hand-built loop painted.
+    let scroll = file_list_scroll();
+    let pitch = layout.row_height + ROW_GAP;
     let mut list = div()
         .id("file-search-list")
         .flex()
         .flex_col()
         .flex_1()
-        .gap(px(2.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .track_scroll(&scroll);
     if hits.is_empty() {
         let (title, guidance) = if pending {
             (
@@ -1034,9 +1146,25 @@ pub fn file_shell_interactive(
                 .py(px(layout.spacing[2]))
                 .child(empty_guidance(title, guidance)),
         );
-    }
-    for (index, entry) in hits.iter().enumerate() {
-        list = list.child(file_list_row(entry, index == selection, index, enabled));
+    } else {
+        let clamped = selection.min(count - 1);
+        reveal_virtual_selection(&scroll, count, clamped, pitch);
+        list = list.child(crate::ui_virtual::virtual_column(
+            count,
+            pitch,
+            list_viewport_height(),
+            clamped,
+            crate::ui_virtual::DEFAULT_OVERSCAN,
+            Some(&scroll),
+            |index| {
+                virtual_row_cell(file_list_row(
+                    &hits[index],
+                    index == clamped,
+                    index,
+                    enabled,
+                ))
+            },
+        ));
     }
     let preview = hits
         .get(selection)
@@ -1089,6 +1217,37 @@ pub fn file_shell_interactive(
         .child(body)
         .child(hairline())
         .child(footer)
+}
+
+/// [`file_shell_interactive`] with the FILE-07 Quick Look overlay painted on
+/// top when `Ctrl+Y` opened one.
+///
+/// The overlay is absolutely positioned over the whole shell, so the list, its
+/// selection and its scroll offset stay mounted behind it instead of being torn
+/// down and rebuilt every time the preview closes.
+pub fn file_shell_with_quick_look(
+    hits: Vec<zug_index::entry::FileEntry>,
+    query: &str,
+    selection: usize,
+    pending: bool,
+    quick_look: &crate::views_media_browser::QuickLookState,
+    desktop_state: Option<Arc<LabAppState>>,
+) -> impl IntoElement {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(file_shell_interactive(
+            hits,
+            query,
+            selection,
+            pending,
+            desktop_state,
+        ))
+        .child(crate::views_media_browser::render_quick_look_overlay(
+            quick_look,
+        ))
 }
 
 /// Right-hand file preview card: File Name, Path, Kind, Size, then a live
@@ -1341,6 +1500,86 @@ fn read_preview_header(path: &str) -> Option<Vec<u8>> {
     Some(header)
 }
 
+/// One Emoji & Symbols row: the glyph, the Archivo name and the keyword tag
+/// chip, with `accent_soft` + `accent_border` on the selected row.
+fn emoji_list_row(
+    row: &desktop_shell::EmojiRow,
+    selected: bool,
+    index: usize,
+    enabled: bool,
+) -> Stateful<Div> {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let bg = if selected {
+        gpui_color(palette.accent_soft)
+    } else {
+        gpui::Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    };
+    let border = if selected {
+        gpui_color(palette.accent_border)
+    } else {
+        gpui::Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }
+    };
+    let row_div = div()
+        .id(("emoji-row", index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.row_height))
+        .px(px(layout.spacing[2]))
+        .rounded(px(tokens.radii.card))
+        .bg(bg)
+        .border(px(hairline_px()))
+        .border_color(border)
+        .child(
+            div()
+                .w(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(18.0))
+                .child(row.glyph.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(tokens.type_.row_title.size))
+                .font_weight(FontWeight(600.0))
+                .text_color(gpui_color(palette.ink))
+                .child(row.name.clone()),
+        )
+        .child(
+            div()
+                .font_family(tokens.type_.family.clone())
+                .text_size(px(tokens.type_.type_tag.size))
+                .text_color(gpui_color(palette.muted))
+                .child(row.subtitle.clone()),
+        );
+    if enabled {
+        let action = format!("desktop-subview-click:{index}");
+        row_div.on_click(move |_, _, _| queue_subview_click(action.clone()))
+    } else {
+        row_div
+    }
+}
+
 /// Emoji & Symbols picker sub-view (WINT-09).
 ///
 /// Lab/standalone renders call this; the desktop shell calls
@@ -1363,22 +1602,30 @@ pub fn emoji_shell_interactive(
     let enabled = interactive(&desktop_state);
     let tokens = Tokens::get();
     let layout = &tokens.layout;
-    let palette = active_palette();
     let count = rows.len();
     let badge = match_badge_label(count, "symbol");
     let top_bar = subview_top_bar("Search emoji & symbols\u{2026}", query, &badge, enabled);
     let left_text = format!("Emoji & Symbols · {}", match_badge_label(count, "item"));
     let footer = subview_footer(UiIcon::Sparkles, left_text, "Copy");
 
+    // WINT-09: the symbol table is ~1 400 rows, so the picker builds only
+    // the rows the viewport shows (`ui_virtual::virtual_column`).
+    let scroll = emoji_list_scroll();
+    let pitch = layout.row_height + ROW_GAP;
+    let clamped = if rows.is_empty() {
+        0
+    } else {
+        selection.min(count - 1)
+    };
     let mut list = div()
         .id("emoji-picker-list")
         .flex()
         .flex_col()
         .flex_1()
-        .gap(px(2.0))
         .px(px(layout.spacing[1]))
         .py(px(layout.spacing[1]))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .track_scroll(&scroll);
 
     if rows.is_empty() {
         list = list.child(
@@ -1393,79 +1640,24 @@ pub fn emoji_shell_interactive(
                     "Try a short keyword like fire, arrow, check, or heart.",
                 )),
         );
-    }
-
-    for (index, row) in rows.iter().enumerate() {
-        let selected = index == selection;
-        let bg = if selected {
-            gpui_color(palette.accent_soft)
-        } else {
-            gpui::Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }
-        };
-        let border = if selected {
-            gpui_color(palette.accent_border)
-        } else {
-            gpui::Rgba {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }
-        };
-        list = list.child({
-            let row_div = div()
-                .id(("emoji-row", index))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(layout.spacing[2]))
-                .h(px(layout.row_height))
-                .px(px(layout.spacing[2]))
-                .rounded(px(tokens.radii.card))
-                .bg(bg)
-                .border(px(hairline_px()))
-                .border_color(border)
-                .child(
-                    div()
-                        .w(px(28.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(18.0))
-                        .child(row.glyph.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .font_family(tokens.type_.family.clone())
-                        .text_size(px(tokens.type_.row_title.size))
-                        .font_weight(FontWeight(600.0))
-                        .text_color(gpui_color(palette.ink))
-                        .child(row.name.clone()),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.type_.family.clone())
-                        .text_size(px(tokens.type_.type_tag.size))
-                        .text_color(gpui_color(palette.muted))
-                        .child(row.subtitle.clone()),
-                );
-            if enabled {
-                let action = format!("desktop-subview-click:{index}");
-                row_div.on_click(move |_, _, _| queue_subview_click(action.clone()))
-            } else {
-                row_div
-            }
-        });
+    } else {
+        reveal_virtual_selection(&scroll, count, clamped, pitch);
+        list = list.child(crate::ui_virtual::virtual_column(
+            count,
+            pitch,
+            list_viewport_height(),
+            clamped,
+            crate::ui_virtual::DEFAULT_OVERSCAN,
+            Some(&scroll),
+            |index| {
+                virtual_row_cell(emoji_list_row(
+                    &rows[index],
+                    index == clamped,
+                    index,
+                    enabled,
+                ))
+            },
+        ));
     }
 
     div()
@@ -1476,6 +1668,477 @@ pub fn emoji_shell_interactive(
         .child(top_bar)
         .child(hairline())
         .child(list)
+        .child(hairline())
+        .child(footer)
+}
+
+// -- Extension views (EXT-01, EXT-03) --
+
+/// Row pitch of the extension list: `[layout].row_height` plus the row gutter.
+fn extension_pitch() -> f32 {
+    Tokens::get().layout.row_height + ROW_GAP
+}
+
+/// `List` / `SearchList` / `Detail` / `Form` / `Grid` (or `script`) as the
+/// badge names it (`SEARCH LIST`, `DETAIL`, ...).
+fn extension_kind_label(kind: &str) -> String {
+    kind.replace('_', " ").to_ascii_uppercase()
+}
+
+/// The search placeholder the view itself asked for, or a title-based one.
+fn extension_placeholder(state: &crate::ext_runtime::ExtensionViewState) -> String {
+    use zug_ext::ui::ExtensionView;
+    let placeholder = match state.view() {
+        Some(ExtensionView::List(list)) => list.placeholder.clone(),
+        Some(ExtensionView::SearchList(list)) => list.placeholder.clone(),
+        _ => String::new(),
+    };
+    if placeholder.trim().is_empty() {
+        format!("Search {}\u{2026}", state.title())
+    } else {
+        placeholder
+    }
+}
+
+/// The footer's left-hand summary and the primary verb for the open view.
+fn extension_footer_text(
+    state: &crate::ext_runtime::ExtensionViewState,
+    count: usize,
+) -> (String, &'static str) {
+    use zug_ext::ui::ExtensionView;
+    let noun = match state.view() {
+        Some(ExtensionView::Form(_)) => "field",
+        Some(ExtensionView::Grid(_)) => "tile",
+        Some(ExtensionView::Detail(_)) => "detail",
+        _ => "row",
+    };
+    let mut left = format!(
+        "{} \u{00B7} {}",
+        state.title(),
+        match_badge_label(count, noun)
+    );
+    if let Some(output) = state.output() {
+        left.push_str(&format!(" \u{00B7} exit {}", output.exit_code));
+    }
+    let primary = match state.view() {
+        Some(ExtensionView::Form(_)) => "Submit",
+        Some(ExtensionView::Detail(_)) => "Copy",
+        _ if state.output().is_some() => "Copy",
+        _ => "Open",
+    };
+    (left, primary)
+}
+
+/// One right-aligned accessory chip (`↵`, `Copy`, an icon glyph).
+fn extension_accessory(accessory: &zug_ext::ui::Accessory) -> impl IntoElement {
+    use zug_ext::ui::AccessoryKind;
+    let tokens = Tokens::get();
+    let palette = active_palette();
+    let color = if accessory.kind == AccessoryKind::Copy {
+        palette.accent
+    } else {
+        palette.tag_text
+    };
+    let label = if accessory.label.trim().is_empty() {
+        accessory.value.clone()
+    } else {
+        accessory.label.clone()
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(20.0))
+        .px(px(tokens.layout.spacing[1]))
+        .rounded(px(tokens.radii.control))
+        .bg(gpui_color(palette.tag_bg))
+        .font_family(tokens.type_.family_mono.clone())
+        .text_size(px(11.0))
+        .font_weight(FontWeight(500.0))
+        .text_color(gpui_color(color))
+        .child(label)
+}
+
+/// One row of a `List` / `SearchList` / form / table / Script Command output.
+///
+/// A `stderr` output row carries the host's `stderr` subtitle and paints in
+/// `danger`, so a script that failed is visible instead of looking like
+/// ordinary output.
+fn extension_list_row(item: &zug_ext::ui::ListItem, selected: bool) -> Div {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let is_stderr = item.subtitle == "stderr";
+    let ink = if is_stderr {
+        palette.danger
+    } else {
+        palette.ink
+    };
+    let meta = if item.detail.trim().is_empty() {
+        item.subtitle.clone()
+    } else {
+        item.detail.clone()
+    };
+    let meta_color = if is_stderr {
+        gpui::Hsla::from(gpui_color(palette.danger))
+    } else {
+        row_meta_color(selected)
+    };
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(layout.spacing[2]))
+        .h(px(layout.row_height))
+        .px(px(layout.spacing[2]))
+        .child(palette_icon(
+            UiIcon::Command,
+            16.0,
+            if selected {
+                palette.accent
+            } else {
+                palette.muted
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(ink))
+                        .child(item.title.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(tokens.type_.family_mono.clone())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight(400.0))
+                        .text_color(meta_color)
+                        .child(meta),
+                ),
+        );
+    for accessory in &item.accessories {
+        row = row.child(extension_accessory(accessory));
+    }
+    row_chrome(row, selected)
+}
+
+/// Scrollable row body shared by `List`, `SearchList`, tables, charts, kanban
+/// cards, action panels and Script Command output.
+fn extension_rows_body(
+    rows: &[&zug_ext::ui::ListItem],
+    selection: usize,
+    query: &str,
+) -> AnyElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let scroll = extension_list_scroll();
+    let pitch = extension_pitch();
+    let list = div()
+        .id("extension-view-list")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_y_scroll()
+        .track_scroll(&scroll);
+    if rows.is_empty() {
+        let (title, body) = if query.trim().is_empty() {
+            ("Nothing to show", "This view returned no rows.")
+        } else {
+            (
+                "No matching rows",
+                "Try a shorter search, or clear it to see every row.",
+            )
+        };
+        return list
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px(px(layout.spacing[4]))
+                    .child(empty_guidance(title, body)),
+            )
+            .into_any_element();
+    }
+    reveal_virtual_selection(&scroll, rows.len(), selection, pitch);
+    list.child(crate::ui_virtual::virtual_column(
+        rows.len(),
+        pitch,
+        list_viewport_height(),
+        selection,
+        crate::ui_virtual::DEFAULT_OVERSCAN,
+        Some(&scroll),
+        |index| virtual_row_cell(extension_list_row(rows[index], index == selection)),
+    ))
+    .into_any_element()
+}
+
+/// `Detail`: the markdown body in a `palette.card` well, then the metadata
+/// rows (`Status`, `Version`, ...). Bounded by the view's own metadata list,
+/// so it paints every row.
+fn extension_detail_body(
+    detail: &zug_ext::ui::DetailView,
+    rows: &[&zug_ext::ui::ListItem],
+    selection: usize,
+) -> AnyElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let title = if detail.title.trim().is_empty() {
+        "Detail".to_owned()
+    } else {
+        detail.title.clone()
+    };
+    let body = if detail.markdown.trim().is_empty() {
+        "No detail text.".to_owned()
+    } else {
+        detail.markdown.clone()
+    };
+    let mut pane = div()
+        .id("extension-view-detail")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(layout.spacing[1]))
+        .px(px(layout.spacing[2]))
+        .py(px(layout.spacing[2]))
+        .overflow_y_scroll()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
+                .p(px(layout.spacing[2]))
+                .rounded(px(tokens.radii.card))
+                .bg(gpui_color(palette.card))
+                .border(px(hairline_px()))
+                .border_color(gpui_color(palette.border))
+                .child(
+                    div()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.row_title.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.ink))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .whitespace_normal()
+                        .font_family(tokens.type_.family_mono.clone())
+                        .text_size(px(tokens.type_.row_subtitle.size))
+                        .font_weight(FontWeight(400.0))
+                        .text_color(gpui_color(palette.ink))
+                        .child(body),
+                ),
+        );
+    for (index, row) in rows.iter().enumerate() {
+        pane = pane.child(
+            div()
+                .flex_shrink_0()
+                .child(extension_list_row(row, index == selection)),
+        );
+    }
+    pane.into_any_element()
+}
+
+/// `Form`: the field rows plus the submit verb the form declared.
+fn extension_form_body(
+    form: &zug_ext::ui::FormView,
+    rows: &[&zug_ext::ui::ListItem],
+    selection: usize,
+) -> AnyElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let submit = if form.submit_title.trim().is_empty() {
+        "Submit".to_owned()
+    } else {
+        form.submit_title.clone()
+    };
+    // The field rows scroll; the submit verb stays pinned under them.
+    let body = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(extension_rows_body(rows, selection, ""))
+        .child(hairline())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .gap(px(layout.spacing[1]))
+                .h(px(layout.row_height))
+                .px(px(layout.spacing[2]))
+                .child(mono_keycap("\u{21B5}"))
+                .child(
+                    div()
+                        .font_family(tokens.type_.family.clone())
+                        .text_size(px(tokens.type_.type_tag.size))
+                        .font_weight(FontWeight(600.0))
+                        .text_color(gpui_color(palette.accent))
+                        .child(submit),
+                ),
+        );
+    body.into_any_element()
+}
+
+/// `Grid`: tiles on the declared column count, virtualized by grid row so a
+/// large image grid still builds only what the viewport shows.
+fn extension_grid_body(grid: &zug_ext::ui::GridView, selection: usize) -> AnyElement {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let palette = active_palette();
+    let columns = usize::from(grid.columns.max(1));
+    let grid_rows = grid.grid_rows();
+    let scroll = extension_list_scroll();
+    // A tile is taller than a list row (title + subtitle + token padding).
+    let tile_height = layout.row_height * 1.6;
+    let pitch = tile_height + ROW_GAP;
+    let mut body = div()
+        .id("extension-view-grid")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .px(px(layout.spacing[1]))
+        .py(px(layout.spacing[1]))
+        .overflow_y_scroll()
+        .track_scroll(&scroll);
+    if grid.items.is_empty() {
+        return body
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px(px(layout.spacing[4]))
+                    .child(empty_guidance(
+                        "Nothing to show",
+                        "This grid returned no tiles.",
+                    )),
+            )
+            .into_any_element();
+    }
+    let selected_row = selection / columns;
+    reveal_virtual_selection(&scroll, grid_rows, selected_row, pitch);
+    body = body.child(crate::ui_virtual::virtual_column(
+        grid_rows,
+        pitch,
+        list_viewport_height(),
+        selected_row,
+        crate::ui_virtual::DEFAULT_OVERSCAN,
+        Some(&scroll),
+        |row_index| {
+            let mut row = div().flex().flex_row().gap(px(ROW_GAP)).flex_shrink_0();
+            for offset in 0..columns {
+                let Some(item) = grid.items.get(row_index * columns + offset) else {
+                    break;
+                };
+                let selected = row_index * columns + offset == selection;
+                let tile = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .justify_center()
+                    .gap(px(2.0))
+                    .h(px(tile_height))
+                    .px(px(layout.spacing[2]))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(tokens.type_.family.clone())
+                            .text_size(px(tokens.type_.row_title.size))
+                            .font_weight(FontWeight(600.0))
+                            .text_color(gpui_color(palette.ink))
+                            .child(item.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(tokens.type_.family_mono.clone())
+                            .text_size(px(11.5))
+                            .text_color(row_meta_color(selected))
+                            .child(item.subtitle.clone()),
+                    );
+                row = row.child(row_chrome(tile, selected));
+            }
+            div()
+                .flex_shrink_0()
+                .pb(px(ROW_GAP))
+                .child(row)
+                .into_any_element()
+        },
+    ));
+    body.into_any_element()
+}
+
+/// Extension command view (EXT-01, EXT-03): the declarative `List` /
+/// `SearchList` / `Grid` / `Detail` / `Form` an extension returned, or a Script
+/// Command's cleaned output rows.
+///
+/// Pure: everything is read from `state`, so lab renders and unit tests paint
+/// the same frame, and every colour/size comes from [`active_palette`] /
+/// [`Tokens::get`]. Long row lists go through
+/// [`crate::ui_virtual::virtual_column`], so a 10 000-row extension view builds
+/// only the rows the window shows.
+pub fn render_extension_view(state: &crate::ext_runtime::ExtensionViewState) -> impl IntoElement {
+    use zug_ext::ui::ExtensionView;
+    let kind = state.kind();
+    let rows = state.rows();
+    let count = rows.len();
+    let selection = if count == 0 {
+        0
+    } else {
+        state.selection().min(count - 1)
+    };
+    let placeholder = extension_placeholder(state);
+    let badge = format!(
+        "{} \u{00B7} {}",
+        extension_kind_label(kind),
+        match_badge_label(count, "row")
+    );
+    let top_bar = subview_top_bar(&placeholder, state.query(), &badge, false);
+    let (left_text, primary) = extension_footer_text(state, count);
+    let footer = subview_footer(UiIcon::Command, left_text, primary);
+    let body: AnyElement = match state.view() {
+        Some(ExtensionView::Grid(grid)) if state.query().trim().is_empty() => {
+            extension_grid_body(grid, selection)
+        }
+        Some(ExtensionView::Detail(detail)) => extension_detail_body(detail, &rows, selection),
+        Some(ExtensionView::Form(form)) => extension_form_body(form, &rows, selection),
+        _ => extension_rows_body(&rows, selection, state.query()),
+    };
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(top_bar)
+        .child(hairline())
+        .child(body)
         .child(hairline())
         .child(footer)
 }
