@@ -36,11 +36,25 @@
 //! [`Mutex`] so a `&Store` can be shared across ranking threads and the
 //! ranker treats DB errors as empty signals (search never fails because
 //! the store did).
+//!
+//! ## Hot path
+//!
+//! Ranking reads three bulk signals per keystroke: the frecency map, the
+//! query-learning map for the current prefix, and the disabled-command set.
+//! All three are cached inside the store behind `Arc` and keyed by a write
+//! generation counter plus a [`SIGNAL_CACHE_BUCKET_SECS`] time bucket, so an
+//! unchanged store costs zero SQLite queries and zero map clones per
+//! keystroke ([`Store::frecency_map_shared`],
+//! [`Store::query_learning_map_shared`], [`Store::disabled_commands_shared`]).
+//! Any write ([`Store::record_pick`], [`Store::set_command_enabled`],
+//! [`Store::reset_item`], [`Store::reset_all`], [`Store::prune_signals`])
+//! bumps the generation and drops all caches immediately, so a keystroke
+//! never sees a stale signal after a launch or a reset.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -112,22 +126,157 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// Cache bucket for the per-keystroke bulk maps, in seconds.
+///
+/// The decayed values are recomputed at most once per bucket, so with an
+/// unchanged store generation a keystroke costs zero SQLite queries and
+/// zero map clones. Drift inside one bucket is at most
+/// `0.5^(60 / 604800)` (`~0.007 %` of a contribution), which is far below
+/// the ranking resolution: deterministic tests pass one fixed timestamp,
+/// so they always see the exact same numbers as before.
+pub const SIGNAL_CACHE_BUCKET_SECS: i64 = 60;
+
+/// Query-prefix maps kept per cache bucket.
+///
+/// A keystroke asks for exactly one prefix, so typing forward inserts `t`,
+/// `te`, `tea`, ... and backspacing revisits them; a small FIFO of the most
+/// recent prefixes covers a whole session without unbounded growth.
+const MAX_CACHED_QUERY_PREFIXES: usize = 16;
+
+/// One cached frecency map and the generation + bucket it was computed for.
+struct FrecencyCacheSlot {
+    generation: u64,
+    bucket: i64,
+    map: Arc<HashMap<String, f64>>,
+}
+
+/// Cached query-learning maps for one bucket, oldest prefix first.
+struct QueryLearningCacheSlot {
+    generation: u64,
+    bucket: i64,
+    entries: Vec<(String, Arc<HashMap<String, f64>>)>,
+}
+
 /// In-memory generation-tracked cache for per-keystroke bulk reads.
-/// Invalidated atomically on every mutating store operation so cached
-/// maps are linearizable with respect to writes.
+///
+/// Every mutating operation bumps [`StoreCache::generation`] and drops all
+/// slots ([`StoreCache::invalidate`]), so a cached read can never outlive
+/// the write it has to reflect. Reads are additionally bucketed by
+/// [`SIGNAL_CACHE_BUCKET_SECS`], so decay refreshes even when nothing was
+/// written (an idle launcher left open overnight).
 #[derive(Default)]
 struct StoreCache {
     generation: u64,
-    frecency: Option<(u64, i64, HashMap<String, f64>)>,
-    disabled: Option<(u64, Vec<String>)>,
+    frecency: Option<FrecencyCacheSlot>,
+    query_learning: Option<QueryLearningCacheSlot>,
+    disabled: Option<(u64, Arc<HashSet<String>>)>,
     last_prune_at: Option<i64>,
     picks_since_prune: u32,
+}
+
+impl StoreCache {
+    /// Drops every cached signal and bumps the generation.
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.frecency = None;
+        self.query_learning = None;
+        self.disabled = None;
+    }
+
+    /// Cached frecency map for `generation` / `bucket`, if still valid.
+    fn cached_frecency(&self, generation: u64, bucket: i64) -> Option<Arc<HashMap<String, f64>>> {
+        let slot = self.frecency.as_ref()?;
+        (slot.generation == generation && slot.bucket == bucket).then(|| Arc::clone(&slot.map))
+    }
+
+    /// Cached query-learning map for `prefix`, if still valid.
+    fn cached_query_map(
+        &self,
+        generation: u64,
+        bucket: i64,
+        prefix: &str,
+    ) -> Option<Arc<HashMap<String, f64>>> {
+        let slot = self.query_learning.as_ref()?;
+        if slot.generation != generation || slot.bucket != bucket {
+            return None;
+        }
+        slot.entries
+            .iter()
+            .find(|(key, _)| key == prefix)
+            .map(|(_, map)| Arc::clone(map))
+    }
+
+    /// Caches `map` for the frecency slot unless the generation moved on or
+    /// a newer bucket is already cached (a concurrent call raced ahead).
+    fn store_frecency_map(
+        &mut self,
+        generation: u64,
+        bucket: i64,
+        map: &Arc<HashMap<String, f64>>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        if self
+            .frecency
+            .as_ref()
+            .is_some_and(|slot| slot.bucket > bucket)
+        {
+            return;
+        }
+        self.frecency = Some(FrecencyCacheSlot {
+            generation,
+            bucket,
+            map: Arc::clone(map),
+        });
+    }
+
+    /// Caches `map` for `prefix`, evicting the oldest prefix past
+    /// [`MAX_CACHED_QUERY_PREFIXES`].
+    fn store_query_map(
+        &mut self,
+        generation: u64,
+        bucket: i64,
+        prefix: &str,
+        map: &Arc<HashMap<String, f64>>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        let stale = self
+            .query_learning
+            .as_ref()
+            .is_none_or(|slot| slot.generation != generation || slot.bucket != bucket);
+        if stale {
+            self.query_learning = Some(QueryLearningCacheSlot {
+                generation,
+                bucket,
+                entries: Vec::new(),
+            });
+        }
+        let Some(slot) = self.query_learning.as_mut() else {
+            return;
+        };
+        if let Some(existing) = slot.entries.iter_mut().find(|(key, _)| key == prefix) {
+            existing.1 = Arc::clone(map);
+            return;
+        }
+        if slot.entries.len() >= MAX_CACHED_QUERY_PREFIXES {
+            slot.entries.remove(0);
+        }
+        slot.entries.push((prefix.to_owned(), Arc::clone(map)));
+    }
 }
 
 /// Minimum interval (seconds) between automatic retention sweeps inside
 /// [`Store::record_pick`], unless the pick counter hits [`PRUNE_EVERY_N_PICKS`].
 const AUTO_PRUNE_INTERVAL_SECS: i64 = 3_600;
 const PRUNE_EVERY_N_PICKS: u32 = 64;
+
+/// Cache bucket of `now_epoch_secs` (see [`SIGNAL_CACHE_BUCKET_SECS`]).
+fn cache_bucket(now_epoch_secs: i64) -> i64 {
+    now_epoch_secs.div_euclid(SIGNAL_CACHE_BUCKET_SECS)
+}
 
 /// Persistent frecency + query-learning store.
 pub struct Store {
@@ -289,11 +438,12 @@ impl Store {
         })
     }
 
+    /// Drops every cached bulk map and bumps the store generation, so the
+    /// next keystroke re-reads. Called by every mutating operation that can
+    /// change ranking signals.
     fn invalidate_cache(&self) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.frecency = None;
-        cache.disabled = None;
+        cache.invalidate();
     }
 
     fn should_auto_prune(&self, now_epoch_secs: i64) -> bool {
@@ -309,8 +459,7 @@ impl Store {
 
     fn mark_pick_recorded(&self, pruned_at: Option<i64>) {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.frecency = None;
+        cache.invalidate();
         if let Some(at) = pruned_at {
             cache.last_prune_at = Some(at);
             cache.picks_since_prune = 0;
@@ -437,53 +586,101 @@ impl Store {
         Ok((sum * QUERY_LEARNING_CAP).min(QUERY_LEARNING_CAP))
     }
 
-    /// Frecency contributions for every known item at `now_epoch_secs`.
+    /// Frecency contributions for every known item at `now_epoch_secs`,
+    /// shared behind an [`Arc`] so the ranker can hold them for a whole
+    /// keystroke without cloning the map.
     ///
     /// The ranker calls this once per keystroke (a single scan of
-    /// `frecency_uses`) instead of one query per item; repeated reads at the
-    /// same timestamp with no intervening writes are served from cache.
-    pub fn frecency_map(&self, now_epoch_secs: i64) -> Result<HashMap<String, f64>, StoreError> {
+    /// `frecency_uses`) instead of one query per item. A read with an
+    /// unchanged store generation inside the same
+    /// [`SIGNAL_CACHE_BUCKET_SECS`] bucket does no SQLite work at all and
+    /// copies no map: it only bumps a refcount.
+    pub fn frecency_map_shared(
+        &self,
+        now_epoch_secs: i64,
+    ) -> Result<Arc<HashMap<String, f64>>, StoreError> {
+        let bucket = cache_bucket(now_epoch_secs);
         let generation = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((gen, at, map)) = &cache.frecency {
-                if *gen == cache.generation && *at == now_epoch_secs {
-                    return Ok(map.clone());
-                }
+            if let Some(map) = cache.cached_frecency(cache.generation, bucket) {
+                return Ok(map);
             }
             cache.generation
         };
-        let map = self.raw_map(
+        let map = Arc::new(self.raw_map(
             "SELECT item_id, used_at FROM frecency_uses",
             &[],
             now_epoch_secs,
             FRECENCY_HALF_LIFE_DAYS,
             FRECENCY_CAP,
-        )?;
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.generation == generation {
-            cache.frecency = Some((generation, now_epoch_secs, map.clone()));
+        )?);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.store_frecency_map(generation, bucket, &map);
         }
         Ok(map)
     }
 
+    /// Frecency contributions for every known item at `now_epoch_secs`,
+    /// owned.
+    ///
+    /// Compatibility view over [`Self::frecency_map_shared`] for callers
+    /// that need an owned map (dumps, tests): it clones. The ranking hot
+    /// path uses the shared form so a keystroke never clones.
+    pub fn frecency_map(&self, now_epoch_secs: i64) -> Result<HashMap<String, f64>, StoreError> {
+        self.frecency_map_shared(now_epoch_secs)
+            .map(|map| (*map).clone())
+    }
+
     /// Query-learning contributions for every item picked on `query`
-    /// (normalized) at `now_epoch_secs`.
-    pub fn query_learning_map(
+    /// (normalized) at `now_epoch_secs`, shared behind an [`Arc`].
+    ///
+    /// Cached per store generation + bucket, keyed by the normalized
+    /// prefix, so typing (and backspacing) through a query costs at most
+    /// one scan per new prefix instead of one per keystroke.
+    pub fn query_learning_map_shared(
         &self,
         query: &str,
         now_epoch_secs: i64,
-    ) -> Result<HashMap<String, f64>, StoreError> {
+    ) -> Result<Arc<HashMap<String, f64>>, StoreError> {
         let prefix = normalized_query(query);
         if prefix.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Arc::new(HashMap::new()));
         }
-        self.raw_map(
+        let bucket = cache_bucket(now_epoch_secs);
+        let generation = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = cache.cached_query_map(cache.generation, bucket, &prefix) {
+                return Ok(map);
+            }
+            cache.generation
+        };
+        let map = Arc::new(self.raw_map(
             "SELECT item_id, picked_at FROM query_picks WHERE query_prefix = ?1",
             &[&prefix as &dyn rusqlite::ToSql],
             now_epoch_secs,
             QUERY_LEARNING_HALF_LIFE_DAYS,
             QUERY_LEARNING_CAP,
-        )
+        )?);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.store_query_map(generation, bucket, &prefix, &map);
+        }
+        Ok(map)
+    }
+
+    /// Query-learning contributions for every item picked on `query`
+    /// (normalized) at `now_epoch_secs`, owned.
+    ///
+    /// Compatibility view over [`Self::query_learning_map_shared`] (it
+    /// clones); the ranking hot path uses the shared form.
+    pub fn query_learning_map(
+        &self,
+        query: &str,
+        now_epoch_secs: i64,
+    ) -> Result<HashMap<String, f64>, StoreError> {
+        self.query_learning_map_shared(query, now_epoch_secs)
+            .map(|map| (*map).clone())
     }
 
     fn raw_map(
@@ -616,31 +813,47 @@ impl Store {
         Ok(found.is_none_or(|enabled| enabled != 0))
     }
 
-    /// Ids of commands the user disabled, sorted for stable dumps.
-    pub fn disabled_command_ids(&self) -> Result<Vec<String>, StoreError> {
+    /// Ids of commands the user disabled, shared behind an [`Arc`].
+    ///
+    /// Cached per store generation, so the ranker can hold the set for a
+    /// whole keystroke and read it in `O(1)`; only
+    /// [`Self::set_command_enabled`] can change it and that bumps the
+    /// generation.
+    pub fn disabled_commands_shared(&self) -> Result<Arc<HashSet<String>>, StoreError> {
         let generation = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((gen, ids)) = &cache.disabled {
                 if *gen == cache.generation {
-                    return Ok(ids.clone());
+                    return Ok(Arc::clone(ids));
                 }
             }
             cache.generation
         };
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT command_id FROM command_states
-             WHERE enabled = 0 ORDER BY command_id",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for id in rows {
-            out.push(id?);
+        let mut set = HashSet::new();
+        {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT command_id FROM command_states
+                 WHERE enabled = 0",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for id in rows {
+                set.insert(id?);
+            }
         }
+        let set = Arc::new(set);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.generation == generation {
-            cache.disabled = Some((generation, out.clone()));
+            cache.disabled = Some((generation, Arc::clone(&set)));
         }
+        Ok(set)
+    }
+
+    /// Ids of commands the user disabled, sorted for stable dumps.
+    pub fn disabled_command_ids(&self) -> Result<Vec<String>, StoreError> {
+        let ids = self.disabled_commands_shared()?;
+        let mut out: Vec<String> = ids.iter().cloned().collect();
+        out.sort();
         Ok(out)
     }
 
@@ -1042,5 +1255,367 @@ mod tests {
         assert!(store.record_pick("a", "   ", 0).is_err());
         assert!(store.frecency_map(0).unwrap().is_empty());
         assert!(store.query_learning_map("a", 0).unwrap().is_empty());
+    }
+
+    /// Slice 4 hot path: the cache bucket is 60 s and floors correctly for
+    /// negative timestamps too.
+    #[test]
+    fn cache_bucket_is_sixty_seconds() {
+        assert_eq!(cache_bucket(0), 0);
+        assert_eq!(cache_bucket(59), 0);
+        assert_eq!(cache_bucket(60), 1);
+        assert_eq!(cache_bucket(1_200), 20);
+        assert_eq!(cache_bucket(1_259), 20);
+        assert_eq!(cache_bucket(1_260), 21);
+        assert_eq!(cache_bucket(-1), -1);
+    }
+
+    /// Slice 4 hot path: reads inside one generation + bucket return the
+    /// *same* map behind an `Arc` (no SQL, no clone of the HashMap), and a
+    /// new bucket recomputes with freshly decayed values.
+    #[test]
+    fn shared_maps_are_reused_within_a_bucket() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("te", "next-track", 1_200).unwrap();
+
+        let frecency = store.frecency_map_shared(1_200).unwrap();
+        let same_bucket = store.frecency_map_shared(1_230).unwrap();
+        assert!(
+            Arc::ptr_eq(&frecency, &same_bucket),
+            "same bucket must not recompute"
+        );
+
+        let learning = store.query_learning_map_shared("te", 1_200).unwrap();
+        let learning_same = store.query_learning_map_shared("te", 1_230).unwrap();
+        assert!(Arc::ptr_eq(&learning, &learning_same));
+
+        // Next bucket re-reads, and the decay is measured from the timestamp
+        // handed in (never from the bucket start).
+        let next_bucket = store.frecency_map_shared(1_260).unwrap();
+        assert!(!Arc::ptr_eq(&frecency, &next_bucket));
+        assert!(next_bucket["next-track"] <= frecency["next-track"]);
+    }
+
+    /// Slice 4 hot path: every write bumps the generation, so the next read
+    /// cannot serve a stale map.
+    #[test]
+    fn writes_drop_every_shared_cache_immediately() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("", "arc", 600).unwrap();
+        store.record_pick("", "vscode", 600).unwrap();
+
+        let frecency = store.frecency_map_shared(600).unwrap();
+        assert!(frecency.contains_key("arc"));
+        store.reset_item("arc").unwrap();
+        let after_reset = store.frecency_map_shared(600).unwrap();
+        assert!(!after_reset.contains_key("arc"), "reset must invalidate");
+        assert!(!Arc::ptr_eq(&frecency, &after_reset));
+
+        let disabled = store.disabled_commands_shared().unwrap();
+        assert!(disabled.is_empty());
+        store.set_command_enabled("toggle-hdr", false).unwrap();
+        let disabled_after = store.disabled_commands_shared().unwrap();
+        assert!(disabled_after.contains("toggle-hdr"));
+        assert!(!Arc::ptr_eq(&disabled, &disabled_after));
+        // Stable inside the new generation.
+        assert!(Arc::ptr_eq(
+            &disabled_after,
+            &store.disabled_commands_shared().unwrap()
+        ));
+
+        let learning = store.query_learning_map_shared("t", 600).unwrap();
+        store.record_pick("te", "arc", 600).unwrap();
+        let learning_after = store.query_learning_map_shared("t", 600).unwrap();
+        assert!(learning_after.contains_key("arc"), "pick invalidates");
+        assert!(!Arc::ptr_eq(&learning, &learning_after));
+
+        let before_reset_all = store.frecency_map_shared(600).unwrap();
+        assert!(!before_reset_all.is_empty());
+        store.reset_all().unwrap();
+        assert!(store.frecency_map_shared(600).unwrap().is_empty());
+    }
+
+    /// Slice 4: the owned views are compatibility shims over the shared
+    /// cache, so both must report exactly the same numbers.
+    #[test]
+    fn owned_map_views_match_the_shared_cache() {
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick("te", "next-track", 120).unwrap();
+        assert_eq!(
+            *store.frecency_map_shared(120).unwrap(),
+            store.frecency_map(120).unwrap()
+        );
+        assert_eq!(
+            *store.query_learning_map_shared("te", 120).unwrap(),
+            store.query_learning_map("te", 120).unwrap()
+        );
+    }
+
+    /// Slice 4: the per-prefix query-map cache is a bounded FIFO, so typing a
+    /// long query cannot grow it without limit.
+    #[test]
+    fn query_prefix_cache_stays_bounded() {
+        let store = Store::open_in_memory().unwrap();
+        for len in 1..=(MAX_CACHED_QUERY_PREFIXES + 8) {
+            store
+                .query_learning_map_shared(&"a".repeat(len), 0)
+                .unwrap();
+        }
+        let cache = store.cache.lock().unwrap();
+        let entries = &cache.query_learning.as_ref().unwrap().entries;
+        assert_eq!(entries.len(), MAX_CACHED_QUERY_PREFIXES);
+    }
+
+    /// TEMPORARY Slice 4 measurement probe (deleted before reporting).
+    #[test]
+    fn zz_perf_probe_hot_path() {
+        use crate::item::{ItemKind, SearchItem};
+        use crate::rank::PreparedCatalog;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn build_store(base: i64) -> Store {
+            let store = Store::open_in_memory().unwrap();
+            for i in 0..800 {
+                store
+                    .record_pick("config", &format!("app-{i}"), base)
+                    .unwrap();
+            }
+            for i in 0..25 {
+                store
+                    .set_command_enabled(&format!("cmd-{i}"), false)
+                    .unwrap();
+            }
+            store
+        }
+
+        fn stats(label: &str, mut samples: Vec<f64>) {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = samples.len();
+            let p50 = samples[n / 2] * 1e6;
+            let p95 = samples[n * 95 / 100] * 1e6;
+            println!("PROBE {label:<30} p50 {p50:>8.1} us  p95 {p95:>8.1} us");
+        }
+
+        let items: Vec<SearchItem> = (0..2_000)
+            .map(|i| {
+                SearchItem::new(
+                    format!("app-{i}"),
+                    format!("Application {i}"),
+                    ItemKind::App,
+                )
+                .subtitle("Application")
+                .keywords(["open", "launch", "app", "tool"].map(str::to_owned))
+            })
+            .collect();
+        let catalog = PreparedCatalog::new(items);
+        let base = 1_700_000_000_i64;
+        let rounds = 3;
+        let per_round = 300;
+
+        // (1) rank with store, prefixes revisited (typing + backspace).
+        let store = build_store(base);
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for k in 0..per_round {
+                let now = base + (round as i64) * 10_000 + k as i64;
+                let typed = format!("conf{}", "i".repeat(k % 16));
+                let started = Instant::now();
+                black_box(catalog.rank_with_store(&typed, 50, &store, now));
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("rank_with_store cached", samples);
+
+        // (2) rank with store, a never-seen prefix on every keystroke.
+        let store = build_store(base);
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for k in 0..per_round {
+                let now = base + (round as i64) * 10_000 + k as i64;
+                let typed = format!("zz{}{k}", round);
+                let started = Instant::now();
+                black_box(catalog.rank_with_store(&typed, 50, &store, now));
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("rank_with_store query-miss", samples);
+
+        // (3) rank with no store at all (LAB-07 path).
+        let mut samples = Vec::new();
+        for _round in 0..rounds {
+            for k in 0..per_round {
+                let typed = format!("conf{}", "i".repeat(k % 16));
+                let started = Instant::now();
+                black_box(catalog.rank(&typed, 50));
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("rank (no store)", samples);
+
+        // (3b) rank with a fresh store: no learned signals, nothing disabled.
+        let empty_store = Store::open_in_memory().unwrap();
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for k in 0..per_round {
+                let now = base + (round as i64) * 10_000 + k as i64;
+                let typed = format!("conf{}", "i".repeat(k % 16));
+                let started = Instant::now();
+                black_box(catalog.rank_with_store(&typed, 50, &empty_store, now));
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("rank_with_store empty store", samples);
+
+        // (4) just the three cached store reads (Slice 4 hot path).
+        let store = build_store(base);
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for k in 0..per_round {
+                let now = base + (round as i64) * 10_000 + k as i64;
+                let typed = format!("conf{}", "i".repeat(k % 16));
+                let started = Instant::now();
+                black_box(store.frecency_map_shared(now).unwrap());
+                black_box(store.query_learning_map_shared(&typed, now).unwrap());
+                black_box(store.disabled_commands_shared().unwrap());
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("store reads new (cached)", samples);
+
+        // (5) the pre-Slice-4 per-keystroke work, on its own store: the old
+        // cache was keyed by the exact timestamp, so a real keystroke always
+        // missed and rescanned both tables, then cloned the map/set.
+        let store = build_store(base);
+        let mut samples = Vec::new();
+        for round in 0..rounds {
+            for k in 0..per_round {
+                let now = base + ((round * per_round + k) as i64) * 3_600;
+                let typed = format!("conf{}", "i".repeat(k % 16));
+                let started = Instant::now();
+                black_box(store.frecency_map(now).unwrap());
+                black_box(store.query_learning_map(&typed, now).unwrap());
+                black_box(store.disabled_command_ids().unwrap());
+                samples.push(started.elapsed().as_secs_f64());
+            }
+        }
+        stats("store reads old model", samples);
+
+        // matching.rs micro-probes: current code vs a faithful copy of the
+        // previous body.
+        let vendor_names = [
+            "target",
+            "node_modules",
+            ".git",
+            "dist",
+            "build",
+            "obj",
+            "packages",
+            "appcache",
+        ];
+        let separator = '\\';
+        let patterns: Vec<String> = vendor_names
+            .iter()
+            .map(|name| format!("{separator}{name}{separator}"))
+            .collect();
+        let path = black_box(
+            r"C:\Users\dev\AppData\Local\Programs\Some Company\Some Very Long Product Name\resources\app\assets\icons\glyph.svg",
+        );
+        let calls = 200_000;
+        let mut new_vendor = 0.0;
+        let mut old_vendor = 0.0;
+        for _ in 0..calls {
+            let started = Instant::now();
+            black_box(crate::matching::is_vendor_path(path));
+            new_vendor += started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            let lowered = path.to_ascii_lowercase();
+            black_box(patterns.iter().any(|p| lowered.contains(p.as_str())));
+            old_vendor += started.elapsed().as_secs_f64();
+        }
+
+        let mut new_edit = 0.0;
+        let mut old_edit = 0.0;
+        for _ in 0..calls {
+            let started = Instant::now();
+            black_box(crate::matching::edit_distance("extensions", "extensins"));
+            new_edit += started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            black_box(old_edit_distance("extensions", "extensins"));
+            old_edit += started.elapsed().as_secs_f64();
+        }
+
+        let mut new_expand = 0.0;
+        let mut old_expand = 0.0;
+        for _ in 0..calls {
+            let started = Instant::now();
+            black_box(crate::matching::expand_token("shutdown"));
+            new_expand += started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            black_box(old_expand_token("shutdown"));
+            old_expand += started.elapsed().as_secs_f64();
+        }
+
+        let ns = |total: f64| total / calls as f64 * 1e9;
+        println!(
+            "PROBE is_vendor_path       new {:>6.1} ns vs old {:>6.1} ns",
+            ns(new_vendor),
+            ns(old_vendor)
+        );
+        println!(
+            "PROBE edit_distance        new {:>6.1} ns vs old {:>6.1} ns",
+            ns(new_edit),
+            ns(old_edit)
+        );
+        println!(
+            "PROBE expand_token         new {:>6.1} ns vs old {:>6.1} ns",
+            ns(new_expand),
+            ns(old_expand)
+        );
+    }
+
+    /// Faithful copy of the pre-Slice-4 `edit_distance` body.
+    fn old_edit_distance(a: &str, b: &str) -> usize {
+        let a: Vec<char> = a.chars().collect();
+        let b: Vec<char> = b.chars().collect();
+        if a.is_empty() {
+            return b.len();
+        }
+        if b.is_empty() {
+            return a.len();
+        }
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut cur = vec![0; b.len() + 1];
+        for (i, ca) in a.iter().enumerate() {
+            cur[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cost = usize::from(ca != cb);
+                cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        prev[b.len()]
+    }
+
+    /// Faithful copy of the pre-Slice-4 `expand_token` body.
+    fn old_expand_token(token: &str) -> Vec<String> {
+        let mut out = vec![token.to_owned()];
+        let group: &[&str] = match token {
+            "shutdown" => &["power off", "shut down"],
+            "trash" => &["recycle bin"],
+            "wifi" => &["wi-fi", "wireless"],
+            "wireless" => &["wifi", "wi-fi"],
+            "sound" => &["audio", "volume"],
+            "settings" => &["preferences", "options"],
+            "kill" => &["force quit", "end task"],
+            "screenshot" => &["snip"],
+            "dark" => &["dark mode", "theme"],
+            "theme" => &["dark mode"],
+            _ => &[],
+        };
+        for alt in group {
+            out.push((*alt).to_owned());
+        }
+        out
     }
 }

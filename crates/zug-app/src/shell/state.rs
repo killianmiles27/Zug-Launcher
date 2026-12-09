@@ -31,7 +31,10 @@ use crate::indexer_client::{IndexerClient, IndexerStatus};
 /// How long a `walk_roots` fallback snapshot is reused before it is
 /// rebuilt (FILE-01..10). The indexer pipe is the primary source; this
 /// only bounds how stale the fallback can get, and it is what stops
-/// every keystroke from re-walking the disk.
+/// every keystroke from re-walking the disk. Expiry is
+/// stale-while-revalidate: the expired snapshot still answers the
+/// keystroke that crossed the boundary, and one background thread
+/// rebuilds behind it.
 const FILE_SNAPSHOT_TTL: Duration = Duration::from_secs(60);
 
 /// Debounce before a file-search worker touches the pipe/disk, so fast
@@ -2082,10 +2085,32 @@ fn spawn_file_search_worker(
 }
 
 /// Cached fallback walk snapshot with its build time.
+///
+/// The state sits behind an [`Arc`] so an expired snapshot can be refreshed
+/// on a background thread while the current keystroke is answered from the
+/// stale one (stale-while-revalidate). Re-walking `Desktop`/`Documents`/
+/// `Downloads` inline made whichever search landed on the TTL boundary pay
+/// for a full disk walk — the one stall the search worker exists to avoid.
 #[derive(Debug, Default)]
 struct SnapshotCache {
-    snapshot: Option<Arc<zug_index::entry::IndexSnapshot>>,
-    built: Option<Instant>,
+    state: Arc<SnapshotState>,
+}
+
+/// Snapshot + refresh bookkeeping shared with the background rebuild.
+#[derive(Debug, Default)]
+struct SnapshotState {
+    /// The last snapshot and when it was built (`None` before the first walk).
+    cached: Mutex<Option<CachedSnapshot>>,
+    /// A rebuild is in flight: a second expiry coalesces into it instead of
+    /// starting a walk of its own.
+    refreshing: AtomicBool,
+}
+
+/// One snapshot with the moment it was built.
+#[derive(Clone, Debug)]
+struct CachedSnapshot {
+    snapshot: Arc<zug_index::entry::IndexSnapshot>,
+    built: Instant,
 }
 
 impl SnapshotCache {
@@ -2093,18 +2118,96 @@ impl SnapshotCache {
         Self::default()
     }
 
-    /// The cached snapshot, rebuilt only when missing or older than
-    /// [`FILE_SNAPSHOT_TTL`].
-    fn get_or_build(&mut self) -> Arc<zug_index::entry::IndexSnapshot> {
-        if let (Some(snapshot), Some(built)) = (&self.snapshot, self.built) {
-            if built.elapsed() < FILE_SNAPSHOT_TTL {
-                return Arc::clone(snapshot);
+    /// The cached snapshot: walked inline only when there is none at all,
+    /// otherwise served stale once it is older than [`FILE_SNAPSHOT_TTL`]
+    /// while a background thread refreshes it.
+    fn get_or_build(&self) -> Arc<zug_index::entry::IndexSnapshot> {
+        self.get_or_build_with(fallback_snapshot)
+    }
+
+    /// [`Self::get_or_build`] with the walk injected, so tests can drive the
+    /// TTL/refresh rules with an in-memory tree instead of a real disk walk.
+    fn get_or_build_with(
+        &self,
+        build: fn() -> zug_index::entry::IndexSnapshot,
+    ) -> Arc<zug_index::entry::IndexSnapshot> {
+        let current = self.lock();
+        if let Some(cached) = current.as_ref() {
+            if cached.built.elapsed() < FILE_SNAPSHOT_TTL {
+                return Arc::clone(&cached.snapshot);
             }
+            // Expired: answer now, refresh behind the keystroke.
+            let stale = Arc::clone(&cached.snapshot);
+            drop(current);
+            self.refresh_in_background(build);
+            return stale;
         }
-        let snapshot = Arc::new(fallback_snapshot());
-        self.snapshot = Some(Arc::clone(&snapshot));
-        self.built = Some(Instant::now());
+        drop(current);
+        // First query: there is nothing to serve yet, so it pays for the walk.
+        let snapshot = Arc::new(build());
+        let mut current = self.lock();
+        if let Some(existing) = current.as_ref() {
+            // Another thread stored one while this walk ran: keep the newest.
+            return Arc::clone(&existing.snapshot);
+        }
+        *current = Some(CachedSnapshot {
+            snapshot: Arc::clone(&snapshot),
+            built: Instant::now(),
+        });
         snapshot
+    }
+
+    /// The cache slot. A poisoned lock (a panicking walk) must never take the
+    /// launcher down: this is a cache, not state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<CachedSnapshot>> {
+        self.state
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Rebuilds an expired snapshot on a detached thread. A walk already in
+    /// flight absorbs the request, and a failed spawn leaves the stale
+    /// snapshot in place (the next expiry tries again) instead of blocking the
+    /// keystroke thread that asked.
+    fn refresh_in_background(&self, build: fn() -> zug_index::entry::IndexSnapshot) {
+        if self
+            .state
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let spawned = std::thread::Builder::new()
+            .name("zug-snapshot-refresh".to_owned())
+            .spawn(move || {
+                // Clears `refreshing` when this closure ends, panic included.
+                let _done = RefreshDone(Arc::clone(&state));
+                let snapshot = Arc::new(build());
+                let mut cached = state
+                    .cached
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *cached = Some(CachedSnapshot {
+                    snapshot,
+                    built: Instant::now(),
+                });
+            });
+        if spawned.is_err() {
+            self.state.refreshing.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Clears [`SnapshotState::refreshing`] when a rebuild finishes — including on
+/// a panic, so one bad walk cannot stop every future refresh.
+struct RefreshDone(Arc<SnapshotState>);
+
+impl Drop for RefreshDone {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, Ordering::Release);
     }
 }
 
@@ -3548,6 +3651,63 @@ mod tests {
         assert_eq!(state.generation(), 2);
         drain(&mut state);
         zug_platform::set_lab_mode(prior_flag);
+    }
+
+    /// The fallback snapshot TTL is stale-while-revalidate: the keystroke that
+    /// crosses the boundary is answered from the expired snapshot immediately,
+    /// and one background walk replaces it for the next one — never a disk
+    /// walk on the search worker's critical path after the first build.
+    #[test]
+    fn expired_fallback_snapshots_answer_stale_while_they_refresh() {
+        use std::sync::atomic::AtomicUsize;
+
+        fn fresh() -> zug_index::entry::IndexSnapshot {
+            WALKS.fetch_add(1, Ordering::Relaxed);
+            zug_index::entry::IndexSnapshot::new(Vec::new(), "fresh")
+        }
+        static WALKS: AtomicUsize = AtomicUsize::new(0);
+
+        let cache = SnapshotCache::new();
+        // Seed a snapshot that expired a second ago; no walk happens.
+        let stale = Arc::new(zug_index::entry::IndexSnapshot::new(Vec::new(), "stale"));
+        let built = Instant::now()
+            .checked_sub(FILE_SNAPSHOT_TTL + Duration::from_secs(1))
+            .expect("the machine has been up longer than the snapshot TTL");
+        cache.lock().replace(CachedSnapshot {
+            snapshot: Arc::clone(&stale),
+            built,
+        });
+
+        let served = cache.get_or_build_with(fresh);
+        assert!(
+            Arc::ptr_eq(&served, &stale),
+            "the expired snapshot answers the keystroke at once"
+        );
+
+        // The refresh lands behind the keystroke, before the next query.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let volume = cache
+                .lock()
+                .as_ref()
+                .map(|cached| cached.snapshot.volume.clone());
+            if volume.as_deref() == Some("fresh") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the background refresh never landed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            WALKS.load(Ordering::Relaxed),
+            1,
+            "exactly one walk, off the search thread"
+        );
+        // The refreshed snapshot is reused: no third walk.
+        assert_eq!(cache.get_or_build_with(fresh).volume, "fresh");
+        assert_eq!(WALKS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

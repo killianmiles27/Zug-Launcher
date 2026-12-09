@@ -182,44 +182,206 @@ impl WhisperCliBackend {
         }
     }
 }
+/// Upper bound for one `whisper-cli` run (model load + transcription).
+///
+/// A wedged child (bad model file, a driver-level stall) must not hold the
+/// dictation worker — and its temp WAV — forever: the child is killed and
+/// waited on at this deadline.
+pub const WHISPER_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `CREATE_NO_WINDOW`: `whisper-cli` is a console program, so without this
+/// flag Windows flashes a console window on every dictation.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Longest we sleep between `try_wait` polls while `whisper-cli` runs.
+const WHISPER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 impl SttBackend for WhisperCliBackend {
     fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<String, String> {
         if zug_platform::skip_if_dry_run("CreateProcessW", "whisper-cli transcription") {
             return Ok(String::new());
         }
-        use std::io::Write;
-        let path = std::env::temp_dir().join(format!(
-            "zug-dictation-{}-{:?}.wav",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let guard = Cleanup(path);
-        let mut file = std::fs::OpenOptions::new()
+        let audio = TempWav::create(&wav(samples, sample_rate)?)?;
+        let mut command = whisper_command(&self.command(audio.path()));
+        run_bounded(&mut command, WHISPER_CLI_TIMEOUT)
+    }
+}
+
+/// Temp WAV that deletes itself when the transcription returns.
+///
+/// The name carries the process id, the nanosecond clock and a
+/// process-wide counter, and creation stays `create_new`: two dictations
+/// (or a stale file left by a crashed run) never clobber each other, and an
+/// `AlreadyExists` advances the counter instead of failing the dictation.
+struct TempWav {
+    path: std::path::PathBuf,
+}
+
+impl TempWav {
+    fn create(bytes: &[u8]) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.subsec_nanos())
+            .unwrap_or(0);
+        let path = create_unique_wav(
+            || {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                std::env::temp_dir().join(format!("zug-dictation-{pid}-{nanos}-{seq}.wav"))
+            },
+            bytes,
+        )?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Writes `bytes` to the first `candidate()` name that `create_new` accepts.
+///
+/// `create_new` is what keeps this safe against symlink tricks and against
+/// truncating another instance's recording; the retry loop is what keeps a
+/// stale name from turning into a failed dictation.
+fn create_unique_wav(
+    mut candidate: impl FnMut() -> std::path::PathBuf,
+    bytes: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    let mut last = String::new();
+    for _ in 0..64 {
+        let path = candidate();
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&guard.0)
-            .map_err(|e| e.to_string())?;
-        file.write_all(&wav(samples, sample_rate)?)
-            .map_err(|e| e.to_string())?;
-        drop(file);
-        let command = self.command(&guard.0);
-        let output = std::process::Command::new(command.program)
-            .args(command.args)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("whisper-cli failed".into());
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("could not write dictation wav: {err}"));
+                }
+                return Ok(path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = err.to_string();
+            }
+            Err(err) => return Err(format!("could not create dictation wav: {err}")),
         }
-        String::from_utf8(output.stdout)
-            .map(|s| s.trim().to_owned())
-            .map_err(|e| e.to_string())
     }
+    Err(format!("no free dictation wav name: {last}"))
+}
+
+/// The `whisper-cli` invocation: hidden console, no inherited stdin, stdout
+/// piped for the transcript, stderr discarded (progress spam nobody drains
+/// would eventually fill the pipe and stall the child).
+fn whisper_command(spec: &CommandSpec) -> std::process::Command {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(&spec.program);
+    command
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let _ = hide_console(&mut command);
+    command
+}
+
+/// Applies [`CREATE_NO_WINDOW`] on Windows (no-op elsewhere) and returns the
+/// bits applied.
+///
+/// `std` exposes `creation_flags` but no getter for it, so the return value is
+/// the seam a test can assert the exact flag on.
+fn hide_console(command: &mut std::process::Command) -> u32 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+        CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        0
+    }
+}
+
+/// Runs `command` to completion or kills it at `timeout`, returning its
+/// trimmed stdout.
+///
+/// Stdout is drained on its own thread so a transcript larger than the pipe
+/// buffer cannot deadlock the child (and make the deadline meaningless).
+/// The success path joins that thread and `wait`s on the child, so no process
+/// handle, and no lock on the temp WAV, outlives a run; the timeout path kills
+/// and `wait`s the child — releasing the WAV — and detaches the reader.
+fn run_bounded(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    // Piped here rather than by the caller: the drain thread below is the
+    // only reason the deadline cannot be beaten by a full pipe.
+    command.stdout(std::process::Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("could not start whisper-cli: {err}"))?;
+    let reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            text
+        })
+    });
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                stop(&mut child);
+                // The reader is *detached*, never joined, on a failure path:
+                // a grandchild can hold the pipe open long after the child we
+                // killed is gone, and joining would re-introduce the wait the
+                // deadline exists to prevent.
+                drop(reader);
+                return Err(format!("whisper-cli wait failed: {err}"));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            stop(&mut child);
+            drop(reader);
+            return Err(format!(
+                "whisper-cli timed out after {}s and was killed",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(WHISPER_POLL);
+    };
+    let text = reader
+        .map(|reader| reader.join().unwrap_or_default())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("whisper-cli exited with code {code}"),
+            None => "whisper-cli was terminated".to_owned(),
+        });
+    }
+    Ok(text.trim().to_owned())
 }
 /// Store the transcription through the notes subsystem.
 pub fn save_to_note(
@@ -473,5 +635,87 @@ mod tests {
 
         zug_platform::log().clear();
         zug_platform::set_lab_mode(prev);
+    }
+
+    #[test]
+    fn stale_wav_name_is_advanced_and_temp_file_is_removed() {
+        let dir = std::env::temp_dir().join(format!("zug-dictation-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A stale file from a crashed run occupies the first candidate name.
+        let stale = dir.join("clip-0.wav");
+        std::fs::write(&stale, b"stale").unwrap();
+        let mut seq = 0u32;
+        let path = create_unique_wav(
+            || {
+                let path = dir.join(format!("clip-{seq}.wav"));
+                seq += 1;
+                path
+            },
+            &[1, 2, 3, 4],
+        )
+        .expect("collision must retry, not fail");
+        assert_eq!(path.file_name().unwrap(), "clip-1.wav");
+        assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3, 4]);
+        // The stale file is left untouched, not truncated.
+        assert_eq!(std::fs::read(&stale).unwrap(), b"stale");
+        // The guard owns cleanup: dropping the WAV removes the file.
+        let guard = TempWav { path: path.clone() };
+        assert_eq!(guard.path(), path.as_path());
+        drop(guard);
+        assert!(!path.exists());
+        let _ = std::fs::remove_file(&stale);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn whisper_cli_runs_hidden_and_is_killed_at_its_deadline() {
+        let spec = CommandSpec {
+            program: std::path::PathBuf::from(r"C:\tools\whisper-cli.exe"),
+            args: vec!["-m".into(), "ggml-base.en.bin".into(), "-nt".into()],
+        };
+        let command = whisper_command(&spec);
+        // The documented `CREATE_NO_WINDOW` bit (0x0800_0000) is what keeps a
+        // console program from flashing a window on every dictation.
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        let mut probe = std::process::Command::new("cmd");
+        assert_eq!(hide_console(&mut probe), CREATE_NO_WINDOW);
+        assert_eq!(command.get_program(), spec.program.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            spec.args
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .collect::<Vec<_>>()
+        );
+
+        // A child that outlives its bound is killed instead of waited on
+        // forever: `ping` blocks for ~19 s, the deadline is 400 ms.
+        let mut slow = std::process::Command::new("cmd");
+        slow.args(["/C", "ping -n 20 127.0.0.1"]);
+        let started = std::time::Instant::now();
+        let err = run_bounded(&mut slow, std::time::Duration::from_millis(400))
+            .expect_err("the deadline must kill the child");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "the kill must not wait for the child: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bounded_run_returns_trimmed_stdout_and_reports_bad_exit_codes() {
+        let mut ok = std::process::Command::new("cmd");
+        ok.args(["/C", "echo   dictated text  "]);
+        assert_eq!(
+            run_bounded(&mut ok, std::time::Duration::from_secs(30)).unwrap(),
+            "dictated text"
+        );
+        let mut bad = std::process::Command::new("cmd");
+        bad.args(["/C", "exit 3"]);
+        let err = run_bounded(&mut bad, std::time::Duration::from_secs(30)).unwrap_err();
+        assert!(err.contains("code 3"), "{err}");
     }
 }

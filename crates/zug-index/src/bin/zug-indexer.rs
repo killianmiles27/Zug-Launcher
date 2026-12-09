@@ -34,6 +34,11 @@
 //! the pure helpers ([`parse_args`], [`pipe_security_descriptor`],
 //! [`choose_db_path`]) and never start SCM or a volume handle.
 
+// The binary is a Windows GUI-subsystem app so the SCM never flashes a
+// console window at boot. `--console` / `--help` attach the launching console
+// explicitly (see [`attach_console`]).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -288,8 +293,83 @@ fn open_store(
 /// (`0x0004`) or `FILE_WRITE_EA`/`APPEND_DATA`. The binary feeds
 /// this to `ConvertStringSecurityDescriptorToSecurityDescriptorW`
 /// and hands the result to `CreateNamedPipeW` (see `PipeSecurity`).
-fn pipe_security_descriptor() -> &'static str {
-    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)"
+///
+/// The last ACE names the account the server itself runs as
+/// ([`current_user_sid`]) with `GA`. Every instance after the first is a
+/// separate `CreateNamedPipeW` call that is gated on
+/// `FILE_CREATE_PIPE_INSTANCE` in the **pipe's own DACL**, and the hardened
+/// AU ACE deliberately omits that right: without this ACE a `--console` run
+/// by a standard user could create exactly one instance, answer one query
+/// and then go deaf (every spare fails with `ERROR_ACCESS_DENIED`, os
+/// error 5, and nothing is left listening). It grants the server account
+/// nothing it does not already have — `SY`/`BA` already carry `GA`, and a
+/// user-run console server is that user's own pipe — while every other
+/// standard user stays limited to the AU mask. When the token cannot be
+/// queried the ACE is omitted (unchanged, hardened SDDL).
+fn pipe_security_descriptor() -> String {
+    let mut sddl = String::from("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)");
+    if let Some(sid) = current_user_sid() {
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    sddl
+}
+
+/// SDDL string form of the SID that owns this process's token
+/// (`S-1-5-21-…`), or `None` when the token cannot be queried.
+///
+/// Used only to name the server account in [`pipe_security_descriptor`], so a
+/// run that is not LocalSystem can still create the spare pipe instances it
+/// owns. Failures are not fatal: the hardened SDDL stays valid without it.
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use std::ffi::c_void;
+
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: `token` is a real handle owned here and closed exactly once on
+    // every path; the `TOKEN_USER` buffer is sized by the first
+    // `GetTokenInformation` call and reused for the second; the SID string is
+    // allocated by `ConvertSidToStringSidW` and freed exactly once here.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        // First call only learns the size (it fails with ERROR_INSUFFICIENT_BUFFER).
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        if words == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        // `usize` storage keeps `TOKEN_USER` (and the SID behind it) aligned.
+        let mut buffer = vec![0usize; words];
+        let queried = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast::<c_void>()),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        queried.ok()?;
+        let user = &*(buffer.as_ptr().cast::<TOKEN_USER>());
+        let mut text = PWSTR::null();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text).is_err() {
+            return None;
+        }
+        let sid = text.to_string().ok().filter(|sid| !sid.is_empty());
+        let _ = LocalFree(Some(HLOCAL(text.0.cast::<c_void>())));
+        sid
+    }
+}
+
+#[cfg(not(windows))]
+fn current_user_sid() -> Option<String> {
+    None
 }
 
 /// Whether a volume error is the non-elevated open failure that
@@ -327,23 +407,20 @@ struct ScanOutcome {
     journal: Option<(u64, i64)>,
 }
 
-/// Prunes stale rows for `volume`, then applies `records`.
-/// Used for full MFT rebuilds (initial scan + tailer rebuild):
-/// files deleted while the service was offline disappear instead
-/// of staying indexed forever. `remove_volume(..., false)` clears
-/// the volume rows; the apply then upserts the fresh snapshot.
+/// Prunes stale rows for `volume`, then applies `records`, in ONE
+/// transaction. Used for full MFT rebuilds (initial scan + tailer rebuild):
+/// files deleted while the service was offline disappear instead of staying
+/// indexed forever, while a rebuild that fails half-way rolls the prune back
+/// (the old index survives) instead of wiping the volume.
 fn prune_and_apply(
     store: &mut IndexStore,
     records: &[UsnRecord],
     volume: &str,
 ) -> Result<(), String> {
     store
-        .remove_volume(volume, false)
-        .map_err(|err| format!("prune stale rows for {volume}: {err}"))?;
-    store
-        .apply_usn_records_detailed(records, volume)
-        .map_err(|err| format!("apply records for {volume}: {err}"))?;
-    Ok(())
+        .rebuild_volume(volume, records)
+        .map(|_| ())
+        .map_err(|err| format!("rebuild rows for {volume}: {err}"))
 }
 
 /// Runs one MFT enumeration for `volume` (or the fallback walk when
@@ -738,6 +815,110 @@ unsafe impl Send for OverlappedPipe {}
 #[cfg(windows)]
 const CLIENT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How many already-listening pipe instances the server keeps ahead of
+/// demand. One instance per accept left a window where a keystroke arriving
+/// while the previous query was being answered got `ERROR_PIPE_BUSY`.
+#[cfg(windows)]
+const SPARE_PIPE_INSTANCES: usize = 2;
+
+/// A `ConnectNamedPipe` that may still be pending.
+///
+/// Owns the `OVERLAPPED` the kernel is pointed at and reaps it on drop, so a
+/// spare instance can be discarded (STOP, pool trim) without the kernel
+/// writing into freed memory.
+#[cfg(windows)]
+struct PendingConnect {
+    /// Pipe the connect runs on, borrowed from the owning [`OverlappedPipe`].
+    pipe: HANDLE,
+    /// The kernel's completion target; must be reaped before it is freed.
+    overlapped: Box<OVERLAPPED>,
+    /// The connect completed synchronously (nothing pending to reap).
+    completed: bool,
+}
+
+// SAFETY: the owner ([`Spare`]) moves from the thread that created it to the
+// single thread that serves it; the boxed `OVERLAPPED` moves with it.
+#[cfg(windows)]
+unsafe impl Send for PendingConnect {}
+
+#[cfg(windows)]
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+        if self.completed {
+            return;
+        }
+        let mut transferred = 0u32;
+        // SAFETY: `pipe` is alive — the owning pipe outlives every
+        // `PendingConnect` (see [`Spare`]'s field order). `CancelIoEx` on an
+        // already-finished operation is a no-op (`ERROR_NOT_FOUND`), and the
+        // blocking `GetOverlappedResult` proves the kernel no longer owns the
+        // boxed `OVERLAPPED`.
+        unsafe {
+            let _ = CancelIoEx(self.pipe, Some(self.overlapped.as_ref()));
+            let _ =
+                GetOverlappedResult(self.pipe, self.overlapped.as_ref(), &mut transferred, true);
+        }
+    }
+}
+
+/// A pre-created pipe instance whose `ConnectNamedPipe` is already pending:
+/// it is listening for a client before the loop needs it.
+#[cfg(windows)]
+struct Spare {
+    /// Declared first so it is reaped before `pipe` closes the handle (fields
+    /// drop in declaration order).
+    pending: PendingConnect,
+    pipe: OverlappedPipe,
+}
+
+#[cfg(windows)]
+impl Spare {
+    /// Creates one instance and starts its connect without waiting.
+    fn create(
+        pipe_name: &[u16],
+        stop: HANDLE,
+        security: Option<&PipeSecurity>,
+    ) -> std::io::Result<Self> {
+        let handle = create_pipe_instance(pipe_name, security)?;
+        let pipe = OverlappedPipe::new(handle, stop)?;
+        let pending = pipe.start_connect()?;
+        Ok(Self { pending, pipe })
+    }
+}
+
+/// Waits until any spare instance has a client, or STOP fires. Returns the
+/// index of the instance that signalled.
+///
+/// Waiting on every instance's completion event (instead of a fixed order) is
+/// what makes the pool safe with more than one instance listening: Windows
+/// may dispatch a client to any of them, so the server must serve the one that
+/// actually reported the connect instead of assuming FIFO order.
+#[cfg(windows)]
+fn wait_any_connect(spares: &[Spare], stop: HANDLE) -> std::io::Result<Option<usize>> {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+    if spares.is_empty() {
+        return Ok(None);
+    }
+    let mut handles: Vec<HANDLE> = spares.iter().map(|spare| spare.pipe.io_event).collect();
+    handles.push(stop);
+    let stop_index = spares.len() as u32;
+    // SAFETY: every handle is live for the whole call (each io_event is owned
+    // by its spare, STOP by the process) and `handles` outlives the call.
+    let waited = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+    if waited == WAIT_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = waited.0.wrapping_sub(WAIT_OBJECT_0.0);
+    if index < stop_index {
+        return Ok(Some(index as usize));
+    }
+    // STOP, or an unexpected `WAIT_*` (an abandoned mutex is impossible with
+    // events): both mean "stop this iteration", never a spin.
+    Ok(None)
+}
+
 /// Outcome of one overlapped I/O wait.
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
@@ -810,34 +991,61 @@ impl OverlappedPipe {
         })
     }
 
-    /// `ConnectNamedPipe` driven by overlapped I/O. Returns `Ok(true)`
-    /// when a client is connected, `Ok(false)` when STOP won — which
-    /// includes a STOP that fired *before* this call, because the STOP
-    /// event is a level-triggered manual-reset event.
-    fn connect_or_stop(&self) -> std::io::Result<bool> {
+    /// Starts `ConnectNamedPipe` **without waiting**: the instance begins
+    /// listening the moment this returns, so the server can keep spare
+    /// instances queued and a fast keystroke never finds every instance busy
+    /// (`ERROR_PIPE_BUSY`) or gone (`ERROR_FILE_NOT_FOUND`).
+    fn start_connect(&self) -> std::io::Result<PendingConnect> {
         use windows::Win32::Foundation::{ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
         use windows::Win32::System::Pipes::ConnectNamedPipe;
-        use windows::Win32::System::Threading::INFINITE;
-        let mut overlapped = self.begin_io()?;
-        // SAFETY: `self.handle` is a live, unconnected pipe instance
-        // owned by `self`; `&mut *overlapped` outlives the call and is
-        // only released after `wait_io` has reaped the operation.
-        let started =
-            unsafe { ConnectNamedPipe(self.handle, Some(&mut *overlapped as *mut OVERLAPPED)) };
+        use windows::Win32::System::Threading::ResetEvent;
+        // SAFETY: `io_event` is owned by `self` and no operation is pending on
+        // this instance yet (every transfer reaps its own before returning).
+        unsafe { ResetEvent(self.io_event)? };
+        let mut overlapped = Box::new(OVERLAPPED::default());
+        overlapped.hEvent = self.io_event;
+        let pointer = &mut *overlapped as *mut OVERLAPPED;
+        // SAFETY: `self.handle` is a live, unconnected pipe instance owned by
+        // `self`; `pointer` addresses the boxed `OVERLAPPED` that
+        // [`PendingConnect`] keeps alive and reaps on drop.
+        let started = unsafe { ConnectNamedPipe(self.handle, Some(pointer)) };
+        let mut completed = started.is_ok();
         if let Err(error) = started {
-            if win32_error_code(&error) == ERROR_PIPE_CONNECTED.0 {
+            match win32_error_code(&error) {
                 // A client connected between `CreateNamedPipeW` and here.
-                return Ok(true);
-            }
-            if win32_error_code(&error) != ERROR_IO_PENDING.0 {
-                return Err(win32_io_error(error));
+                code if code == ERROR_PIPE_CONNECTED.0 => completed = true,
+                code if code == ERROR_IO_PENDING.0 => {}
+                _ => return Err(win32_io_error(error)),
             }
         }
-        match self.wait_io(&overlapped, INFINITE)? {
+        Ok(PendingConnect {
+            pipe: self.handle,
+            overlapped,
+            completed,
+        })
+    }
+
+    /// Waits for a connect started by [`Self::start_connect`]: `Ok(true)` when
+    /// a client is connected, `Ok(false)` when STOP won.
+    fn wait_connect(&self, pending: PendingConnect) -> std::io::Result<bool> {
+        use windows::Win32::System::Threading::INFINITE;
+        if pending.completed {
+            return Ok(true);
+        }
+        match self.wait_io(&pending.overlapped, INFINITE)? {
             IoOutcome::Done(_) => Ok(true),
             // With `INFINITE` a timeout is impossible; treat it as stop.
             IoOutcome::Stopped | IoOutcome::TimedOut => Ok(false),
         }
+    }
+
+    /// Convenience wrapper used by the pipe tests (`start_connect` then
+    /// `wait_connect`). The server loop keeps pre-created [`Spare`] instances
+    /// instead.
+    #[cfg(test)]
+    fn connect_or_stop(&self) -> std::io::Result<bool> {
+        let pending = self.start_connect()?;
+        self.wait_connect(pending)
     }
 
     /// Overlapped `ReadFile`: `Done(0)` is client EOF, `Stopped` is STOP
@@ -1183,39 +1391,63 @@ fn serve_pipe_at(
     let stop =
         stop_event_handle().ok_or_else(|| format!("CreateEventW failed: {}", last_io_error()))?;
     let pipe_name: Vec<u16> = pipe_name_text.encode_utf16().chain(Some(0)).collect();
+    // Instances that are already listening. Created ahead of demand so a
+    // keystroke that arrives while the previous query is still being answered
+    // connects to a spare instead of racing `CreateNamedPipeW`
+    // (`ERROR_PIPE_BUSY` / `ERROR_FILE_NOT_FOUND`).
+    let mut spares: Vec<Spare> = Vec::new();
     let mut ready = false;
+    // The last `CreateNamedPipeW` failure we already logged, so a pool that
+    // can never grow (a DACL that denies this identity
+    // `FILE_CREATE_PIPE_INSTANCE`) reports once instead of once per client.
+    let mut logged_spare_error: Option<i32> = None;
     while !stop_requested() {
-        let server = match create_pipe_instance(&pipe_name, security) {
-            Ok(server) => server,
-            Err(error) => {
-                if stop_requested() {
+        while spares.len() < SPARE_PIPE_INSTANCES {
+            match Spare::create(&pipe_name, stop, security) {
+                Ok(spare) => {
+                    spares.push(spare);
+                    logged_spare_error = None;
+                }
+                Err(error) => {
+                    if stop_requested() {
+                        return Ok(());
+                    }
+                    let code = error.raw_os_error();
+                    if logged_spare_error != code {
+                        logged_spare_error = code;
+                        eprintln!("zug-indexer: CreateNamedPipeW failed: {error}");
+                    }
                     break;
                 }
-                eprintln!("zug-indexer: CreateNamedPipeW failed: {error}");
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                continue;
             }
-        };
-        let pipe = match OverlappedPipe::new(server, stop) {
-            Ok(pipe) => pipe,
-            Err(error) => {
-                if stop_requested() {
-                    break;
-                }
-                eprintln!("zug-indexer: CreateEventW failed: {error}");
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                continue;
-            }
-        };
-        // First usable pipe instance: the service may now report
-        // RUNNING (MFT + pipe are both ready). Fired exactly once.
+        }
+        // Nothing listening (instance limit / transient resource error): back
+        // off instead of spinning. STOP is re-checked at the top of the loop.
+        if spares.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            continue;
+        }
+        // First listening instance: the service may now report RUNNING (MFT
+        // + pipe are both ready). Fired exactly once and **before** waiting
+        // for a client: a server that only announced itself after its first
+        // query would look wedged to the SCM (and to `zugctl`, which waits
+        // for readiness) until someone happened to type.
         if !ready {
             ready = true;
             if let Some(done) = on_ready {
                 done();
             }
         }
-        match pipe.connect_or_stop() {
+        // Wait for a client on any already-listening instance: while one query
+        // is being answered, the next keystroke is already parked on a spare.
+        let Some(index) = wait_any_connect(&spares, stop)
+            .map_err(|error| format!("WaitForMultipleObjects: {error}"))?
+        else {
+            break;
+        };
+        let spare = spares.remove(index);
+        let Spare { pending, pipe } = spare;
+        match pipe.wait_connect(pending) {
             // Connected: serve exactly one framed exchange below.
             Ok(true) => {}
             // STOP won the connect race: never wait for a client that
@@ -1226,7 +1458,6 @@ fn serve_pipe_at(
                     break;
                 }
                 eprintln!("zug-indexer: ConnectNamedPipe failed: {error}");
-                std::thread::sleep(std::time::Duration::from_millis(200));
                 continue;
             }
         }
@@ -1815,10 +2046,16 @@ fn main() {
     let cli = match parse_args(&args) {
         Ok(cli) => cli,
         Err(message) => {
+            attach_console();
             eprintln!("zug-indexer: {message}");
             std::process::exit(2);
         }
     };
+    // The binary links as a `windows` subsystem app (services must not open a
+    // console at boot), so the interactive modes ask for one explicitly.
+    if matches!(cli.mode, Mode::Help | Mode::Console) {
+        attach_console();
+    }
     if cli.mode == Mode::Help {
         print!("{}", usage());
         return;
@@ -1834,6 +2071,49 @@ fn main() {
         std::process::exit(1);
     }
 }
+
+/// Attaches the launching console (when there is one) and re-binds
+/// stdout/stderr to it.
+///
+/// The binary is linked for the `windows` subsystem, so it starts with no
+/// console: `--console` diagnostics and `--help` would otherwise go nowhere.
+/// A service start (no parent console) fails `AttachConsole` and stays quiet,
+/// which is exactly what the SCM wants.
+#[cfg(windows)]
+fn attach_console() {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let name: Vec<u16> = "CONOUT$".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `name` is NUL-terminated and alive for the call; the returned
+    // handle is handed to the process std handles (the standard-console
+    // contract: the process owns it for its lifetime, so it is not closed).
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_err() {
+            return;
+        }
+        let Ok(handle) = CreateFileW(
+            windows::core::PCWSTR(name.as_ptr()),
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        ) else {
+            return;
+        };
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
 
 #[cfg(test)]
 mod tests {
@@ -1909,9 +2189,9 @@ mod tests {
     fn pipe_sddl_grants_authenticated_users() {
         let sddl = pipe_security_descriptor();
         assert!(sddl.starts_with("D:"), "{sddl}");
-        assert_eq!(
-            sddl, "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)",
-            "explicit AU mask (no GA/GRGW): {sddl}"
+        assert!(
+            sddl.starts_with("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012018b;;;AU)"),
+            "hardened AU ACE first: {sddl}"
         );
         // Explicit mask: read/write data + EA/read attrs but no
         // FILE_CREATE_PIPE_INSTANCE (0x0004) / FILE_WRITE_EA.
@@ -1928,6 +2208,17 @@ mod tests {
             )),
             "AU ACE grants exactly PIPE_CLIENT_ACCESS_MASK: {sddl}"
         );
+        // The server's own account owns instance creation: every instance
+        // after the first is a `CreateNamedPipeW` gated on
+        // FILE_CREATE_PIPE_INSTANCE in the pipe DACL, which the AU ACE above
+        // deliberately omits. Without this ACE a non-SYSTEM server can open
+        // one instance and then never replenish the pool (os error 5).
+        if let Some(sid) = current_user_sid() {
+            assert!(
+                sddl.ends_with(&format!("(A;;GA;;;{sid})")),
+                "the server account may create instances: {sddl}"
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -2395,6 +2686,125 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(1),
             "ConnectNamedPipe must not wait for a client, took {elapsed:?}"
+        );
+    }
+
+    /// A spare instance is already listening before the loop waits on it: the
+    /// client's `CreateFileW` succeeds with no retry, which is the whole point
+    /// of pre-creating instances (`ERROR_PIPE_BUSY` gaps on rapid keystrokes).
+    #[cfg(windows)]
+    #[test]
+    fn a_spare_instance_listens_before_it_is_waited_on() {
+        let _serial = lock_stop_tests();
+        clear_stop();
+        let name = test_pipe_name("spare-listening");
+        let spare = Spare::create(&wide(&name), stop_event_handle().expect("STOP_EVENT"), None)
+            .expect("spare instance");
+        // No `connect_client_when_ready` retry loop: the instance must accept
+        // the client immediately.
+        let client = connect_client(&name);
+        let Spare { pending, pipe } = spare;
+        assert!(
+            pipe.wait_connect(pending).expect("connect"),
+            "client attached"
+        );
+        drop(client);
+        clear_stop();
+    }
+
+    /// Rapid queries must never hit a pipe gap: while one query is being
+    /// answered the next client connects to a spare instance that is already
+    /// listening, so a burst of keystrokes all get real answers.
+    #[cfg(windows)]
+    #[test]
+    fn rapid_queries_are_answered_without_pipe_gaps() {
+        use zug_index::protocol::{pipe_client_query, IndexRequest};
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        let _serial = lock_stop_tests();
+        clear_stop();
+        let mut store = IndexStore::open_in_memory().expect("store");
+        store
+            .upsert_snapshot(&IndexSnapshot::new(
+                vec![
+                    zug_index::entry::FileEntry::new(
+                        Path::new(r"C:\Docs\invoice-2025-01.pdf"),
+                        zug_index::entry::EntryKind::File,
+                        1,
+                    ),
+                    zug_index::entry::FileEntry::new(
+                        Path::new(r"C:\Docs\notes.md"),
+                        zug_index::entry::EntryKind::File,
+                        1,
+                    ),
+                ],
+                "C:",
+            ))
+            .expect("seed");
+        let store: SharedStore = Arc::new(Mutex::new(store));
+        let name = test_pipe_name("rapid-queries");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let loop_name = name.clone();
+        let server = std::thread::spawn(move || {
+            let on_ready = || {
+                let _ = ready_tx.send(());
+            };
+            serve_pipe_at(&loop_name, store, Some(&on_ready), None)
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("loop reports ready");
+        for query in ["invoice", "notes", "invo", "notes.md"] {
+            let response = pipe_client_query(&name, &IndexRequest::new(query, 5))
+                .unwrap_or_else(|err| panic!("rapid query {query:?} answered: {err}"));
+            assert!(
+                !response.hits.is_empty(),
+                "query {query:?} returns a hit: {response:?}"
+            );
+            assert_eq!(response.indexed_count, 2);
+        }
+        request_stop();
+        let result = server.join().expect("server thread");
+        clear_stop();
+        assert!(result.is_ok(), "loop exits cleanly: {result:?}");
+    }
+
+    /// A server that accepts but never answers must not wedge the client: the
+    /// overlapped exchange gives up on its deadline and Search Files falls back
+    /// to the in-process snapshot.
+    #[cfg(windows)]
+    #[test]
+    fn pipe_client_query_abandons_a_stalled_server() {
+        use zug_index::protocol::{pipe_client_query, IndexRequest};
+        if zug_platform::dry_run_enabled() {
+            return;
+        }
+        let _serial = lock_stop_tests();
+        clear_stop();
+        let name = test_pipe_name("stalled-server");
+        let pipe = test_pipe(&name);
+        let server = std::thread::spawn(move || {
+            let pending = pipe.start_connect().expect("start connect");
+            assert!(pipe.wait_connect(pending).expect("connect"));
+            // Read the request, then stall: no response frame.
+            let mut reader: &OverlappedPipe = &pipe;
+            let _ = read_frame(&mut reader);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        });
+        let started = std::time::Instant::now();
+        let error = pipe_client_query(&name, &IndexRequest::new("invoice", 5))
+            .expect_err("a stalled server must not answer");
+        let elapsed = started.elapsed();
+        server.join().expect("server thread");
+        clear_stop();
+        assert!(
+            error.to_string().contains("timeout"),
+            "the client abandons the pipe on its deadline: {error}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "the query must fail fast, took {elapsed:?}"
         );
     }
 }

@@ -2,14 +2,26 @@
 //!
 //! Unlike the platform tray wrapper ([`zug_platform::tray`]) which only
 //! adds an icon to the launcher's own visible window, this owns a dedicated
-//! hidden message window on its own thread (`"zug-tray-host"`) so the icon
-//! survives the launcher window being hidden, re-adds itself after Explorer
-//! restarts (`WM_TASKBARCREATED`), and can show a native context menu.
+//! **hidden top-level** window on its own thread (`"zug-tray-host"`)
+//! (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, no `HWND_MESSAGE` parent) so the
+//! icon survives the launcher window being hidden, re-adds itself after
+//! Explorer restarts (`WM_TASKBARCREATED`), and can show a native context
+//! menu.
+//!
+//! It is top-level on purpose: `WM_TASKBARCREATED` is a *broadcast* message
+//! and Windows never delivers broadcasts to message-only windows, so the
+//! message-only window this used to create lost the icon for the rest of the
+//! session whenever Explorer restarted.
 //!
 //! * Left-click / `NIN_SELECT` sends [`TrayAction::Open`] over an
 //!   `mpsc` channel the shell polls via [`TrayHost::try_recv`].
 //! * Right-click shows the native Win32 popup (Open Zug / Quick AI /
-//!   Settings / Pause Hotkeys / Quit Zug).
+//!   Settings / Pause Hotkeys / Check for Updates / Quit Zug).
+//! * [`TrayHost::show_balloon`] pops a `NIF_INFO` balloon — the hotkey
+//!   conflict notice ("Alt+Space is already in use — rebind in Settings")
+//!   replaces the old forced boot window.
+//! * [`TrayHost::set_tooltip`] keeps the hover copy in step with the live
+//!   launcher chord and the pause state.
 //! * In lab or dry-run mode (`zug_platform::lab_mode()` or
 //!   `zug_platform::dry_run_enabled()`) [`TrayHost::start`] returns a
 //!   no-op stub with zero OS calls, so lab and tests never touch the tray.
@@ -24,15 +36,65 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
 };
+use std::time::Duration;
 
-/// Hover copy for the tray icon (shell truncates at 127 chars).
+/// Hover copy for the tray icon with the default chord and hotkeys running.
+/// The shell truncates `szTip` at 127 chars; [`tooltip_for`] is what the live
+/// icon actually shows.
 pub const TRAY_TOOLTIP: &str = "Zug Launcher (Alt+Space)";
+
+/// Longest tooltip Win32 shows (`szTip` is 128 UTF-16 units, NUL included).
+pub const TRAY_TOOLTIP_MAX_CHARS: usize = 127;
+/// `szInfoTitle` is 64 UTF-16 units, NUL included.
+pub const BALLOON_TITLE_MAX_CHARS: usize = 63;
+/// `szInfo` is 256 UTF-16 units, NUL included.
+pub const BALLOON_BODY_MAX_CHARS: usize = 255;
 
 /// Tray callback message: `WM_USER + 1`.
 pub const TRAY_CALLBACK_MESSAGE: u32 = 0x0401;
 
 /// Custom message to add/remove the icon (`wparam` = visible flag).
 const TRAY_SET_VISIBLE_MESSAGE: u32 = 0x0402;
+
+/// Custom message to apply the pending tooltip.
+const TRAY_SET_TOOLTIP_MESSAGE: u32 = 0x0403;
+
+/// Custom message to pop the pending balloon.
+const TRAY_BALLOON_MESSAGE: u32 = 0x0404;
+
+/// First `NIM_ADD` attempts: the shell may still be enumerating its tray on a
+/// fast logon, and a rejected `NIM_ADD` used to lose the icon for good.
+pub const TRAY_ADD_ATTEMPTS: u32 = 8;
+/// Delay between [`TRAY_ADD_ATTEMPTS`] attempts (≤ 400 ms, tray thread only).
+pub const TRAY_ADD_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// Hover copy for a live icon: the configured launcher chord plus the pause
+/// state, clamped to what the shell will display.
+///
+/// `chord` is `config.toml`'s launcher hotkey (`Alt+Space` by default). An
+/// empty, `none` or `off` chord means "no launcher hotkey", and the tooltip
+/// then just names the app instead of promising a dead chord.
+pub fn tooltip_for(chord: &str, paused: bool) -> String {
+    let chord = chord.trim();
+    let has_chord = !chord.is_empty()
+        && !chord.eq_ignore_ascii_case("none")
+        && !chord.eq_ignore_ascii_case("off");
+    let mut text = if has_chord {
+        format!("Zug Launcher ({chord})")
+    } else {
+        "Zug Launcher".to_owned()
+    };
+    if paused {
+        text.push_str(" — hotkeys paused");
+    }
+    clamp_chars(&text, TRAY_TOOLTIP_MAX_CHARS)
+}
+
+/// Truncates `text` to at most `max` chars on a char boundary (never splits a
+/// character, never panics).
+pub fn clamp_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
 
 /// Icon uid inside the helper window (one icon per host).
 const TRAY_UID: u32 = 1;
@@ -55,17 +117,20 @@ pub enum TrayAction {
     Settings,
     /// Pause/resume hotkeys (checkmarked when paused).
     PauseHotkeys,
+    /// Run the launcher's `Check for Updates` command.
+    CheckForUpdates,
     /// Quit Zug.
     Quit,
 }
 
 impl TrayAction {
     /// Every action, in menu order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Open,
         Self::AiChat,
         Self::Settings,
         Self::PauseHotkeys,
+        Self::CheckForUpdates,
         Self::Quit,
     ];
 
@@ -76,7 +141,18 @@ impl TrayAction {
             Self::AiChat => "Quick AI",
             Self::Settings => "Settings",
             Self::PauseHotkeys => "Pause Hotkeys",
+            Self::CheckForUpdates => "Check for Updates",
             Self::Quit => "Quit Zug",
+        }
+    }
+
+    /// The pause item's label follows the state, so the label and the
+    /// checkmark can never disagree with the shell's paused flag.
+    pub fn pause_label(paused: bool) -> &'static str {
+        if paused {
+            "Resume Hotkeys"
+        } else {
+            "Pause Hotkeys"
         }
     }
 
@@ -87,6 +163,7 @@ impl TrayAction {
             Self::AiChat => "quick-ai",
             Self::Settings => "settings",
             Self::PauseHotkeys => "pause-hotkeys",
+            Self::CheckForUpdates => "check-for-updates",
             Self::Quit => "quit",
         }
     }
@@ -98,7 +175,8 @@ impl TrayAction {
             Self::AiChat => 2,
             Self::Settings => 3,
             Self::PauseHotkeys => 4,
-            Self::Quit => 5,
+            Self::CheckForUpdates => 5,
+            Self::Quit => 6,
         }
     }
 
@@ -193,6 +271,11 @@ pub struct TrayHost {
     thread: Option<std::thread::JoinHandle<()>>,
     visible: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    /// Current hover copy (the tray thread reads it for every `NIM_ADD`,
+    /// including the post-Explorer-restart re-add).
+    tooltip: Arc<Mutex<String>>,
+    /// Balloon to pop on the tray thread: `(title, body)`.
+    balloon: Arc<Mutex<Option<(String, String)>>>,
     stub: bool,
 }
 
@@ -225,6 +308,8 @@ impl TrayHost {
             thread: None,
             visible: Arc::new(AtomicBool::new(visible)),
             paused: Arc::new(AtomicBool::new(false)),
+            tooltip: Arc::new(Mutex::new(TRAY_TOOLTIP.to_owned())),
+            balloon: Arc::new(Mutex::new(None)),
             stub: true,
         }
     }
@@ -262,9 +347,92 @@ impl TrayHost {
     }
 
     /// Records the paused flag (the next context menu checkmarks
-    /// "Pause Hotkeys" from this value). No OS call needed.
+    /// "Pause Hotkeys" from this value). No OS call needed — pair it with
+    /// [`TrayHost::set_tooltip`] so the hover copy matches the menu label.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Applies new hover copy (clamped to the shell's 127-char limit).
+    ///
+    /// The host stores it before posting, so an `NIM_ADD` retry or the
+    /// post-Explorer-restart re-add always uses the latest text.
+    pub fn set_tooltip(&self, tooltip: &str) {
+        let clamped = clamp_chars(tooltip, TRAY_TOOLTIP_MAX_CHARS);
+        if let Ok(mut guard) = self.tooltip.lock() {
+            if *guard == clamped {
+                return;
+            }
+            *guard = clamped;
+        }
+        if self.stub {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            if self.hwnd != 0 {
+                // SAFETY: the message carries no pointers; the tray thread
+                // reads the tooltip from the shared mutex.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(self.hwnd as *mut _)),
+                        TRAY_SET_TOOLTIP_MESSAGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+    }
+
+    /// The tooltip the icon currently shows (or would show on the next add).
+    pub fn tooltip(&self) -> String {
+        self.tooltip
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pops a `NIF_INFO` balloon from the tray icon.
+    ///
+    /// Used for the boot hotkey-conflict notice instead of force-showing the
+    /// launcher. A stub host (lab/dry-run) records the request and makes no
+    /// OS call; the tray thread adds the icon first if it is not up yet.
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        let request = (
+            clamp_chars(title, BALLOON_TITLE_MAX_CHARS),
+            clamp_chars(body, BALLOON_BODY_MAX_CHARS),
+        );
+        if let Ok(mut guard) = self.balloon.lock() {
+            *guard = Some(request);
+        }
+        if self.stub {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+            if self.hwnd != 0 {
+                // SAFETY: the message carries no pointers; the tray thread
+                // reads the balloon text from the shared mutex.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(HWND(self.hwnd as *mut _)),
+                        TRAY_BALLOON_MESSAGE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+    }
+
+    /// The balloon waiting to be shown (last request wins), if any.
+    pub fn pending_balloon(&self) -> Option<(String, String)> {
+        self.balloon.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// Whether the icon is currently requested visible.
@@ -287,13 +455,24 @@ impl TrayHost {
         let (tx, rx) = mpsc::channel();
         let visible_state = Arc::new(AtomicBool::new(visible));
         let paused_state = Arc::new(AtomicBool::new(false));
+        let tooltip_state = Arc::new(Mutex::new(TRAY_TOOLTIP.to_owned()));
+        let balloon_state: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_visible = Arc::clone(&visible_state);
         let thread_paused = Arc::clone(&paused_state);
+        let thread_tooltip = Arc::clone(&tooltip_state);
+        let thread_balloon = Arc::clone(&balloon_state);
         let handle = std::thread::Builder::new()
             .name("zug-tray-host".to_owned())
             .spawn(move || {
-                tray_thread_main(tx, thread_paused, thread_visible, ready_tx);
+                tray_thread_main(
+                    tx,
+                    thread_paused,
+                    thread_visible,
+                    thread_tooltip,
+                    thread_balloon,
+                    ready_tx,
+                );
             });
         let (hwnd, thread) = match handle {
             Ok(handle) => {
@@ -309,6 +488,8 @@ impl TrayHost {
             thread,
             visible: visible_state,
             paused: paused_state,
+            tooltip: tooltip_state,
+            balloon: balloon_state,
             stub,
         }
     }
@@ -366,6 +547,8 @@ struct TrayThreadState {
     sender: mpsc::Sender<TrayAction>,
     paused: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    tooltip: Arc<Mutex<String>>,
+    balloon: Arc<Mutex<Option<(String, String)>>>,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
     taskbar_created_msg: u32,
 }
@@ -374,36 +557,75 @@ struct TrayThreadState {
 thread_local! {
     static TRAY_THREAD_STATE: std::cell::RefCell<Option<TrayThreadState>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether `Shell_NotifyIconW(NIM_ADD)` currently owns an icon. A
+    /// `NIM_MODIFY` (tooltip/balloon) only lands on an icon that exists, so
+    /// the balloon path retries the add when Explorer restarted under us.
+    static TRAY_ICON_ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Everything the window proc needs, cloned out of the thread-local so the
+/// proc never holds a `RefCell` borrow across a menu pump or an OS call.
+#[cfg(windows)]
+#[derive(Clone)]
+struct TrayStateSnapshot {
+    sender: mpsc::Sender<TrayAction>,
+    paused: Arc<AtomicBool>,
+    visible: Arc<AtomicBool>,
+    tooltip: Arc<Mutex<String>>,
+    balloon: Arc<Mutex<Option<(String, String)>>>,
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    taskbar_created_msg: u32,
 }
 
 #[cfg(windows)]
-type TrayStateSnapshot = (
-    mpsc::Sender<TrayAction>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    windows::Win32::UI::WindowsAndMessaging::HICON,
-    u32,
-);
-
 fn tray_state_clone() -> Option<TrayStateSnapshot> {
     TRAY_THREAD_STATE.with(|cell| {
         let guard = cell.try_borrow().ok()?;
         let state = guard.as_ref()?;
-        Some((
-            state.sender.clone(),
-            Arc::clone(&state.paused),
-            Arc::clone(&state.visible),
-            state.hicon,
-            state.taskbar_created_msg,
-        ))
+        Some(TrayStateSnapshot {
+            sender: state.sender.clone(),
+            paused: Arc::clone(&state.paused),
+            visible: Arc::clone(&state.visible),
+            tooltip: Arc::clone(&state.tooltip),
+            balloon: Arc::clone(&state.balloon),
+            hicon: state.hicon,
+            taskbar_created_msg: state.taskbar_created_msg,
+        })
     })
+}
+
+/// The tooltip text the tray thread should use right now.
+#[cfg(windows)]
+fn current_tooltip(tooltip: &Mutex<String>) -> String {
+    tooltip
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| TRAY_TOOLTIP.to_owned())
+}
+
+/// The pending balloon, taken out of the shared slot (last request wins).
+#[cfg(windows)]
+fn take_balloon(balloon: &Mutex<Option<(String, String)>>) -> Option<(String, String)> {
+    balloon.lock().ok().and_then(|mut guard| guard.take())
+}
+
+/// Adds the icon with `tooltip` and remembers whether it landed.
+#[cfg(windows)]
+fn try_add_tray_icon(
+    hwnd: windows::Win32::Foundation::HWND,
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    tooltip: &Mutex<String>,
+) -> bool {
+    let added = add_tray_icon_windows(hwnd, hicon, &current_tooltip(tooltip));
+    TRAY_ICON_ADDED.with(|cell| cell.set(added));
+    added
 }
 
 /// Sends `action` over the channel owned by the tray thread.
 #[cfg(windows)]
 fn send_tray_action(action: TrayAction) {
-    if let Some((sender, _, _, _, _)) = tray_state_clone() {
-        let _ = sender.send(action);
+    if let Some(state) = tray_state_clone() {
+        let _ = state.sender.send(action);
     }
 }
 
@@ -441,6 +663,7 @@ fn create_hicon_windows() -> windows::Win32::UI::WindowsAndMessaging::HICON {
 fn add_tray_icon_windows(
     hwnd: windows::Win32::Foundation::HWND,
     hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    tooltip: &str,
 ) -> bool {
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_SETVERSION, NOTIFYICONDATAW,
@@ -455,7 +678,10 @@ fn add_tray_icon_windows(
         hIcon: hicon,
         ..Default::default()
     };
-    let tip: Vec<u16> = TRAY_TOOLTIP.encode_utf16().chain([0]).collect();
+    let tip: Vec<u16> = clamp_chars(tooltip, TRAY_TOOLTIP_MAX_CHARS)
+        .encode_utf16()
+        .chain([0])
+        .collect();
     for (index, unit) in tip.iter().copied().take(data.szTip.len()).enumerate() {
         data.szTip[index] = unit;
     }
@@ -472,6 +698,66 @@ fn add_tray_icon_windows(
         };
     }
     added
+}
+
+/// `NIM_MODIFY` with the current hover copy (`NIF_TIP | NIF_SHOWTIP`).
+///
+/// A no-icon-yet call just returns `false`: the tray thread retries the add
+/// on the next balloon/visible request.
+#[cfg(windows)]
+fn update_tray_tooltip_windows(hwnd: windows::Win32::Foundation::HWND, tooltip: &str) -> bool {
+    use windows::Win32::UI::Shell::{NIF_SHOWTIP, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW};
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_TIP | NIF_SHOWTIP,
+        ..Default::default()
+    };
+    let tip: Vec<u16> = clamp_chars(tooltip, TRAY_TOOLTIP_MAX_CHARS)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    for (index, unit) in tip.iter().copied().take(data.szTip.len()).enumerate() {
+        data.szTip[index] = unit;
+    }
+    // SAFETY: `data` outlives the call; the handle is validated by Win32.
+    unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_MODIFY, &data as *const _) }.as_bool()
+}
+
+/// `NIM_MODIFY` with `NIF_INFO`: the one-shot balloon (hotkey conflict notice).
+#[cfg(windows)]
+fn show_balloon_windows(hwnd: windows::Win32::Foundation::HWND, title: &str, body: &str) -> bool {
+    use windows::Win32::UI::Shell::{NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW};
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let title: Vec<u16> = clamp_chars(title, BALLOON_TITLE_MAX_CHARS)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    for (index, unit) in title
+        .iter()
+        .copied()
+        .take(data.szInfoTitle.len())
+        .enumerate()
+    {
+        data.szInfoTitle[index] = unit;
+    }
+    let body: Vec<u16> = clamp_chars(body, BALLOON_BODY_MAX_CHARS)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    for (index, unit) in body.iter().copied().take(data.szInfo.len()).enumerate() {
+        data.szInfo[index] = unit;
+    }
+    // SAFETY: `data` outlives the call; the handle is validated by Win32.
+    unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_MODIFY, &data as *const _) }.as_bool()
 }
 
 #[cfg(windows)]
@@ -519,8 +805,8 @@ fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, paused: bool) -> Optio
     if menu.is_invalid() {
         return None;
     }
-    // Menu order per brief: Open Zug, Quick AI, Settings, separator,
-    // Pause Hotkeys (checked when paused), separator, Quit Zug.
+    // Menu order: Open Zug, Quick AI, Settings, separator, Pause/Resume
+    // Hotkeys (checked when paused), Check for Updates, separator, Quit Zug.
     let mut ok = true;
     for action in [TrayAction::Open, TrayAction::AiChat, TrayAction::Settings] {
         let utf16: Vec<u16> = action.label().encode_utf16().chain([0]).collect();
@@ -542,8 +828,9 @@ fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, paused: bool) -> Optio
         ok = false;
     }
     {
-        let utf16: Vec<u16> = TrayAction::PauseHotkeys
-            .label()
+        // The label follows the state: "Pause Hotkeys" while running,
+        // "Resume Hotkeys" while paused (the checkmark says the same thing).
+        let utf16: Vec<u16> = TrayAction::pause_label(paused)
             .encode_utf16()
             .chain([0])
             .collect();
@@ -562,6 +849,26 @@ fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, paused: bool) -> Optio
         }
         let check = if paused { MF_CHECKED } else { MF_UNCHECKED };
         let _ = unsafe { CheckMenuItem(menu, TrayAction::PauseHotkeys.menu_id(), check.0) };
+    }
+    {
+        let utf16: Vec<u16> = TrayAction::CheckForUpdates
+            .label()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        if ok
+            && unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    TrayAction::CheckForUpdates.menu_id() as usize,
+                    PCWSTR(utf16.as_ptr()),
+                )
+            }
+            .is_err()
+        {
+            ok = false;
+        }
     }
     if ok && unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) }.is_err() {
         ok = false;
@@ -619,24 +926,27 @@ unsafe extern "system" fn tray_wndproc(
         DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
         WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
     };
-    if let Some((sender, paused, visible, hicon, taskbar_created_msg)) = tray_state_clone() {
-        if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-            // Explorer restarted: re-add the icon if it should be visible.
-            if visible.load(Ordering::Relaxed) {
-                let _ = add_tray_icon_windows(hwnd, hicon);
+    if let Some(state) = tray_state_clone() {
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            // Explorer restarted (or the tray was rebuilt): re-add the icon
+            // if it should be visible. Only a top-level window ever receives
+            // this broadcast, which is why the helper window is not
+            // message-only.
+            if state.visible.load(Ordering::Relaxed) {
+                let _ = try_add_tray_icon(hwnd, state.hicon, &state.tooltip);
             }
             return LRESULT(0);
         }
         if msg == TRAY_CALLBACK_MESSAGE {
             let code = (lparam.0 as u32) & 0xffff;
             if is_left_click(code) {
-                let _ = sender.send(TrayAction::Open);
+                let _ = state.sender.send(TrayAction::Open);
                 return LRESULT(0);
             }
             if is_right_click(code) {
-                let paused_now = paused.load(Ordering::Relaxed);
+                let paused_now = state.paused.load(Ordering::Relaxed);
                 if let Some(action) = show_tray_menu(hwnd, paused_now) {
-                    let _ = sender.send(action);
+                    let _ = state.sender.send(action);
                 }
                 return LRESULT(0);
             }
@@ -649,8 +959,8 @@ unsafe extern "system" fn tray_wndproc(
             LRESULT(0)
         }
         WM_RBUTTONUP | WM_CONTEXTMENU => {
-            if let Some((_, paused, _, _, _)) = tray_state_clone() {
-                if let Some(action) = show_tray_menu(hwnd, paused.load(Ordering::Relaxed)) {
+            if let Some(state) = tray_state_clone() {
+                if let Some(action) = show_tray_menu(hwnd, state.paused.load(Ordering::Relaxed)) {
                     send_tray_action(action);
                 }
             }
@@ -658,18 +968,42 @@ unsafe extern "system" fn tray_wndproc(
         }
         TRAY_SET_VISIBLE_MESSAGE => {
             let want_visible = (wparam.0 & 1) != 0;
-            if let Some((_, _, visible, hicon, _)) = tray_state_clone() {
-                visible.store(want_visible, Ordering::Relaxed);
+            if let Some(state) = tray_state_clone() {
+                state.visible.store(want_visible, Ordering::Relaxed);
                 if want_visible {
-                    let _ = add_tray_icon_windows(hwnd, hicon);
+                    let _ = try_add_tray_icon(hwnd, state.hicon, &state.tooltip);
                 } else {
                     let _ = remove_tray_icon_windows(hwnd);
+                    TRAY_ICON_ADDED.with(|cell| cell.set(false));
+                }
+            }
+            LRESULT(0)
+        }
+        TRAY_SET_TOOLTIP_MESSAGE => {
+            if let Some(state) = tray_state_clone() {
+                let tip = current_tooltip(&state.tooltip);
+                if TRAY_ICON_ADDED.with(std::cell::Cell::get) {
+                    let _ = update_tray_tooltip_windows(hwnd, &tip);
+                }
+            }
+            LRESULT(0)
+        }
+        TRAY_BALLOON_MESSAGE => {
+            if let Some(state) = tray_state_clone() {
+                // A balloon rides the icon, so a hidden (or Explorer-restarted)
+                // icon is re-added before the notice is posted.
+                if !TRAY_ICON_ADDED.with(std::cell::Cell::get) {
+                    let _ = try_add_tray_icon(hwnd, state.hicon, &state.tooltip);
+                }
+                if let Some((title, body)) = take_balloon(&state.balloon) {
+                    let _ = show_balloon_windows(hwnd, &title, &body);
                 }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
             let _ = remove_tray_icon_windows(hwnd);
+            TRAY_ICON_ADDED.with(|cell| cell.set(false));
             // SAFETY: `hwnd` is the window this proc belongs to.
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
@@ -690,14 +1024,16 @@ fn tray_thread_main(
     sender: mpsc::Sender<TrayAction>,
     paused: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
+    tooltip: Arc<Mutex<String>>,
+    balloon: Arc<Mutex<Option<(String, String)>>>,
     ready: mpsc::Sender<isize>,
 ) {
     use windows::core::w;
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyIcon, DispatchMessageW, GetMessageW, RegisterClassW,
-        RegisterWindowMessageW, TranslateMessage, UnregisterClassW, HWND_MESSAGE, MSG,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+        RegisterWindowMessageW, TranslateMessage, UnregisterClassW, MSG, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     let instance = HINSTANCE(module_instance());
     let class = WNDCLASSW {
@@ -723,13 +1059,21 @@ fn tray_thread_main(
             sender,
             paused: Arc::clone(&paused),
             visible: Arc::clone(&visible),
+            tooltip: Arc::clone(&tooltip),
+            balloon: Arc::clone(&balloon),
             hicon,
             taskbar_created_msg,
         });
     });
+    // Hidden **top-level** window: `WS_EX_TOOLWINDOW` keeps it out of the
+    // taskbar and Alt+Tab, `WS_EX_NOACTIVATE` keeps it from ever taking
+    // focus, and the absent `HWND_MESSAGE` parent is what lets
+    // `WM_TASKBARCREATED` (a broadcast, never delivered to message-only
+    // windows) arrive here.
+    let ex_style = WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            ex_style,
             w!("ZugTrayHostWindow"),
             w!("Zug Tray Host"),
             WINDOW_STYLE(0),
@@ -737,7 +1081,7 @@ fn tray_thread_main(
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(instance),
             None,
@@ -758,7 +1102,17 @@ fn tray_thread_main(
     };
     let _ = ready.send(hwnd.0 as isize);
     if visible.load(Ordering::Relaxed) {
-        let _ = add_tray_icon_windows(hwnd, hicon);
+        // The shell's tray may still be enumerating right after logon, and a
+        // rejected `NIM_ADD` used to lose the icon until the next Explorer
+        // restart. Retry briefly on this thread (never on the shell thread).
+        for attempt in 0..TRAY_ADD_ATTEMPTS {
+            if try_add_tray_icon(hwnd, hicon, &tooltip) {
+                break;
+            }
+            if attempt + 1 < TRAY_ADD_ATTEMPTS {
+                std::thread::sleep(TRAY_ADD_RETRY_DELAY);
+            }
+        }
     }
     let mut msg = MSG::default();
     loop {
@@ -775,6 +1129,7 @@ fn tray_thread_main(
         }
     }
     let _ = remove_tray_icon_windows(hwnd);
+    TRAY_ICON_ADDED.with(|cell| cell.set(false));
     if !hicon.0.is_null() {
         // SAFETY: created once above; destroyed exactly once here.
         let _ = unsafe { DestroyIcon(hicon) };
@@ -815,7 +1170,7 @@ mod tests {
 
     #[test]
     fn tray_action_labels_and_menu_ids_are_stable() {
-        assert_eq!(TrayAction::ALL.len(), 5);
+        assert_eq!(TrayAction::ALL.len(), 6);
         let labels: Vec<&str> = TrayAction::ALL.iter().map(|a| a.label()).collect();
         assert_eq!(
             labels,
@@ -824,21 +1179,69 @@ mod tests {
                 "Quick AI",
                 "Settings",
                 "Pause Hotkeys",
+                "Check for Updates",
                 "Quit Zug"
             ]
         );
         let ids: Vec<&str> = TrayAction::ALL.iter().map(|a| a.id()).collect();
         assert_eq!(
             ids,
-            vec!["open", "quick-ai", "settings", "pause-hotkeys", "quit"]
+            vec![
+                "open",
+                "quick-ai",
+                "settings",
+                "pause-hotkeys",
+                "check-for-updates",
+                "quit"
+            ]
         );
         for action in TrayAction::ALL {
             assert_eq!(TrayAction::from_menu_id(action.menu_id()), Some(action));
         }
         assert_eq!(TrayAction::from_menu_id(0), None);
         assert_eq!(TrayAction::from_menu_id(99), None);
+        // Quit stays the last item (and the last menu id) whatever is added
+        // above it, so a stale id can never quit the app.
+        assert_eq!(TrayAction::Quit.menu_id(), TrayAction::ALL.len() as u32);
+        assert_eq!(TrayAction::ALL[TrayAction::ALL.len() - 1], TrayAction::Quit);
         assert_eq!(TRAY_TOOLTIP, "Zug Launcher (Alt+Space)");
         assert_eq!(TRAY_CALLBACK_MESSAGE, 0x0401);
+    }
+
+    #[test]
+    fn tray_tooltip_follows_chord_and_pause_state() {
+        // Default chord, running: exactly the documented hover copy.
+        assert_eq!(tooltip_for("Alt+Space", false), TRAY_TOOLTIP);
+        // A rebound chord shows up live instead of the stale default.
+        assert_eq!(
+            tooltip_for("Ctrl+Shift+K", false),
+            "Zug Launcher (Ctrl+Shift+K)"
+        );
+        // Paused says so, and the chord stays visible.
+        assert_eq!(
+            tooltip_for("Alt+Space", true),
+            "Zug Launcher (Alt+Space) — hotkeys paused"
+        );
+        assert!(tooltip_for("Alt+Space", true).ends_with("— hotkeys paused"));
+        // No launcher chord: never promise a dead hotkey.
+        assert_eq!(tooltip_for("", false), "Zug Launcher");
+        assert_eq!(tooltip_for("  none ", false), "Zug Launcher");
+        assert_eq!(tooltip_for("OFF", false), "Zug Launcher");
+        assert_eq!(tooltip_for("", true), "Zug Launcher — hotkeys paused");
+        // The shell truncates at 127 chars, so we never send more.
+        let long = tooltip_for(&"K".repeat(400), true);
+        assert_eq!(long.chars().count(), TRAY_TOOLTIP_MAX_CHARS);
+        assert_eq!(clamp_chars("short", TRAY_TOOLTIP_MAX_CHARS), "short");
+        assert_eq!(clamp_chars("abcdef", 3), "abc");
+        // Char-boundary safe (a multi-byte char is never split).
+        assert_eq!(clamp_chars("aé€𝄞", 3), "aé€");
+    }
+
+    #[test]
+    fn tray_pause_label_tracks_the_paused_flag() {
+        assert_eq!(TrayAction::PauseHotkeys.label(), "Pause Hotkeys");
+        assert_eq!(TrayAction::pause_label(false), "Pause Hotkeys");
+        assert_eq!(TrayAction::pause_label(true), "Resume Hotkeys");
     }
 
     #[test]
@@ -887,6 +1290,19 @@ mod tests {
         host.set_paused(true);
         assert!(host.is_paused());
         assert_eq!(host.try_recv(), None);
+        // The stub keeps the tooltip/balloon bookkeeping the shell relies on
+        // without ever touching Win32.
+        assert_eq!(host.tooltip(), TRAY_TOOLTIP);
+        host.set_tooltip(&tooltip_for("Ctrl+Space", true));
+        assert_eq!(host.tooltip(), "Zug Launcher (Ctrl+Space) — hotkeys paused");
+        host.show_balloon("Alt+Space is already in use", "Rebind in Settings");
+        assert_eq!(
+            host.pending_balloon(),
+            Some((
+                "Alt+Space is already in use".to_owned(),
+                "Rebind in Settings".to_owned()
+            ))
+        );
 
         assert!(
             zug_platform::log().is_empty(),

@@ -279,11 +279,11 @@ impl IndexerClient {
     /// Blocking: one pipe exchange. Call it from the search worker thread.
     pub fn query_service(&mut self, query: &str, limit: usize) -> Option<Vec<FileEntry>> {
         if query.trim().is_empty() || query.len() > zug_index::protocol::MAX_QUERY_BYTES {
-            self.use_fallback();
+            self.skip_to_fallback();
             return None;
         }
         if self.dry_run.is_dry_run() {
-            self.use_fallback();
+            self.skip_to_fallback();
             return None;
         }
         if self.service_in_cooldown() {
@@ -315,7 +315,7 @@ impl IndexerClient {
                 self.failures = self.failures.saturating_add(1);
                 let cooldown = self.backoff(self.failures);
                 self.retry_at = Some(self.clock.now() + cooldown);
-                self.use_fallback();
+                self.mark_unavailable();
                 self.status.last_latency_ms = latency_ms;
                 tracing::debug!(
                     error = %err,
@@ -328,9 +328,21 @@ impl IndexerClient {
         }
     }
 
-    /// Reports "the in-process snapshot owns this query" without arming a
-    /// cooldown: dry-run, blank and oversize queries are policy, not failure.
-    fn use_fallback(&mut self) {
+    /// Reports "the in-process snapshot owns this query" for a **policy**
+    /// skip (blank query, oversize query, dry-run/lab) without pretending the
+    /// service died: `service_available` keeps whatever the last real pipe
+    /// exchange reported, so a cleared search box, a pasted 2 KB query or a
+    /// lab keystroke never makes a healthy indexer look dead in diagnostics.
+    /// No cooldown is armed either — nothing failed.
+    fn skip_to_fallback(&mut self) {
+        self.status.source = IndexerSource::InProcessFallback;
+        self.status.last_hit_count = 0;
+    }
+
+    /// Reports a **failed exchange**: only a real pipe attempt (gone, busy,
+    /// timeout, protocol mismatch) may clear `service_available`, and it arms
+    /// the cooldown.
+    fn mark_unavailable(&mut self) {
         self.status.source = IndexerSource::InProcessFallback;
         self.status.service_available = false;
         self.status.last_hit_count = 0;
@@ -768,6 +780,55 @@ mod tests {
         assert!(fixture.client.query_service(&huge, 10).is_none());
         assert_eq!(fixture.calls(), 0, "the protocol would reject the query");
         assert_eq!(fixture.client.cooldown_remaining(), None);
+    }
+
+    /// A skipped query is policy, not evidence: the *last known* service
+    /// status survives a cleared search box, an oversize paste and a dry-run
+    /// keystroke, so the footer and diagnostics never claim a live indexer
+    /// died because the user pressed Ctrl+U.
+    #[test]
+    fn skipped_queries_keep_the_last_known_service_status() {
+        let mut fixture = Fixture::new(vec![Ok(response(vec![pdf_hit()]))], false);
+        assert!(fixture.client.query_service("invoice", 10).is_some());
+        assert!(
+            fixture.client.status().service_available,
+            "the pipe answered"
+        );
+
+        for query in ["", "   ", "\t\n"] {
+            assert!(fixture.client.query_service(query, 10).is_none());
+            let status = fixture.client.status();
+            assert!(
+                status.service_available,
+                "blank query {query:?} must not clear availability"
+            );
+            assert_eq!(status.source, IndexerSource::InProcessFallback);
+            assert_eq!(status.last_hit_count, 0);
+        }
+        let huge = "x".repeat(zug_index::protocol::MAX_QUERY_BYTES + 1);
+        assert!(fixture.client.query_service(&huge, 10).is_none());
+        assert!(
+            fixture.client.status().service_available,
+            "an oversize query must not clear availability"
+        );
+
+        // The live answer is still authoritative once the query is real again.
+        assert!(fixture.client.query_service("invoice", 10).is_some());
+        assert_eq!(fixture.calls(), 2, "only real queries reach the pipe");
+    }
+
+    /// Availability is sticky in the other direction too: once the pipe
+    /// answers, a failed exchange (with its cooldown) does clear it.
+    #[test]
+    fn a_failed_exchange_still_clears_availability() {
+        let mut fixture = Fixture::new(vec![Ok(response(vec![pdf_hit()])), Err(io_error())], false);
+        assert!(fixture.client.query_service("invoice", 10).is_some());
+        assert!(fixture.client.status().service_available);
+        assert!(fixture.client.query_service("invo", 10).is_none());
+        let status = fixture.client.status();
+        assert!(!status.service_available, "the pipe failed");
+        assert_eq!(status.source, IndexerSource::InProcessFallback);
+        assert_eq!(fixture.client.cooldown_remaining(), Some(DEFAULT_COOLDOWN));
     }
 
     #[test]
