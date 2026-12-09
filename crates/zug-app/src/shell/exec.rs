@@ -19,12 +19,16 @@
 //! * Window commands build their [`zug_wm::ExecContext`] from
 //!   fixture windows/monitors under dry-run and from live
 //!   enumeration (`enumerate_windows`, `all_monitors`) otherwise.
-//! * `check-updates` runs the [`crate::update`] state machine and, when the
-//!   GitHub Releases check finds a newer stable release, stages it so the next
-//!   press downloads it and hands the in-place swap to a hidden helper
-//!   (never in dry-run/lab: the intent is recorded instead);
-//!   `clipboard-history` / `quick-ai` / `search-files`
-//!   report status toasts instead of silently succeeding.
+//! * `check-updates` runs the [`crate::update`] state machine on a worker
+//!   thread: the `releases/latest` check and the asset download are network
+//!   I/O (20 s / up to 600 s), so they never run on the GPUI thread. One press
+//!   advances the [`Updater`] by one step — check, download + SHA-256 verify,
+//!   then start the hidden swap helper and quit — and every step reports what
+//!   happened instead of blocking. A finished step also lands on the shell's
+//!   async toast channel, so a long download can announce itself without a
+//!   key press. Dry-run/lab does no I/O, so it runs the same steps inline
+//!   (deterministic, no threads); `clipboard-history` / `quick-ai` /
+//!   `search-files` report status toasts instead of silently succeeding.
 //! * Clipboard pastes ([`paste_clipboard_item`],
 //!   [`paste_clipboard_plain_text`]) never type blindly: a paste needs a
 //!   real, currently-foreground target window, and the whole Win32
@@ -148,11 +152,11 @@ pub struct DesktopExecContext {
     /// it. `None` in tests, lab, and whenever the shell has not shared its
     /// host - those rows then report why instead of running.
     pub ext_host: Option<Arc<crate::ext_runtime::ExtensionsHost>>,
-    /// The GitHub release the last `check-updates` press found and is waiting
-    /// to install: the next `check-updates` press (or
-    /// [`execute_apply_pending_update`]) downloads it, launches the swap helper
-    /// and quits so the helper can replace `zug.exe` in place.
-    pub pending_update: Option<crate::update::GithubUpdateInfo>,
+    /// Shared status of the background self-updater (see [`Updater`]): the
+    /// release the last `check-updates` press found, what the worker is doing
+    /// right now, and the downloaded asset waiting to be swapped in. Lives
+    /// behind an `Arc` because the worker thread writes it.
+    pub updater: Arc<Updater>,
 }
 
 impl DesktopExecContext {
@@ -174,8 +178,22 @@ impl DesktopExecContext {
             self_writes: SelfWriteGuard::shared(),
             paste_workers: Arc::new(PasteWorkers::default()),
             ext_host: None,
-            pending_update: None,
+            updater: Arc::new(Updater::new()),
         }
+    }
+
+    /// Queues a message for the shell's per-frame toast drain.
+    ///
+    /// [`Self::paste_results`] is the channel the shell already drains on every
+    /// render, so it also carries the results of other workers — including the
+    /// self-updater, whose download can take minutes and therefore cannot wait
+    /// for a key press to report. Never called while holding the exec lock from
+    /// a thread that also renders.
+    pub fn notify(&self, result: Result<String, String>) {
+        self.paste_results
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(result);
     }
 
     /// Shares an extension host so `ext:…` / `script:…` rows can run from the
@@ -360,7 +378,9 @@ fn execute_hook_toggle(
     match ctx.desktop_hooks.clone() {
         Some(hooks) => {
             let on = {
-                let mut guard = hooks.lock().expect("desktop hooks lock poisoned");
+                // A toggle that panicked mid-swap must not poison every later
+                // toggle: recover the guard instead of unwrapping.
+                let mut guard = hooks.lock().unwrap_or_else(|err| err.into_inner());
                 toggle(&mut guard)
             };
             ExecOutcome::Executed {
@@ -379,9 +399,9 @@ fn execute_hook_toggle(
 /// recording a self-write so clipboard capture ignores it.
 pub fn copy_text_to_clipboard(text: &str, label: &str, ctx: &DesktopExecContext) -> ExecOutcome {
     if let Some(sink) = &ctx.clipboard_sink {
-        if let Ok(mut guard) = sink.lock() {
-            guard.push(text.to_owned());
-        }
+        sink.lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(text.to_owned());
     }
     if zug_platform::skip_if_dry_run("SetClipboardText", format!("copy {label}")) {
         return ExecOutcome::Executed {
@@ -1134,8 +1154,10 @@ fn execute_calculator(query: &str, ctx: &mut DesktopExecContext) -> ExecOutcome 
                 result.display.clone()
             };
             if let Some(sink) = ctx.clipboard_sink.clone() {
+                // Poisoned by an earlier panicking test/handler is not a reason
+                // to drop the copy: recover the guard.
                 sink.lock()
-                    .expect("clipboard sink poisoned")
+                    .unwrap_or_else(|err| err.into_inner())
                     .push(answer.clone());
                 // Record the same intent the dry-run log would carry,
                 // so lab asserts see the copy in dry-run too.
@@ -1841,32 +1863,30 @@ pub fn rename_file(path: &str, new_name: &str) -> ExecOutcome {
     }
 }
 
-/// Opens `path` with a specific program (`ShellExecuteW`), dry-run gated.
+/// Opens `path` with a specific program through `ShellExecuteW`, dry-run gated.
+///
+/// `ShellExecuteW` (instead of `CreateProcess` on the program) is what keeps a
+/// console program from flashing a console window, and it honours the
+/// association's show state. [`zug_platform::run_system_command`] is the only
+/// place that touches the API, and it records the intent under dry-run like
+/// every other side effect.
 pub fn open_file_with(path: &str, program: &str) -> ExecOutcome {
     let entry = file_entry_for(path);
     let name = entry.file_name();
-    if zug_platform::skip_if_dry_run(
-        "ShellExecuteW",
-        format!("hwnd=NULL operation=open file={program:?} parameters={path:?} directory=NULL show=SW_SHOWNORMAL"),
-    ) {
-        return ExecOutcome::Executed {
-            toast: format!("Dry run: Opened {name} with {program}"),
-            hide_launcher: true,
-        };
-    }
-    #[cfg(windows)]
-    {
-        match std::process::Command::new(program).arg(path).spawn() {
-            Ok(_) => ExecOutcome::Executed {
-                toast: format!("Opened {name} with {program}"),
-                hide_launcher: true,
+    let dry_run = zug_platform::dry_run_enabled();
+    // The path is one quoted parameter, so a space in a folder name can never be
+    // read as a second argument.
+    let parameters = format!("\"{path}\"");
+    match zug_platform::run_system_command(program, &parameters) {
+        Ok(()) => ExecOutcome::Executed {
+            toast: if dry_run {
+                format!("Dry run: Opened {name} with {program}")
+            } else {
+                format!("Opened {name} with {program}")
             },
-            Err(err) => ExecOutcome::Failed(format!("open with {program} failed: {err}")),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        ExecOutcome::Failed("open with a program is Windows only".to_owned())
+            hide_launcher: true,
+        },
+        Err(err) => ExecOutcome::Failed(format!("open with {program} failed: {err}")),
     }
 }
 
@@ -2101,79 +2121,427 @@ fn execute_win_setting(slug: &str) -> ExecOutcome {
     }
 }
 
-const DEFAULT_UPDATE_REPO_URL: &str = "https://github.com/zug-launcher/zug-launcher";
+// ── Self-updater (Check for Updates) ────────────────────────────────
 
-/// `Check for Updates`: first press checks the GitHub Releases API and stages
-/// the release; second press installs it (see
-/// [`execute_apply_pending_update`]).
-fn execute_check_updates(ctx: &mut DesktopExecContext) -> ExecOutcome {
-    if ctx.pending_update.is_some() {
-        return execute_apply_pending_update(ctx);
+/// What the background self-updater is doing, as the UI thread sees it.
+///
+/// The expensive half of a self-update is network I/O: one `releases/latest`
+/// request (up to 20 s) and one asset download (up to 600 s). Both run on a
+/// [`UPDATE_WORKER_NAME`] thread, so a `Check for Updates` press can never
+/// freeze the launcher; the press only reads or advances this phase.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// Nothing in flight: the next press starts a check.
+    #[default]
+    Idle,
+    /// A worker is querying the GitHub Releases API.
+    Checking,
+    /// A newer, installable release is staged: the next press downloads it.
+    Checked(Box<crate::update::GithubUpdateInfo>),
+    /// A worker is downloading and SHA-256-verifying the staged asset.
+    Downloading(Box<crate::update::GithubUpdateInfo>),
+    /// The asset is downloaded and verified: the next press starts the swap
+    /// helper and quits so it can replace `zug.exe` and relaunch Zug.
+    Ready {
+        info: Box<crate::update::GithubUpdateInfo>,
+        prepared: crate::update::PreparedUpdate,
+    },
+    /// Informational result with nothing for the updater to install ("You're
+    /// up to date", or only the velopack installer feed knows a newer build);
+    /// the message is the toast to report.
+    Notice(String),
+    /// The last attempt failed; the message is the toast to report.
+    Failed(String),
+}
+
+impl UpdatePhase {
+    /// Whether a worker thread is currently running for this phase.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking | Self::Downloading(_))
     }
-    match crate::update::check_github_release() {
-        Ok(info) if info.update_available => {
-            let latest = info.latest_version.clone();
-            ctx.pending_update = Some(info);
-            ExecOutcome::Executed {
-                toast: format!("Update {latest} ready — press Enter to install"),
-                hide_launcher: false,
-            }
+
+    /// The staged or in-flight release, if any.
+    pub fn info(&self) -> Option<&crate::update::GithubUpdateInfo> {
+        match self {
+            Self::Checked(info) | Self::Downloading(info) => Some(info.as_ref()),
+            Self::Ready { info, .. } => Some(info.as_ref()),
+            Self::Idle | Self::Checking | Self::Notice(_) | Self::Failed(_) => None,
         }
-        Ok(_) => ExecOutcome::Executed {
-            toast: "You're up to date".to_owned(),
-            hide_launcher: false,
-        },
-        Err(err) => {
-            // Fall back to the velopack feed, so an install published before the
-            // GitHub Releases updater still finds its update; a repository with
-            // no release yet answers 404 and reports the GitHub error cleanly.
-            use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
-            let mut manager = UpdateManager::default();
-            let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_UPDATE_REPO_URL.to_owned());
-            // `VelopackTransport::check` gates every live network call behind
-            // `zug_platform::skip_if_dry_run`, so lab/tests never touch the network.
-            let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
-            manager.check(&mut transport);
-            if matches!(manager.state, UpdateState::Available) {
-                ExecOutcome::Executed {
-                    toast: "Update available — Restart to update".to_owned(),
-                    hide_launcher: false,
-                }
-            } else {
-                ExecOutcome::Failed(format!("update check failed: {err}"))
-            }
+    }
+
+    /// The message a finished worker queues for the user, if any.
+    fn notification(&self) -> Option<Result<String, String>> {
+        match self {
+            Self::Checked(info) => Some(Ok(format!(
+                "Zug {} is ready — run Check for Updates again to download it",
+                info.latest_version
+            ))),
+            Self::Ready { info, .. } => Some(Ok(format!(
+                "Zug {} downloaded and verified — run Check for Updates again to restart into it",
+                info.latest_version
+            ))),
+            Self::Notice(message) => Some(Ok(message.clone())),
+            Self::Failed(error) => Some(Err(format!("update failed: {error}"))),
+            Self::Idle | Self::Checking | Self::Downloading(_) => None,
         }
     }
 }
 
-/// Downloads and launches the staged GitHub release update.
+/// Shared, lock-guarded status of the background self-updater.
 ///
-/// On success the helper process owns the in-place swap, so the outcome is
-/// [`ExecOutcome::Quit`]: Zug exits cleanly (`quit_app`) and the helper replaces
-/// `zug.exe` and relaunches it ~900 ms later.
-pub fn execute_apply_pending_update(ctx: &mut DesktopExecContext) -> ExecOutcome {
-    let Some(info) = ctx.pending_update.take() else {
-        return ExecOutcome::Executed {
-            toast: "No update staged — run Check for Updates first".to_owned(),
-            hide_launcher: false,
-        };
-    };
-    match crate::update::download_and_launch_update(&info) {
-        Ok(path) => {
-            tracing::info!(
-                "zug: update {} downloaded to {path}; quitting so the helper can swap the binary",
-                info.latest_version
+/// One instance lives on the [`DesktopExecContext`], so a worker can publish
+/// progress while the GPUI thread reads it. Every lock recovers from poisoning
+/// (`.unwrap_or_else(|err| err.into_inner())`): a worker that panicked while
+/// holding it must not take the launcher's update path down with it.
+#[derive(Debug, Default)]
+pub struct Updater {
+    phase: Mutex<UpdatePhase>,
+}
+
+impl Updater {
+    /// An idle updater (nothing checked, nothing staged).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, UpdatePhase> {
+        self.phase.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// The current phase (cloned: it carries at most a release and a path).
+    pub fn phase(&self) -> UpdatePhase {
+        self.lock().clone()
+    }
+
+    /// Publishes `phase` for the UI thread and any reader.
+    pub fn set(&self, phase: UpdatePhase) {
+        *self.lock() = phase;
+    }
+
+    /// Back to idle, so the next press starts a fresh check.
+    pub fn clear(&self) {
+        self.set(UpdatePhase::Idle);
+    }
+
+    /// Stages `info` as the release to download.
+    pub fn stage(&self, info: crate::update::GithubUpdateInfo) {
+        self.set(UpdatePhase::Checked(Box::new(info)));
+    }
+
+    /// The staged / in-flight release, if any.
+    pub fn pending(&self) -> Option<crate::update::GithubUpdateInfo> {
+        self.phase().info().cloned()
+    }
+
+    /// A one-line description of the current phase (footer / diagnostics).
+    pub fn status_line(&self) -> String {
+        match self.phase() {
+            UpdatePhase::Idle => "updates: idle".to_owned(),
+            UpdatePhase::Checking => "updates: checking".to_owned(),
+            UpdatePhase::Checked(info) => format!("updates: {} ready", info.latest_version),
+            UpdatePhase::Downloading(info) => {
+                format!("updates: downloading {}", info.latest_version)
+            }
+            UpdatePhase::Ready { info, .. } => {
+                format!("updates: {} ready to restart", info.latest_version)
+            }
+            UpdatePhase::Notice(message) => format!("updates: {message}"),
+            UpdatePhase::Failed(error) => format!("updates: {error}"),
+        }
+    }
+
+    /// Claims the check slot: the release is `Checking` for this caller, or
+    /// `false` when another worker already owns it.
+    fn begin_check(&self) -> bool {
+        let mut phase = self.lock();
+        if matches!(*phase, UpdatePhase::Idle) {
+            *phase = UpdatePhase::Checking;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Claims the download slot for the staged release.
+    fn begin_download(&self) -> Option<crate::update::GithubUpdateInfo> {
+        let mut phase = self.lock();
+        match &*phase {
+            UpdatePhase::Checked(info) => {
+                let info = info.clone();
+                *phase = UpdatePhase::Downloading(info.clone());
+                Some(*info)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Thread name of the worker that runs the network half of an update.
+const UPDATE_WORKER_NAME: &str = "zug-update";
+
+/// Queues a worker-thread result on the channel the shell drains every frame.
+fn publish_update_notice(
+    notifications: &Mutex<Vec<Result<String, String>>>,
+    result: Result<String, String>,
+) {
+    notifications
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .push(result);
+}
+
+/// Runs `work` on a [`UPDATE_WORKER_NAME`] thread and publishes the phase it
+/// produced.
+///
+/// A thread that cannot be spawned leaves `Failed`, so the next press reports
+/// why instead of the row sitting in `Checking` forever.
+fn spawn_update_worker<F>(
+    updater: Arc<Updater>,
+    notifications: Arc<Mutex<Vec<Result<String, String>>>>,
+    work: F,
+) -> bool
+where
+    F: FnOnce() -> UpdatePhase + Send + 'static,
+{
+    let spawned = std::thread::Builder::new()
+        .name(UPDATE_WORKER_NAME.to_owned())
+        .spawn({
+            let updater = Arc::clone(&updater);
+            move || {
+                let phase = work();
+                if let Some(result) = phase.notification() {
+                    publish_update_notice(&notifications, result);
+                }
+                updater.set(phase);
+            }
+        });
+    match spawned {
+        Ok(_handle) => true,
+        Err(err) => {
+            updater.set(UpdatePhase::Failed(format!(
+                "update worker failed to start: {err}"
+            )));
+            false
+        }
+    }
+}
+
+/// The check half of the updater (worker thread, or inline in dry-run).
+fn update_check_phase() -> UpdatePhase {
+    match crate::update::check_github_release() {
+        Ok(info) if info.installable() => UpdatePhase::Checked(Box::new(info)),
+        Ok(_) => UpdatePhase::Notice("You're up to date".to_owned()),
+        Err(error) => update_velopack_fallback(error),
+    }
+}
+
+/// The pre-async fallback, kept: when the GitHub API is unreachable (offline,
+/// rate limited, no release published yet) the velopack installer feed is still
+/// asked, so an install published only to that feed reports something useful.
+fn update_velopack_fallback(github_error: String) -> UpdatePhase {
+    use crate::update::{UpdateManager, UpdatePolicy, UpdateState, VelopackTransport};
+
+    // The slug comes from `crate::update` (one source of truth); the explicit
+    // override only exists for a fork with a differently named feed repo.
+    let repo_url = std::env::var("ZUG_UPDATE_REPO_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(crate::update::repo_url);
+    let mut manager = UpdateManager::default();
+    // Every live velopack call stays dry-run gated inside the transport, so
+    // lab/tests never touch the network from here.
+    let mut transport = VelopackTransport::new(repo_url, UpdatePolicy::default());
+    manager.check(&mut transport);
+    if matches!(manager.state, UpdateState::Available) {
+        UpdatePhase::Notice("Update available — Restart to update".to_owned())
+    } else {
+        UpdatePhase::Failed(github_error)
+    }
+}
+
+/// A status toast that keeps the launcher open: the user is watching the
+/// update progress, so hiding the window would hide the answer.
+fn update_toast(message: impl Into<String>) -> ExecOutcome {
+    ExecOutcome::Executed {
+        toast: message.into(),
+        hide_launcher: false,
+    }
+}
+
+/// The "nothing staged" answer for an apply press before any check.
+fn no_pending_update() -> ExecOutcome {
+    update_toast("No update staged — run Check for Updates first")
+}
+
+/// `Check for Updates`: advance the async updater by one step.
+///
+/// 1. idle → start the release check (background in a live run);
+/// 2. a staged release → download it and verify its SHA-256 (background);
+/// 3. a verified asset → start the hidden swap helper and quit so it can
+///    replace `zug.exe` and relaunch Zug;
+/// 4. anything else → report the phase, so a press always answers.
+///
+/// Dry-run/lab performs no I/O, so the same steps run inline and a press
+/// reports its final answer immediately (deterministic for lab and tests).
+fn execute_check_updates(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    let updater = Arc::clone(&ctx.updater);
+    let inline = zug_platform::dry_run_enabled();
+    match updater.phase() {
+        UpdatePhase::Idle => {
+            if inline {
+                let phase = update_check_phase();
+                updater.set(phase.clone());
+                return report_check_phase(ctx, phase);
+            }
+            if !updater.begin_check() {
+                return update_toast("Checking for updates…");
+            }
+            spawn_update_worker(
+                Arc::clone(&updater),
+                Arc::clone(&ctx.paste_results),
+                update_check_phase,
             );
+            update_toast("Checking for updates…")
+        }
+        UpdatePhase::Checking => update_toast("Checking for updates…"),
+        UpdatePhase::Checked(_) => start_update_download(ctx, DownloadFailure::Forget),
+        UpdatePhase::Downloading(info) => {
+            update_toast(format!("Downloading Zug {}…", info.latest_version))
+        }
+        UpdatePhase::Ready { info, prepared } => install_prepared_update(ctx, &info, &prepared),
+        UpdatePhase::Notice(message) => {
+            updater.clear();
+            update_toast(message)
+        }
+        UpdatePhase::Failed(error) => {
+            updater.clear();
+            ExecOutcome::Failed(format!("update failed: {error}"))
+        }
+    }
+}
+
+/// Reports the phase a release check produced.
+fn report_check_phase(ctx: &mut DesktopExecContext, phase: UpdatePhase) -> ExecOutcome {
+    match phase {
+        UpdatePhase::Checked(info) => {
+            // Stays staged: the download is the next press (a silent 600 s
+            // download behind one key press is not something to hide).
+            ctx.updater.set(UpdatePhase::Checked(info.clone()));
+            update_toast(format!(
+                "Zug {} is ready — press Check for Updates again to download it",
+                info.latest_version
+            ))
+        }
+        UpdatePhase::Ready { info, prepared } => install_prepared_update(ctx, &info, &prepared),
+        UpdatePhase::Notice(message) => {
+            ctx.updater.clear();
+            update_toast(message)
+        }
+        UpdatePhase::Failed(error) => {
+            ctx.updater.clear();
+            ExecOutcome::Failed(format!("update failed: {error}"))
+        }
+        UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::Downloading(_) => {
+            update_toast("Checking for updates…")
+        }
+    }
+}
+
+/// How a failed download is reported.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadFailure {
+    /// A `check-updates` press: report the failure and forget the stage, so the
+    /// next press re-checks (the release may have been replaced).
+    Forget,
+    /// An apply press: keep the release staged so a retry does not need
+    /// another check.
+    KeepStaged,
+}
+
+/// Starts (or, inline, performs) the download + SHA-256 verification of the
+/// staged release.
+fn start_update_download(ctx: &mut DesktopExecContext, on_failure: DownloadFailure) -> ExecOutcome {
+    let updater = Arc::clone(&ctx.updater);
+    let Some(info) = updater.begin_download() else {
+        return no_pending_update();
+    };
+    if !zug_platform::dry_run_enabled() {
+        let version = info.latest_version.clone();
+        spawn_update_worker(
+            Arc::clone(&updater),
+            Arc::clone(&ctx.paste_results),
+            move || match crate::update::prepare_update(&info) {
+                Ok(prepared) => UpdatePhase::Ready {
+                    info: Box::new(info),
+                    prepared,
+                },
+                Err(error) => UpdatePhase::Failed(error),
+            },
+        );
+        return update_toast(format!("Downloading Zug {version}…"));
+    }
+    // Dry-run/lab: nothing is downloaded, so finish the step in this press.
+    match crate::update::prepare_update(&info) {
+        Ok(prepared) => install_prepared_update(ctx, &info, &prepared),
+        Err(error) => {
+            match on_failure {
+                DownloadFailure::Forget => ctx.updater.clear(),
+                DownloadFailure::KeepStaged => ctx.updater.stage(info),
+            }
+            ExecOutcome::Failed(format!("update install failed: {error}"))
+        }
+    }
+}
+
+/// Installs a downloaded, verified asset: starts the hidden swap helper and
+/// quits so it can replace `zug.exe` and relaunch Zug.
+///
+/// A helper that cannot start keeps the verified asset staged, so a retry does
+/// not download it again.
+fn install_prepared_update(
+    ctx: &mut DesktopExecContext,
+    info: &crate::update::GithubUpdateInfo,
+    prepared: &crate::update::PreparedUpdate,
+) -> ExecOutcome {
+    match crate::update::launch_update_helper(prepared) {
+        Ok(()) => {
+            tracing::info!(
+                "zug: update {} verified (checksum_verified={}); swap helper started, quitting",
+                info.latest_version,
+                prepared.checksum_verified
+            );
+            ctx.updater.clear();
             ExecOutcome::Quit
         }
-        Err(err) => {
-            // Keep the release staged so a retry does not need another check.
-            ctx.pending_update = Some(info);
-            ExecOutcome::Failed(format!("update install failed: {err}"))
+        Err(error) => {
+            ctx.updater.set(UpdatePhase::Ready {
+                info: Box::new(info.clone()),
+                prepared: prepared.clone(),
+            });
+            ExecOutcome::Failed(format!("update install failed: {error}"))
         }
+    }
+}
+
+/// Installs the release the last `check-updates` staged ("press Enter to
+/// install").
+///
+/// On success the helper process owns the in-place swap, so the outcome is
+/// [`ExecOutcome::Quit`]: Zug exits cleanly and the helper replaces `zug.exe`
+/// and relaunches it. The download itself still runs on a worker thread in a
+/// live run, so this entry point never blocks the key handler either.
+pub fn execute_apply_pending_update(ctx: &mut DesktopExecContext) -> ExecOutcome {
+    match ctx.updater.phase() {
+        UpdatePhase::Ready { info, prepared } => install_prepared_update(ctx, &info, &prepared),
+        UpdatePhase::Checked(_) => start_update_download(ctx, DownloadFailure::KeepStaged),
+        UpdatePhase::Downloading(info) => {
+            update_toast(format!("Downloading Zug {}…", info.latest_version))
+        }
+        UpdatePhase::Idle
+        | UpdatePhase::Checking
+        | UpdatePhase::Notice(_)
+        | UpdatePhase::Failed(_) => no_pending_update(),
     }
 }
 
@@ -2562,17 +2930,22 @@ mod tests {
                 hide_launcher: false,
             }
         );
-        assert!(ctx.pending_update.is_none());
+        assert!(ctx.updater.pending().is_none());
+        assert_eq!(
+            ctx.updater.phase(),
+            UpdatePhase::Idle,
+            "a notice is not a stage"
+        );
         assert!(dry_run_log().iter().any(|entry| entry.api == "HttpGet"));
 
         // Second press with a staged release: download (dry) and quit for the swap.
-        ctx.pending_update = Some(staged_github_update());
+        ctx.updater.stage(staged_github_update());
         assert_eq!(
             execute_desktop_row("check-updates", "", &mut ctx),
             ExecOutcome::Quit
         );
         assert!(
-            ctx.pending_update.is_none(),
+            ctx.updater.pending().is_none(),
             "applied update must be cleared"
         );
         let downloads: Vec<String> = dry_run_log()
@@ -2594,17 +2967,234 @@ mod tests {
         }
 
         // A failed install keeps the release staged for a retry.
-        ctx.pending_update = Some(crate::update::GithubUpdateInfo {
+        ctx.updater.stage(crate::update::GithubUpdateInfo {
             asset_name: Some("../../evil.exe".to_owned()),
             ..staged_github_update()
         });
         match execute_apply_pending_update(&mut ctx) {
-            ExecOutcome::Failed(err) => assert!(err.contains("install failed"), "{err}"),
+            ExecOutcome::Failed(err) => {
+                assert!(err.contains("install failed"), "{err}");
+                assert!(err.contains("invalid update asset name"), "{err}");
+            }
             other => panic!("expected a failed install, got {other:?}"),
         }
         assert!(
-            ctx.pending_update.is_some(),
+            ctx.updater.pending().is_some(),
             "retry must not require a re-check"
+        );
+        restore_dry_run(prior);
+    }
+
+    /// Every press answers, an in-flight worker is never doubled, and a
+    /// finished phase reports itself instead of silently doing nothing.
+    #[test]
+    fn update_presses_never_block_and_always_report_the_phase() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut ctx = test_ctx(test_catalog());
+
+        // A check already running on its worker: report it, start nothing.
+        ctx.updater.set(UpdatePhase::Checking);
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Executed {
+                toast: "Checking for updates…".to_owned(),
+                hide_launcher: false,
+            }
+        );
+        assert_eq!(ctx.updater.phase(), UpdatePhase::Checking);
+        assert!(
+            dry_run_log().is_empty(),
+            "an in-flight check must not start another request"
+        );
+
+        // A download already running: report the version, start nothing.
+        ctx.updater.stage(staged_github_update());
+        assert!(ctx.updater.begin_download().is_some());
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Executed {
+                toast: "Downloading Zug v0.2.0…".to_owned(),
+                hide_launcher: false,
+            }
+        );
+        assert!(
+            dry_run_log().is_empty(),
+            "an in-flight download must not start another one"
+        );
+        assert!(ctx.updater.phase().is_busy());
+
+        // A failure is reported once and clears the stage so the next press
+        // can retry from scratch.
+        ctx.updater
+            .set(UpdatePhase::Failed("network unreachable".to_owned()));
+        match execute_desktop_row("check-updates", "", &mut ctx) {
+            ExecOutcome::Failed(message) => {
+                assert!(message.contains("network unreachable"), "{message}")
+            }
+            other => panic!("expected a failed check, got {other:?}"),
+        }
+        assert_eq!(ctx.updater.phase(), UpdatePhase::Idle);
+
+        // A soft result (up to date / velopack-only) toasts and clears.
+        ctx.updater
+            .set(UpdatePhase::Notice("You're up to date".to_owned()));
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Executed {
+                toast: "You're up to date".to_owned(),
+                hide_launcher: false,
+            }
+        );
+        assert_eq!(ctx.updater.phase(), UpdatePhase::Idle);
+        assert_eq!(ctx.updater.status_line(), "updates: idle");
+        restore_dry_run(prior);
+    }
+
+    /// A verified asset installs without downloading it a second time, and the
+    /// press that starts the swap helper quits so it can replace `zug.exe`.
+    #[test]
+    fn update_ready_press_installs_without_downloading_again() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let mut ctx = test_ctx(test_catalog());
+        let staged = staged_github_update();
+        // What a finished download worker stages (dry-run: no file written).
+        let prepared = crate::update::prepare_update(&staged).expect("prepared asset");
+        ctx.updater.set(UpdatePhase::Ready {
+            info: Box::new(staged),
+            prepared,
+        });
+        zug_platform::log().clear();
+
+        assert_eq!(
+            execute_desktop_row("check-updates", "", &mut ctx),
+            ExecOutcome::Quit
+        );
+        let log = dry_run_log();
+        assert!(
+            !log.iter().any(|entry| entry.api == "HttpDownload"),
+            "a verified asset must not be downloaded again: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| entry.api == "UpdateInstall")
+                .count(),
+            1,
+            "{log:?}"
+        );
+        assert_eq!(ctx.updater.phase(), UpdatePhase::Idle);
+        restore_dry_run(prior);
+    }
+
+    /// A finished worker's phase is what the user reads in the toast channel.
+    #[test]
+    fn update_phase_notifications_are_user_facing() {
+        let staged = staged_github_update();
+        let checked = UpdatePhase::Checked(Box::new(staged.clone()));
+        match checked.notification() {
+            Some(Ok(message)) => {
+                assert!(message.contains("v0.2.0"), "{message}");
+                assert!(message.contains("Check for Updates"), "{message}");
+            }
+            other => panic!("expected a staged notification, got {other:?}"),
+        }
+        let prepared = crate::update::PreparedUpdate {
+            path: std::path::PathBuf::from(r"C:\Temp\zug-updates\Zug-Setup-v0.2.0-win64.exe"),
+            kind: crate::update::WindowsAssetKind::Installer,
+            sha256: Some("a".repeat(64)),
+            checksum_verified: true,
+            dry_run: true,
+        };
+        let ready = UpdatePhase::Ready {
+            info: Box::new(staged),
+            prepared,
+        };
+        match ready.notification() {
+            Some(Ok(message)) => {
+                assert!(message.contains("verified"), "{message}");
+                assert!(message.contains("restart"), "{message}");
+            }
+            other => panic!("expected a ready notification, got {other:?}"),
+        }
+        match UpdatePhase::Failed("boom".to_owned()).notification() {
+            Some(Err(message)) => assert!(message.contains("boom"), "{message}"),
+            other => panic!("expected a failure notification, got {other:?}"),
+        }
+        assert!(UpdatePhase::Idle.notification().is_none());
+        assert!(UpdatePhase::Checking.notification().is_none());
+        assert!(UpdatePhase::Downloading(Box::new(staged_github_update()))
+            .notification()
+            .is_none());
+        assert!(!UpdatePhase::Idle.is_busy());
+        assert!(UpdatePhase::Checking.is_busy());
+    }
+
+    /// A worker that panicked while holding a lock must not take the launcher's
+    /// update path (or the async toast channel) down with it.
+    #[test]
+    fn poisoned_exec_locks_are_recovered() {
+        let ctx = test_ctx(test_catalog());
+        let updater = Arc::clone(&ctx.updater);
+        let _ = std::thread::spawn(move || {
+            let _guard = updater.lock();
+            panic!("worker blew up while holding the update lock");
+        })
+        .join();
+        assert_eq!(
+            ctx.updater.phase(),
+            UpdatePhase::Idle,
+            "a poisoned update lock must still be readable"
+        );
+        ctx.updater.stage(staged_github_update());
+        assert!(ctx.updater.pending().is_some());
+        assert!(ctx.updater.status_line().contains("v0.2.0"));
+
+        let channel = Arc::clone(&ctx.paste_results);
+        let _ = std::thread::spawn(move || {
+            let _guard = channel.lock().expect("channel lock");
+            panic!("worker blew up while holding the toast channel");
+        })
+        .join();
+        ctx.notify(Ok("Zug v0.2.0 downloaded".to_owned()));
+        let queued = ctx
+            .paste_results
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        assert_eq!(queued.len(), 1, "{queued:?}");
+    }
+
+    /// `Open with Notepad` goes through `ShellExecuteW` (no console window) and
+    /// passes the path as one quoted parameter.
+    #[test]
+    fn open_file_with_uses_shell_execute_and_quotes_the_path() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let path = r"C:\Users\dev\My Documents\invoice.pdf";
+        assert_eq!(
+            open_file_with(path, "notepad.exe"),
+            ExecOutcome::Executed {
+                toast: "Dry run: Opened invoice.pdf with notepad.exe".to_owned(),
+                hide_launcher: true,
+            }
+        );
+        let entries = dry_run_log();
+        let launches: Vec<&zug_platform::SideEffect> = entries
+            .iter()
+            .filter(|entry| entry.api == "ShellExecuteW")
+            .collect();
+        assert_eq!(launches.len(), 1, "one launch, one intent: {entries:?}");
+        // `ShellExecuteW(NULL, "open", <program>, "\"<path>\"", NULL, SW_SHOWNORMAL)`:
+        // going through the platform wrapper (not `CreateProcess` on the program)
+        // is what keeps a console program from flashing a window, and the path
+        // stays one quoted parameter so a space in a folder name is preserved.
+        assert_eq!(
+            launches[0].detail,
+            format!(
+                "hwnd=NULL operation=open file={:?} parameters={:?} directory=NULL show=SW_SHOWNORMAL",
+                "notepad.exe",
+                format!("\"{path}\"")
+            )
         );
         restore_dry_run(prior);
     }

@@ -106,14 +106,12 @@ pub fn root_shell_motion(
     scroll: &ScrollHandle,
     motion: &animations::MotionFrame,
 ) -> Div {
-    let palette = active_palette();
     let selected_row = snapshot.rows.get(snapshot.selection);
     let mut shell = div()
         .relative()
         .flex()
         .flex_col()
         .size_full()
-        .bg(gpui_color(palette.bg))
         .child(search_bar(snapshot))
         .child(divider())
         .child(result_list_motion(

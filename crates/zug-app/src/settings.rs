@@ -182,6 +182,10 @@ pub struct SettingsState {
     error: Arc<Mutex<Option<String>>>,
     notice: Arc<Mutex<Option<String>>>,
     autostart_mode: Arc<Mutex<crate::autostart::AutostartMode>>,
+    /// Why the last Open at Login change did not stick, for the row subtitle.
+    /// Kept apart from [`Self::error`] so an autostart refusal stays visible
+    /// next to its toggle while unrelated saves keep using the footer.
+    autostart_error: Arc<Mutex<Option<String>>>,
     history: Arc<Mutex<SettingsHistory>>,
     sidebar_scroll: ScrollHandle,
     pane_scroll: ScrollHandle,
@@ -230,13 +234,7 @@ impl SettingsState {
         };
         let model = Arc::new(RwLock::new(model_inner));
         SettingsModel::attach_to_store(&store, Arc::clone(&model));
-        let mode = if zug_platform::autostart::highest_task_enabled().unwrap_or(false) {
-            crate::autostart::AutostartMode::HighestPrivilegesTask
-        } else if zug_platform::autostart::run_entry_enabled().unwrap_or(false) {
-            crate::autostart::AutostartMode::CurrentUserRun
-        } else {
-            crate::autostart::AutostartMode::Disabled
-        };
+        let mode = probe_autostart_mode().unwrap_or(crate::autostart::AutostartMode::Disabled);
         Self {
             store,
             model,
@@ -244,6 +242,7 @@ impl SettingsState {
             error: Arc::new(Mutex::new(None)),
             notice: Arc::new(Mutex::new(None)),
             autostart_mode: Arc::new(Mutex::new(mode)),
+            autostart_error: Arc::new(Mutex::new(None)),
             history: Arc::new(Mutex::new(SettingsHistory {
                 entries: vec![initial],
                 index: 0,
@@ -628,14 +627,33 @@ impl SettingsState {
     /// Picks the look: switches the process-wide theme immediately (every
     /// view repaints from [`zug_ui::active_palette`]) and persists the choice
     /// in `config.toml` so the next launch opens in the same palette.
+    ///
+    /// The `theme` key is what every launch and every config reload reads
+    /// ([`crate::theme_for_startup`]). Writing only the `dark_theme` /
+    /// `light_theme` label entries left `theme = "system"` in the file, so the
+    /// next reload re-resolved the system preference and snapped a Crisp Ice
+    /// choice back to Midnight Blue. Both are written now — the `theme` value
+    /// for the behaviour, the label for the record — and a failed write keeps
+    /// the live switch but reports the unsaved choice in the footer instead of
+    /// pretending it persisted.
     pub fn set_appearance(&self, mode: ThemeMode) {
         set_active_theme(mode);
-        let (entry, label) = match mode {
+        let (label_entry, label) = match mode {
             ThemeMode::Light => ("light-theme", LIGHT_THEME_LABEL),
             ThemeMode::Dark => ("dark-theme", DARK_THEME_LABEL),
         };
-        let _ = self.apply(entry, SettingValue::Text(label.to_owned()));
-        self.set_notice(format!("Appearance: {label}"));
+        let persisted = self
+            .apply("theme", SettingValue::Text(mode.as_str().to_owned()))
+            .and_then(|()| self.apply(label_entry, SettingValue::Text(label.to_owned())));
+        match persisted {
+            Ok(()) => self.set_notice(format!("Appearance: {label}")),
+            Err(err) => {
+                // `apply` keeps the failure for the footer; say which choice it
+                // belongs to, because the palette has already switched.
+                *self.error.lock().expect("settings error lock") =
+                    Some(format!("Appearance: {label} — {err}"));
+            }
+        }
     }
 
     /// Clears the learned search-history ring (Launcher → Search History).
@@ -669,7 +687,27 @@ impl SettingsState {
         *self.autostart_mode.lock().expect("autostart mode lock")
     }
 
-    /// Apply the selected Windows registration; failed changes remain visible in the footer.
+    /// Why the last open-at-login change did not stick, if it did not.
+    pub fn autostart_error(&self) -> Option<String> {
+        self.autostart_error
+            .lock()
+            .expect("autostart error lock")
+            .clone()
+    }
+
+    /// Apply the selected Windows registration and report what Windows
+    /// actually ended up doing.
+    ///
+    /// The write is followed by a read-back ([`probe_autostart_mode`]): a
+    /// registry policy block, a task-scheduler refusal or a half-applied
+    /// switch leaves the *real* state in the model — so the toggle snaps back
+    /// to the truth — and puts the reason in the footer and the row subtitle
+    /// instead of `set_mode`'s success being taken on faith.
+    ///
+    /// Dry-run/lab keeps the requested mode: the write and the read-back are
+    /// recorded intents and the OS state is untouched by design
+    /// (AGENTS.md §2.4), so probing it would report a failure that never
+    /// happened.
     pub fn set_autostart_mode(&self, mode: crate::autostart::AutostartMode) -> Result<(), String> {
         let result = std::env::current_exe()
             .map_err(|e| e.to_string())
@@ -681,16 +719,47 @@ impl SettingsState {
                     .set_mode(mode)
                     .map_err(|e| e.to_string())
             });
-        match result {
-            Ok(()) => {
-                *self.autostart_mode.lock().expect("autostart mode lock") = mode;
-                *self.error.lock().expect("settings error lock") = None;
-                Ok(())
-            }
+        if let Err(message) = result {
+            *self.error.lock().expect("settings error lock") = Some(message.clone());
+            *self.autostart_error.lock().expect("autostart error lock") = Some(message.clone());
+            return Err(message);
+        }
+        // Always read the state back. In dry-run the probe is only a recorded
+        // intent (the OS was never written), so its answer is not authoritative
+        // there — but running it keeps lab evidence of the re-probe the real
+        // path relies on.
+        let probed = probe_autostart_mode();
+        if zug_platform::dry_run_enabled() {
+            // Nothing reached the OS: keep the requested mode and say so.
+            *self.autostart_mode.lock().expect("autostart mode lock") = mode;
+            *self.autostart_error.lock().expect("autostart error lock") = None;
+            *self.error.lock().expect("settings error lock") = None;
+            self.set_notice(format!("Open at login: {}", autostart_label(mode)));
+            return Ok(());
+        }
+        let actual = match probed {
+            Ok(actual) => actual,
             Err(message) => {
                 *self.error.lock().expect("settings error lock") = Some(message.clone());
-                Err(message)
+                *self.autostart_error.lock().expect("autostart error lock") = Some(message.clone());
+                return Err(message);
             }
+        };
+        *self.autostart_mode.lock().expect("autostart mode lock") = actual;
+        if actual == mode {
+            *self.autostart_error.lock().expect("autostart error lock") = None;
+            *self.error.lock().expect("settings error lock") = None;
+            self.set_notice(format!("Open at login: {}", autostart_label(mode)));
+            Ok(())
+        } else {
+            let message = format!(
+                "Windows did not apply Open at login = {} (it reads {}).",
+                autostart_label(mode),
+                autostart_label(actual)
+            );
+            *self.error.lock().expect("settings error lock") = Some(message.clone());
+            *self.autostart_error.lock().expect("autostart error lock") = Some(message.clone());
+            Err(message)
         }
     }
 
@@ -2859,6 +2928,40 @@ fn card_push(card: gpui::Div, first: &mut bool, row: impl IntoElement) -> gpui::
     card.child(row)
 }
 
+/// The Windows registration that is actually in effect right now.
+///
+/// [`crate::autostart::AutostartController::set_mode`] only reports whether its
+/// registry / task-scheduler calls returned. Reading the state back through
+/// the same two queries [`SettingsState::new`] starts with is what makes a
+/// refused or half-applied switch visible: the scheduled task wins over the
+/// per-user Run entry, exactly like the initial probe. Errors carry the read
+/// that failed so the footer can say which half is unknown.
+fn probe_autostart_mode() -> Result<crate::autostart::AutostartMode, String> {
+    use crate::autostart::AutostartMode;
+    let highest = zug_platform::autostart::highest_task_enabled()
+        .map_err(|err| format!("Could not read the Zug scheduled task: {err}"))?;
+    if highest {
+        return Ok(AutostartMode::HighestPrivilegesTask);
+    }
+    let run = zug_platform::autostart::run_entry_enabled()
+        .map_err(|err| format!("Could not read the Zug startup entry: {err}"))?;
+    Ok(if run {
+        AutostartMode::CurrentUserRun
+    } else {
+        AutostartMode::Disabled
+    })
+}
+
+/// How a mode reads in a footer notice or an error message.
+fn autostart_label(mode: crate::autostart::AutostartMode) -> &'static str {
+    use crate::autostart::AutostartMode;
+    match mode {
+        AutostartMode::Disabled => "off",
+        AutostartMode::CurrentUserRun => "on (current user)",
+        AutostartMode::HighestPrivilegesTask => "on (highest privileges)",
+    }
+}
+
 /// Cycles the Windows registration for `Open at Login`.
 ///
 /// The mode is a real toggle (the same switch every other boolean uses):
@@ -2866,7 +2969,10 @@ fn card_push(card: gpui::Div, first: &mut bool, row: impl IntoElement) -> gpui::
 /// highest-privileges task stays reachable through the footer when it is
 /// already installed, but the switch never silently escalates.
 ///
-/// The mode lives in the row subtitle, not in the TOML key name.
+/// The mode lives in the row subtitle, not in the TOML key name. After a
+/// click the subtitle shows the *probed* Windows state, and a failed change
+/// replaces it with the reason, so the control can never claim a registration
+/// the OS refused.
 fn autostart_row(state: &SettingsState) -> impl IntoElement {
     use crate::autostart::AutostartMode;
     let palette = active_palette();
@@ -2877,16 +2983,28 @@ fn autostart_row(state: &SettingsState) -> impl IntoElement {
     } else {
         AutostartMode::CurrentUserRun
     };
-    let detail = match mode {
-        AutostartMode::Disabled => "Start Zug automatically when you sign in to Windows".to_owned(),
-        AutostartMode::CurrentUserRun => "On \u{00B7} starts with Windows for this user".to_owned(),
-        AutostartMode::HighestPrivilegesTask => {
-            "On \u{00B7} scheduled task with highest privileges".to_owned()
-        }
+    let detail = match state.autostart_error() {
+        Some(err) => err,
+        None => match mode {
+            AutostartMode::Disabled => {
+                "Start Zug automatically when you sign in to Windows".to_owned()
+            }
+            AutostartMode::CurrentUserRun => {
+                "On \u{00B7} starts with Windows for this user".to_owned()
+            }
+            AutostartMode::HighestPrivilegesTask => {
+                "On \u{00B7} scheduled task with highest privileges".to_owned()
+            }
+        },
     };
     let click_state = state.clone();
     let toggle = toggle_control("autostart-toggle", enabled, move |window| {
-        let _ = click_state.set_autostart_mode(next);
+        // `set_autostart_mode` re-probes the real Windows state and records the
+        // reason on failure, so the refresh below paints the truth (the switch
+        // snaps back) and the subtitle/footer carry the message.
+        click_state.set_autostart_mode(next).unwrap_or_else(|err| {
+            eprintln!("zug: open at login: {err}");
+        });
         window.refresh();
     });
     let _ = palette;
@@ -3226,11 +3344,139 @@ mod tests {
         // The choice survives a restart (it is written to config.toml).
         let reopened = ConfigStore::new(&dir);
         assert_eq!(reopened.snapshot().app.dark_theme, DARK_THEME_LABEL);
+        assert_eq!(
+            reopened.snapshot().app.theme,
+            "dark",
+            "the picker persists the theme string every launch reads"
+        );
 
         state.set_appearance(ThemeMode::Light);
         assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
         let reopened = ConfigStore::new(&dir);
         assert_eq!(reopened.snapshot().app.light_theme, LIGHT_THEME_LABEL);
+        assert_eq!(reopened.snapshot().app.theme, "light");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appearance_choice_survives_a_config_reload_without_snapping_back() {
+        // The bug this pins: clicking Zug Crisp Ice wrote only the
+        // `light_theme` label, left `theme = "system"` in config.toml, and the
+        // next config reload re-resolved the system preference — snapping the
+        // window back to Midnight Blue. `theme` now carries the choice.
+        let _theme = zug_ui::ThemeTestGuard::set(ThemeMode::Dark);
+        let (state, dir) = state_in("appearance-reload");
+
+        state.set_appearance(ThemeMode::Light);
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
+
+        // Exactly what a restart / live reload parses back off disk.
+        let reopened = ConfigStore::new(&dir);
+        let saved = reopened.snapshot().app;
+        assert_eq!(saved.theme, "light", "theme = light is persisted");
+        assert_eq!(saved.light_theme, LIGHT_THEME_LABEL);
+
+        // The reload path (`main.rs` re-applies `config.theme`), twice, for
+        // good measure: the light choice never flips back to dark.
+        assert_eq!(
+            crate::apply_startup_theme(None, &saved.theme),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            crate::apply_startup_theme(None, &reopened.snapshot().app.theme),
+            ThemeMode::Light
+        );
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
+
+        // And the other direction persists just as firmly.
+        state.set_appearance(ThemeMode::Dark);
+        let reopened = ConfigStore::new(&dir);
+        assert_eq!(reopened.snapshot().app.theme, "dark");
+        assert_eq!(
+            crate::apply_startup_theme(None, &reopened.snapshot().app.theme),
+            ThemeMode::Dark
+        );
+        assert_eq!(state.last_error(), None, "both picks saved cleanly");
+        assert!(state.last_saved());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lab mode for the whole test (the autostart writes are recorded as
+    /// dry-run intents, never touching HKCU), restored on drop — also when an
+    /// assertion panics.
+    struct LabModeGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: bool,
+    }
+
+    impl LabModeGuard {
+        fn new() -> Self {
+            let lock = crate::lab::lab_test_guard();
+            let prior = zug_platform::lab_mode();
+            zug_platform::set_lab_mode(true);
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for LabModeGuard {
+        fn drop(&mut self) {
+            zug_platform::set_lab_mode(self.prior);
+        }
+    }
+
+    #[test]
+    fn autostart_toggle_keeps_the_probed_state_in_lab_and_reports_it() {
+        // Dry run: `set_mode` and the read-back are recorded intents, so the
+        // requested mode is kept (the OS was never asked to change) and no
+        // false "Windows did not apply …" error lands in the footer.
+        let _lab = LabModeGuard::new();
+        let (state, dir) = state_in("autostart-toggle");
+        // Everything `SettingsState::new` probed while building the state.
+        let before = zug_platform::log().entries().len();
+
+        state
+            .set_autostart_mode(crate::autostart::AutostartMode::CurrentUserRun)
+            .expect("the dry-run write is recorded, not refused");
+        assert_eq!(
+            state.autostart_mode(),
+            crate::autostart::AutostartMode::CurrentUserRun
+        );
+        assert_eq!(state.autostart_error(), None);
+        assert_eq!(state.last_error(), None);
+        assert!(
+            state.notice().unwrap_or_default().contains("Open at login"),
+            "footer confirms the change: {:?}",
+            state.notice()
+        );
+        // The registration write AND the read-back that follows it are both
+        // recorded intents, so lab evidence shows the re-probe the setter now
+        // always performs. Read api names are left to `zug_platform` (the
+        // autostart slice owns them); the write api is the stable Win32 one.
+        let appended: Vec<String> = zug_platform::log()
+            .entries()
+            .into_iter()
+            .skip(before)
+            .map(|effect| effect.api)
+            .collect();
+        let write_at = appended
+            .iter()
+            .position(|api| api == "RegSetValueExW")
+            .unwrap_or_else(|| panic!("the registration write is recorded: {appended:?}"));
+        assert!(
+            appended.len() > write_at + 1,
+            "the setter probes the real state after writing: {appended:?}"
+        );
+
+        state
+            .set_autostart_mode(crate::autostart::AutostartMode::Disabled)
+            .expect("the dry-run delete is recorded, not refused");
+        assert_eq!(
+            state.autostart_mode(),
+            crate::autostart::AutostartMode::Disabled
+        );
+        assert_eq!(state.autostart_error(), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

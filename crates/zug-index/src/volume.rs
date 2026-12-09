@@ -30,6 +30,22 @@ pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
 pub const ERROR_HANDLE_EOF: u32 = 38;
 /// Safety cap on pagination loops (1 MiB pages is plenty).
 pub const MAX_PAGES: u32 = 10_000;
+/// Size of one `DeviceIoControl` page buffer. Hoisted out of the page loops
+/// and allocated once: a rebuild paginates thousands of times, and a fresh
+/// 1 MiB allocation per page dominated the scan.
+pub const PAGE_BYTES: usize = 1024 * 1024;
+
+/// The `USN_REASON_*` bits the indexer actually reconciles.
+///
+/// `READ_USN_JOURNAL_DATA_V0.ReasonMask` is set to exactly these, so
+/// metadata-only churn (`DATA_OVERWRITE`, `SECURITY_CHANGE`, `CLOSE`, ...)
+/// never wakes the tailer or makes it read a batch it would discard. The
+/// store handles creates, deletes and both halves of a rename; anything else
+/// would be applied as a pointless upsert.
+pub const HANDLED_REASON_MASK: u32 = crate::usn::USN_REASON_FILE_CREATE
+    | crate::usn::USN_REASON_FILE_DELETE
+    | crate::usn::USN_REASON_RENAME_OLD_NAME
+    | crate::usn::USN_REASON_RENAME_NEW_NAME;
 
 /// Journal summary (`USN_JOURNAL_DATA_V0`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -124,14 +140,18 @@ pub fn read_usn_journal(volume: &str, start_usn: i64) -> Result<Vec<UsnRecord>, 
     ) {
         let _ = zug_platform::skip_if_dry_run(
             "DeviceIoControl(FSCTL_READ_USN_JOURNAL)",
-            format!("volume={volume:?} start_usn={start_usn}"),
+            format!(
+                "volume={volume:?} start_usn={start_usn} reason_mask=0x{HANDLED_REASON_MASK:08X}"
+            ),
         );
         return Ok(Vec::new());
     }
     #[cfg(windows)]
     {
         let journal_id = resolve_journal_id(volume)?;
-        read_usn_journal_windows(&volume_path, start_usn, u32::MAX, journal_id)
+        // Only the reasons `IndexStore` reconciles: see
+        // [`HANDLED_REASON_MASK`].
+        read_usn_journal_windows(&volume_path, start_usn, HANDLED_REASON_MASK, journal_id)
     }
     #[cfg(not(windows))]
     {
@@ -303,9 +323,10 @@ fn enumerate_volume_usn_windows(
     let mut all = Vec::new();
     let mut current_frn = start_frn;
     let mut fatal: Option<VolumeError> = None;
+    // One page buffer for the whole enumeration (see [`PAGE_BYTES`]).
+    let mut output = vec![0u8; PAGE_BYTES];
     for _page in 0..MAX_PAGES {
         let input = build_enum_input(current_frn, 0, i64::MAX);
-        let mut output = vec![0u8; 1024 * 1024];
         let mut returned = 0u32;
         // SAFETY: handle is a valid volume handle; buffers outlive the call.
         let result = unsafe {
@@ -382,9 +403,10 @@ fn read_usn_journal_windows(
     let mut all = Vec::new();
     let mut current_usn = start_usn;
     let mut fatal: Option<VolumeError> = None;
+    // One page buffer for the whole read (see [`PAGE_BYTES`]).
+    let mut output = vec![0u8; PAGE_BYTES];
     for _page in 0..MAX_PAGES {
         let input = build_read_input(current_usn, reason_mask, journal_id);
-        let mut output = vec![0u8; 1024 * 1024];
         let mut returned = 0u32;
         // SAFETY: handle is a valid volume handle; buffers outlive the call.
         let result = unsafe {
@@ -557,6 +579,14 @@ mod tests {
         let journal = read_usn_journal("C:", 42).expect("dry-run journal");
         assert!(journal.is_empty());
         assert!(zug_platform::log().entries().len() >= 2);
+        assert!(
+            zug_platform::log()
+                .entries()
+                .iter()
+                .any(|entry| entry.api.contains("FSCTL_READ_USN_JOURNAL")
+                    && entry.detail.contains("reason_mask=0x")),
+            "the journal read intent records the handled reason mask"
+        );
         zug_platform::log().clear();
         let info = query_usn_journal("C:").expect("dry-run query");
         assert_eq!(info.first_usn, 0);
@@ -574,6 +604,37 @@ mod tests {
         assert_eq!(FSCTL_READ_USN_JOURNAL, 590011);
         assert_eq!(FSCTL_QUERY_USN_JOURNAL, 590068);
         assert_eq!(ERROR_HANDLE_EOF, 38);
+    }
+
+    #[test]
+    fn only_the_handled_reasons_are_requested_from_the_journal() {
+        use crate::usn::{
+            USN_REASON_CLOSE, USN_REASON_DATA_OVERWRITE, USN_REASON_FILE_CREATE,
+            USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+            USN_REASON_SECURITY_CHANGE,
+        };
+        assert_eq!(
+            HANDLED_REASON_MASK,
+            USN_REASON_FILE_CREATE
+                | USN_REASON_FILE_DELETE
+                | USN_REASON_RENAME_OLD_NAME
+                | USN_REASON_RENAME_NEW_NAME
+        );
+        for unhandled in [
+            USN_REASON_DATA_OVERWRITE,
+            USN_REASON_SECURITY_CHANGE,
+            USN_REASON_CLOSE,
+        ] {
+            assert_eq!(
+                HANDLED_REASON_MASK & unhandled,
+                0,
+                "0x{unhandled:08X} is not reconciled by the store"
+            );
+        }
+        // The mask is what actually goes on the wire.
+        let input = build_read_input(1, HANDLED_REASON_MASK, 0);
+        assert_eq!(&input[8..12], &HANDLED_REASON_MASK.to_le_bytes());
+        assert_eq!(PAGE_BYTES, 1024 * 1024);
     }
 
     #[test]

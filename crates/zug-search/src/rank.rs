@@ -3,6 +3,7 @@
 //! `%ENV%` path mode, `ext:` file filters).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use frizbee::{CaseMatching, Config as FrizbeeConfig, Matcher as FrizbeeMatcher, SortStrategy};
 
@@ -16,11 +17,14 @@ use crate::store::Store;
 /// Ranking configuration. Defaults to Medium sensitivity (spec default).
 ///
 /// The optional [`Store`] adds learned signals (SRCH-02): the ranker reads
-/// two bulk maps once per keystroke (`frecency_map` + `query_learning_map`
-/// at [`RankConfig::now_epoch_secs`]) and adds them to the blended score.
-/// With a store it also reads the SRCH-16 disabled-command set and skips
-/// those ids before scoring (disabled commands never rank). Without a
-/// store the config is exactly the LAB-07 ranking.
+/// two bulk maps once per keystroke (`frecency_map_shared` +
+/// `query_learning_map_shared` at [`RankConfig::now_epoch_secs`]) and adds
+/// them to the blended score. The store caches those maps per generation +
+/// 60-second bucket behind an [`Arc`], so a keystroke with no intervening
+/// write does zero SQLite queries and zero map clones.
+/// With a store it also reads the SRCH-16 disabled-command set (cached the
+/// same way) and skips those ids before scoring (disabled commands never
+/// rank). Without a store the config is exactly the LAB-07 ranking.
 #[derive(Clone)]
 pub struct RankConfig<'a> {
     /// Sensitivity (min score + typo budget).
@@ -89,6 +93,16 @@ impl<'a> RankConfig<'a> {
     }
 }
 
+/// Shared learned-signal map (`item id -> contribution`).
+///
+/// The store caches these behind an [`Arc`] per generation + time bucket, so
+/// the ranker hands them around by refcount instead of cloning a `HashMap`
+/// on every keystroke.
+type SignalMap = Arc<HashMap<String, f64>>;
+
+/// Shared set of user-disabled command ids (SRCH-16), cached the same way.
+type DisabledSet = Arc<HashSet<String>>;
+
 /// One ranked row with its full score breakdown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScoredItem {
@@ -123,8 +137,10 @@ pub fn rank(query: &str, items: &[SearchItem]) -> Vec<ScoredItem> {
 /// When `config.store` is present, two bulk maps are read once per call at
 /// `config.now_epoch_secs` (one scan each of the store tables, not one
 /// query per item) and their per-item contributions are added to the
-/// blended total. DB errors degrade to empty signals: the store can never
-/// take search down.
+/// blended total. Both maps - and the disabled-command set - come back
+/// shared behind an [`Arc`] from the store's generation + bucket cache, so
+/// repeated keystrokes only bump refcounts. DB errors degrade to empty
+/// signals: the store can never take search down.
 pub fn rank_with(query: &str, items: &[SearchItem], config: RankConfig<'_>) -> Vec<ScoredItem> {
     rank_catalog(query, items, None, config, usize::MAX)
 }
@@ -212,12 +228,18 @@ fn rank_catalog(
     let disabled = disabled_ids(&config);
 
     if let Some(term) = parsed.path_mode.as_deref() {
-        let mut results = rank_path_mode(term, items, min_score, &frecency_map);
+        let mut results = rank_path_mode(term, items, min_score, frecency_map.as_ref());
         results.truncate(limit);
         return results;
     }
     if parsed.tokens.is_empty() && parsed.ext_filter.is_none() {
-        return rank_empty(items, min_score, &frecency_map, &disabled, limit);
+        return rank_empty(
+            items,
+            min_score,
+            frecency_map.as_ref(),
+            disabled.as_ref(),
+            limit,
+        );
     }
 
     let fields;
@@ -250,17 +272,34 @@ fn rank_catalog(
     let whole = parsed.tokens.join(" ");
     let mut results = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        if (short && item.kind.is_file_tree())
-            || disabled.contains(&item.id)
-            || parsed
-                .ext_filter
-                .as_deref()
-                .is_some_and(|ext| item.kind != ItemKind::File || item.extension != ext)
+        let is_file = item.kind.is_file_tree();
+        if short && is_file {
+            continue;
+        }
+        // SRCH-16: only catalog rows (apps/commands/settings) can be user-
+        // disabled. A file-tree id is a path, so hashing it against the
+        // disabled set can never hit and is skipped; an empty set (the
+        // default: nobody disabled anything) skips the hash entirely.
+        if !disabled.is_empty() && !is_file && disabled.contains(&item.id) {
+            continue;
+        }
+        if parsed
+            .ext_filter
+            .as_deref()
+            .is_some_and(|ext| item.kind != ItemKind::File || item.extension != ext)
         {
             continue;
         }
-        let learned_frecency = frecency_map.get(&item.id).copied().unwrap_or(0.0);
-        let learned_query = query_map.get(&item.id).copied().unwrap_or(0.0);
+        let learned_frecency = if frecency_map.is_empty() {
+            0.0
+        } else {
+            frecency_map.get(&item.id).copied().unwrap_or(0.0)
+        };
+        let learned_query = if query_map.is_empty() {
+            0.0
+        } else {
+            query_map.get(&item.id).copied().unwrap_or(0.0)
+        };
         if let Some(breakdown) = score_item(
             item,
             &catalog.items[index],
@@ -429,37 +468,37 @@ struct ScoringToken<'a> {
     gate: Vec<bool>,
 }
 
-/// Reads the SRCH-16 disabled-command set, or an empty set without a
-/// store. Errors degrade to empty (search must survive a broken DB).
-fn disabled_ids(config: &RankConfig<'_>) -> HashSet<String> {
+/// Reads the SRCH-16 disabled-command set shared from the store's cache, or
+/// an empty set without a store. Errors degrade to empty (search must
+/// survive a broken DB).
+fn disabled_ids(config: &RankConfig<'_>) -> DisabledSet {
     match config.store {
         Some(store) => store
-            .disabled_command_ids()
-            .unwrap_or_default()
-            .into_iter()
-            .collect(),
-        None => HashSet::new(),
+            .disabled_commands_shared()
+            .unwrap_or_else(|_| Arc::new(HashSet::new())),
+        None => Arc::new(HashSet::new()),
     }
 }
 
-/// Reads the two bulk learned maps for `parsed.raw`, or empty maps without
-/// a store. Errors degrade to empty (search must survive a broken DB).
+/// Reads the two bulk learned maps for `parsed.raw` (shared, never cloned),
+/// or empty maps without a store. Errors degrade to empty (search must
+/// survive a broken DB).
 fn learned_maps(
     query: &str,
     _parsed: &ParsedQuery,
     config: &RankConfig<'_>,
-) -> (HashMap<String, f64>, HashMap<String, f64>) {
+) -> (SignalMap, SignalMap) {
     match config.store {
         Some(store) => {
             let frecency = store
-                .frecency_map(config.now_epoch_secs)
-                .unwrap_or_default();
+                .frecency_map_shared(config.now_epoch_secs)
+                .unwrap_or_else(|_| Arc::new(HashMap::new()));
             let learning = store
-                .query_learning_map(query, config.now_epoch_secs)
-                .unwrap_or_default();
+                .query_learning_map_shared(query, config.now_epoch_secs)
+                .unwrap_or_else(|_| Arc::new(HashMap::new()));
             (frecency, learning)
         }
-        None => (HashMap::new(), HashMap::new()),
+        None => (Arc::new(HashMap::new()), Arc::new(HashMap::new())),
     }
 }
 
@@ -789,11 +828,16 @@ fn rank_empty(
         if item.kind.is_file_tree() {
             continue;
         }
-        if disabled.contains(&item.id) {
+        if !disabled.is_empty() && disabled.contains(&item.id) {
             continue;
         }
         let base = (item.frecency as f64 * 0.35).min(0.35);
-        let frecency_contrib = base + frecency_map.get(&item.id).copied().unwrap_or(0.0);
+        let learned = if frecency_map.is_empty() {
+            0.0
+        } else {
+            frecency_map.get(&item.id).copied().unwrap_or(0.0)
+        };
+        let frecency_contrib = base + learned;
         let total = frecency_contrib + item.kind.type_prior() + item.popularity_prior as f64;
         out.push((
             index,

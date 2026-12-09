@@ -58,29 +58,89 @@ impl std::fmt::Debug for OAuthToken {
 }
 
 /// Generates a fresh PKCE verifier and S256 challenge.
+///
+/// Entropy comes from the OS CSPRNG (`BCryptGenRandom` on Windows) — never
+/// from the clock, PID or a hash of them: a verifier an attacker can predict
+/// is no verifier at all. The clock/PID/counter hash remains only as a
+/// last-resort fallback for a platform whose CSPRNG call fails, so login can
+/// still proceed instead of hard-failing.
 pub fn generate_pkce() -> PkcePair {
-    let mut seed = Vec::with_capacity(48);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    seed.extend_from_slice(&nanos.to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    let addr = (&seed as *const Vec<u8>) as usize;
-    seed.extend_from_slice(&addr.to_le_bytes());
-    let first = sha256(&seed);
-    let mut second_in = Vec::from(first);
-    second_in.extend_from_slice(b"zug-pkce-verifier");
-    let second = sha256(&second_in);
     let mut raw = [0u8; 48];
-    raw[..32].copy_from_slice(&first);
-    raw[32..48].copy_from_slice(&second[..16]);
+    if !fill_random_entropy(&mut raw) {
+        // Fallback only: mix every weak-but-available source we have.
+        static FALLBACK_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let mut seed = Vec::with_capacity(48);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        seed.extend_from_slice(&nanos.to_le_bytes());
+        seed.extend_from_slice(&std::process::id().to_le_bytes());
+        seed.extend_from_slice(
+            &FALLBACK_COUNTER
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_le_bytes(),
+        );
+        let addr = (&seed as *const Vec<u8>) as usize;
+        seed.extend_from_slice(&addr.to_le_bytes());
+        let first = sha256(&seed);
+        let mut second_in = Vec::from(first);
+        second_in.extend_from_slice(b"zug-pkce-verifier");
+        let second = sha256(&second_in);
+        raw[..32].copy_from_slice(&first);
+        raw[32..48].copy_from_slice(&second[..16]);
+    }
     let verifier = base64url_no_pad(&raw);
     let challenge = base64url_no_pad(&sha256(verifier.as_bytes()));
     PkcePair {
         verifier,
         challenge,
     }
+}
+
+/// Fills `out` from the OS CSPRNG. Returns `false` when no CSPRNG is
+/// available (non-Windows, or the Windows call failed) so the caller can
+/// fall back instead of emitting predictable bytes.
+fn fill_random_entropy(out: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        bcrypt_fill_random(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = out;
+        false
+    }
+}
+
+/// `BCryptGenRandom(NULL, buf, len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)` —
+/// the OS CSPRNG. Declared directly: `zug-ai` does not enable the
+/// `Win32_Security_Cryptography` windows feature, and a five-line FFI
+/// does not justify a new feature.
+#[cfg(windows)]
+fn bcrypt_fill_random(out: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    // SAFETY: `out` is a valid writable buffer of exactly `out.len()` bytes;
+    // a null algorithm with the system-preferred flag selects the OS RNG.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    status == 0 // STATUS_SUCCESS
 }
 
 /// Builds the OpenAI OAuth PKCE authorize URL (Hermes / Codex compatible).
@@ -282,19 +342,69 @@ pub fn run_chatgpt_oauth_login() -> Result<OAuthToken, AiError> {
 }
 
 fn open_browser_url(url: &str) -> Result<(), AiError> {
+    // Dry-run/lab records the intent and never reaches the shell — the same
+    // guarantee every other native call in this flow relies on.
+    if zug_platform::skip_if_dry_run(
+        "ShellExecuteW",
+        format!(
+            "hwnd=NULL operation=open file={url:?} parameters=NULL directory=NULL show=SW_SHOWNORMAL"
+        ),
+    ) {
+        return Ok(());
+    }
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|err| AiError::network(format!("could not open browser: {err}")))?;
-        Ok(())
+        shell_execute_open_url(url)
+            .map_err(|err| AiError::network(format!("could not open browser: {err}")))
     }
     #[cfg(not(windows))]
     {
         let _ = url;
         Err(AiError::unsupported("browser OAuth requires Windows"))
     }
+}
+
+/// Opens `url` with the user's default browser via
+/// `ShellExecuteW(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL)`.
+///
+/// This replaces the old `cmd /C start "" <url>`: no `cmd.exe` is spawned
+/// (so no console window can flash) and the URL never passes through a
+/// command interpreter, so the `&` separators in an OAuth authorize URL
+/// cannot split it into separate shell commands. Declared directly:
+/// `zug-ai` does not enable the `Win32_UI_Shell` windows feature.
+#[cfg(windows)]
+fn shell_execute_open_url(url: &str) -> Result<(), String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            verb: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_command: i32,
+        ) -> usize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated and outlive the call; the
+    // remaining pointers are null, which ShellExecuteW accepts.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // HINSTANCE values <= 32 are error codes, not handles.
+    if result <= 32 {
+        return Err(format!("ShellExecuteW returned {result}"));
+    }
+    Ok(())
 }
 
 /// Extracts `(code, state)` from an HTTP `GET /auth/callback?code=...&state=...` line.
@@ -469,6 +579,46 @@ mod tests {
             pkce.challenge,
             base64url_no_pad(&sha256(pkce.verifier.as_bytes()))
         );
+    }
+
+    #[test]
+    fn pkce_pairs_are_unique_and_full_length() {
+        // CSPRNG-backed: two fresh pairs must never collide (the old
+        // clock+PID seed could repeat within one nanosecond tick).
+        let a = generate_pkce();
+        let b = generate_pkce();
+        assert_ne!(a.verifier, b.verifier);
+        assert_ne!(a.challenge, b.challenge);
+        // 48 random bytes -> 64 base64url chars (RFC 7636 wants 43..=128).
+        assert_eq!(a.verifier.len(), 64);
+        assert_eq!(b.verifier.len(), 64);
+        assert!(a
+            .verifier
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+    }
+
+    #[test]
+    fn open_browser_url_is_dry_run_gated_and_never_spawns_cmd() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        zug_platform::log().clear();
+        // A URL whose `&` parameters would have split under `cmd /C start`.
+        // Dry-run must record the ShellExecuteW intent and open nothing.
+        let url = "https://auth.openai.com/oauth/authorize?state=x&code_challenge=y";
+        open_browser_url(url).expect("dry-run open is a no-op success");
+        let entries = zug_platform::log().take();
+        assert!(
+            entries.iter().any(|e| e.api == "ShellExecuteW"
+                && e.detail.contains("operation=open")
+                && e.detail.contains("code_challenge=y")),
+            "{entries:?}"
+        );
+        match prior {
+            Some(v) => std::env::set_var("ZUG_DRY_RUN", v),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
     }
 
     #[test]

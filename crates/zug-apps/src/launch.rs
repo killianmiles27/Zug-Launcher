@@ -75,6 +75,19 @@ pub struct LaunchOutcome {
     /// `true` when the effects were recorded by the dry-run log
     /// instead of applied to the OS.
     pub dry_run: bool,
+    /// Why the native call failed. `None` means the action was planned
+    /// (dry-run) or performed; `Some` means the OS refused it and the
+    /// effects were therefore **not** recorded as applied.
+    pub error: Option<String>,
+}
+
+impl LaunchOutcome {
+    /// Whether nothing failed: `true` for a performed action *and* for a
+    /// dry-run plan, `false` only when the OS refused the native call (which
+    /// is exactly the case where nothing was recorded as applied).
+    pub fn succeeded(&self) -> bool {
+        self.error.is_none()
+    }
 }
 
 /// Find the most recent (last-listed) running window for `app`,
@@ -180,18 +193,86 @@ pub fn plan_launch(app: &App, opts: LaunchOptions, running: &[RunningWindow]) ->
         action,
         effects,
         dry_run: zug_platform::dry_run_enabled(),
+        error: None,
     }
 }
 
-/// Record `effects` (dry-run log when gated) or perform them (real
-/// run), returning the outcome. The native calls are only ever
-/// reached when [`zug_platform::dry_run_enabled`] is `false`.
+/// One Windows command-line argument, quoted so `CommandLineToArgvW` (and the
+/// MSVC CRT) parses it back as the single argument it was.
+///
+/// `ShellExecuteExW`'s `lpParameters` is a raw command line, not an `argv`
+/// array, so an unquoted `--profile-directory=Profile 1` reaches Chrome as
+/// two arguments and the profile silently does not open. Only arguments that
+/// need quotes get them, and backslashes are doubled only where they precede
+/// a quote or the closing quote: `C:\dir\` becomes `"C:\dir\\"`, while
+/// `C:\VS\Code.exe` stays bare.
+pub fn quote_windows_arg(arg: &str) -> String {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '"' | '\r'));
+    if !needs_quotes {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                // 2n+1 backslashes then the quote: n literal backslashes and
+                // one escaped quote.
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Trailing backslashes must be doubled, or the closing quote would be
+    // read as an escaped literal instead of the end of the argument.
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// A whole `lpParameters` command line built from `args`.
+pub fn quote_windows_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| quote_windows_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Record `effects` (dry-run log when gated) or perform them (real run),
+/// returning the outcome. The native calls are only ever reached when
+/// [`zug_platform::dry_run_enabled`] is `false`.
+///
+/// A native failure is not recorded as an applied effect: the intent is
+/// logged with its reason and [`LaunchOutcome::error`] carries it, so lab
+/// evidence and toasts can tell "launched" from "tried to launch".
 fn execute(app: &App, action: LaunchAction, effects: Vec<SideEffect>) -> LaunchOutcome {
+    execute_with(action, effects, |action| perform_native(app, action))
+}
+
+/// [`execute`] with the native step injected, so a test can prove the
+/// success and failure paths without launching anything.
+fn execute_with(
+    action: LaunchAction,
+    effects: Vec<SideEffect>,
+    perform: impl FnOnce(&LaunchAction) -> Result<(), String>,
+) -> LaunchOutcome {
     if effects.is_empty() {
         return LaunchOutcome {
             action,
             effects,
             dry_run: zug_platform::dry_run_enabled(),
+            error: None,
         };
     }
     if skip_if_dry_run(
@@ -213,17 +294,35 @@ fn execute(app: &App, action: LaunchAction, effects: Vec<SideEffect>) -> LaunchO
             action,
             effects,
             dry_run: true,
+            error: None,
         };
     }
-    // Real run: perform the native call, then record for `applied`.
-    perform_native(app, &action);
-    for effect in &effects {
-        applied().record(effect.api.clone(), effect.detail.clone());
-    }
-    LaunchOutcome {
-        action,
-        effects,
-        dry_run: false,
+    match perform(&action) {
+        Ok(()) => {
+            for effect in &effects {
+                applied().record(effect.api.clone(), effect.detail.clone());
+            }
+            LaunchOutcome {
+                action,
+                effects,
+                dry_run: false,
+                error: None,
+            }
+        }
+        Err(reason) => {
+            for effect in &effects {
+                zug_platform::log().record_intent(
+                    effect.api.clone(),
+                    format!("{} failed: {reason}", effect.detail),
+                );
+            }
+            LaunchOutcome {
+                action,
+                effects,
+                dry_run: false,
+                error: Some(reason),
+            }
+        }
     }
 }
 
@@ -340,10 +439,12 @@ fn running_windows_native() -> Vec<RunningWindow> {
 }
 
 #[cfg(not(windows))]
-fn perform_native(_app: &App, _action: &LaunchAction) {}
+fn perform_native(_app: &App, _action: &LaunchAction) -> Result<(), String> {
+    Err("launching is only implemented on Windows".to_owned())
+}
 
 #[cfg(windows)]
-fn perform_native(_app: &App, action: &LaunchAction) {
+fn perform_native(_app: &App, action: &LaunchAction) -> Result<(), String> {
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SHOW_WINDOW_CMD},
@@ -351,36 +452,56 @@ fn perform_native(_app: &App, action: &LaunchAction) {
     unsafe {
         match action {
             LaunchAction::Focus { hwnd } => {
-                let _ = ShowWindow(HWND(*hwnd as *mut _), SHOW_WINDOW_CMD(9)); // SW_RESTORE
-                let _ = SetForegroundWindow(HWND(*hwnd as *mut _));
+                let window = HWND(*hwnd as *mut _);
+                // `ShowWindow` reports the *previous* visibility, not success,
+                // so only `SetForegroundWindow` can prove the focus happened.
+                let _ = ShowWindow(window, SHOW_WINDOW_CMD(9)); // SW_RESTORE
+                if !SetForegroundWindow(window).as_bool() {
+                    return Err(format!(
+                        "SetForegroundWindow(0x{hwnd:X}) was refused by Windows"
+                    ));
+                }
+                Ok(())
             }
             LaunchAction::Activate { aumid } => activate_aumid(aumid),
             LaunchAction::Open { target, args } => shell_execute("open", target, args),
             LaunchAction::RunAs { target, args } => shell_execute("runas", target, args),
-            LaunchAction::Unavailable => {}
+            LaunchAction::Unavailable => Ok(()),
         }
     }
 }
 
+/// `fMask` for [`shell_execute`] — deliberately **without**
+/// `SEE_MASK_NOCLOSEPROCESS`.
+///
+/// Launching is fire-and-forget: nothing here waits on the spawned process, so
+/// asking that flag for an `hProcess` would only create a handle the caller
+/// must `CloseHandle` — one leaked handle per launch when nobody does. Not
+/// requesting it is the leak-free option.
 #[cfg(windows)]
-unsafe fn shell_execute(verb: &str, target: &str, args: &[String]) {
+const SHELL_EXECUTE_MASK: u32 = 0;
+
+#[cfg(windows)]
+unsafe fn shell_execute(verb: &str, target: &str, args: &[String]) -> Result<(), String> {
     use windows::{
         core::{HSTRING, PCWSTR},
         Win32::{
             Foundation::HWND,
             UI::{
-                Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+                Shell::{ShellExecuteExW, SHELLEXECUTEINFOW},
                 WindowsAndMessaging::SW_SHOWNORMAL,
             },
         },
     };
     let verb_h = HSTRING::from(verb);
     let file_h = HSTRING::from(target);
-    let params_h = HSTRING::from(args.join(" "));
+    // Quoted here, not joined with spaces: an unquoted
+    // `--profile-directory=Profile 1` splits into two arguments.
+    let params_h = HSTRING::from(quote_windows_args(args));
     let params = (!params_h.is_empty()).then_some(PCWSTR(params_h.as_ptr()));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
+        fMask: SHELL_EXECUTE_MASK,
         hwnd: HWND(std::ptr::null_mut()),
         lpVerb: PCWSTR(verb_h.as_ptr()),
         lpFile: PCWSTR(file_h.as_ptr()),
@@ -389,14 +510,20 @@ unsafe fn shell_execute(verb: &str, target: &str, args: &[String]) {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    let _ = unsafe { ShellExecuteExW(&mut info) };
+    match unsafe { ShellExecuteExW(&mut info) } {
+        // `SEE_MASK_NOCLOSEPROCESS` is not set, so `hProcess` stays null and
+        // there is no handle to close here.
+        Ok(()) => Ok(()),
+        Err(err) => Err(format!(
+            "ShellExecuteExW(verb={verb} file={target:?} args={args:?}) failed: {err}"
+        )),
+    }
 }
 
 #[cfg(windows)]
-unsafe fn activate_aumid(aumid: &str) {
-    // IApplicationActivationManager::ActivateApplication via COM.
-    // Any failure falls back to a plain shell open in the caller-visible
-    // effect log — the recorded SideEffect already names the API called.
+unsafe fn activate_aumid(aumid: &str) -> Result<(), String> {
+    // IApplicationActivationManager::ActivateApplication via COM. A failure
+    // is reported to the caller instead of being recorded as "launched".
     use windows::{
         core::{HSTRING, PCWSTR},
         Win32::System::Com::{
@@ -409,18 +536,18 @@ unsafe fn activate_aumid(aumid: &str) {
     };
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let _ = (|| -> windows::core::Result<()> {
+        let result = (|| -> windows::core::Result<()> {
             let manager: IApplicationActivationManager =
                 CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
             let aumid_wide = HSTRING::from(aumid);
-            let pid =
-                manager.ActivateApplication(&aumid_wide, PCWSTR::null(), ACTIVATEOPTIONS(0))?;
-            let _ = pid;
-            Ok(())
+            manager
+                .ActivateApplication(&aumid_wide, PCWSTR::null(), ACTIVATEOPTIONS(0))
+                .map(|_pid| ())
         })();
         if initialized {
             CoUninitialize();
         }
+        result.map_err(|err| format!("ActivateApplication({aumid}) failed: {err}"))
     }
 }
 
@@ -590,6 +717,114 @@ mod tests {
                 args: vec!["--profile-directory=Profile 1".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn shell_parameters_quote_arguments_with_spaces_and_quotes() {
+        // Browser profiles carry a space: unquoted, Chrome receives
+        // `--profile-directory=Profile` plus a stray `1` and opens nothing.
+        assert_eq!(
+            quote_windows_args(&["--profile-directory=Profile 1".to_owned()]),
+            r#""--profile-directory=Profile 1""#
+        );
+        // Plain switches need no quotes and stay readable.
+        assert_eq!(
+            quote_windows_args(&["--new-window".to_owned(), "-incognito".to_owned()]),
+            "--new-window -incognito"
+        );
+        assert_eq!(quote_windows_args(&[]), "");
+        assert_eq!(quote_windows_arg(r"C:\VS\Code.exe"), r"C:\VS\Code.exe");
+        // An empty argument is quoted, or it would vanish from the line.
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        // Embedded quotes are escaped, with the backslash run before them
+        // doubled (CommandLineToArgvW rules).
+        assert_eq!(quote_windows_arg("say \"hi\""), r#""say \"hi\"""#);
+        assert_eq!(quote_windows_arg("a\\\"b"), r#""a\\\"b""#);
+        // A trailing backslash is doubled so the closing quote still closes.
+        assert_eq!(quote_windows_arg(r"C:\my dir\"), r#""C:\my dir\\""#);
+        // Two arguments with spaces stay two arguments.
+        assert_eq!(
+            quote_windows_args(&[
+                "--profile-directory=Profile 1".to_owned(),
+                r"C:\my dir\file.txt".to_owned()
+            ]),
+            r#""--profile-directory=Profile 1" "C:\my dir\file.txt""#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_execute_never_requests_an_unclosed_process_handle() {
+        use windows::Win32::UI::Shell::SEE_MASK_NOCLOSEPROCESS;
+        // Nothing waits on the launched process, so the mask must not ask
+        // for an `hProcess` the caller would have to close.
+        assert_eq!(SHELL_EXECUTE_MASK & SEE_MASK_NOCLOSEPROCESS, 0);
+        assert_eq!(SHELL_EXECUTE_MASK, 0);
+    }
+
+    #[test]
+    fn native_failure_is_reported_not_recorded_as_applied() {
+        let _guard = crate::DRY_RUN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        unsafe {
+            std::env::remove_var("ZUG_DRY_RUN");
+        }
+        zug_platform::log().clear();
+        // A marker only this test uses, so the assertions stay honest when
+        // the test binary runs cases in parallel.
+        let target = r"C:\ZugTest\unique-marker\app.exe".to_owned();
+        let app = app("Unique Marker", Some(&target), None);
+        let action = LaunchAction::Open {
+            target: target.clone(),
+            args: vec!["--profile-directory=Profile 1".to_owned()],
+        };
+        let effects = plan_effects(&app, &action);
+
+        let failed = execute_with(action.clone(), effects.clone(), |_| {
+            Err("access denied".to_owned())
+        });
+        assert_eq!(failed.error.as_deref(), Some("access denied"));
+        assert!(!failed.succeeded());
+        assert!(!failed.dry_run);
+        assert!(
+            !zug_platform::applied()
+                .entries()
+                .iter()
+                .any(|e| e.detail.contains("unique-marker")),
+            "a failed open must not be recorded as applied"
+        );
+        assert!(
+            zug_platform::log()
+                .entries()
+                .iter()
+                .any(|e| e.api == "ShellExecuteExW"
+                    && e.detail.contains("unique-marker")
+                    && e.detail.contains("access denied")),
+            "the failed attempt must stay visible in the intent log"
+        );
+
+        let applied = execute_with(action, effects, |_| Ok(()));
+        assert!(applied.succeeded());
+        assert_eq!(applied.error, None);
+        assert!(!applied.dry_run);
+        assert!(
+            zug_platform::applied()
+                .entries()
+                .iter()
+                .any(|e| e.detail.contains("unique-marker")),
+            "a successful open is recorded as applied"
+        );
+        zug_platform::log().clear();
+        match prior {
+            Some(value) => unsafe {
+                std::env::set_var("ZUG_DRY_RUN", value);
+            },
+            None => unsafe {
+                std::env::remove_var("ZUG_DRY_RUN");
+            },
+        }
     }
 
     #[test]

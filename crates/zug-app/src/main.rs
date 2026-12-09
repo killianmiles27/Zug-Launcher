@@ -1,4 +1,10 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// NEVER allocate a console, not even in a debug build: `zug.exe` is started
+// from the Start Menu, from `zug://` links, from the `Check for Updates`
+// relaunch and from `--show`, and a cmd window flashing up on every boot is
+// worse than losing `println!`. Startup and error diagnostics go to the
+// rolling log below; a developer who wants them on screen passes `--console`
+// (or runs a lab instance, which attaches the parent console too).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! `zug.exe` — the Zug Launcher binary.
 //!
 //! Two launch modes:
@@ -10,6 +16,7 @@
 //!   owns `%LOCALAPPDATA%\ZugLab\<name>`, runs dry-run, owns no hotkey and no
 //!   keyboard hook, and never takes focus. See [`zug_app::lab`].
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,11 +33,304 @@ use zug_app::{
     hotkey::{AnyTriggerWake, AppHotkey, HotkeyStatus, TriggerNotify},
     lab::LabRuntime,
     placement, taskbar,
-    tray_host::{TrayAction, TrayHost},
+    tray_host::{self, TrayAction, TrayHost},
     update, window_lifecycle, LauncherView,
 };
 use zug_config::{ConfigFile, ConfigStore};
 use zug_lab::LabAppState;
+use zug_platform::instance_lock::{self, InstanceLock};
+
+// ── Console + rolling log ─────────────────────────────────────────────────
+
+/// `%LOCALAPPDATA%\Zug\zug.log` is capped at this size; the previous file
+/// rolls to `zug.log.1`, so a support request for "the log" can never return
+/// an unbounded file (and the log can never fill a user's disk).
+const LOG_MAX_BYTES: u64 = 256 * 1024;
+const LOG_FILE_NAME: &str = "zug.log";
+const LOG_ROTATED_NAME: &str = "zug.log.1";
+
+/// `ATTACH_PARENT_PROCESS` (`(DWORD)-1`) for `AttachConsole`.
+const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+
+/// Set once the process owns a console (parent attached, or the explicit
+/// `--console` allocation). `diag` then echoes to stderr as well as the log.
+static CONSOLE_ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// Where [`append_log`] writes: `None` until [`init_log_file`] runs, and
+/// permanently `None` in lab runs (a lab instance owns its own transcript and
+/// must never write the production log — AGENTS.md §2.3).
+static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// One startup/error diagnostic: the rolling log always, and stderr only when
+/// a console is attached (`--console`/`--lab`). Replaces the raw `eprintln!`s
+/// that used to be visible only to whoever happened to launch a debug build.
+fn diag(line: impl AsRef<str>) {
+    let line = line.as_ref();
+    if CONSOLE_ATTACHED.load(Ordering::Relaxed) {
+        eprintln!("{line}");
+    }
+    append_log(line);
+}
+
+/// Points the rolling log at `%LOCALAPPDATA%\Zug\zug.log` (falling back to
+/// `%TEMP%\Zug\zug.log`), creating the directory. Idempotent.
+fn init_log_file() {
+    let path = log_path();
+    if let Some(path) = path.as_ref() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(mut guard) = LOG_FILE.lock() {
+        *guard = path;
+    }
+}
+
+/// `<LOCALAPPDATA>\Zug\zug.log`, or a temp-dir fallback when the profile has no
+/// `LOCALAPPDATA` (portable/test environments).
+fn log_path() -> Option<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(local).join("Zug").join(LOG_FILE_NAME));
+    }
+    let temp = std::env::temp_dir();
+    if temp.as_os_str().is_empty() {
+        return None;
+    }
+    Some(temp.join("Zug").join(LOG_FILE_NAME))
+}
+
+/// Whether appending `incoming` bytes to `current_len` would pass `cap`.
+/// Pure so the 256 KiB cap is testable without touching the filesystem.
+fn should_rotate(current_len: u64, incoming: usize, cap: u64) -> bool {
+    incoming as u64 > cap.saturating_sub(current_len)
+}
+
+/// Appends one timestamped line to the rolling log, rotating first when the
+/// cap is reached. Every failure is swallowed: diagnostics must never be the
+/// reason a launcher fails to start.
+fn append_log(line: &str) {
+    let path = match LOG_FILE.lock() {
+        Ok(guard) => guard.clone(),
+        Err(_) => return,
+    };
+    let Some(path) = path else { return };
+    let entry = format!("[{}] {line}\n", local_timestamp());
+    let current_len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    if should_rotate(current_len, entry.len(), LOG_MAX_BYTES) {
+        rotate_log(&path);
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(entry.as_bytes());
+    }
+}
+
+/// Rolls `path` to `zug.log.1` (replacing the previous one).
+fn rotate_log(path: &Path) {
+    let rotated = path.with_file_name(LOG_ROTATED_NAME);
+    let _ = std::fs::remove_file(&rotated);
+    let _ = std::fs::rename(path, &rotated);
+}
+
+/// `YYYY-MM-DD hh:mm:ss` in local time (kernel32 `GetLocalTime`), so the log a
+/// user pastes into an issue reads as wall clock rather than epoch seconds.
+#[cfg(windows)]
+fn local_timestamp() -> String {
+    // Hand-declared like `zug_sys::exec`: `Win32_System_SystemInformation` is
+    // not in this crate's `windows` features and cannot be added here.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct SystemTimeRaw {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(st: *mut SystemTimeRaw);
+    }
+    let mut now = SystemTimeRaw::default();
+    // SAFETY: `now` is valid out-storage for one documented SYSTEMTIME
+    // (8 x WORD) and outlives the call.
+    unsafe { GetLocalTime(&mut now) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year, now.month, now.day, now.hour, now.minute, now.second
+    )
+}
+
+#[cfg(not(windows))]
+fn local_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    format!("epoch:{secs}")
+}
+
+/// Attaches the launching terminal's console so `--console`/`--lab` diagnostics
+/// land on screen. Returns whether a console is usable afterwards.
+///
+/// `allow_new_console` is only ever `true` for an explicit `--console`: a lab
+/// run never gets a fresh console window, and a normal boot never touches this
+/// path at all.
+#[cfg(windows)]
+fn attach_console(allow_new_console: bool) -> bool {
+    // Hand-declared (kernel32, always linked) for the same reason as
+    // `GetLocalTime`: `Win32_System_Console` is not in this crate's features,
+    // and Cargo.toml is not ours to edit in this slice.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn AllocConsole() -> i32;
+    }
+    // SAFETY: both calls take no pointers; a non-zero result means success.
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
+    if attached {
+        return true;
+    }
+    if allow_new_console {
+        // SAFETY: as above. Only reached for an explicit `--console` launch
+        // that has no parent console (e.g. started from Explorer).
+        return unsafe { AllocConsole() } != 0;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn attach_console(_allow_new_console: bool) -> bool {
+    false
+}
+
+/// How a launch related to the single-instance guard (CORE-16).
+enum InstanceStart {
+    /// This process owns the mutex and serves forwarded launches.
+    Primary(InstanceLock),
+    /// Another instance took the arguments: this launch exits successfully.
+    Forwarded,
+    /// The guard itself failed (system error): keep launching rather than
+    /// telling the user their launcher is broken.
+    Unlocked,
+}
+
+/// Acquires the instance lock for a normal (non-lab) launch, or forwards this
+/// launch's arguments to the running instance.
+///
+/// A second manual launch forwards `--show`, so opening Zug from the Start Menu
+/// while it is already running focuses the existing window instead of starting
+/// a second `zug.exe` (which used to double the hotkey, the tray icon and the
+/// clipboard capture thread). `--console` is a local debugging flag and is
+/// never forwarded.
+fn acquire_instance(cli_args: &[String], log_enabled: bool) -> InstanceStart {
+    match instance_lock::try_acquire_instance() {
+        Ok(lock) => InstanceStart::Primary(lock),
+        Err(err) if err.is_already_running() => {
+            let args = forwarded_args(cli_args);
+            match instance_lock::forward_to_primary(&args) {
+                Ok(instance_lock::ForwardOutcome::Forwarded) => {
+                    if log_enabled {
+                        diag(format!("zug: forwarded {args:?} to the running instance"));
+                    }
+                    InstanceStart::Forwarded
+                }
+                Ok(instance_lock::ForwardOutcome::Primary) => {
+                    if log_enabled {
+                        diag(
+                            "zug: another instance holds the lock but its pipe is not up; \
+                             exiting instead of opening a second window",
+                        );
+                    }
+                    InstanceStart::Forwarded
+                }
+                Err(err) => {
+                    if log_enabled {
+                        diag(format!(
+                            "zug: could not forward to the running instance: {err}"
+                        ));
+                    }
+                    InstanceStart::Forwarded
+                }
+            }
+        }
+        Err(err) => {
+            if log_enabled {
+                diag(format!("zug: could not take the instance lock: {err}"));
+            }
+            InstanceStart::Unlocked
+        }
+    }
+}
+
+/// The argv a second instance forwards to the primary: `--show` for a plain
+/// second launch, otherwise the user's own arguments without the local
+/// `--console` debugging flag.
+fn forwarded_args(cli_args: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = cli_args
+        .iter()
+        .filter(|arg| arg.as_str() != "--console")
+        .cloned()
+        .collect();
+    if args.is_empty() {
+        args.push("--show".to_owned());
+    }
+    args
+}
+
+/// Whether a forwarded second launch should show the launcher.
+///
+/// Every forwarding path means "the user wants Zug now" (a plain second launch
+/// forwards `--show`), so only an explicit `--no-show` opts out.
+fn forwarded_request_shows(args: &[String]) -> bool {
+    !args.iter().any(|arg| arg == "--no-show")
+}
+
+/// Rebuilds the event-driven wake seam from the currently installed triggers.
+///
+/// The first `stable` entries belong to the launcher hotkey, Alt+PrintScreen
+/// and the desktop-hook controller; the tap chords after them are re-collected
+/// whenever `config.toml` reloads (a chord added at runtime must wake the loop
+/// too). Returned as `(wakes, stable)`.
+fn collect_hotkey_wakes(
+    forwarded: &TriggerNotify,
+    hotkey: &AppHotkey,
+    alt_prtsc: Option<&zug_platform::hotkey::HotkeyHandle>,
+    hooks: &Arc<Mutex<DesktopHooks>>,
+) -> (Vec<TriggerNotify>, usize) {
+    // A forwarded second launch (CORE-16) wakes the hidden loop exactly like a
+    // hotkey press, so opening Zug from the Start Menu shows it on the same
+    // tick instead of on the next 100 ms housekeeping sweep.
+    let mut wakes: Vec<TriggerNotify> = vec![forwarded.clone()];
+    if let Some(notify) = hotkey.notify() {
+        wakes.push(notify);
+    }
+    if let Some(handle) = alt_prtsc {
+        wakes.push(handle.notify());
+    }
+    let mut stable = wakes.len();
+    if let Ok(hooks) = hooks.lock() {
+        wakes.push(hooks.notify());
+        stable = wakes.len();
+        wakes.extend(hooks.tap_hotkey_notifiers());
+    }
+    (wakes, stable)
+}
+
+/// Balloon copy for a boot hotkey conflict (the notice the tray shows instead
+/// of stealing focus with a forced window).
+const HOTKEY_CONFLICT_BALLOON_TITLE: &str = "Alt+Space is already in use";
+const HOTKEY_CONFLICT_BALLOON_BODY: &str = "Rebind the launcher hotkey in Settings.";
+
+/// Command id the tray's `Check for Updates` item dispatches through the view.
+const CHECK_UPDATES_COMMAND_ID: &str = "check-updates";
 
 /// How often the poll loop re-reads `config.toml` for per-command
 /// hotkey bindings (SRCH-07). `set_command_hotkeys` ignores an unchanged
@@ -152,6 +452,11 @@ enum LauncherEvent {
     TrayAiChat,
     /// Tray Settings: show and open Settings directly.
     TraySettings,
+    /// Tray Check for Updates: show and run the update command.
+    TrayCheckForUpdates,
+    /// A second `zug.exe` forwarded `--show` (CORE-16): show and focus, never
+    /// hide — a second launch is always a request to *see* the launcher.
+    ForwardedShow,
     /// Alt+PrintScreen: capture screen before showing, then open Quick AI with it attached.
     AltPrintScreen,
 }
@@ -229,7 +534,9 @@ fn place_and_resize(
     // DESK-03: pin exact DPI-scaled bounds before showing (no redundant GPUI
     // `window.resize`, which caused a visible jump on launch).
     if let Err(err) = placement::place_target_scaled_cached(hwnd, target, scale_pct, cache) {
-        eprintln!("zug: could not place launcher on {:?}: {err}", target);
+        diag(format!(
+            "zug: could not place launcher on {target:?}: {err}"
+        ));
     }
 }
 
@@ -259,10 +566,10 @@ fn apply_clip_region(hwnd: isize, clip_px: Option<i32>) -> bool {
         None => zug_platform::window_lifecycle::set_window_clip_rect(hwnd, width_px, None),
     };
     if !call.ok {
-        eprintln!(
+        diag(format!(
             "zug: could not apply window clip region ({}): {:?}",
             call.effect.detail, call.mode
-        );
+        ));
     }
     call.ok
 }
@@ -383,19 +690,77 @@ fn should_hide_on_focus_loss(
 }
 
 fn main() -> ExitCode {
+    // Console/log wiring first: the GUI subsystem owns no console, so every
+    // diagnostic below (including a lab-detect failure) has somewhere to go.
+    // `--lab` and `--console` attach the launching terminal; everything else
+    // is logged to `%LOCALAPPDATA%\Zug\zug.log` only.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let console_arg = cli_args.iter().any(|arg| arg == "--console");
+    let lab_arg = cli_args
+        .iter()
+        .any(|arg| arg == "--lab" || arg.starts_with("--lab="))
+        || std::env::var_os(zug_platform::LAB_ENV).is_some_and(|value| !value.is_empty());
+    let console_attached = if console_arg || lab_arg {
+        attach_console(console_arg)
+    } else {
+        false
+    };
+    CONSOLE_ATTACHED.store(console_attached, Ordering::Relaxed);
+
     let lab = match LabRuntime::detect() {
         Ok(lab) => lab.map(Arc::new),
         Err(err) => {
-            eprintln!("zug: {err}");
+            diag(format!("zug: {err}"));
             return ExitCode::from(2);
         }
     };
+    // A lab instance owns `%LOCALAPPDATA%\ZugLab\<name>` and its own
+    // transcript: it must never append to the production log (AGENTS.md §2.3).
+    if lab.is_none() {
+        init_log_file();
+    }
+
+    // CORE-16: one Zug per session. Taken before GPUI/window creation so a
+    // second launch can never open a second window, hotkey, tray icon or
+    // clipboard capture thread; it forwards instead and exits 0.
+    //
+    // Both handles are held for the whole process: dropping the lock would let
+    // a second instance boot, and dropping the server handle would detach the
+    // thread that answers forwarded launches.
+    let mut _instance_lock: Option<InstanceLock> = None;
+    let forward_request = Arc::new(AtomicBool::new(false));
+    // The forwarded-launch wake seam: signalled from the forward thread and
+    // awaited by the poll loop (see `collect_hotkey_wakes`).
+    let forward_notify = TriggerNotify::new();
+    let mut _forward_server: Option<std::thread::JoinHandle<()>> = None;
+    if lab.is_none() {
+        match acquire_instance(&cli_args, true) {
+            InstanceStart::Primary(lock) => {
+                // The primary serves every later launch: a forwarded `--show`
+                // sets the flag the poll loop below turns into a show.
+                let flag = Arc::clone(&forward_request);
+                let notify = forward_notify.clone();
+                _forward_server = Some(instance_lock::spawn_forward_server(
+                    instance_lock::pipe_name(),
+                    move |args| {
+                        if forwarded_request_shows(&args) {
+                            flag.store(true, Ordering::Relaxed);
+                            notify.signal();
+                        }
+                    },
+                ));
+                _instance_lock = Some(lock);
+            }
+            InstanceStart::Forwarded => return ExitCode::SUCCESS,
+            InstanceStart::Unlocked => {}
+        }
+    }
 
     // CORE-19: crash-at-start marker must bracket startup before GPUI/window creation.
     let rollback_guard = if lab.is_none() {
         let guard = update::RollbackGuard::with_default_path();
         if guard.begin_startup() {
-            eprintln!("zug: previous start crashed at start; update rollback check wanted");
+            diag("zug: previous start crashed at start; update rollback check wanted");
         }
         Some(guard)
     } else {
@@ -403,6 +768,7 @@ fn main() -> ExitCode {
     };
 
     let runner = lab.clone();
+    let forward_request = Arc::clone(&forward_request);
     Application::new()
         .with_assets(ZugAssets)
         .run(move |cx: &mut App| {
@@ -425,10 +791,10 @@ fn main() -> ExitCode {
 
             if let Some(lab) = runner.as_ref() {
                 if !lab.open_window(cx) {
-                    eprintln!(
+                    diag(format!(
                         "zug: lab instance {} could not open its window",
                         lab.instance().config().name
-                    );
+                    ));
                     std::process::exit(1);
                 }
                 // No `cx.activate(true)`: a lab window must never take focus.
@@ -455,6 +821,13 @@ fn main() -> ExitCode {
             let desktop_hooks = Arc::new(Mutex::new(DesktopHooks::start()));
             if let Ok(mut guard) = exec_ctx.lock() {
                 guard.desktop_hooks = Some(Arc::clone(&desktop_hooks));
+            }
+            // CORE-02: the Start-Menu replacement is a *setting*, not a
+            // given. Honour it on boot (it used to be reachable only after a
+            // toggle) — `set_start_menu` is idempotent, so the config re-read
+            // below can call it again without churning hooks.
+            if let Ok(mut hooks) = desktop_hooks.lock() {
+                hooks.set_start_menu(initial_config.app.replace_start_menu);
             }
             let hide_requested = Arc::new(AtomicBool::new(false));
             let quit_requested = Arc::new(AtomicBool::new(false));
@@ -542,6 +915,11 @@ fn main() -> ExitCode {
             // DESK-03: pin the 750x474 popup (see `place_and_resize` note).
             place_and_resize(hwnd, monitor_target, scale_pct, &mut placement_cache);
             let hotkey = AppHotkey::try_install_from_config(&initial_config);
+            // The chord actually installed; the config re-read below compares
+            // against this so an unchanged `hotkey =` line never churns the
+            // registration (and never re-opens a conflict). The poll loop owns
+            // the mutable copy.
+            let applied_hotkey_chord = initial_config.app.hotkey.clone();
             // Lab mode already returned; registration is dry-run gated inside
             // `zug_platform::hotkey::register_hotkey`.
             let alt_prtsc_hotkey =
@@ -565,7 +943,10 @@ fn main() -> ExitCode {
             // CORE-14: auto-show the taskbar while the launcher is open
             // (Raycast parity). Non-lab only — lab returns before this branch
             // and the controller's queries are dry-run-aware regardless.
-            let mut taskbar_controller = taskbar::TaskbarController::new(true);
+            // CORE-22: this is the user's `auto_show_taskbar`, not a
+            // hardcoded `true` — the setting was previously unreachable.
+            let mut taskbar_controller =
+                taskbar::TaskbarController::new(initial_config.app.auto_show_taskbar);
             let mut warm = window_lifecycle::PreWarmWindow::new(hwnd);
             // GPUI already drew one frame inside `open_window`, so the swapchain
             // is warm before the window is parked hidden.
@@ -576,25 +957,43 @@ fn main() -> ExitCode {
             // dry-run so no OS call is ever made while testing.
             let initial_show_tray = initial_config.app.show_in_system_tray;
             let mut tray_host = Some(TrayHost::start(initial_show_tray));
+            // The hover copy follows the live chord, not the compiled default.
+            if let Some(host) = tray_host.as_ref() {
+                host.set_tooltip(&tray_host::tooltip_for(&applied_hotkey_chord, false));
+            }
             // Grace clock for the Raycast-style focus-loss hide below.
             let mut last_shown_at = Instant::now();
             // Debounce clock so in-window Alt+Space close + global hotkey never re-open.
             let mut last_hide_at: Option<Instant> = None;
-            // Hotkey status: Conflict/Failed must not strand the user
-            // without a window, so they force an immediate show below.
-            let hotkey_conflict: Option<String> = match hotkey.status() {
-                HotkeyStatus::Conflict(detail) => Some(format!(
-                    "zug: launcher hotkey conflict ({detail}) — showing launcher"
-                )),
-                HotkeyStatus::Failed(msg) => Some(format!(
-                    "zug: launcher hotkey failed ({msg}) — showing launcher"
-                )),
-                _ => None,
-            };
-            if let Some(message) = &hotkey_conflict {
-                eprintln!("{message}");
+            // CORE-01: a boot hotkey conflict must not steal focus.
+            //
+            // This used to force-show the launcher, which popped a window on
+            // top of whatever the user was doing at every logon. Now the
+            // conflict is logged and (for a real tray icon) announced once via
+            // a balloon; `--show` still shows, because the user asked for it.
+            let hotkey_conflict = matches!(hotkey.status(), HotkeyStatus::Conflict(_));
+            match hotkey.status() {
+                HotkeyStatus::Conflict(detail) => {
+                    diag(format!("zug: launcher hotkey conflict ({detail})"))
+                }
+                HotkeyStatus::Failed(msg) => diag(format!("zug: launcher hotkey failed ({msg})")),
+                _ => {}
             }
-            let show_immediately = show_requested || hotkey_conflict.is_some();
+            if hotkey_conflict && !show_requested {
+                // The balloon rides the tray icon. With the icon switched off
+                // there is nowhere to put it, so the conflict stays in the log
+                // rather than forcing an icon the user turned off.
+                match tray_host.as_ref() {
+                    Some(host) if host.is_visible() => {
+                        host.show_balloon(
+                            HOTKEY_CONFLICT_BALLOON_TITLE,
+                            HOTKEY_CONFLICT_BALLOON_BODY,
+                        );
+                    }
+                    _ => diag("zug: hotkey conflict notice skipped (tray icon hidden)"),
+                }
+            }
+            let show_immediately = show_requested;
             if show_immediately {
                 desktop_state.open();
                 place_and_resize(hwnd, monitor_target, scale_pct, &mut placement_cache);
@@ -602,15 +1001,15 @@ fn main() -> ExitCode {
                 // so the paste target is read after the show.
                 let _ = warm.toggle();
                 sync_paste_target(&warm, &exec_ctx);
-                // The boot `--show` / hotkey-conflict path is a show like any
-                // other: pin topmost after the frame is up, or the launcher
-                // can be covered by the window that activated last.
+                // The boot `--show` path is a show like any other: pin topmost
+                // after the frame is up, or the launcher can be covered by the
+                // window that activated last.
                 let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
                 if !topmost.ok {
-                    eprintln!(
+                    diag(format!(
                         "zug: could not keep launcher topmost: {}",
                         topmost.effect.detail
-                    );
+                    ));
                 }
                 let _ = taskbar_controller.on_launcher_open();
                 let _ = handle.update(cx, |view, window, cx| {
@@ -619,7 +1018,9 @@ fn main() -> ExitCode {
                     cx.notify();
                 });
             } else {
-                eprintln!("zug: ready (Alt+Space to toggle)");
+                // Boot diagnostics go to the rolling log, never to a console
+                // window (see the `windows_subsystem` note at the top).
+                diag("zug: ready (Alt+Space to toggle)");
             }
             // Kept alive by the App registry; held here across the poll loop so
             // the handle outlives every toggle.
@@ -636,28 +1037,12 @@ fn main() -> ExitCode {
             // launcher reacts to a press instead of to the next tick.
             // Sources without a notifier (tray, the bare-Win tap hook) stay on
             // the housekeeping interval inside `wait_for_tick`.
-            let mut hotkey_wakes: Vec<TriggerNotify> = Vec::new();
-            if let Some(notify) = hotkey.notify() {
-                hotkey_wakes.push(notify);
-            }
-            if let Some(handle) = alt_prtsc_hotkey.as_ref() {
-                hotkey_wakes.push(handle.notify());
-            }
-            // DESK-04B: Win+V, hold-to-show and double-tap signal this token
-            // from their own hook threads, and each registered tap chord
-            // carries a platform notifier of its own. Without these a hidden
-            // launcher waited up to one housekeeping tick (100 ms) before
-            // even looking at the trigger.
-            let mut stable_wake_count = hotkey_wakes.len();
-            if let Ok(hooks) = desktop_hooks.lock() {
-                hotkey_wakes.push(hooks.notify());
-                // Entries before this point are stable for the whole run; the
-                // tap-chord entries after it are re-collected whenever the
-                // config reloads (a chord added at runtime must wake the loop
-                // too, not just the chords that existed at boot).
-                stable_wake_count = hotkey_wakes.len();
-                hotkey_wakes.extend(hooks.tap_hotkey_notifiers());
-            }
+            let (hotkey_wakes, stable_wake_count) = collect_hotkey_wakes(
+                &forward_notify,
+                &hotkey,
+                alt_prtsc_hotkey.as_ref(),
+                &desktop_hooks,
+            );
             cx.spawn(move |cx: &mut AsyncApp| {
                 // Clone the async context so the future owns it ('static).
                 // `mut` is needed for `handle.update(&mut cx, …)` focus calls.
@@ -666,6 +1051,13 @@ fn main() -> ExitCode {
                 // landing pre-clip) plus the CORE-04/CORE-22 placement pair,
                 // refreshed whenever the config reloads.
                 let mut compact_mode = initial_config.app.compact_mode;
+                // CORE-01: the launcher hotkey and its wake seam are rebuilt
+                // when `config.toml`'s `hotkey =` line changes (a rebind used
+                // to require a restart).
+                let mut hotkey = hotkey;
+                let mut hotkey_wakes = hotkey_wakes;
+                let mut stable_wake_count = stable_wake_count;
+                let mut applied_hotkey_chord = applied_hotkey_chord;
                 // SRCH-07: when the per-command hotkeys were last checked
                 // against `config.toml` (only re-parses when mtime changes).
                 //
@@ -707,6 +1099,11 @@ fn main() -> ExitCode {
                             &cx,
                         )
                         .await;
+                        // CORE-16: a second launch forwarded `--show`. The
+                        // handler only set a flag (it runs on the forward
+                        // thread), so the show itself happens here, on the
+                        // poll thread that owns the Win32 window.
+                        let forwarded_show = forward_request.swap(false, Ordering::Relaxed);
                         if game_monitor.take_foreground_event() {
                             game_monitor.poll();
                         }
@@ -719,9 +1116,9 @@ fn main() -> ExitCode {
                             if let Ok(guard) = exec_ctx.lock() {
                                 let detached = guard.shutdown_pastes();
                                 if detached > 0 {
-                                    eprintln!(
+                                    diag(format!(
                                         "zug: {detached} paste worker(s) still running at quit"
-                                    );
+                                    ));
                                 }
                             }
                             let _ = cx.update(|cx| cx.quit());
@@ -757,6 +1154,13 @@ fn main() -> ExitCode {
                                 });
                                 if let (Some(host), Ok(paused)) = (tray_host.as_ref(), paused) {
                                     host.set_paused(paused);
+                                    // Label, checkmark and tooltip all follow
+                                    // the paused flag, so the tray never claims
+                                    // hotkeys are live while they are muted.
+                                    host.set_tooltip(&tray_host::tooltip_for(
+                                        &applied_hotkey_chord,
+                                        paused,
+                                    ));
                                 }
                             }
                             Some(TrayAction::Open) => event = Some(LauncherEvent::TrayOpen),
@@ -766,7 +1170,13 @@ fn main() -> ExitCode {
                             Some(TrayAction::Settings) => {
                                 event = Some(LauncherEvent::TraySettings);
                             }
+                            Some(TrayAction::CheckForUpdates) => {
+                                event = Some(LauncherEvent::TrayCheckForUpdates);
+                            }
                             None => {}
+                        }
+                        if forwarded_show && event.is_none() {
+                            event = Some(LauncherEvent::ForwardedShow);
                         }
                         // A queued `Alt+Space` must not steal the tick the tray
                         // just claimed: `TraySettings` / `TrayAiChat` have to
@@ -774,8 +1184,11 @@ fn main() -> ExitCode {
                         // a stale toggle eats it. The trigger is dropped for
                         // this tick only (the next poll picks up a fresh one).
                         let tray_won_the_tick = event.is_some();
-                        let manual_paused =
-                            || exec_ctx.lock().is_ok_and(|guard| guard.game_mode_paused);
+                        // "Pause Hotkeys" (tray) mutes every trigger that comes
+                        // from the system: the launcher chord, Alt+PrintScreen,
+                        // the bare-Win tap, Win+V and per-command chords. Tray
+                        // clicks stay live — they are the user's own hands.
+                        let paused = exec_ctx.lock().is_ok_and(|guard| guard.game_mode_paused);
                         // One trigger per tick, in priority order: the
                         // launcher hotkey (CORE-01), a bare Win tap
                         // (CORE-02), Win+V (CLIP-12), then a
@@ -787,8 +1200,10 @@ fn main() -> ExitCode {
                         // so it is only ever taken after that show.
                         let mut hold_released = false;
                         if !tray_won_the_tick
+                            // Drained even while paused: a trigger queued
+                            // during a pause must not fire on resume.
                             && hotkey.try_recv().is_some()
-                            && !manual_paused()
+                            && !paused
                             && !game_monitor.should_pause_hotkey(true)
                         {
                             let debounced_reopen = !warm.state().is_visible()
@@ -802,25 +1217,33 @@ fn main() -> ExitCode {
                             && alt_prtsc_hotkey
                                 .as_ref()
                                 .is_some_and(|h| h.try_recv().is_ok())
-                            && !manual_paused()
+                            && !paused
                         {
                             event = Some(LauncherEvent::AltPrintScreen);
                         }
                         if !tray_won_the_tick && event.is_none() {
                             if let Ok(hooks) = desktop_hooks.lock() {
-                                if hooks.poll_start_menu_tap() {
-                                    event = Some(LauncherEvent::Toggle);
-                                } else if hooks.poll_winv() {
-                                    event = Some(LauncherEvent::OpenClipboardHistory);
-                                } else {
-                                    match hooks.poll_command_hotkey() {
-                                        Some(CommandHotkeyTrigger::Show(command_id)) => {
-                                            event = Some(LauncherEvent::RunCommand(command_id));
+                                // All three sources are drained whatever the
+                                // pause state; the pause only decides whether
+                                // the drained trigger acts.
+                                let tapped = hooks.poll_start_menu_tap();
+                                let winv = hooks.poll_winv();
+                                let command = hooks.poll_command_hotkey();
+                                if !paused {
+                                    if tapped {
+                                        event = Some(LauncherEvent::Toggle);
+                                    } else if winv {
+                                        event = Some(LauncherEvent::OpenClipboardHistory);
+                                    } else {
+                                        match command {
+                                            Some(CommandHotkeyTrigger::Show(command_id)) => {
+                                                event = Some(LauncherEvent::RunCommand(command_id));
+                                            }
+                                            Some(CommandHotkeyTrigger::Hide(_)) => {
+                                                hold_released = true;
+                                            }
+                                            None => {}
                                         }
-                                        Some(CommandHotkeyTrigger::Hide(_)) => {
-                                            hold_released = true;
-                                        }
-                                        None => {}
                                     }
                                 }
                             }
@@ -846,6 +1269,45 @@ fn main() -> ExitCode {
                                 last_config_mtime = mtime;
                                 if let Ok(snapshot) = hotkey_config.reload() {
                                     apply_command_hotkeys(&desktop_hooks, &snapshot);
+                                    // CORE-02: the Start-Menu replacement follows
+                                    // the setting on reload, not just at boot.
+                                    if let Ok(mut hooks) = desktop_hooks.lock() {
+                                        hooks.set_start_menu(snapshot.app.replace_start_menu);
+                                    }
+                                    // CORE-01: a `hotkey =` edit rebinds the
+                                    // launcher chord live. Re-registering is
+                                    // only worth it when the chord changed;
+                                    // the old handle is dropped (unregistered)
+                                    // by the assignment itself.
+                                    if snapshot.app.hotkey != applied_hotkey_chord {
+                                        applied_hotkey_chord = snapshot.app.hotkey.clone();
+                                        hotkey = AppHotkey::try_install_from_config(&snapshot);
+                                        match hotkey.status() {
+                                            HotkeyStatus::Conflict(detail) => diag(format!(
+                                                "zug: rebind `{}` conflicts ({detail})",
+                                                applied_hotkey_chord
+                                            )),
+                                            HotkeyStatus::Failed(msg) => diag(format!(
+                                                "zug: rebind `{}` failed ({msg})",
+                                                applied_hotkey_chord
+                                            )),
+                                            _ => diag(format!(
+                                                "zug: launcher hotkey rebound to `{}`",
+                                                applied_hotkey_chord
+                                            )),
+                                        }
+                                        // The wake seam follows the live
+                                        // handles, or the old notifier would
+                                        // keep waking a removed hotkey.
+                                        let (wakes, stable) = collect_hotkey_wakes(
+                                            &forward_notify,
+                                            &hotkey,
+                                            alt_prtsc_hotkey.as_ref(),
+                                            &desktop_hooks,
+                                        );
+                                        hotkey_wakes = wakes;
+                                        stable_wake_count = stable;
+                                    }
                                     // The tap-chord wakes follow the handles
                                     // `set_command_hotkeys` just (re)registered:
                                     // truncating to the stable prefix and
@@ -859,7 +1321,19 @@ fn main() -> ExitCode {
                                         root_files_enabled(&hotkey_config, include_root_files);
                                     if let Some(host) = tray_host.as_ref() {
                                         host.set_visible(snapshot.app.show_in_system_tray);
+                                        // Hotkey and pause state both feed the
+                                        // hover copy, so refresh it here too.
+                                        let paused = exec_ctx
+                                            .lock()
+                                            .is_ok_and(|guard| guard.game_mode_paused);
+                                        host.set_tooltip(&tray_host::tooltip_for(
+                                            &applied_hotkey_chord,
+                                            paused,
+                                        ));
                                     }
+                                    // CORE-14 / CORE-22: the taskbar reveal
+                                    // follows `auto_show_taskbar` live.
+                                    taskbar_controller.set_enabled(snapshot.app.auto_show_taskbar);
                                     // A `theme` edit switches the palette live;
                                     // `reduce_motion` re-arms the animation gate
                                     // (the Windows flag is re-queried with it).
@@ -961,19 +1435,25 @@ fn main() -> ExitCode {
                                     sync_paste_target(&warm, &exec_ctx);
                                     let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
                                     if !topmost.ok {
-                                        eprintln!(
+                                        diag(format!(
                                             "zug: could not keep launcher topmost: {}",
                                             topmost.effect.detail
-                                        );
+                                        ));
                                     }
                                     let _ = taskbar_controller.on_launcher_open();
                                     last_shown_at = Instant::now();
                                 }
-                                let is_tray_show = matches!(
+                                // Shows that come from outside the launcher
+                                // (tray, a forwarded second launch) need the
+                                // post-show topmost pin and a fresh grace
+                                // clock, exactly like a hotkey show.
+                                let external_show = matches!(
                                     &event,
                                     LauncherEvent::TrayOpen
                                         | LauncherEvent::TrayAiChat
                                         | LauncherEvent::TraySettings
+                                        | LauncherEvent::TrayCheckForUpdates
+                                        | LauncherEvent::ForwardedShow
                                 );
                                 // The view owns the routing: a Toggle
                                 // always lands on root search, Win+V on
@@ -984,7 +1464,9 @@ fn main() -> ExitCode {
                                 // directly on their surface.
                                 let _ = handle.update(&mut cx, move |view, window, cx| {
                                     let keep_visible = match event {
-                                        LauncherEvent::Toggle | LauncherEvent::TrayOpen => {
+                                        LauncherEvent::Toggle
+                                        | LauncherEvent::TrayOpen
+                                        | LauncherEvent::ForwardedShow => {
                                             view.enter_root();
                                             true
                                         }
@@ -1004,6 +1486,15 @@ fn main() -> ExitCode {
                                             view.open_settings();
                                             true
                                         }
+                                        LauncherEvent::TrayCheckForUpdates => {
+                                            // Same command the palette row runs,
+                                            // so the toast/relaunch behaviour
+                                            // is identical either way.
+                                            view.dispatch_command_hotkey(
+                                                CHECK_UPDATES_COMMAND_ID,
+                                                cx,
+                                            )
+                                        }
                                         LauncherEvent::OpenClipboardHistory => {
                                             view.open_clipboard_history();
                                             true
@@ -1018,13 +1509,13 @@ fn main() -> ExitCode {
                                     }
                                     cx.notify();
                                 });
-                                if is_tray_show {
+                                if external_show {
                                     let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
                                     if !topmost.ok {
-                                        eprintln!(
+                                        diag(format!(
                                             "zug: could not keep launcher topmost: {}",
                                             topmost.effect.detail
-                                        );
+                                        ));
                                     }
                                     last_shown_at = Instant::now();
                                 }
@@ -1097,10 +1588,10 @@ fn main() -> ExitCode {
                                 let _ = warm.toggle();
                                 let topmost = zug_platform::window_lifecycle::set_topmost(hwnd);
                                 if !topmost.ok {
-                                    eprintln!(
+                                    diag(format!(
                                         "zug: could not keep launcher topmost: {}",
                                         topmost.effect.detail
-                                    );
+                                    ));
                                 }
                                 last_shown_at = Instant::now();
                                 let _ = handle.update(&mut cx, move |view, window, cx| {
@@ -1164,6 +1655,112 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_rotates_exactly_at_the_256_kib_cap() {
+        // A line that still fits is appended to the current file...
+        assert!(!should_rotate(0, 1024, LOG_MAX_BYTES));
+        assert!(!should_rotate(LOG_MAX_BYTES - 1024, 1024, LOG_MAX_BYTES));
+        // ...one byte past it rolls to `zug.log.1` first.
+        assert!(should_rotate(LOG_MAX_BYTES - 1024, 1025, LOG_MAX_BYTES));
+        assert!(should_rotate(LOG_MAX_BYTES, 1, LOG_MAX_BYTES));
+        // A file already over the cap (hand-edited, older build) rotates.
+        assert!(should_rotate(LOG_MAX_BYTES * 4, 1, LOG_MAX_BYTES));
+        assert_eq!(LOG_MAX_BYTES, 256 * 1024);
+    }
+
+    #[test]
+    fn append_log_rolls_the_file_over_the_cap() {
+        // Real filesystem round trip through the same code path `diag` uses.
+        let dir = std::env::temp_dir().join(format!("zug-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(LOG_FILE_NAME);
+        {
+            let mut guard = LOG_FILE.lock().expect("log path lock");
+            *guard = Some(path.clone());
+        }
+        // A file already at the cap must roll before the first new line.
+        let filler = vec![b'x'; LOG_MAX_BYTES as usize];
+        std::fs::write(&path, &filler).expect("seed log");
+        append_log("zug: ready (Alt+Space to toggle)");
+
+        let current = std::fs::read_to_string(&path).expect("rotated log");
+        assert!(current.contains("zug: ready (Alt+Space to toggle)"));
+        assert!(current.len() < 200, "fresh log holds only the new line");
+        let rotated = std::fs::metadata(dir.join(LOG_ROTATED_NAME)).expect("zug.log.1");
+        assert_eq!(rotated.len(), LOG_MAX_BYTES);
+
+        // Appending under the cap keeps everything in one file.
+        append_log("zug: second line");
+        let current = std::fs::read_to_string(&path).expect("appended log");
+        assert_eq!(current.matches("zug: ready").count(), 1);
+        assert_eq!(current.matches("zug: second line").count(), 1);
+
+        {
+            let mut guard = LOG_FILE.lock().expect("log path lock");
+            *guard = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_lives_in_the_local_app_data_profile() {
+        let path = log_path().expect("a writable log path is always resolvable");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(LOG_FILE_NAME)
+        );
+        assert_eq!(
+            path.parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|dir| dir.to_str()),
+            Some("Zug")
+        );
+        assert_eq!(LOG_ROTATED_NAME, "zug.log.1");
+    }
+
+    #[test]
+    fn second_launch_forwards_show_and_drops_local_flags() {
+        let none: Vec<String> = Vec::new();
+        // A plain second launch means "show me Zug".
+        assert_eq!(forwarded_args(&none), vec!["--show".to_owned()]);
+        // `--console` is this process's debugging flag, never forwarded.
+        assert_eq!(
+            forwarded_args(&["--console".to_owned()]),
+            vec!["--show".to_owned()]
+        );
+        // Real arguments ride the pipe unchanged.
+        let deeplink = vec![
+            "--deeplink".to_owned(),
+            "zug://ai?prompt=hi".to_owned(),
+            "--console".to_owned(),
+        ];
+        assert_eq!(
+            forwarded_args(&deeplink),
+            vec!["--deeplink".to_owned(), "zug://ai?prompt=hi".to_owned()]
+        );
+        // An explicit `--show` is preserved, never duplicated.
+        let show = vec!["--show".to_owned()];
+        assert_eq!(forwarded_args(&show), show);
+    }
+
+    #[test]
+    fn forwarded_launches_show_unless_explicitly_told_not_to() {
+        let strings = |args: &[&str]| args.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(forwarded_request_shows(&strings(&["--show"])));
+        assert!(forwarded_request_shows(&strings(&[])));
+        assert!(forwarded_request_shows(&strings(&[
+            "--deeplink",
+            "zug://open"
+        ])));
+        assert!(!forwarded_request_shows(&strings(&["--no-show"])));
+        assert!(!forwarded_request_shows(&strings(&[
+            "--deeplink",
+            "zug://open",
+            "--no-show"
+        ])));
+    }
 
     #[test]
     fn hide_toggle_debounce_stays_short_enough_for_fast_taps() {

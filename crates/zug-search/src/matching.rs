@@ -77,25 +77,61 @@ pub fn acronym(title: &str) -> String {
     out
 }
 
+/// Longest input [`edit_distance`] handles without a heap allocation, in
+/// bytes (`char` count can never exceed it, so this also bounds the stack
+/// char buffers).
+///
+/// Typo candidates are single words, so every real call fits; longer input
+/// falls back to the `Vec` path, which computes the identical result.
+const EDIT_DISTANCE_STACK_CHARS: usize = 32;
+
 /// Levenshtein edit distance between two short words (typo counting).
+///
+/// Inputs up to [`EDIT_DISTANCE_STACK_CHARS`] bytes are compared on fixed
+/// stack buffers (zero allocations per call - this runs for every candidate
+/// word on every keystroke); longer inputs use the heap path.
 pub fn edit_distance(a: &str, b: &str) -> usize {
+    if a.len() <= EDIT_DISTANCE_STACK_CHARS && b.len() <= EDIT_DISTANCE_STACK_CHARS {
+        let mut a_chars = ['\0'; EDIT_DISTANCE_STACK_CHARS];
+        let mut b_chars = ['\0'; EDIT_DISTANCE_STACK_CHARS];
+        let a_len = copy_chars(a, &mut a_chars);
+        let b_len = copy_chars(b, &mut b_chars);
+        let mut prev = [0_usize; EDIT_DISTANCE_STACK_CHARS + 1];
+        let mut cur = [0_usize; EDIT_DISTANCE_STACK_CHARS + 1];
+        return edit_distance_rows(&a_chars[..a_len], &b_chars[..b_len], &mut prev, &mut cur);
+    }
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    if a.is_empty() {
-        return b.len();
+    let mut prev: Vec<usize> = vec![0; b.len() + 1];
+    let mut cur: Vec<usize> = vec![0; b.len() + 1];
+    edit_distance_rows(&a, &b, &mut prev, &mut cur)
+}
+
+/// Copies `text` into `buf`, returning how many chars were written.
+fn copy_chars(text: &str, buf: &mut [char]) -> usize {
+    let mut len = 0;
+    for (slot, ch) in buf.iter_mut().zip(text.chars()) {
+        *slot = ch;
+        len += 1;
     }
-    if b.is_empty() {
-        return a.len();
+    len
+}
+
+/// Levenshtein DP over two char slices, using caller-provided rows (each at
+/// least `b.len() + 1` long) so the short-string path stays on the stack.
+fn edit_distance_rows(a: &[char], b: &[char], prev: &mut [usize], cur: &mut [usize]) -> usize {
+    debug_assert!(prev.len() > b.len() && cur.len() > b.len());
+    for (j, slot) in prev.iter_mut().take(b.len() + 1).enumerate() {
+        *slot = j;
     }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0; b.len() + 1];
     for (i, ca) in a.iter().enumerate() {
         cur[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
             cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        // Rows are equal length by construction, so this is a plain swap.
+        prev.swap_with_slice(cur);
     }
     prev[b.len()]
 }
@@ -133,8 +169,11 @@ pub fn max_typos_for_len(len: usize, sensitivity: Sensitivity) -> u16 {
 /// `trash` answers to `recycle bin` and `wifi` to `wi-fi`. Fixture keywords
 /// already carry most of these terms, so this is a belt-and-braces layer
 /// that never subtracts matches.
+///
+/// The synonym group is matched before anything is allocated: a token with
+/// no group returns its single-element vector immediately, and a token with
+/// one allocates exactly `group.len() + 1` slots instead of growing.
 pub fn expand_token(token: &str) -> Vec<String> {
-    let mut out = vec![token.to_owned()];
     let group: &[&str] = match token {
         "shutdown" => &["power off", "shut down"],
         "trash" => &["recycle bin"],
@@ -146,29 +185,52 @@ pub fn expand_token(token: &str) -> Vec<String> {
         "screenshot" => &["snip"],
         "dark" => &["dark mode", "theme"],
         "theme" => &["dark mode"],
-        _ => &[],
+        _ => return vec![token.to_owned()],
     };
-    for alt in group {
-        out.push((*alt).to_owned());
-    }
+    let mut out = Vec::with_capacity(group.len() + 1);
+    out.push(token.to_owned());
+    out.extend(group.iter().map(|alt| (*alt).to_owned()));
     out
 }
 
+/// Directory segments that mark build/vendor/cache trees (context penalty),
+/// matched as `\name\` anywhere in the path.
+const VENDOR_SEGMENTS: [&str; 8] = [
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    "obj",
+    "packages",
+    "appcache",
+];
+
 /// Path segments that mark build/vendor/cache directories (context penalty).
+///
+/// Zero allocation: it scans the path bytes for a `\`, then compares the
+/// following segment ASCII-case-insensitively (byte-wise, so multibyte
+/// paths are never sliced mid-char). Same semantics as lowercasing the path
+/// and searching for `\target\`, `\node_modules\`, ... - but the hot path
+/// calls it once per file row per keystroke, so it must not build a
+/// `String`.
 pub fn is_vendor_path(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    [
-        "\\target\\",
-        "\\node_modules\\",
-        "\\.git\\",
-        "\\dist\\",
-        "\\build\\",
-        "\\obj\\",
-        "\\packages\\",
-        "\\appcache\\",
-    ]
-    .iter()
-    .any(|segment| path.contains(segment))
+    let bytes = path.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\\' {
+            continue;
+        }
+        let rest = &bytes[index + 1..];
+        for segment in VENDOR_SEGMENTS {
+            if rest.len() > segment.len()
+                && rest[segment.len()] == b'\\'
+                && rest[..segment.len()].eq_ignore_ascii_case(segment.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// How well one token matches one field.
@@ -468,6 +530,65 @@ mod tests {
         assert!(is_vendor_path(r"C:\x\target\release\a.h"));
         assert!(is_vendor_path(r"C:\x\node_modules\a.js"));
         assert!(!is_vendor_path(r"C:\Users\dev\Documents\notes.md"));
+    }
+
+    #[test]
+    fn vendor_paths_are_case_insensitive_and_boundary_exact() {
+        // Case-insensitive, like the old lowercase-then-`contains` test.
+        assert!(is_vendor_path(r"C:\X\TARGET\Release\a.h"));
+        assert!(is_vendor_path(r"C:\X\Node_Modules\a.js"));
+        assert!(is_vendor_path(r"C:\X\.GIT\objects\a"));
+        assert!(is_vendor_path(r"C:\Users\dev\AppData\Local\AppCache\a.dat"));
+        // A whole directory component is required: a bare leading segment or
+        // a longer name that merely starts with a vendor word never matched.
+        assert!(!is_vendor_path(r"target\release\a.h"));
+        assert!(!is_vendor_path(r"C:\x\targets\a.h"));
+        assert!(!is_vendor_path(r"C:\x\mytarget\a.h"));
+        // Byte-wise comparison never slices a multibyte path mid-char.
+        assert!(is_vendor_path(r"C:\Ünïcode\dist\－\a.js"));
+        assert!(!is_vendor_path(r"C:\Ünïcode\ päth\Übergrößen\a.js"));
+    }
+
+    #[test]
+    fn expand_token_returns_the_bare_token_without_a_group() {
+        assert_eq!(expand_token("teams"), ["teams".to_owned()]);
+        assert_eq!(expand_token(""), [String::new()]);
+        assert_eq!(expand_token("wifi"), ["wifi", "wi-fi", "wireless"]);
+        assert_eq!(
+            expand_token("shutdown"),
+            ["shutdown", "power off", "shut down"]
+        );
+        // Groups never duplicate the token at the front.
+        assert_eq!(expand_token("screenshot"), ["screenshot", "snip"]);
+    }
+
+    #[test]
+    fn edit_distance_stack_and_heap_paths_agree() {
+        // Stack path (<= 32 bytes).
+        assert_eq!(edit_distance("teams", "tems"), 1);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("", ""), 0);
+        let longest = "a".repeat(EDIT_DISTANCE_STACK_CHARS);
+        assert_eq!(edit_distance(&longest, &longest), 0);
+        assert_eq!(
+            edit_distance(&longest, &"a".repeat(EDIT_DISTANCE_STACK_CHARS - 1)),
+            1
+        );
+        // Counted in chars, not bytes.
+        assert_eq!(edit_distance("café", "cafe"), 1);
+        // One byte past the stack buffer takes the heap path and must agree:
+        // an identical prefix cancels out of the distance.
+        let pad = "x".repeat(EDIT_DISTANCE_STACK_CHARS);
+        assert_eq!(
+            edit_distance(&format!("{pad}teams"), &format!("{pad}tems")),
+            1
+        );
+        assert_eq!(
+            edit_distance(&format!("{pad}extensions"), &format!("{pad}sleep")),
+            edit_distance("extensions", "sleep")
+        );
     }
 
     #[test]

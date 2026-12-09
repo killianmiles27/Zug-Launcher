@@ -12,11 +12,28 @@
 //! [`zug_platform::skip_if_dry_run`], so lab mode (always dry-run) records
 //! the intended calls and performs zero live network or restart work.
 //!
-//! [`check_github_release`] / [`download_and_launch_update`] are the second,
-//! dependency-free path (the pattern Kotoba's updater uses): one GET of
-//! `releases/latest`, strict version + URL + asset validation, then a hidden
-//! PowerShell helper that swaps `zug.exe` in place and relaunches it once this
-//! process has exited. Both entry points are dry-run gated the same way.
+//! [`check_github_release`] / [`prepare_update`] / [`launch_update_helper`] are
+//! the second, dependency-free path (the pattern Kotoba's updater uses): one
+//! GET of `releases/latest`, strict version + URL + asset validation, then the
+//! asset download with an optional SHA-256 check against the release's
+//! `SHA256SUMS.txt` ([`prepare_update`]), and finally a hidden PowerShell
+//! helper that makes a `zug.exe.bak` backup, swaps `zug.exe` in place and
+//! relaunches it once this process exits ([`launch_update_helper`]). Every
+//! entry point is dry-run gated the same way.
+//!
+//! Two rules keep a self-update from making things worse:
+//!
+//! * **Install-kind aware.** Only a per-user install (under
+//!   `%LOCALAPPDATA%\Programs\Zug`, which `zug-setup` creates) may run
+//!   `Zug-Setup-*.exe`; a portable copy takes the portable `.zip` or the bare
+//!   `zug.exe`, because the Setup would install a *second* copy under AppData
+//!   and leave the portable folder stale ([`InstallKind`],
+//!   [`select_windows_asset_for`]). A release with no installable Windows
+//!   asset is never staged ([`GithubUpdateInfo::installable`]).
+//! * **Never strand the user.** The swap helper is wrapped in `try`/`catch`:
+//!   it calls `Unblock-File` (Mark-of-the-Web), keeps a `zug.exe.bak` backup,
+//!   and on any failure restores the backup and relaunches whatever binary is
+//!   left, so a half-applied update always ends with a running Zug.
 
 use std::path::{Path, PathBuf};
 
@@ -483,6 +500,23 @@ const UPDATE_DOWNLOAD_HOSTS: [&str; 3] = [
 /// Subdirectory of `%TEMP%` the downloaded asset lands in.
 const UPDATE_TEMP_DIR: &str = "zug-updates";
 
+/// Checksum manifest a release may publish next to its assets.
+///
+/// `scripts/build-release.ps1` writes it as `sha256sum` output
+/// (`<64 hex>  <asset name>`); [`prepare_update`] verifies the download
+/// against it whenever the release ships one.
+pub const SHA256SUMS_ASSET: &str = "SHA256SUMS.txt";
+
+/// Suffix of the in-place swap's undo file (`zug.exe` → `zug.exe.bak`).
+const UPDATE_BACKUP_SUFFIX: &str = ".bak";
+
+/// Log the hidden swap helper appends its failure reason to, next to the
+/// downloaded asset (`%TEMP%\zug-updates\update.log`).
+const UPDATE_LOG_NAME: &str = "update.log";
+
+/// Directory name `zug-setup` installs into under `%LOCALAPPDATA%`.
+const PER_USER_INSTALL_DIRS: [&str; 2] = ["Programs", "Zug"];
+
 /// Milliseconds the swap helper waits for `zug.exe` to release its image
 /// before it replaces the binary.
 #[cfg(any(windows, test))]
@@ -511,11 +545,28 @@ pub struct GithubUpdateInfo {
     pub download_url: Option<String>,
     /// File name of the selected Windows asset.
     pub asset_name: Option<String>,
+    /// Allow-listed URL of the release's `SHA256SUMS.txt`, when it publishes
+    /// one. [`prepare_update`] verifies the download against it.
+    pub checksums_url: Option<String>,
     /// RFC-3339 publish timestamp, when the release has one.
     pub published_at: Option<String>,
 }
 
 impl GithubUpdateInfo {
+    /// Whether this release can actually be installed in place: a newer stable
+    /// version **and** a Windows asset the updater knows how to apply.
+    ///
+    /// Callers must never stage a release that fails this, or the next press
+    /// can only fail in [`prepare_update`] ("invalid update download URL").
+    pub fn installable(&self) -> bool {
+        self.update_available
+            && self
+                .asset_name
+                .as_deref()
+                .is_some_and(|name| WindowsAssetKind::of(name).is_some())
+            && self.download_url.as_deref().is_some_and(valid_download_url)
+    }
+
     /// The "nothing to install" answer a dry-run check returns: current
     /// version only, no download URL, no network.
     pub fn dry_run_current() -> Self {
@@ -563,6 +614,93 @@ impl WindowsAssetKind {
         }
         None
     }
+}
+
+/// How the running copy of Zug was installed, which decides what a
+/// self-update may run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallKind {
+    /// Installed per-user by `zug-setup` under `%LOCALAPPDATA%\Programs\Zug`:
+    /// the silent installer (`/S`) is the right payload and it relaunches Zug
+    /// itself.
+    #[default]
+    PerUser,
+    /// A portable copy (an extracted `Zug-*-portable.zip`, a `cargo build`
+    /// output, a dev tree): only the portable archive or a bare `zug.exe` may
+    /// replace it. Running `Zug-Setup-*.exe` would install a second copy under
+    /// AppData and leave this folder running the old build forever.
+    Portable,
+}
+
+impl InstallKind {
+    /// Detects the install kind of the running executable.
+    pub fn detect() -> Self {
+        Self::classify(
+            &std::env::current_exe().unwrap_or_default(),
+            local_appdata().as_deref(),
+        )
+    }
+
+    /// Classifies `exe` against the per-user install directory derived from
+    /// `local_appdata` (`%LOCALAPPDATA%`), case-insensitively (Windows paths).
+    ///
+    /// Pure, so the rule is unit-testable: without `%LOCALAPPDATA%`, or when
+    /// `exe` lives anywhere else, the copy counts as portable.
+    pub fn classify(exe: &Path, local_appdata: Option<&Path>) -> Self {
+        let Some(base) = local_appdata else {
+            return Self::Portable;
+        };
+        let install_dir = PER_USER_INSTALL_DIRS
+            .iter()
+            .fold(base.to_path_buf(), |path, part| path.join(part));
+        if path_starts_with_ignore_case(exe, &install_dir) {
+            Self::PerUser
+        } else {
+            Self::Portable
+        }
+    }
+
+    /// Asset preference for this install kind, most preferred first.
+    fn asset_preference(&self) -> &'static [WindowsAssetKind] {
+        match self {
+            // The silent installer owns the install, the shortcut and the
+            // relaunch, so it wins for a real install.
+            Self::PerUser => &[
+                WindowsAssetKind::Installer,
+                WindowsAssetKind::PortableZip,
+                WindowsAssetKind::RawExe,
+            ],
+            // A portable copy must stay portable: never the Setup.exe.
+            Self::Portable => &[WindowsAssetKind::PortableZip, WindowsAssetKind::RawExe],
+        }
+    }
+}
+
+/// `%LOCALAPPDATA%`, when the environment provides one.
+fn local_appdata() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether `path` starts with `prefix`, comparing each component
+/// ASCII-case-insensitively (the way NTFS resolves `C:\Users` vs `c:\users`).
+///
+/// `path` must be **strictly inside** `prefix`: the install directory itself is
+/// not a binary of that install.
+fn path_starts_with_ignore_case(path: &Path, prefix: &Path) -> bool {
+    let mut path_parts = path.components();
+    for prefix_part in prefix.components() {
+        match path_parts.next() {
+            Some(path_part)
+                if path_part
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&prefix_part.as_os_str().to_string_lossy()) => {}
+            _ => return false,
+        }
+    }
+    path_parts.next().is_some()
 }
 
 /// Parses `v1.2.3` / `1.2.3` (build metadata dropped).
@@ -648,20 +786,30 @@ pub fn valid_asset_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b' '))
 }
 
-/// Picks the Windows asset to install, preferring an installer `.exe`
-/// (`Zug-Setup*.exe`), then the portable `.zip`, then a bare `zug.exe`.
+/// Picks the Windows asset for a per-user install, preferring an installer
+/// `.exe` (`Zug-Setup*.exe`), then the portable `.zip`, then a bare `zug.exe`.
 pub fn select_windows_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
-    [
-        WindowsAssetKind::Installer,
-        WindowsAssetKind::PortableZip,
-        WindowsAssetKind::RawExe,
-    ]
-    .into_iter()
-    .find_map(|wanted| {
+    select_windows_asset_for(assets, InstallKind::PerUser)
+}
+
+/// Picks the Windows asset to install for `kind`.
+///
+/// A portable copy never gets the installer: `Select-Object` order comes from
+/// [`InstallKind::asset_preference`], so the portable `.zip` (which keeps the
+/// whole payload in one folder) wins over a bare `zug.exe`.
+pub fn select_windows_asset_for(assets: &[GithubAsset], kind: InstallKind) -> Option<&GithubAsset> {
+    kind.asset_preference().iter().find_map(|wanted| {
         assets
             .iter()
-            .find(|asset| WindowsAssetKind::of(&asset.name) == Some(wanted))
+            .find(|asset| WindowsAssetKind::of(&asset.name) == Some(*wanted))
     })
+}
+
+/// The release asset that carries `SHA256SUMS.txt`, if the release has one.
+fn select_checksums_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets
+        .iter()
+        .find(|asset| asset.name.trim().eq_ignore_ascii_case(SHA256SUMS_ASSET))
 }
 
 /// Validated `owner/name` of the repository to query.
@@ -689,6 +837,16 @@ fn update_repo() -> Result<String, String> {
         ));
     }
     Ok(repo)
+}
+
+/// `https://github.com/<owner>/<name>` for the repository the updater reads.
+///
+/// Single source of truth for the slug: honours [`GITHUB_REPO_ENV`] so a fork
+/// (or a test) can point the whole updater — GitHub Releases check *and* the
+/// velopack installer feed — at another repository.
+pub fn repo_url() -> String {
+    let repo = update_repo().unwrap_or_else(|_| GITHUB_REPO.to_owned());
+    format!("https://github.com/{repo}")
 }
 
 /// A `curl` invocation that never shows a console window and refuses any
@@ -787,11 +945,26 @@ pub fn check_github_release() -> Result<GithubUpdateInfo, String> {
     }
     let body = http_get_text(&api_url, UPDATE_MANIFEST_TIMEOUT_SECS)
         .map_err(|err| format!("GitHub latest release request failed: {err}"))?;
-    parse_release(&body, env!("CARGO_PKG_VERSION"))
+    parse_release_for(&body, env!("CARGO_PKG_VERSION"), InstallKind::detect())
 }
 
-/// Turns a `releases/latest` document into [`GithubUpdateInfo`].
+/// Turns a `releases/latest` document into [`GithubUpdateInfo`] for a
+/// **per-user** install (the historic preference order).
+#[cfg(test)]
 fn parse_release(body: &str, current_version: &str) -> Result<GithubUpdateInfo, String> {
+    parse_release_for(body, current_version, InstallKind::PerUser)
+}
+
+/// Turns a `releases/latest` document into [`GithubUpdateInfo`] for `kind`.
+///
+/// Asset selection is install-kind aware (see [`select_windows_asset_for`]),
+/// and the release's `SHA256SUMS.txt` is remembered so the download can be
+/// verified before anything executes.
+fn parse_release_for(
+    body: &str,
+    current_version: &str,
+    kind: InstallKind,
+) -> Result<GithubUpdateInfo, String> {
     let release = parse_json(body)?;
     if release.bool_or_false("draft") {
         return Err("the latest release is still a draft".to_owned());
@@ -824,7 +997,7 @@ fn parse_release(body: &str, current_version: &str) -> Result<GithubUpdateInfo, 
             })
         })
         .collect();
-    let selected = select_windows_asset(&assets);
+    let selected = select_windows_asset_for(&assets, kind);
     let release_url = release.str_or_empty("html_url");
     Ok(GithubUpdateInfo {
         current_version: current_version.to_owned(),
@@ -838,6 +1011,7 @@ fn parse_release(body: &str, current_version: &str) -> Result<GithubUpdateInfo, 
         },
         download_url: selected.map(|asset| asset.download_url.clone()),
         asset_name: selected.map(|asset| asset.name.clone()),
+        checksums_url: select_checksums_asset(&assets).map(|asset| asset.download_url.clone()),
         published_at: release
             .get("published_at")
             .and_then(Json::as_str)
@@ -845,20 +1019,36 @@ fn parse_release(body: &str, current_version: &str) -> Result<GithubUpdateInfo, 
     })
 }
 
-/// Downloads the release asset and launches the swap helper that replaces
-/// `zug.exe` once this process has exited.
+/// A release asset that was downloaded (and, when the release publishes
+/// `SHA256SUMS.txt`, checksum-verified) and is ready for the swap helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedUpdate {
+    /// `<temp>/zug-updates/<asset name>`.
+    pub path: PathBuf,
+    /// What the swap helper has to run for this asset.
+    pub kind: WindowsAssetKind,
+    /// Hex SHA-256 of the downloaded asset, when it was computed.
+    pub sha256: Option<String>,
+    /// `true` when `sha256` matched the release's `SHA256SUMS.txt`. A release
+    /// that publishes no checksum manifest leaves this `false` (and the
+    /// download is explicitly reported as unverified).
+    pub checksum_verified: bool,
+    /// `true` when nothing was downloaded because the run is dry-run.
+    pub dry_run: bool,
+}
+
+/// Downloads the release asset and verifies it before anything may execute.
 ///
-/// The helper is a hidden PowerShell script: it waits
-/// [`UPDATE_EXIT_GRACE_MS`] for `zug.exe` to release its image, then runs an
-/// installer silently (`/S`), extracts the `zug.exe` inside a portable `.zip`
-/// over the current binary, or copies a bare `zug.exe` over it — and finally
-/// relaunches the current executable. Returns the downloaded path.
+/// `SHA256SUMS.txt` from the same release is fetched when the release
+/// publishes one, and the asset's digest must match the line for its file
+/// name; a mismatch (or an asset missing from the manifest) is an error and
+/// deletes the download, so a corrupt or swapped asset can never be run.
 ///
 /// Strictly dry-run gated: lab/tests record the `HttpDownload` intent and touch
-/// neither the network nor `%TEMP%`. The URL and the asset name are re-validated
-/// here, so a caller cannot reach the helper with anything the release did not
-/// already prove safe.
-pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, String> {
+/// neither the network nor `%TEMP%`. The URL and the asset name are
+/// re-validated here, so a caller cannot reach the helper with anything the
+/// release did not already prove safe.
+pub fn prepare_update(info: &GithubUpdateInfo) -> Result<PreparedUpdate, String> {
     let download_url = info.download_url.as_deref().unwrap_or_default();
     let asset_name = info.asset_name.as_deref().unwrap_or_default();
     if !valid_download_url(download_url) {
@@ -867,11 +1057,8 @@ pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, Str
     if !valid_asset_name(asset_name) {
         return Err("invalid update asset name".to_owned());
     }
-    if WindowsAssetKind::of(asset_name).is_none() {
-        return Err(format!(
-            "update asset {asset_name:?} is not a Windows package"
-        ));
-    }
+    let kind = WindowsAssetKind::of(asset_name)
+        .ok_or_else(|| format!("update asset {asset_name:?} is not a Windows package"))?;
     let dir = std::env::temp_dir().join(UPDATE_TEMP_DIR);
     let path = dir.join(asset_name);
     if zug_platform::skip_if_dry_run(
@@ -881,22 +1068,123 @@ pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, Str
             path.display()
         ),
     ) {
-        return Ok(path.display().to_string());
+        return Ok(PreparedUpdate {
+            path,
+            kind,
+            sha256: None,
+            checksum_verified: false,
+            dry_run: true,
+        });
     }
     #[cfg(not(windows))]
     return Err("in-app self-update is Windows-only".to_owned());
     #[cfg(windows)]
     {
-        let kind = WindowsAssetKind::of(asset_name)
-            .ok_or_else(|| format!("update asset {asset_name:?} is not a Windows package"))?;
         std::fs::create_dir_all(&dir)
             .map_err(|err| format!("create update dir {:?}: {err}", dir))?;
         // Leave no half-written asset behind if a retry overlaps the last one.
         std::fs::remove_file(&path).ok();
         http_download_file(download_url, &path, UPDATE_ASSET_TIMEOUT_SECS)?;
-        let current_exe =
-            std::env::current_exe().map_err(|err| format!("current executable: {err}"))?;
-        let script = update_apply_script(&current_exe, &path, kind);
+        let verified = match verify_release_checksums(info, asset_name, &path, &dir) {
+            Ok(verified) => verified,
+            Err(err) => {
+                // A download that failed verification must not be executable
+                // later: drop it and make the next press download again.
+                std::fs::remove_file(&path).ok();
+                return Err(err);
+            }
+        };
+        let sha256 = sha256_file(&path).ok();
+        Ok(PreparedUpdate {
+            path,
+            kind,
+            sha256,
+            checksum_verified: verified,
+            dry_run: false,
+        })
+    }
+}
+
+/// Checks `downloaded` against the release's `SHA256SUMS.txt`.
+///
+/// Returns whether the download was verified. A release without a checksum
+/// manifest is allowed through (the caller reports it as unverified), but a
+/// manifest that exists and does not vouch for this exact asset is an error.
+fn verify_release_checksums(
+    info: &GithubUpdateInfo,
+    asset_name: &str,
+    downloaded: &Path,
+    dir: &Path,
+) -> Result<bool, String> {
+    let Some(sums_url) = info.checksums_url.as_deref() else {
+        tracing::warn!(
+            "zug: release {} publishes no {SHA256SUMS_ASSET}; {asset_name} is unverified",
+            info.latest_version
+        );
+        return Ok(false);
+    };
+    if !valid_download_url(sums_url) {
+        return Err(format!("invalid {SHA256SUMS_ASSET} download URL"));
+    }
+    let sums_path = dir.join(SHA256SUMS_ASSET);
+    std::fs::remove_file(&sums_path).ok();
+    http_download_file(sums_url, &sums_path, UPDATE_MANIFEST_TIMEOUT_SECS)
+        .map_err(|err| format!("download {SHA256SUMS_ASSET} failed: {err}"))?;
+    let text = std::fs::read_to_string(&sums_path)
+        .map_err(|err| format!("read {SHA256SUMS_ASSET}: {err}"))?;
+    let Some(expected) = parse_sha256sums(&text, asset_name) else {
+        return Err(format!(
+            "{SHA256SUMS_ASSET} does not list {asset_name}; refusing the unverified download"
+        ));
+    };
+    let actual = sha256_file(downloaded)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA-256 mismatch for {asset_name}: {SHA256SUMS_ASSET} says {expected}, the download is {actual}"
+        ));
+    }
+    Ok(true)
+}
+
+/// Downloads the release asset and launches the swap helper that replaces
+/// `zug.exe` once this process has exited. Returns the downloaded path.
+///
+/// One-shot convenience over [`prepare_update`] + [`launch_update_helper`],
+/// kept for callers that do not need the two steps apart (the inline dry-run
+/// path in the shell). Both halves are dry-run gated on their own.
+pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, String> {
+    let prepared = prepare_update(info)?;
+    launch_update_helper(&prepared)?;
+    Ok(prepared.path.display().to_string())
+}
+
+/// Starts the hidden swap helper for a [`PreparedUpdate`].
+///
+/// The helper waits for this process to exit, then installs the verified
+/// asset and — for the in-place zip/exe swaps — relaunches Zug. The silent
+/// installer relaunches Zug itself, so it is not started twice.
+///
+/// Strictly dry-run gated: lab/tests record the `UpdateInstall` intent and
+/// spawn no helper process.
+pub fn launch_update_helper(prepared: &PreparedUpdate) -> Result<(), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("current executable: {err}"))?;
+    let script = update_apply_script(&current_exe, &prepared.path, prepared.kind);
+    if zug_platform::skip_if_dry_run(
+        "UpdateInstall",
+        format!(
+            "kind={:?} asset={} exe={} (dry-run: no swap helper spawned)",
+            prepared.kind,
+            prepared.path.display(),
+            current_exe.display()
+        ),
+    ) {
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    return Err("in-app self-update is Windows-only".to_owned());
+    #[cfg(windows)]
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("powershell")
@@ -910,44 +1198,279 @@ pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, Str
             ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|err| format!("spawn update helper: {err}"))?;
-        Ok(path.display().to_string())
+            .map(|_child| ())
+            .map_err(|err| format!("spawn update helper: {err}"))
     }
 }
 
-/// The PowerShell the hidden swap helper runs: wait for `zug.exe` to exit,
-/// install, relaunch.
-#[cfg(any(windows, test))]
+/// `zug.exe.bak` next to the running binary: the swap's undo file.
+fn update_backup_path(current_exe: &Path) -> PathBuf {
+    let mut name = current_exe
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "zug.exe".into());
+    name.push(UPDATE_BACKUP_SUFFIX);
+    current_exe.with_file_name(name)
+}
+
+/// The PowerShell the hidden swap helper runs.
+///
+/// Structure: wait for this process to exit → `Unblock-File` the download
+/// (Mark-of-the-Web would otherwise get the installer or the new binary
+/// blocked) → install → relaunch when the payload does not relaunch itself.
+/// All of it sits in `try`/`catch`: on any failure the `zug.exe.bak` backup is
+/// restored and whatever binary is left is started, so a half-applied update
+/// still leaves the user with a running Zug instead of a stranded install.
 fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAssetKind) -> String {
     let exe = ps_quote(&current_exe.display().to_string());
     let asset = ps_quote(&downloaded.display().to_string());
+    let backup = ps_quote(&update_backup_path(current_exe).display().to_string());
+    let log = ps_quote(
+        &downloaded
+            .with_file_name(UPDATE_LOG_NAME)
+            .display()
+            .to_string(),
+    );
     let install = match kind {
-        WindowsAssetKind::Installer => {
-            format!("Start-Process -FilePath {asset} -ArgumentList '/S' -Wait")
-        }
+        WindowsAssetKind::Installer => format!(
+            "$proc = Start-Process -FilePath {asset} -ArgumentList '/S' -Wait -PassThru; \
+             if ($null -eq $proc -or $proc.ExitCode -ne 0) {{ \
+                 $code = if ($null -eq $proc) {{ 'unknown' }} else {{ $proc.ExitCode }}; \
+                 throw \"installer exited with code $code\" \
+             }}"
+        ),
         WindowsAssetKind::PortableZip => format!(
             "$extract = Join-Path $env:TEMP 'zug-update-extract'; \
              if (Test-Path -LiteralPath $extract) {{ Remove-Item -LiteralPath $extract -Recurse -Force }}; \
              Expand-Archive -LiteralPath {asset} -DestinationPath $extract -Force; \
              $new = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'zug.exe' | Select-Object -First 1; \
              if ($null -eq $new) {{ throw 'zug.exe missing from the portable archive' }}; \
-             Copy-Item -LiteralPath $new.FullName -Destination {exe} -Force"
+             if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination {backup} -Force }}; \
+             Copy-Item -LiteralPath $new.FullName -Destination $exe -Force"
         ),
-        WindowsAssetKind::RawExe => format!("Copy-Item -LiteralPath {asset} -Destination {exe} -Force"),
+        WindowsAssetKind::RawExe => format!(
+            "if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination {backup} -Force }}; \
+             Copy-Item -LiteralPath {asset} -Destination $exe -Force"
+        ),
+    };
+    // `zug-setup.exe /S` already relaunches Zug after installing, so only the
+    // in-place zip/exe swaps relaunch here; a second start would race the
+    // installer's own launch on the single-instance lock.
+    let relaunch = match kind {
+        WindowsAssetKind::Installer => String::new(),
+        WindowsAssetKind::PortableZip | WindowsAssetKind::RawExe => {
+            "Unblock-File -LiteralPath $exe -ErrorAction SilentlyContinue; \
+             if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }"
+                .to_string()
+        }
     };
     let pid = std::process::id();
     format!(
         "$ErrorActionPreference = 'Stop'; \
-         Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue; \
-         Start-Sleep -Milliseconds {}; {install}; \
-         if (Test-Path -LiteralPath {exe}) {{ Start-Process -FilePath {exe} }}",
-        UPDATE_EXIT_GRACE_MS
+         $exe = {exe}; \
+         try {{ \
+           Wait-Process -Id {pid} -Timeout 10 -ErrorAction SilentlyContinue; \
+           Start-Sleep -Milliseconds {grace}; \
+           Unblock-File -LiteralPath {asset} -ErrorAction SilentlyContinue; \
+           {install}; \
+           {relaunch} \
+         }} catch {{ \
+           Add-Content -LiteralPath {log} -Value ('zug update failed: ' + $_.Exception.Message) -ErrorAction SilentlyContinue; \
+           if ((Test-Path -LiteralPath {backup}) -and -not (Test-Path -LiteralPath $exe)) {{ Move-Item -LiteralPath {backup} -Destination $exe -Force }}; \
+           if (Test-Path -LiteralPath $exe) {{ Start-Process -FilePath $exe }}; \
+           exit 1 \
+         }}",
+        grace = UPDATE_EXIT_GRACE_MS
     )
+}
+
+// --- SHA-256 (FIPS 180-4) --------------------------------------------------
+//
+// The updater has to prove a download before running it and must not add a
+// dependency for that (`sha2` is only a transitive dependency today), so the
+// digest is computed here: ~80 lines, exercised by the published test vectors.
+
+/// Round constants: the first 32 bits of the fractional parts of the cube
+/// roots of the first 64 primes.
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// The SHA-256 initial hash value (fractional parts of the square roots of
+/// the first 8 primes).
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Streaming SHA-256 state.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    buffered: usize,
+    len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: SHA256_IV,
+            block: [0u8; 64],
+            buffered: 0,
+            len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(data.len());
+            self.block[self.buffered..self.buffered + take].copy_from_slice(&data[..take]);
+            self.buffered += take;
+            data = &data[take..];
+            if self.buffered == 64 {
+                sha256_compress(&mut self.state, &self.block);
+                self.buffered = 0;
+            }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut self.state, block);
+        }
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.buffered = rest.len();
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        let bits = self.len.wrapping_mul(8);
+        let mut tail = [0u8; 72];
+        tail[0] = 0x80;
+        // Pad to 56 bytes modulo 64, then append the 64-bit big-endian length.
+        let pad = if self.buffered < 56 {
+            56 - self.buffered
+        } else {
+            120 - self.buffered
+        };
+        tail[pad..pad + 8].copy_from_slice(&bits.to_be_bytes());
+        // `update` must not count the padding as message bytes.
+        self.update(&tail[..pad + 8]);
+        debug_assert_eq!(self.buffered, 0);
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+/// One SHA-256 compression round over a 64-byte block.
+fn sha256_compress(state: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (round, word) in w.iter().enumerate() {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[round])
+            .wrapping_add(*word);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(value);
+    }
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finish()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Lowercase hex SHA-256 of the file at `path` (streamed, 64 KiB at a time).
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut file =
+        std::fs::File::open(path).map_err(|err| format!("open {:?} for SHA-256: {err}", path))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|err| format!("read {:?} for SHA-256: {err}", path))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finish()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Finds the SHA-256 `SHA256SUMS.txt` records for `asset_name`.
+///
+/// Accepts the `sha256sum` format (`<64 hex>  <name>`, `*<name>` for binary
+/// mode, `#` comments, CRLF or LF) and returns the lowercase digest. A line
+/// with a digest that is not 64 hex characters never matches.
+pub fn parse_sha256sums(text: &str, asset_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(digest), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name.trim_start_matches('*') != asset_name {
+            continue;
+        }
+        if digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Quotes `value` as a PowerShell single-quoted literal (the only escaping a
 /// single-quoted string needs is `'` → `''`).
-#[cfg(any(windows, test))]
 fn ps_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
@@ -1602,6 +2125,14 @@ mod tests {
             "https://github.com/killianmiles27/Zug-Launcher/releases/tag/v0.2.0"
         );
         assert_eq!(info.published_at.as_deref(), Some("2026-02-01T10:00:00Z"));
+        assert!(
+            info.installable(),
+            "a Setup.exe release must be installable"
+        );
+        assert!(
+            info.checksums_url.is_none(),
+            "no SHA256SUMS.txt in the fixture"
+        );
 
         // Same tag as the running build: nothing to install.
         let same = parse_release(&release_json("v0.1.0"), "0.1.0").expect("manifest");
@@ -1628,6 +2159,206 @@ mod tests {
         assert!(info.update_available);
         assert!(info.asset_name.is_none());
         assert!(info.download_url.is_none());
+        assert!(
+            !info.installable(),
+            "a release with no Windows payload must never be staged"
+        );
+    }
+
+    #[test]
+    fn github_release_remembers_its_checksum_manifest() {
+        let body = r#"{
+          "tag_name": "v0.2.0",
+          "html_url": "https://github.com/a/b",
+          "assets": [
+            {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/SHA256SUMS.txt"},
+            {"name": "Zug-v0.2.0-win64-portable.zip", "browser_download_url": "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/portable.zip"}
+          ]
+        }"#;
+        let info = parse_release(body, "0.1.0").expect("manifest");
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some(
+                "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/SHA256SUMS.txt"
+            )
+        );
+        // The manifest is never mistaken for an installable payload.
+        assert_eq!(
+            info.asset_name.as_deref(),
+            Some("Zug-v0.2.0-win64-portable.zip")
+        );
+        assert!(WindowsAssetKind::of("SHA256SUMS.txt").is_none());
+    }
+
+    #[test]
+    fn install_kind_detection_keeps_portable_copies_portable() {
+        let local = Path::new(r"C:\Users\me\AppData\Local");
+        let per_user = local.join("Programs").join("Zug").join("zug.exe");
+        assert_eq!(
+            InstallKind::classify(&per_user, Some(local)),
+            InstallKind::PerUser
+        );
+        // NTFS is case-insensitive, so a differently cased path is the same
+        // install and must still get the silent installer.
+        assert_eq!(
+            InstallKind::classify(
+                Path::new(r"c:\users\ME\appdata\local\programs\zug\ZUG.EXE"),
+                Some(local)
+            ),
+            InstallKind::PerUser
+        );
+        for portable in [
+            Path::new(r"C:\Users\me\Downloads\Zug\zug.exe"),
+            Path::new(r"C:\Users\me\AppData\Local\Programs\Zugger\zug.exe"),
+            Path::new(r"C:\DEV\Zug-Launcher\target\release\zug.exe"),
+            // The install directory itself is not a binary inside it.
+            Path::new(r"C:\Users\me\AppData\Local\Programs\Zug"),
+        ] {
+            assert_eq!(
+                InstallKind::classify(portable, Some(local)),
+                InstallKind::Portable,
+                "{portable:?}"
+            );
+        }
+        // No `%LOCALAPPDATA%`: nothing can be a per-user install.
+        assert_eq!(
+            InstallKind::classify(&per_user, None),
+            InstallKind::Portable
+        );
+        assert!(InstallKind::default() == InstallKind::PerUser);
+    }
+
+    #[test]
+    fn portable_installs_never_pick_the_setup_exe() {
+        let asset = |name: &str| GithubAsset {
+            name: name.to_owned(),
+            download_url: "https://github.com/a/b".to_owned(),
+        };
+        let full = vec![
+            asset("zug.exe"),
+            asset("Zug-v0.2.0-win64-portable.zip"),
+            asset("Zug-Setup-v0.2.0-win64.exe"),
+        ];
+        assert_eq!(
+            select_windows_asset_for(&full, InstallKind::PerUser).map(|a| a.name.as_str()),
+            Some("Zug-Setup-v0.2.0-win64.exe")
+        );
+        assert_eq!(
+            select_windows_asset_for(&full, InstallKind::Portable).map(|a| a.name.as_str()),
+            Some("Zug-v0.2.0-win64-portable.zip")
+        );
+        assert_eq!(
+            select_windows_asset_for(&full[..1], InstallKind::Portable).map(|a| a.name.as_str()),
+            Some("zug.exe")
+        );
+        // An installer-only release is not installable from a portable copy.
+        assert!(select_windows_asset_for(&full[2..], InstallKind::Portable).is_none());
+        let info = parse_release_for(&release_json("v0.2.0"), "0.1.0", InstallKind::Portable)
+            .expect("manifest");
+        assert_eq!(
+            info.asset_name.as_deref(),
+            Some("Zug-v0.2.0-win64-portable.zip")
+        );
+        assert!(info.installable());
+    }
+
+    #[test]
+    fn sha256_matches_the_published_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"The quick brown fox jumps over the lazy dog"),
+            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
+        // Multi-block input: one million 'a' bytes.
+        let ones = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&ones),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn sha256_file_matches_the_in_memory_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "zug-sha256-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        // Not block-aligned, so the streaming buffer is exercised.
+        let bytes: Vec<u8> = (0..200_000u32).map(|value| (value % 251) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write fixture");
+        assert_eq!(
+            sha256_file(&path).expect("digest"),
+            sha256_hex(&bytes),
+            "streamed digest must equal the one-shot one"
+        );
+        std::fs::remove_file(&path).ok();
+        assert!(sha256_file(&path).is_err(), "missing file must be an error");
+    }
+
+    #[test]
+    fn sha256sums_lines_are_parsed_strictly() {
+        let sums = "# released 2026-02-01\r\n\n\
+            e432d20f3ae175ad66d449c08abf896b04ceaeba281186ed545f1ad4833e8df0  Zug-v0.2.0-win64-portable.zip\r\n\
+            E432D20F3AE175AD66D449C08ABF896B04CEAEBA281186ED545F1AD4833E8DF0 *zug.exe\r\n\
+            not-a-digest  Zug-Setup-v0.2.0-win64.exe\r\n";
+        assert_eq!(
+            parse_sha256sums(sums, "Zug-v0.2.0-win64-portable.zip").as_deref(),
+            Some("e432d20f3ae175ad66d449c08abf896b04ceaeba281186ed545f1ad4833e8df0")
+        );
+        // Binary-mode `*` marker, uppercase digest, normalised to lowercase.
+        assert_eq!(
+            parse_sha256sums(sums, "zug.exe").as_deref(),
+            Some("e432d20f3ae175ad66d449c08abf896b04ceaeba281186ed545f1ad4833e8df0")
+        );
+        // A line whose digest is not 64 hex characters never matches.
+        assert!(parse_sha256sums(sums, "Zug-Setup-v0.2.0-win64.exe").is_none());
+        assert!(parse_sha256sums(sums, "evil.exe").is_none());
+        assert!(parse_sha256sums("", "zug.exe").is_none());
+    }
+
+    #[test]
+    fn prepare_update_is_dry_run_gated_and_returns_a_typed_asset() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        zug_platform::set_lab_mode(true);
+        let info = GithubUpdateInfo {
+            download_url: Some(
+                "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/Zug-v0.2.0-win64-portable.zip"
+                    .to_owned(),
+            ),
+            asset_name: Some("Zug-v0.2.0-win64-portable.zip".to_owned()),
+            checksums_url: Some(
+                "https://github.com/killianmiles27/Zug-Launcher/releases/download/v0.2.0/SHA256SUMS.txt"
+                    .to_owned(),
+            ),
+            ..GithubUpdateInfo::dry_run_current()
+        };
+        let prepared = prepare_update(&info).expect("dry-run prepare");
+        assert!(prepared.dry_run);
+        assert_eq!(prepared.kind, WindowsAssetKind::PortableZip);
+        assert!(prepared.sha256.is_none());
+        assert!(!prepared.checksum_verified);
+        assert!(prepared.path.ends_with("Zug-v0.2.0-win64-portable.zip"));
+        assert!(!prepared.path.exists(), "dry-run wrote a file");
+        // An unsafe asset is rejected before any download gate.
+        let traversal = GithubUpdateInfo {
+            asset_name: Some("../../evil.exe".to_owned()),
+            ..info.clone()
+        };
+        assert!(prepare_update(&traversal).is_err());
+        zug_platform::set_lab_mode(prior_flag);
     }
 
     #[test]
@@ -1673,8 +2404,10 @@ mod tests {
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = captured.clone();
         zug_platform::register_dry_run_hook(move |entry| {
-            if entry.api.starts_with("Http") {
-                sink.lock().unwrap().push(entry.clone());
+            if entry.api.starts_with("Http") || entry.api == "UpdateInstall" {
+                sink.lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(entry.clone());
             }
         });
 
@@ -1716,9 +2449,13 @@ mod tests {
         };
         assert!(download_and_launch_update(&plain_http).is_err());
 
-        let entries = captured.lock().unwrap();
+        let entries = captured.lock().unwrap_or_else(|err| err.into_inner());
         let kinds: Vec<&str> = entries.iter().map(|entry| entry.api.as_str()).collect();
-        assert_eq!(kinds, vec!["HttpGet", "HttpDownload"], "{entries:?}");
+        assert_eq!(
+            kinds,
+            vec!["HttpGet", "HttpDownload", "UpdateInstall"],
+            "{entries:?}"
+        );
         assert!(
             entries[0].detail.contains("api.github.com/repos/"),
             "{entries:?}"
@@ -1731,6 +2468,11 @@ mod tests {
         );
         assert!(
             entries[1].detail.contains("dry-run: nothing downloaded"),
+            "{entries:?}"
+        );
+        // Nothing may execute, but the swap helper's intent is recorded.
+        assert!(
+            entries[2].detail.contains("no swap helper spawned"),
             "{entries:?}"
         );
         drop(entries);
@@ -1757,10 +2499,11 @@ mod tests {
             "{installer}"
         );
         assert!(!installer.contains("Expand-Archive"), "{installer}");
-        // Silent install, then the relaunch of the replaced binary.
+        // `zug-setup /S` relaunches Zug itself: the helper must not start a
+        // second instance (only the catch's recovery relaunch may appear).
         assert_eq!(
-            installer.matches("Start-Process -FilePath").count(),
-            2,
+            installer.matches("Start-Process -FilePath $exe").count(),
+            1,
             "{installer}"
         );
         assert!(
@@ -1782,6 +2525,16 @@ mod tests {
             portable.contains("Copy-Item -LiteralPath $new.FullName -Destination"),
             "{portable}"
         );
+        // The in-place swap backs the binary up first and relaunches after.
+        assert!(
+            portable.contains(r"Copy-Item -LiteralPath $exe -Destination 'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak' -Force"),
+            "{portable}"
+        );
+        assert_eq!(
+            portable.matches("Start-Process -FilePath $exe").count(),
+            2,
+            "{portable}"
+        );
 
         let raw = update_apply_script(exe, &downloads.join("zug.exe"), WindowsAssetKind::RawExe);
         assert!(
@@ -1789,8 +2542,73 @@ mod tests {
             "{raw}"
         );
         assert!(!raw.contains("Expand-Archive"), "{raw}");
+    }
 
-        // A quote in a path cannot break out of the single-quoted literal.
+    /// A failed update must never strand the user: every helper is wrapped in
+    /// `try`/`catch`, clears Mark-of-the-Web, keeps `zug.exe.bak`, and the
+    /// catch restores the backup and relaunches whatever binary is left.
+    #[test]
+    fn update_apply_script_recovers_from_a_failed_swap() {
+        let exe = Path::new(r"C:\Users\me\AppData\Local\Programs\Zug\zug.exe");
+        let downloads = Path::new(r"C:\Temp\zug-updates");
+        for (kind, name) in [
+            (WindowsAssetKind::Installer, "Zug-Setup-v0.2.0-win64.exe"),
+            (
+                WindowsAssetKind::PortableZip,
+                "Zug-v0.2.0-win64-portable.zip",
+            ),
+            (WindowsAssetKind::RawExe, "zug.exe"),
+        ] {
+            let script = update_apply_script(exe, &downloads.join(name), kind);
+            assert!(
+                script.starts_with("$ErrorActionPreference = 'Stop'"),
+                "{script}"
+            );
+            assert!(script.contains("try {"), "{kind:?}: {script}");
+            assert!(script.contains("} catch {"), "{kind:?}: {script}");
+            assert!(script.contains("exit 1"), "{kind:?}: {script}");
+            // Mark-of-the-Web on the download (and on the new binary).
+            assert!(
+                script.contains(&format!(
+                    "Unblock-File -LiteralPath '{}",
+                    downloads.join(name).display()
+                )),
+                "{kind:?}: {script}"
+            );
+            // The undo file, the log and the backup restore.
+            assert!(
+                script.contains(r"'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak'"),
+                "{kind:?}: {script}"
+            );
+            assert!(
+                script.contains(r"Add-Content -LiteralPath 'C:\Temp\zug-updates\update.log'"),
+                "{kind:?}: {script}"
+            );
+            assert!(
+                script.contains("Move-Item -LiteralPath"),
+                "{kind:?}: {script}"
+            );
+            // It waits for this exact process before touching the binary.
+            assert!(
+                script.contains(&format!(
+                    "Wait-Process -Id {} -Timeout 10",
+                    std::process::id()
+                )),
+                "{kind:?}: {script}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_path_sits_next_to_the_binary() {
+        assert_eq!(
+            update_backup_path(Path::new(r"C:\Apps\Zug\zug.exe")),
+            PathBuf::from(r"C:\Apps\Zug\zug.exe.bak")
+        );
+        assert_eq!(
+            update_backup_path(Path::new(r"C:\Apps\Zug\Zug-0.3.0.exe")),
+            PathBuf::from(r"C:\Apps\Zug\Zug-0.3.0.exe.bak")
+        );
         assert_eq!(
             ps_quote(r"C:\it's here\zug.exe"),
             r"'C:\it''s here\zug.exe'"

@@ -2,16 +2,57 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const ICON_BYTES: usize = 64 * 64 * 4;
+
+/// How long a failed extraction is remembered before a retry is queued.
+///
+/// `get` / `file_icon` are called from every repaint. Without this, a row
+/// whose icon extraction returns `None` (a path the shell cannot resolve, a
+/// deleted file, an extension with no handler) re-queued an extraction on
+/// every frame, keeping the worker busy forever for a glyph that will never
+/// arrive. Five minutes is long enough to stop the churn and short enough
+/// that a just-installed app is picked up without a restart.
+pub const FAILED_ICON_TTL: Duration = Duration::from_secs(300);
+
 pub type Icon = Arc<[u8]>;
 type Extract = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 type ResultMessage = (String, Option<Vec<u8>>);
 
+/// What the cache knows about one key.
+#[derive(Debug)]
+enum Entry {
+    /// Extraction is queued on (or running in) the worker thread.
+    Pending,
+    /// Decoded 64 px RGBA image.
+    Ready(Icon),
+    /// Extraction returned nothing, at this instant. Remembered for
+    /// [`FAILED_ICON_TTL`] so repaints cannot re-queue it.
+    Failed(Instant),
+}
+
+impl Entry {
+    /// When this key last failed to extract, if it did.
+    fn failed_at(&self) -> Option<Instant> {
+        match self {
+            Self::Failed(at) => Some(*at),
+            Self::Pending | Self::Ready(_) => None,
+        }
+    }
+}
+
+/// Whether a failure recorded at `failed_at` still suppresses a retry at
+/// `now`.
+fn failure_is_fresh(failed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(failed_at) < FAILED_ICON_TTL
+}
+
 /// One worker processes extraction requests without blocking the UI.
-/// Completed icons are incorporated by `poll`; failures can be retried.
+/// Completed icons are incorporated by `poll`; failures are remembered for
+/// [`FAILED_ICON_TTL`] and then retried.
 pub struct IconCache {
-    icons: HashMap<String, Option<Icon>>,
+    icons: HashMap<String, Entry>,
     requests: Sender<(String, Extract)>,
     results: Receiver<ResultMessage>,
 }
@@ -57,22 +98,50 @@ impl IconCache {
 
 impl IconCache {
     pub fn is_pending(&self, key: &str) -> bool {
-        matches!(self.icons.get(key), Some(None))
+        matches!(self.icons.get(key), Some(Entry::Pending))
     }
 
     pub fn get(&self, key: &str) -> Option<&Icon> {
-        self.icons.get(key).and_then(Option::as_ref)
+        match self.icons.get(key) {
+            Some(Entry::Ready(icon)) => Some(icon),
+            _ => None,
+        }
+    }
+
+    /// Whether `key` failed recently enough that a retry is suppressed.
+    pub fn failed_recently(&self, key: &str) -> bool {
+        self.failed_recently_at(key, Instant::now())
+    }
+
+    fn failed_recently_at(&self, key: &str, now: Instant) -> bool {
+        self.icons
+            .get(key)
+            .and_then(Entry::failed_at)
+            .is_some_and(|at| failure_is_fresh(at, now))
     }
 
     pub fn request<F>(&mut self, key: String, extract: F)
     where
         F: FnOnce() -> Option<Vec<u8>> + Send + 'static,
     {
-        if self.icons.contains_key(&key) {
-            return;
+        self.request_at(key, extract, Instant::now());
+    }
+
+    /// [`Self::request`] with the clock injected, so the negative-cache
+    /// window can be tested without sleeping for five minutes.
+    fn request_at<F>(&mut self, key: String, extract: F, now: Instant)
+    where
+        F: FnOnce() -> Option<Vec<u8>> + Send + 'static,
+    {
+        match self.icons.get(&key) {
+            // In flight or decoded: nothing to do.
+            Some(Entry::Pending | Entry::Ready(_)) => return,
+            // Failed recently: a retry would only burn the worker again.
+            Some(Entry::Failed(at)) if failure_is_fresh(*at, now) => return,
+            Some(Entry::Failed(_)) | None => {}
         }
         if self.requests.send((key.clone(), Box::new(extract))).is_ok() {
-            self.icons.insert(key, None);
+            self.icons.insert(key, Entry::Pending);
         }
     }
 
@@ -80,10 +149,12 @@ impl IconCache {
         while let Ok((key, icon)) = self.results.try_recv() {
             match icon.filter(|bytes| bytes.len() == ICON_BYTES) {
                 Some(bytes) => {
-                    self.icons.insert(key, Some(Arc::from(bytes)));
+                    self.icons.insert(key, Entry::Ready(Arc::from(bytes)));
                 }
+                // Remember the failure instead of forgetting the key: the
+                // next repaint asks again, and must not reach the worker.
                 None => {
-                    self.icons.remove(&key);
+                    self.icons.insert(key, Entry::Failed(Instant::now()));
                 }
             }
         }
@@ -470,6 +541,86 @@ pub fn extract_package(aumid: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Polls the cache until the worker answers for `key`.
+    fn wait_done(cache: &mut IconCache, key: &str) {
+        for _ in 0..400 {
+            cache.poll();
+            if !cache.is_pending(key) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("icon extraction for {key:?} never finished");
+    }
+
+    #[test]
+    fn failed_extraction_is_negatively_cached_until_its_ttl_expires() {
+        let mut cache = IconCache::with_atlas(None);
+        // A key whose extraction fails is remembered, not forgotten.
+        cache.request("missing".to_owned(), || None);
+        wait_done(&mut cache, "missing");
+        assert!(cache.get("missing").is_none());
+        assert!(!cache.is_pending("missing"));
+        assert!(cache.failed_recently("missing"));
+
+        // The repaint path asks again: no second extraction may be queued.
+        let attempted = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&attempted);
+        cache.request("missing".to_owned(), move || {
+            hits.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert!(
+            !cache.is_pending("missing"),
+            "negative cache must queue nothing"
+        );
+        assert_eq!(attempted.load(Ordering::Relaxed), 0);
+
+        // Control: an unseen key is dispatched immediately, so the assertion
+        // above is about the failed key, not a dead channel.
+        let fresh = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&fresh);
+        cache.request("fresh".to_owned(), move || {
+            hits.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        assert!(cache.is_pending("fresh"));
+        wait_done(&mut cache, "fresh");
+        assert_eq!(fresh.load(Ordering::Relaxed), 1);
+        assert!(cache.failed_recently("fresh"));
+
+        // A decoded icon is cached as before.
+        cache.request("ok".to_owned(), || Some(vec![7u8; ICON_BYTES]));
+        wait_done(&mut cache, "ok");
+        assert_eq!(cache.get("ok").map(|icon| icon.len()), Some(ICON_BYTES));
+        assert!(!cache.failed_recently("ok"));
+    }
+
+    #[test]
+    fn failed_icon_negative_cache_expires_after_five_minutes() {
+        let mut cache = IconCache::with_atlas(None);
+        cache.request("missing".to_owned(), || None);
+        wait_done(&mut cache, "missing");
+        let failed_at = cache
+            .icons
+            .get("missing")
+            .and_then(Entry::failed_at)
+            .expect("failure is remembered with its instant");
+        let now = Instant::now();
+        assert!(cache.failed_recently_at("missing", now + Duration::from_secs(299)));
+        assert!(!cache.failed_recently_at("missing", now + Duration::from_secs(300)));
+        assert!(failure_is_fresh(failed_at, failed_at));
+        assert!(!failure_is_fresh(
+            failed_at,
+            failed_at + Duration::from_secs(3600)
+        ));
+        // Once the window has passed the key may be dispatched again.
+        cache.request_at("missing".to_owned(), || None, now + FAILED_ICON_TTL);
+        assert!(cache.is_pending("missing"));
+    }
+
     #[test]
     fn atlas_round_trip_and_truncated_tail() {
         let path = std::env::temp_dir().join(format!("zug-atlas-test-{}", std::process::id()));

@@ -9,6 +9,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+use std::time::Duration;
+
 /// Named pipe the indexer service listens on.
 pub const PIPE_NAME: &str = r"\\.\pipe\zug-indexer";
 /// Protocol version (bump only on breaking changes).
@@ -23,6 +26,25 @@ pub const MAX_LIMIT: usize = 500;
 pub const MAX_VOLUME_LEN: usize = 32;
 /// `ERROR_PIPE_CONNECTED` (client already connected on overlapped I/O).
 pub const ERROR_PIPE_CONNECTED: u32 = 535;
+/// `ERROR_PIPE_BUSY` (231): every server instance is serving another client.
+pub const ERROR_PIPE_BUSY: u32 = 231;
+/// `ERROR_FILE_NOT_FOUND` (2): the server is between instances (or absent).
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// Coarse prefilter size: how many rows the store hands the in-memory
+/// FILE-04 filter/score pass before ranking/truncating.
+const PREFILTER_LIMIT: usize = 500;
+
+/// How long the client waits for a free pipe instance (`WaitNamedPipeW`)
+/// before its single retry.
+#[cfg(windows)]
+const PIPE_BUSY_WAIT_MS: u32 = 50;
+
+/// Deadline for one whole client exchange (write request, read response).
+/// A stalled indexer therefore costs one abandoned pipe (the UI falls back
+/// to the in-process snapshot), never a wedged Search Files.
+#[cfg(windows)]
+const PIPE_EXCHANGE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// `CreateFileW` dwDesiredAccess the UI client asks for when it opens
 /// `\\.\pipe\zug-indexer`.
@@ -245,6 +267,11 @@ pub fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, ProtocolE
 
 /// Answers one request by querying the store (the service's non-IO
 /// core, tested without named pipes). Store errors are propagated.
+///
+/// Every branch ranks one candidate page through [`FileQuery::matches`] +
+/// [`FileQuery::score_matched`], so a structured filter never silently
+/// drops the free-text part of the query (`ext:pdf invoice` used to answer
+/// with every PDF on the volume).
 pub fn answer_request(
     store: &crate::store::IndexStore,
     request: &IndexRequest,
@@ -254,38 +281,50 @@ pub fn answer_request(
     let limit = request.limit.clamp(1, MAX_LIMIT);
     let volume = request.volume.as_str();
     let parsed = crate::query::parse_query(&request.query);
+    let now = crate::lab_now();
     let entries = if let Some(ext) = &parsed.ext {
-        store
-            .query_by_extension(ext, limit)
-            .map_err(|err| ProtocolError::Store(err.to_string()))?
-    } else if request.query.trim().is_empty() {
-        store
-            .query_volume(volume, limit)
-            .map_err(|err| ProtocolError::Store(err.to_string()))?
-    } else {
-        // Name-prefix query as the store's coarse prefilter, then the
-        // full FILE-04 filter/score pass in memory.
-        let first_token = parsed
-            .tokens
-            .first()
-            .map(String::as_str)
-            .unwrap_or(request.query.trim());
+        // The extension narrows the candidate page; the remaining tokens and
+        // filters still decide which of those rows match.
         let candidates = store
-            .query_by_name_prefix(first_token, 500)
-            .map_err(|err| ProtocolError::Store(err.to_string()))?;
-        let now = crate::lab_now();
-        let mut hits: Vec<crate::entry::FileEntry> = candidates
-            .into_iter()
-            .filter(|entry| parsed.matches(entry, now))
-            .collect();
-        hits.sort_by(|a, b| {
-            parsed
-                .score(b)
-                .total_cmp(&parsed.score(a))
-                .then_with(|| a.file_name().cmp(&b.file_name()))
-        });
-        hits.truncate(limit);
-        hits
+            .query_by_extension(ext, PREFILTER_LIMIT)
+            .map_err(store_error)?;
+        rank_candidates(&parsed, candidates, limit, now)
+    } else if request.query.trim().is_empty() {
+        store.query_volume(volume, limit).map_err(store_error)?
+    } else {
+        // Name-prefix query as the store's coarse prefilter (index answered),
+        // then the full FILE-04 filter/score pass in memory.
+        let first_token = parsed.tokens.first().map(String::as_str).unwrap_or("");
+        let mut candidates = if first_token.is_empty() {
+            // Filters only (`kind:image`, `in:~\Work modified:<7d`): no name
+            // text to probe, so page the volume instead of querying for the
+            // raw filter text (which matched nothing).
+            store
+                .query_volume(volume, PREFILTER_LIMIT)
+                .map_err(store_error)?
+        } else {
+            store
+                .query_by_name_prefix(first_token, PREFILTER_LIMIT)
+                .map_err(store_error)?
+        };
+        // Prefix hits miss `invoice.pdf` for the query `voice`. When the page
+        // came back short, supplement it with a substring scan (deduped by
+        // path, so a row never appears twice).
+        if !first_token.is_empty() && candidates.len() < limit {
+            let seen: std::collections::HashSet<String> = candidates
+                .iter()
+                .map(|entry| entry.path_string().to_ascii_lowercase())
+                .collect();
+            let extra = store
+                .query_by_name_contains(first_token, PREFILTER_LIMIT)
+                .map_err(store_error)?;
+            candidates.extend(
+                extra
+                    .into_iter()
+                    .filter(|entry| !seen.contains(&entry.path_string().to_ascii_lowercase())),
+            );
+        }
+        rank_candidates(&parsed, candidates, limit, now)
     };
     let hits = entries
         .iter()
@@ -297,16 +336,40 @@ pub fn answer_request(
             modified_unix: entry.modified_unix,
         })
         .collect::<Vec<_>>();
-    let indexed_count = store
-        .count()
-        .map_err(|err| ProtocolError::Store(err.to_string()))?
-        .max(0) as usize;
     Ok(IndexResponse {
         version: PROTOCOL_VERSION,
         hits,
-        indexed_count,
+        // Cached counter: a keystroke query must not run `SELECT COUNT(*)`.
+        indexed_count: store.indexed_count(),
         elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
     })
+}
+
+/// Filters, scores and ranks one candidate page (best first, then name).
+///
+/// Scores are computed once, before sorting: `sort_by` used to call
+/// `score` (which re-ran every filter) twice per comparison.
+fn rank_candidates(
+    parsed: &crate::query::FileQuery,
+    candidates: Vec<crate::entry::FileEntry>,
+    limit: usize,
+    now_unix: i64,
+) -> Vec<crate::entry::FileEntry> {
+    let mut scored: Vec<(f64, crate::entry::FileEntry)> = candidates
+        .into_iter()
+        .filter(|entry| parsed.matches(entry, now_unix))
+        .map(|entry| (parsed.score_matched(&entry), entry))
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.file_name().cmp(&b.1.file_name()))
+    });
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn store_error(err: rusqlite::Error) -> ProtocolError {
+    ProtocolError::Store(err.to_string())
 }
 
 /// Handles one framed exchange over a generic stream (tested with
@@ -432,26 +495,261 @@ fn pipe_client_query_windows(
     pipe_name: &str,
     request: &IndexRequest,
 ) -> Result<IndexResponse, ProtocolError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::CreateEventW;
+    let file = open_pipe_client(pipe_name)?;
+    // SAFETY: an unnamed manual-reset event, created non-signaled; the handle
+    // is owned by this function and closed below. Manual-reset matters: every
+    // overlapped operation waits on it and re-arms it with `ResetEvent` first.
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|err| ProtocolError::Io(format!("CreateEventW: {err}")))?;
+    let deadline = std::time::Instant::now() + PIPE_EXCHANGE_TIMEOUT;
+    let result = exchange_over_pipe(&file, event, request, deadline);
+    // SAFETY: `event` was created above and nothing waits on it any more (the
+    // exchange reaps every pending I/O before returning).
+    let _ = unsafe { CloseHandle(event) };
+    result
+}
+
+/// Opens the client end of the indexer pipe.
+///
+/// The explicit `dwDesiredAccess` mask
+/// ([`PIPE_CLIENT_ACCESS_MASK`]) replaces
+/// `.read(true).write(true)`: the latter asks for `GENERIC_READ |
+/// GENERIC_WRITE`, whose `GENERIC_WRITE` expansion requests
+/// `FILE_CREATE_PIPE_INSTANCE` (0x4) and is denied by the hardened AU ACE
+/// (`ERROR_ACCESS_DENIED`, os error 5). Share mode stays at the std default
+/// (READ | WRITE | DELETE), which a pipe client accepts. The handle is
+/// overlapped so a stalled server can be abandoned after
+/// [`PIPE_EXCHANGE_TIMEOUT`].
+///
+/// A busy server (`ERROR_PIPE_BUSY`) or one that is between instances
+/// (`ERROR_FILE_NOT_FOUND`) gets one retry after `WaitNamedPipeW(50 ms)`:
+/// a fast typist can reach the pipe while the previous query is still being
+/// answered, and that must not cost a whole cooldown.
+#[cfg(windows)]
+fn open_pipe_client(pipe_name: &str) -> Result<std::fs::File, ProtocolError> {
     use std::fs::OpenOptions;
-    use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
-    // Explicit dwDesiredAccess instead of `.read(true).write(true)`: the
-    // latter asks for `GENERIC_READ | GENERIC_WRITE`, whose `GENERIC_WRITE`
-    // expansion requests `FILE_CREATE_PIPE_INSTANCE` (0x4) and is denied by
-    // the hardened AU ACE (`ERROR_ACCESS_DENIED`, os error 5). See
-    // [`PIPE_CLIENT_ACCESS_MASK`]. Share mode stays at the std default
-    // (READ | WRITE | DELETE), which a pipe client accepts.
-    let mut file = OpenOptions::new()
-        .access_mode(PIPE_CLIENT_ACCESS_MASK)
-        .open(pipe_name)
-        .map_err(|err| ProtocolError::Io(format!("pipe open: {err}")))?;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    let open = || {
+        OpenOptions::new()
+            .access_mode(PIPE_CLIENT_ACCESS_MASK)
+            .custom_flags(FILE_FLAG_OVERLAPPED.0)
+            .open(pipe_name)
+    };
+    match open() {
+        Ok(file) => Ok(file),
+        Err(error) if is_pipe_retryable(&error) => {
+            wait_named_pipe(pipe_name, PIPE_BUSY_WAIT_MS);
+            open().map_err(|err| ProtocolError::Io(format!("pipe open: {err}")))
+        }
+        Err(error) => Err(ProtocolError::Io(format!("pipe open: {error}"))),
+    }
+}
+
+/// Whether a failed pipe open is worth one retry.
+#[cfg(windows)]
+fn is_pipe_retryable(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(code) if code == ERROR_PIPE_BUSY || code == ERROR_FILE_NOT_FOUND
+    )
+}
+
+/// `WaitNamedPipeW` for at most `milliseconds`: waits until an instance is
+/// free (or the timeout elapses) without blocking a keystroke for longer.
+#[cfg(windows)]
+fn wait_named_pipe(pipe_name: &str, milliseconds: u32) {
+    use windows::Win32::System::Pipes::WaitNamedPipeW;
+    let name: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `name` is NUL-terminated and alive for the call; the wait is
+    // bounded by `milliseconds`.
+    let _ = unsafe { WaitNamedPipeW(windows::core::PCWSTR(name.as_ptr()), milliseconds) };
+}
+
+/// One framed request/response over the overlapped client handle, bounded by
+/// `deadline`. Every pending I/O is cancelled **and reaped** before its buffer
+/// goes out of scope.
+#[cfg(windows)]
+fn exchange_over_pipe(
+    file: &std::fs::File,
+    event: windows::Win32::Foundation::HANDLE,
+    request: &IndexRequest,
+    deadline: std::time::Instant,
+) -> Result<IndexResponse, ProtocolError> {
     let json = encode_request(request).map_err(|err| ProtocolError::Json(err.to_string()))?;
-    write_frame(&mut file, json.as_bytes())?;
-    file.flush()
-        .map_err(|err| ProtocolError::Io(err.to_string()))?;
-    let frame = read_frame(&mut file)?;
-    let text = String::from_utf8(frame).map_err(|err| ProtocolError::Json(err.to_string()))?;
+    // Header + payload in one write: the server's `read_frame` reads exactly
+    // those bytes off the byte-mode pipe.
+    let mut frame = Vec::with_capacity(json.len() + 4);
+    frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    frame.extend_from_slice(json.as_bytes());
+    write_all_overlapped(file, event, &mut frame, deadline)?;
+    let mut header = [0u8; 4];
+    read_exact_overlapped(file, event, &mut header, deadline)?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::TooLarge { got: len });
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_overlapped(file, event, &mut payload, deadline)?;
+    let text = String::from_utf8(payload).map_err(|err| ProtocolError::Json(err.to_string()))?;
     decode_response(&text)
+}
+
+/// Writes `buf` in full with overlapped `WriteFile` calls.
+#[cfg(windows)]
+fn write_all_overlapped(
+    file: &std::fs::File,
+    event: windows::Win32::Foundation::HANDLE,
+    mut buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<(), ProtocolError> {
+    while !buf.is_empty() {
+        let count = overlapped_transfer(file, event, buf, true, deadline)?;
+        if count == 0 {
+            return Err(ProtocolError::Io(
+                "pipe closed before the request was sent".to_owned(),
+            ));
+        }
+        buf = &mut buf[count..];
+    }
+    Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes (a byte-mode pipe may return a short read).
+#[cfg(windows)]
+fn read_exact_overlapped(
+    file: &std::fs::File,
+    event: windows::Win32::Foundation::HANDLE,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<(), ProtocolError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let count = overlapped_transfer(file, event, &mut buf[filled..], false, deadline)?;
+        if count == 0 {
+            return Err(ProtocolError::Io(
+                "pipe closed before the response frame arrived".to_owned(),
+            ));
+        }
+        filled += count;
+    }
+    Ok(())
+}
+
+/// Runs one overlapped `ReadFile`/`WriteFile` and waits for it (or for the
+/// `deadline`), yielding the transferred byte count.
+#[cfg(windows)]
+fn overlapped_transfer(
+    file: &std::fs::File,
+    event: windows::Win32::Foundation::HANDLE,
+    buf: &mut [u8],
+    write: bool,
+    deadline: std::time::Instant,
+) -> Result<usize, ProtocolError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{
+        ERROR_IO_PENDING, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+    use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(pipe_timeout_error());
+    }
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: `event` is owned by the caller for the whole exchange and no
+    // operation is pending on it here (each transfer reaps its own).
+    unsafe { ResetEvent(event) }.map_err(|err| ProtocolError::Io(format!("ResetEvent: {err}")))?;
+    let mut overlapped = windows::Win32::System::IO::OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let mut transferred = 0u32;
+    // SAFETY: `buf` and `overlapped` outlive the operation: a pending I/O is
+    // always waited for, or cancelled AND reaped (`GetOverlappedResult` with
+    // `bWait`) before this returns, so the kernel never writes into memory
+    // that has gone away.
+    let started = unsafe {
+        if write {
+            WriteFile(
+                handle,
+                Some(buf),
+                Some(&mut transferred),
+                Some(&mut overlapped),
+            )
+        } else {
+            ReadFile(
+                handle,
+                Some(buf),
+                Some(&mut transferred),
+                Some(&mut overlapped),
+            )
+        }
+    };
+    match started {
+        Ok(()) => return Ok(transferred as usize),
+        Err(error) if win32_code(&error) == ERROR_IO_PENDING.0 => {}
+        Err(error) => return Err(ProtocolError::Io(format!("pipe I/O: {error}"))),
+    }
+    let wait_ms = u32::try_from(remaining.as_millis())
+        .unwrap_or(u32::MAX)
+        .max(1);
+    match unsafe { WaitForSingleObject(event, wait_ms) } {
+        WAIT_OBJECT_0 => {
+            // SAFETY: `overlapped` is the operation just started; `bWait` is
+            // not needed because the event already signalled.
+            unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) }
+                .map_err(|error| ProtocolError::Io(format!("pipe I/O: {error}")))?;
+        }
+        WAIT_TIMEOUT => {
+            // Cancel and reap before the buffers die.
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+            }
+            return Err(pipe_timeout_error());
+        }
+        WAIT_FAILED => {
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+            }
+            return Err(ProtocolError::Io(format!(
+                "pipe wait failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        _ => {
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+            }
+            return Err(pipe_timeout_error());
+        }
+    }
+    Ok(transferred as usize)
+}
+
+#[cfg(windows)]
+fn pipe_timeout_error() -> ProtocolError {
+    ProtocolError::Io(format!(
+        "pipe timeout after {} ms",
+        PIPE_EXCHANGE_TIMEOUT.as_millis()
+    ))
+}
+
+/// Win32 code carried by a failed `windows` call (`HRESULT_FROM_WIN32`
+/// folds the original code into the low 16 bits).
+#[cfg(windows)]
+fn win32_code(error: &windows::core::Error) -> u32 {
+    (error.code().0 as u32) & 0xFFFF
 }
 
 #[cfg(test)]
@@ -603,6 +901,80 @@ mod tests {
 
         let empty = answer_request(&store, &IndexRequest::new("", 10)).expect("answer");
         assert_eq!(empty.hits.len(), 2);
+    }
+
+    #[test]
+    fn ext_filter_still_applies_the_remaining_tokens() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let entries = vec![
+            FileEntry::new(
+                Path::new(r"C:\Docs\invoice-2025-01.pdf"),
+                EntryKind::File,
+                1,
+            ),
+            FileEntry::new(Path::new(r"C:\Docs\manual.pdf"), EntryKind::File, 1),
+            FileEntry::new(Path::new(r"C:\Docs\notes.md"), EntryKind::File, 1),
+        ];
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        // `ext:pdf invoice` must not answer with every PDF on the volume.
+        let response =
+            answer_request(&store, &IndexRequest::new("ext:pdf invoice", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].file_name, "invoice-2025-01.pdf");
+        // A plain `ext:pdf` still returns all of them.
+        let all = answer_request(&store, &IndexRequest::new("ext:pdf", 10)).expect("answer");
+        assert_eq!(all.hits.len(), 2);
+    }
+
+    #[test]
+    fn filter_only_queries_page_the_volume_instead_of_the_filter_text() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let entries = vec![
+            FileEntry::new(Path::new(r"C:\Pictures\sunset.png"), EntryKind::File, 1),
+            FileEntry::new(Path::new(r"C:\Docs\notes.md"), EntryKind::File, 1),
+        ];
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        // `kind:image` carries no name text: paging by the raw filter text
+        // matched nothing before.
+        let response =
+            answer_request(&store, &IndexRequest::new("kind:image", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].file_name, "sunset.png");
+    }
+
+    #[test]
+    fn prefix_misses_are_supplemented_by_substring_hits() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let mut pdf = FileEntry::new(
+            Path::new(r"C:\Users\dev\Documents\invoice-2025-01.pdf"),
+            EntryKind::File,
+            1,
+        );
+        pdf.modified_unix = crate::lab_now();
+        store
+            .upsert_snapshot(&IndexSnapshot::new(vec![pdf], "C:"))
+            .expect("upsert");
+        // `voice` is not a prefix of `invoice...` but is a substring.
+        let response = answer_request(&store, &IndexRequest::new("voice", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].file_name, "invoice-2025-01.pdf");
+        assert_eq!(response.indexed_count, 1);
+        // No duplicate when the row is both a prefix and a substring hit.
+        let both = answer_request(&store, &IndexRequest::new("invoice", 10)).expect("answer");
+        assert_eq!(both.hits.len(), 1);
+    }
+
+    #[test]
+    fn pipe_busy_is_the_win32_error_the_client_retries() {
+        assert_eq!(ERROR_PIPE_BUSY, 231);
+        assert_eq!(ERROR_FILE_NOT_FOUND, 2);
     }
 
     #[test]

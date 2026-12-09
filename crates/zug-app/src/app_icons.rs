@@ -64,7 +64,7 @@ fn images_guard() -> std::sync::MutexGuard<'static, Images> {
     IMAGES
         .get_or_init(|| Mutex::new(Images::default()))
         .lock()
-        .expect("icon cache")
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn image_from_stored(stored: &[u8]) -> Option<Arc<RenderImage>> {

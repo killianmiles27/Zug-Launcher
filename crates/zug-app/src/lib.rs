@@ -169,22 +169,95 @@ pub fn gpui_color(color: Rgba) -> gpui::Rgba {
     gpui::rgba(color.to_hex())
 }
 
-/// The look a launch starts in.
+/// Whether Windows prefers dark apps right now.
 ///
-/// `ZUG_THEME` (`light` / `dark`) wins, so a lab capture can pin either
-/// palette regardless of the isolated lab `config.toml`. Otherwise the
-/// `config.toml` `theme` string decides: `dark` is Moonlit Pine, and
-/// `light`, `system` (no system read here: Birch Paper is the default look)
-/// and unknown values are Birch Paper.
-pub fn theme_for_startup(env_override: Option<&str>, config_theme: &str) -> zug_ui::ThemeMode {
+/// This is the one OS read the startup theme needs. It goes through
+/// [`crate::platform::appearance`] → [`zug_platform::appearance::system_is_dark`],
+/// which is dry-run safe: lab and `ZUG_DRY_RUN=1` record the query intent and
+/// return the deterministic default (`dark`) or the unit-test override, so a
+/// lab launch can never paint a palette from the developer's real desktop and
+/// a test can pin either answer with
+/// [`zug_platform::appearance::set_test_override`].
+pub fn system_prefers_dark() -> bool {
+    crate::platform::appearance::system_is_dark()
+}
+
+/// Resolves the look a launch starts in — pure, no OS read.
+///
+/// The precedence, in order:
+///
+/// 1. `env_override` (`ZUG_THEME` = `light` / `dark`) wins when it parses, so
+///    a lab capture pins either palette regardless of the isolated lab
+///    `config.toml`.
+/// 2. A pinned `config_theme` (`light` / `dark`) always wins over the system:
+///    the theme picker persists exactly these strings
+///    ([`crate::settings::SettingsState::set_appearance`]), which is what stops
+///    a config reload from snapping a light choice back to dark.
+/// 3. `system` — and any unknown string, which [`ThemePreference::parse`]
+///    treats the same way — follows `system_dark` while `follow_system` (the
+///    `follow_system_appearance` setting) is on, and otherwise lands on the
+///    default look [`ThemeMode::Dark`] (Zug Midnight Blue).
+///
+/// `system_dark` is passed in rather than read here so the whole matrix is
+/// deterministic in a unit test, in lab, and on a real launch — the caller
+/// decides whether the OS is queried.
+pub fn startup_theme(
+    env_override: Option<&str>,
+    config_theme: &str,
+    follow_system: bool,
+    system_dark: bool,
+) -> zug_ui::ThemeMode {
+    use crate::platform::appearance::ThemePreference;
     if let Some(mode) = env_override.and_then(zug_ui::ThemeMode::parse) {
         return mode;
     }
-    if config_theme.trim().eq_ignore_ascii_case("light") {
-        zug_ui::ThemeMode::Light
-    } else {
-        zug_ui::ThemeMode::Dark
+    match crate::platform::appearance::theme_from_config(config_theme) {
+        ThemePreference::Light => zug_ui::ThemeMode::Light,
+        ThemePreference::Dark => zug_ui::ThemeMode::Dark,
+        ThemePreference::System if follow_system => {
+            if system_dark {
+                zug_ui::ThemeMode::Dark
+            } else {
+                zug_ui::ThemeMode::Light
+            }
+        }
+        // Following the system is off and no fixed theme was picked: keep the
+        // shipped default (Zug Midnight Blue) instead of guessing.
+        ThemePreference::System => zug_ui::ThemeMode::Dark,
     }
+}
+
+/// The look a launch starts in, following the live system preference.
+///
+/// `ZUG_THEME` (`light` / `dark`) wins, so a lab capture can pin either
+/// palette regardless of the isolated lab `config.toml`. A pinned
+/// `config_theme` decides next (`dark` = Zug Midnight Blue, `light` = Zug
+/// Crisp Ice), and `system` / unknown values follow Windows' apps theme
+/// ([`system_prefers_dark`]) — see [`startup_theme`] for the full matrix.
+///
+/// This is the two-argument form `main.rs` calls today, so it treats
+/// `follow_system_appearance` as on (the shipped default).
+/// [`theme_for_startup_config`] is the config-aware form that also honours the
+/// toggle being off.
+pub fn theme_for_startup(env_override: Option<&str>, config_theme: &str) -> zug_ui::ThemeMode {
+    startup_theme(env_override, config_theme, true, system_prefers_dark())
+}
+
+/// [`theme_for_startup`] over a whole config snapshot.
+///
+/// The `theme` string picks the look; when it says `system` (or carries an
+/// unknown value), `follow_system_appearance` decides whether Windows' apps
+/// theme is followed or the default dark look is kept.
+pub fn theme_for_startup_config(
+    env_override: Option<&str>,
+    config: &zug_config::AppConfig,
+) -> zug_ui::ThemeMode {
+    startup_theme(
+        env_override,
+        &config.theme,
+        config.follow_system_appearance,
+        system_prefers_dark(),
+    )
 }
 
 /// Applies [`theme_for_startup`] to the process-wide palette and returns it.
@@ -193,6 +266,18 @@ pub fn theme_for_startup(env_override: Option<&str>, config_theme: &str) -> zug_
 /// theme switch: one call, then repaint.
 pub fn apply_startup_theme(env_override: Option<&str>, config_theme: &str) -> zug_ui::ThemeMode {
     let mode = theme_for_startup(env_override, config_theme);
+    zug_ui::set_active_theme(mode);
+    mode
+}
+
+/// Applies [`theme_for_startup_config`] to the process-wide palette and
+/// returns it: the config-aware twin of [`apply_startup_theme`], for the
+/// launch / config-reload path that already holds the snapshot.
+pub fn apply_startup_theme_config(
+    env_override: Option<&str>,
+    config: &zug_config::AppConfig,
+) -> zug_ui::ThemeMode {
+    let mode = theme_for_startup_config(env_override, config);
     zug_ui::set_active_theme(mode);
     mode
 }
@@ -4427,6 +4512,19 @@ impl LauncherView {
                     cx.notify();
                     return;
                 }
+                if snapshot.actions_open {
+                    // The Action Panel owns `Tab` while it is open, exactly
+                    // like `Down`: Raycast's panel steps its highlight, and
+                    // hijacking into Quick AI behind the panel used to strand
+                    // the list (the panel stayed open over the AI composer).
+                    let count =
+                        ui_actions::actions_for_snapshot_filtered(&snapshot, &self.action_query)
+                            .len();
+                    self.action_selection =
+                        ui_actions::move_action_selection(self.action_selection, 1, count);
+                    cx.notify();
+                    return;
+                }
                 quick_ai
                     .lock()
                     .expect("quick ai lock poisoned")
@@ -5998,12 +6096,76 @@ mod tests {
         }
     }
 
+    /// Like [`desktop_harness`], but root search ranks the six lab fixtures
+    /// instead of an (empty) test catalog, so the Action Panel has real rows to
+    /// step through.
+    fn fixture_harness() -> DesktopHarness {
+        let cx = TestAppContext::single();
+        let options = cx.update(|cx| window_options(cx));
+        let state = Arc::new(LabAppState::new());
+        state.open();
+        let exec = Arc::new(Mutex::new(crate::desktop_exec::DesktopExecContext::new(
+            Arc::new(crate::desktop_catalog::DesktopCatalog::empty_catalog_for_test()),
+        )));
+        let hide = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let state_open = Arc::clone(&state);
+        let exec_open = Arc::clone(&exec);
+        let hide_open = Arc::clone(&hide);
+        let quit_open = Arc::clone(&quit);
+        let handle = cx
+            .update(|cx| {
+                cx.open_window(options, move |_, cx| {
+                    cx.new(move |cx| {
+                        LauncherView::desktop(
+                            state_open, exec_open, hide_open, quit_open, false, cx,
+                        )
+                    })
+                })
+            })
+            .expect("open the desktop window headlessly");
+        DesktopHarness {
+            cx,
+            handle,
+            state,
+            hide,
+            quit,
+        }
+    }
+
     /// A `Ctrl` + `key` keystroke, as GPUI delivers it.
     fn ctrl(key: &str) -> gpui::KeyDownEvent {
         gpui::KeyDownEvent {
             keystroke: gpui::Keystroke {
                 modifiers: gpui::Modifiers {
                     control: true,
+                    ..gpui::Modifiers::none()
+                },
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+        }
+    }
+
+    /// A bare keystroke (no modifiers), as GPUI delivers it.
+    fn plain(key: &str) -> gpui::KeyDownEvent {
+        gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::none(),
+                key: key.to_owned(),
+                key_char: None,
+            },
+            is_held: false,
+        }
+    }
+
+    /// `Shift` + `key` (the `Shift+Tab` the shell maps to `Up`).
+    fn shift(key: &str) -> gpui::KeyDownEvent {
+        gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    shift: true,
                     ..gpui::Modifiers::none()
                 },
                 key: key.to_owned(),
@@ -6056,21 +6218,120 @@ mod tests {
     }
 
     #[test]
-    fn theme_for_startup_prefers_the_env_then_the_config() {
+    fn startup_theme_prefers_the_env_then_the_pinned_config_then_the_system() {
         // `ZUG_THEME` pins the palette: that is how a lab capture picks a
         // theme, whatever the isolated lab config.toml says.
-        assert_eq!(theme_for_startup(Some("dark"), "light"), ThemeMode::Dark);
-        assert_eq!(theme_for_startup(Some("dark"), "system"), ThemeMode::Dark);
-        assert_eq!(theme_for_startup(Some("light"), "dark"), ThemeMode::Light);
+        assert_eq!(
+            startup_theme(Some("dark"), "light", true, false),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            startup_theme(Some("light"), "system", true, true),
+            ThemeMode::Light
+        );
         // An unknown env value falls through to the config string.
-        assert_eq!(theme_for_startup(Some("sepia"), "dark"), ThemeMode::Dark);
+        assert_eq!(
+            startup_theme(Some("sepia"), "dark", true, false),
+            ThemeMode::Dark
+        );
+        // A pinned `theme` always wins over the system preference, so the
+        // picker's persisted value can never be overridden on reload.
+        assert_eq!(startup_theme(None, "dark", false, false), ThemeMode::Dark);
+        assert_eq!(startup_theme(None, " DARK ", true, false), ThemeMode::Dark);
+        assert_eq!(startup_theme(None, "light", false, true), ThemeMode::Light);
+        assert_eq!(startup_theme(None, " LIGHT ", true, true), ThemeMode::Light);
+        // `system` (and an unknown/empty string, which is the same
+        // preference) follows Windows while `follow_system_appearance` is on.
+        assert_eq!(startup_theme(None, "system", true, true), ThemeMode::Dark);
+        assert_eq!(
+            startup_theme(None, "system", true, false),
+            ThemeMode::Light,
+            "follow system + a light Windows theme is Crisp Ice"
+        );
+        assert_eq!(startup_theme(None, "", true, false), ThemeMode::Light);
+        assert_eq!(startup_theme(None, "nonsense", true, true), ThemeMode::Dark);
+        // With the toggle off and no pinned theme, keep the default look.
+        assert_eq!(startup_theme(None, "system", false, false), ThemeMode::Dark);
+        assert_eq!(startup_theme(None, "", false, false), ThemeMode::Dark);
+    }
+
+    /// Clears the platform appearance override on drop, so a panicking
+    /// assertion cannot pin the OS answer for the rest of the test binary.
+    struct AppearanceOverrideGuard;
+
+    impl Drop for AppearanceOverrideGuard {
+        fn drop(&mut self) {
+            zug_platform::appearance::clear_test_override();
+        }
+    }
+
+    #[test]
+    fn theme_for_startup_reads_the_system_preference_for_a_system_theme() {
+        // The lab guard makes the platform query deterministic: dry-run returns
+        // the override (never the registry) and logs the query intent.
+        let _env = LabConfigGuard::new("theme-system");
+        let _override = AppearanceOverrideGuard;
+        zug_platform::appearance::set_test_override(Some(false));
+        assert!(!system_prefers_dark(), "the override says Windows is light");
+        assert_eq!(theme_for_startup(None, "system"), ThemeMode::Light);
+        assert_eq!(theme_for_startup(None, "nonsense"), ThemeMode::Light);
+        // A pinned theme never consults the system.
         assert_eq!(theme_for_startup(None, "dark"), ThemeMode::Dark);
-        assert_eq!(theme_for_startup(None, " DARK "), ThemeMode::Dark);
-        // Zug Midnight Blue (dark) is the default for dark, system and junk; light selects Crisp Ice.
-        assert_eq!(theme_for_startup(None, "light"), ThemeMode::Light);
+        zug_platform::appearance::set_test_override(Some(true));
         assert_eq!(theme_for_startup(None, "system"), ThemeMode::Dark);
-        assert_eq!(theme_for_startup(None, ""), ThemeMode::Dark);
-        assert_eq!(theme_for_startup(None, "nonsense"), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn startup_theme_config_honours_follow_system_appearance() {
+        let _env = LabConfigGuard::new("theme-follow");
+        let _override = AppearanceOverrideGuard;
+        let _theme = zug_ui::ThemeTestGuard::lock();
+        zug_platform::appearance::set_test_override(Some(false)); // Windows: light
+
+        let following = zug_config::AppConfig {
+            theme: "system".to_owned(),
+            follow_system_appearance: true,
+            ..zug_config::AppConfig::default()
+        };
+        assert_eq!(
+            theme_for_startup_config(None, &following),
+            ThemeMode::Light,
+            "the toggle follows a light Windows theme"
+        );
+
+        let not_following = zug_config::AppConfig {
+            follow_system_appearance: false,
+            ..following.clone()
+        };
+        assert_eq!(
+            theme_for_startup_config(None, &not_following),
+            ThemeMode::Dark,
+            "the toggle off keeps the shipped Midnight Blue look"
+        );
+
+        // What the Appearance picker persists: `theme = light|dark` beats the
+        // system and the toggle, which is how a reload cannot snap back.
+        zug_platform::appearance::set_test_override(Some(true)); // Windows: dark
+        let picked_light = zug_config::AppConfig {
+            theme: "light".to_owned(),
+            follow_system_appearance: false,
+            ..zug_config::AppConfig::default()
+        };
+        assert_eq!(
+            theme_for_startup_config(None, &picked_light),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            apply_startup_theme_config(Some("dark"), &picked_light),
+            ThemeMode::Dark,
+            "ZUG_THEME still pins a lab capture"
+        );
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Dark);
+        assert_eq!(
+            apply_startup_theme_config(None, &picked_light),
+            ThemeMode::Light
+        );
+        assert_eq!(zug_ui::active_theme(), ThemeMode::Light);
     }
 
     #[test]
@@ -6178,6 +6439,72 @@ mod tests {
                 );
             })
             .expect("Ctrl+V in root");
+    }
+
+    #[test]
+    fn action_panel_tab_steps_the_highlight_instead_of_opening_quick_ai() {
+        // `Tab` maps to `QuickAi`, but the Action Panel owns the keyboard while
+        // it is open: Tab steps the highlight down exactly like `Down` instead
+        // of jumping into the AI composer behind the panel (which stranded the
+        // panel over the composer).
+        let mut harness = fixture_harness();
+        harness
+            .handle
+            .update(&mut harness.cx, |view, window, cx| {
+                let state = Arc::clone(&harness.state);
+                assert!(view.desktop.is_some(), "the desktop shell backs the view");
+                state.press_key("ctrl+k").expect("open the action panel");
+                let opened = state.snapshot();
+                assert!(opened.actions_open, "the action panel is open");
+                let count = ui_actions::actions_for_snapshot_filtered(&opened, "").len();
+                assert!(
+                    count >= 2,
+                    "the panel needs a second row for Tab to reach: {count}"
+                );
+                assert_eq!(view.action_selection, 0, "the panel opens on its primary");
+
+                view.handle_desktop_key_down(&plain("tab"), window, cx);
+                assert_eq!(view.action_selection, 1, "Tab steps the panel down");
+                assert!(
+                    state.snapshot().actions_open,
+                    "Tab must not close the panel"
+                );
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::Root,
+                    "Tab must not switch the sub-view behind the panel"
+                );
+                assert!(
+                    !view
+                        .desktop
+                        .as_ref()
+                        .expect("desktop")
+                        .quick_ai
+                        .lock()
+                        .expect("quick ai")
+                        .is_active(),
+                    "Tab must never enter Quick AI while the panel is open"
+                );
+                assert!(
+                    state.snapshot().query.is_empty(),
+                    "the root query is untouched"
+                );
+
+                // Shift+Tab keeps its `Up` meaning: back to the primary action.
+                view.handle_desktop_key_down(&shift("tab"), window, cx);
+                assert_eq!(view.action_selection, 0, "Shift+Tab steps back up");
+
+                // With the panel closed the same chord still opens Quick AI.
+                state.press_key("ctrl+k").expect("close the action panel");
+                assert!(!state.snapshot().actions_open);
+                view.handle_desktop_key_down(&plain("tab"), window, cx);
+                assert_eq!(
+                    view.active_sub_view(),
+                    desktop_shell::ActiveSubView::QuickAi,
+                    "a closed panel leaves Tab to Quick AI"
+                );
+            })
+            .expect("Tab in the action panel");
     }
 
     #[test]

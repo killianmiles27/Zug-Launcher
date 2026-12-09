@@ -8772,7 +8772,7 @@ dependencies = [
 
 [[package]]
 name = "zug-ai"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "eventsource-stream",
  "futures-util",
@@ -8795,7 +8795,7 @@ dependencies = [
 
 [[package]]
 name = "zug-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clipboard-win",
  "gpui",
@@ -8824,7 +8824,7 @@ dependencies = [
 
 [[package]]
 name = "zug-apps"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "notify",
@@ -8839,7 +8839,7 @@ dependencies = [
 
 [[package]]
 name = "zug-calc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8853,7 +8853,7 @@ dependencies = [
 
 [[package]]
 name = "zug-clip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clipboard-win",
  "image",
@@ -8870,7 +8870,7 @@ dependencies = [
 
 [[package]]
 name = "zug-config"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "notify",
  "serde",
@@ -8881,7 +8881,7 @@ dependencies = [
 
 [[package]]
 name = "zug-ext"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cron",
  "reqwest",
@@ -8897,7 +8897,7 @@ dependencies = [
 
 [[package]]
 name = "zug-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "frizbee",
  "image",
@@ -8916,7 +8916,7 @@ dependencies = [
 
 [[package]]
 name = "zug-lab"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "image",
  "serde",
@@ -8928,7 +8928,7 @@ dependencies = [
 
 [[package]]
 name = "zug-links"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -8942,14 +8942,14 @@ dependencies = [
 
 [[package]]
 name = "zug-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows 0.61.3",
 ]
 
 [[package]]
 name = "zug-search"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "csscolorparser",
  "frizbee",
@@ -8964,7 +8964,7 @@ dependencies = [
 
 [[package]]
 name = "zug-setup"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows 0.61.3",
  "zip",
@@ -8972,7 +8972,7 @@ dependencies = [
 
 [[package]]
 name = "zug-snip"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -8987,7 +8987,7 @@ dependencies = [
 
 [[package]]
 name = "zug-sys"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "windows 0.61.3",
@@ -8998,7 +8998,7 @@ dependencies = [
 
 [[package]]
 name = "zug-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -9006,7 +9006,7 @@ dependencies = [
 
 [[package]]
 name = "zug-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "emojis",
  "pulldown-cmark",
@@ -9025,7 +9025,7 @@ dependencies = [
 
 [[package]]
 name = "zug-wm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "windows 0.61.3",
@@ -9036,7 +9036,7 @@ dependencies = [
 
 [[package]]
 name = "zugctl"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "serde_json",

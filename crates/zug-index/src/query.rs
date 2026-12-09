@@ -259,6 +259,15 @@ impl FileQuery {
         if !self.matches(entry, crate::lab_now()) {
             return f64::NEG_INFINITY;
         }
+        self.score_matched(entry)
+    }
+
+    /// Score for an entry that already passed [`Self::matches`].
+    ///
+    /// Split out so callers rank a candidate set without re-running the
+    /// filters inside the sort comparator (which called `score` twice per
+    /// comparison and re-ran `matches` each time).
+    pub fn score_matched(&self, entry: &FileEntry) -> f64 {
         let mut score = 0.0f64;
         if self.has_filters() {
             score += 0.50;

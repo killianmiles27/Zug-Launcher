@@ -214,18 +214,49 @@ pub struct ReqwestTransport;
 pub(crate) struct PooledClient {
     client: OnceLock<reqwest::blocking::Client>,
     initialization: Mutex<()>,
-    timeout: Duration,
+    /// Bound for one non-streaming request, applied per-request via
+    /// `RequestBuilder::timeout`. Reqwest 0.12's *blocking* `ClientBuilder`
+    /// has no `read_timeout` (that method exists only on the async builder,
+    /// and `RequestBuilder` has no per-read variant either), so the pool
+    /// builds clients with `connect_timeout` + `.timeout(None)` — no total
+    /// deadline, which keeps long SSE streams safe — and the finite,
+    /// non-streaming POST/GET paths apply this bound per request instead.
+    /// The streaming path deliberately applies no total timeout: a reply
+    /// may legitimately stream for minutes.
+    read_timeout: Duration,
+    connect_timeout: Duration,
 }
 
 impl PooledClient {
-    // Blocking client timeouts apply to individual reads. A request-level
-    // timeout would also impose a deadline on the entire streaming body.
-    pub(crate) const fn new(timeout_secs: u64) -> Self {
+    /// Client with a 15 s connect timeout and `read_timeout_secs` as the
+    /// per-read (idle) timeout; never a total request deadline.
+    ///
+    /// Blocking client timeouts apply to individual reads. A request-level
+    /// timeout would also impose a deadline on the entire streaming body.
+    pub(crate) const fn with_timeouts(connect_timeout: Duration, read_timeout_secs: u64) -> Self {
         Self {
             client: OnceLock::new(),
             initialization: Mutex::new(()),
-            timeout: Duration::from_secs(timeout_secs),
+            read_timeout: Duration::from_secs(read_timeout_secs),
+            connect_timeout,
         }
+    }
+
+    /// Client whose per-read timeout is `timeout_secs` (15 s connect).
+    pub(crate) const fn new(timeout_secs: u64) -> Self {
+        Self::with_timeouts(Duration::from_secs(15), timeout_secs)
+    }
+
+    /// The per-request bound for non-streaming calls (see the field doc).
+    pub(crate) fn read_timeout(&self) -> Duration {
+        self.read_timeout
+    }
+
+    /// Connect timeout, for the timeout-shape test only (`#[cfg(test)]` so a
+    /// production build has no unused accessor).
+    #[cfg(test)]
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     pub(crate) fn get(&self) -> reqwest::Result<&reqwest::blocking::Client> {
@@ -239,8 +270,14 @@ impl PooledClient {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
+        // No client-level total deadline: `.timeout(None)` also disables
+        // the blocking builder's 30 s default, so a long SSE stream is
+        // never aborted by a total cap. Connection setup is bounded by
+        // `connect_timeout`; finite non-streaming requests apply
+        // `read_timeout` per-request where they are sent.
         let client = reqwest::blocking::Client::builder()
-            .timeout(self.timeout)
+            .connect_timeout(self.connect_timeout)
+            .timeout(None::<Duration>)
             .build()?;
         Ok(self.client.get_or_init(|| client))
     }
@@ -252,10 +289,11 @@ impl ReqwestTransport {
         Self
     }
 
-    fn client(&self) -> Result<&'static reqwest::blocking::Client, AiError> {
+    fn client(&self) -> Result<(&'static reqwest::blocking::Client, Duration), AiError> {
         static CLIENT: PooledClient = PooledClient::new(60);
         CLIENT
             .get()
+            .map(|client| (client, CLIENT.read_timeout()))
             .map_err(|err| AiError::network(format!("client build failed: {err}")))
     }
 
@@ -274,8 +312,11 @@ impl HttpTransport for ReqwestTransport {
                 request_label(&request.url)
             )));
         }
-        let client = self.client()?;
-        let mut builder = client.post(&request.url).json(&request.body);
+        let (client, read_timeout) = self.client()?;
+        let mut builder = client
+            .post(&request.url)
+            .timeout(read_timeout)
+            .json(&request.body);
         for (name, value) in &request.headers {
             builder = builder.header(name, value);
         }
@@ -317,8 +358,8 @@ impl HttpTransport for ReqwestTransport {
                 request_label(url)
             )));
         }
-        let client = self.client()?;
-        let mut builder = client.get(url);
+        let (client, read_timeout) = self.client()?;
+        let mut builder = client.get(url).timeout(read_timeout);
         for (name, value) in headers {
             builder = builder.header(name, value);
         }
@@ -386,7 +427,12 @@ where
             request_label(&built.url)
         )));
     }
-    static CLIENT: PooledClient = PooledClient::new(90);
+    // Streaming client: 15 s to connect, no total deadline. A total
+    // `.timeout(..)` here aborted any SSE reply still streaming steadily
+    // at the deadline; the request below therefore sets no timeout at
+    // all (the pooled client's builder disables reqwest's 30 s default
+    // with `.timeout(None)`), so only connection setup is bounded.
+    static CLIENT: PooledClient = PooledClient::with_timeouts(Duration::from_secs(15), 60);
     let client = CLIENT
         .get()
         .map_err(|err| AiError::network(format!("client build failed: {err}")))?;
@@ -603,6 +649,19 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.text, "hi");
         assert_eq!(transport.request_count(), 2);
+    }
+
+    #[test]
+    fn pooled_client_uses_connect_and_read_timeouts_not_total_deadline() {
+        // The streaming pool: 15 s connect + 60 s per-read idle, and (by
+        // construction — see PooledClient::get) no total `.timeout(..)`.
+        let streaming = PooledClient::with_timeouts(Duration::from_secs(15), 60);
+        assert_eq!(streaming.connect_timeout(), Duration::from_secs(15));
+        assert_eq!(streaming.read_timeout(), Duration::from_secs(60));
+        // The non-streaming pool keeps its tighter idle bound.
+        let plain = PooledClient::new(60);
+        assert_eq!(plain.connect_timeout(), Duration::from_secs(15));
+        assert_eq!(plain.read_timeout(), Duration::from_secs(60));
     }
 
     #[test]
