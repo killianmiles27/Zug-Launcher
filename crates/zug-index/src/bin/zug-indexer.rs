@@ -901,6 +901,13 @@ fn wait_any_connect(spares: &[Spare], stop: HANDLE) -> std::io::Result<Option<us
     if spares.is_empty() {
         return Ok(None);
     }
+    // A client may have connected between `CreateNamedPipeW` and
+    // `ConnectNamedPipe` (`ERROR_PIPE_CONNECTED`), completing synchronously
+    // without signalling the reset event. Serve it immediately instead of
+    // blocking in `WaitForMultipleObjects`.
+    if let Some(index) = spares.iter().position(|spare| spare.pending.completed) {
+        return Ok(Some(index));
+    }
     let mut handles: Vec<HANDLE> = spares.iter().map(|spare| spare.pipe.io_event).collect();
     handles.push(stop);
     let stop_index = spares.len() as u32;
@@ -1013,7 +1020,11 @@ impl OverlappedPipe {
         if let Err(error) = started {
             match win32_error_code(&error) {
                 // A client connected between `CreateNamedPipeW` and here.
-                code if code == ERROR_PIPE_CONNECTED.0 => completed = true,
+                code if code == ERROR_PIPE_CONNECTED.0 => {
+                    completed = true;
+                    // SAFETY: `self.io_event` is a valid manual-reset event owned by `self`.
+                    let _ = unsafe { windows::Win32::System::Threading::SetEvent(self.io_event) };
+                }
                 code if code == ERROR_IO_PENDING.0 => {}
                 _ => return Err(win32_io_error(error)),
             }

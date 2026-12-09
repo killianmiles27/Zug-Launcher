@@ -1232,9 +1232,13 @@ fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAsset
             .to_string(),
     );
     let install = match kind {
-        WindowsAssetKind::Installer => {
-            format!("Start-Process -FilePath {asset} -ArgumentList '/S' -Wait")
-        }
+        WindowsAssetKind::Installer => format!(
+            "$proc = Start-Process -FilePath {asset} -ArgumentList '/S' -Wait -PassThru; \
+             if ($null -eq $proc -or $proc.ExitCode -ne 0) {{ \
+                 $code = if ($null -eq $proc) {{ 'unknown' }} else {{ $proc.ExitCode }}; \
+                 throw \"installer exited with code $code\" \
+             }}"
+        ),
         WindowsAssetKind::PortableZip => format!(
             "$extract = Join-Path $env:TEMP 'zug-update-extract'; \
              if (Test-Path -LiteralPath $extract) {{ Remove-Item -LiteralPath $extract -Recurse -Force }}; \
