@@ -293,7 +293,13 @@ pub fn neutralize_office_shortcuts() -> std::io::Result<()> {
 }
 
 /// Restores the `ms-officeapp` handler by removing the override
-/// (dry-run gated).
+/// (`RegDeleteTreeW` on HKCU only), dry-run gated.
+///
+/// Deleting the whole `…\ms-officeapp\Shell\Open\Command` key is the undo
+/// for [`neutralize_office_shortcuts`]: once the key is gone Windows
+/// resolves `ms-officeapp` through its normal registration again, so
+/// `Hyper+W/O/P/E` reach Office as they did before. HKCU only, so no
+/// elevation and no HKLM write (AGENTS.md §2.3).
 pub fn restore_office_shortcuts() -> std::io::Result<()> {
     if zug_platform::skip_if_dry_run(
         "RegDeleteTreeW",
@@ -301,10 +307,36 @@ pub fn restore_office_shortcuts() -> std::io::Result<()> {
     ) {
         return Ok(());
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "remove the ms-officeapp override via RegDeleteTreeW (HKCU only)",
-    ))
+    #[cfg(windows)]
+    {
+        use windows::{
+            core::PCWSTR,
+            Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER},
+        };
+        let key_wide: Vec<u16> = OFFICEAPP_KEY.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `key_wide` is NUL-terminated and HKCU is the per-user
+        // hive (no elevation).
+        let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(key_wide.as_ptr())) };
+        // No override present (never neutralised, or already restored) is the
+        // desired end state, not a failure.
+        if code.ok().is_err() && code != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+            return Err(std::io::Error::other(format!(
+                "RegDeleteTreeW(HKCU\\{OFFICEAPP_KEY}) failed: {code:?}"
+            )));
+        }
+        zug_platform::applied().record(
+            "RegDeleteTreeW",
+            format!("hKey=HKEY_CURRENT_USER subKey={OFFICEAPP_KEY:?}"),
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Windows only",
+        ))
+    }
 }
 
 /// A one-line diagnostics summary of a session (real-run evidence).
@@ -542,6 +574,12 @@ mod tests {
             entries[0]
         );
         assert_eq!(entries[1].api, "RegDeleteTreeW");
+        assert!(
+            entries[1].detail.contains("HKEY_CURRENT_USER")
+                && entries[1].detail.contains("ms-officeapp"),
+            "the undo deletes the HKCU override key: {:?}",
+            entries[1]
+        );
         zug_platform::set_lab_mode(false);
         zug_platform::log().clear();
     }

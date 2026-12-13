@@ -316,19 +316,18 @@ pub fn join_url(base: &str, path: &str) -> String {
 /// Human-safe request label for dry-run / applied details: scheme + host +
 /// path only (no query, no headers, no body) so no prompt or key can leak.
 pub fn request_label(url: &str) -> String {
-    // URLs in this crate are `scheme://host/path`; cut at `?` and keep the
-    // first two `//` segments. Fallback is the raw string cut at `?`.
-    let (before_query, _) = url.split_once('?').unwrap_or((url, ""));
-    let scheme_rest = before_query
+    // URLs in this crate are `scheme://host/path`; drop the query/fragment
+    // first and then keep `host` + the path *below* it — the old version
+    // concatenated the whole `host/path` rest onto the host, labelling every
+    // request `api.openai.com/api.openai.com/v1/chat/completions`.
+    let before_query = url.split(['?', '#']).next().unwrap_or(url);
+    let rest = before_query
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(before_query);
-    let host = scheme_rest.split('/').next().unwrap_or("");
-    let path = before_query
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(before_query);
-    format!("{host}/{path}")
+    let host = rest.split('/').next().unwrap_or("");
+    let path = rest.strip_prefix(host).unwrap_or("");
+    format!("{host}{path}")
 }
 
 /// The wire adapter contract: pure build + parse, no I/O.
@@ -1727,7 +1726,22 @@ mod tests {
     fn request_label_hides_query_and_body() {
         let label = request_label("https://api.openai.com/v1/models?key=secret");
         assert!(!label.contains("secret"));
-        assert!(label.contains("api.openai.com"));
+        // Exact shape: the host must appear exactly once.
+        assert_eq!(label, "api.openai.com/v1/models");
+        assert_eq!(
+            request_label("https://api.openai.com/v1/chat/completions"),
+            "api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            request_label("http://localhost:11434/api/chat"),
+            "localhost:11434/api/chat"
+        );
+        assert_eq!(
+            request_label("https://example.test?api_key=sk-live#frag"),
+            "example.test"
+        );
+        // A label never carries a fragment either.
+        assert!(!request_label("https://example.test/v1/chat#sk-live").contains("sk-live"));
     }
 
     fn image_request() -> ChatRequest {

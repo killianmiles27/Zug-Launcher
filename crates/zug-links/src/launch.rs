@@ -161,8 +161,11 @@ pub fn build_launch_command(url: &str, target: &LaunchTarget) -> LaunchCommand {
         } => {
             let mut parameters = String::new();
             if !profile.trim().is_empty() {
+                // Chromium profile directories are one argv token; quoting
+                // keeps `Profile 1` a single argument instead of handing the
+                // trailing word to the browser as an extra flag/URL.
                 parameters.push_str("--profile-directory=");
-                parameters.push_str(profile);
+                parameters.push_str(&quote_if_spaced(profile.trim()));
                 parameters.push(' ');
             }
             if *new_window {
@@ -181,13 +184,40 @@ pub fn build_launch_command(url: &str, target: &LaunchTarget) -> LaunchCommand {
     }
 }
 
-/// Double-quotes `value` when it contains a space.
+/// Double-quotes `value` when it contains a space or a quote, escaping any
+/// embedded `"` so the value stays exactly one argv token.
 fn quote_if_spaced(value: &str) -> String {
-    if value.contains(' ') {
-        format!("\"{value}\"")
+    if value.contains(' ') || value.contains('"') {
+        format!("\"{}\"", escape_quotes(value))
     } else {
         value.to_owned()
     }
+}
+
+/// Escapes `"` for a quoted `ShellExecuteW` parameter following the
+/// `CommandLineToArgvW` rules: a quote is literal when preceded by an odd
+/// number of backslashes, so every existing backslash run is doubled before
+/// the `\"` pair is emitted.
+fn escape_quotes(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            out.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            for _ in 0..=backslashes {
+                out.push('\\');
+            }
+            out.push('"');
+        } else {
+            out.push(ch);
+        }
+        backslashes = 0;
+    }
+    out
 }
 
 /// Checks `target` is a launchable URL or file path.
@@ -200,17 +230,18 @@ pub fn validate_launch_target(target: &str) -> Result<(), LinksError> {
     if target.is_empty() {
         return Err(LinksError::InvalidUrl("empty URL".to_owned()));
     }
-    if target.contains('\0') {
-        return Err(LinksError::InvalidUrl("NUL byte in URL".to_owned()));
+    // `"` closes the quoted `ShellExecuteW` parameter, CR/LF split the
+    // command line and NUL truncates the C string: a raw occurrence in the
+    // target must never reach the shell. `url::Url` percent-encodes a raw
+    // quote on parse, so the normalised form is accepted instead.
+    if let Some(bad) = target.chars().find(|c| TARGET_FORBIDDEN.contains(c)) {
+        return Err(LinksError::InvalidUrl(format!(
+            "control character {bad:?} in launch target {target:?}"
+        )));
     }
     // Windows drive paths (`C:\…`) would parse as the scheme `c`, so check
     // them (and UNC paths) before asking `url` to parse the target.
-    let bytes = target.as_bytes();
-    let drive_path = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if drive_path || target.starts_with(r"\\") {
+    if is_windows_path(target) {
         return Ok(());
     }
     if let Ok(parsed) = url::Url::parse(target) {
@@ -226,9 +257,104 @@ pub fn validate_launch_target(target: &str) -> Result<(), LinksError> {
     )))
 }
 
+/// Whether `target` is a Windows drive path (`C:\…`) or a UNC path
+/// (`\\server\share\…`), the two shapes `url::Url` cannot represent.
+fn is_windows_path(target: &str) -> bool {
+    let bytes = target.as_bytes();
+    let drive_path = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_path || target.starts_with(r"\\")
+}
+
+/// Characters a launch target (or an executable in one) may never contain.
+const TARGET_FORBIDDEN: [char; 4] = ['"', '\r', '\n', '\0'];
+
+/// Validates `target` and returns the exact string the shell will receive.
+///
+/// URLs are re-serialized through `url::Url`, so what was validated is what
+/// the child process gets (`"` → `%22`, ` ` → `%20`). Windows paths are
+/// opaque strings and are returned trimmed after the same metacharacter
+/// check — they are never re-parsed.
+fn normalized_launch_target(target: &str) -> Result<String, LinksError> {
+    validate_launch_target(target)?;
+    let trimmed = target.trim();
+    if is_windows_path(trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    Ok(url::Url::parse(trimmed)?.as_str().to_owned())
+}
+
+/// Validates a Chromium `--profile-directory` value.
+///
+/// The value is one argv token. `"` would escape the quoting
+/// [`build_launch_command`] adds, CR/LF/NUL would split or truncate the
+/// command line, `=`/`--` would turn it into a browser flag (the
+/// `--disable-web-security` class of injection), and shell metacharacters
+/// have no business in a profile directory. Ordinary Chrome directories
+/// (`Default`, `Profile 1`, `Profile 2`) pass unchanged.
+pub fn validate_browser_profile(profile: &str) -> Result<(), LinksError> {
+    let profile = profile.trim();
+    if profile.is_empty() {
+        return Ok(());
+    }
+    if let Some(bad) = profile
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '"' | '=' | '&' | '|' | '^' | '<' | '>'))
+    {
+        return Err(LinksError::Launch(format!(
+            "invalid browser profile {profile:?}: illegal character {bad:?}"
+        )));
+    }
+    if profile.starts_with('-') {
+        return Err(LinksError::Launch(format!(
+            "invalid browser profile {profile:?}: must not start with '-'"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects an executable / app name that is empty or could break out of the
+/// `ShellExecuteW` file + parameters pair.
+fn validate_executable(file: &str) -> Result<(), LinksError> {
+    if file.trim().is_empty() {
+        return Err(LinksError::Launch(
+            "empty executable in launch target".to_owned(),
+        ));
+    }
+    if let Some(bad) = file.chars().find(|c| TARGET_FORBIDDEN.contains(c)) {
+        return Err(LinksError::Launch(format!(
+            "illegal character {bad:?} in launch executable {file:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a whole launch: the rendered target must be launchable and the
+/// [`LaunchTarget`]'s own strings must not be able to inject browser flags
+/// or a second command-line argument.
+pub fn validate_launch_request(url: &str, target: &LaunchTarget) -> Result<(), LinksError> {
+    normalized_launch_target(url)?;
+    match target {
+        LaunchTarget::SystemUrl => Ok(()),
+        LaunchTarget::BrowserProfile {
+            executable,
+            profile,
+            ..
+        } => {
+            validate_executable(executable)?;
+            validate_browser_profile(profile)
+        }
+        LaunchTarget::OpenWithApp { app } => validate_executable(app),
+    }
+}
+
 /// Launches a rendered quicklink URL under `target` through `runner`.
 ///
-/// Validation runs first, so an invalid target never reaches the shell.
+/// The target is validated and normalised first, so neither an invalid URL
+/// nor a parameter-injecting profile/app can reach the shell, and the child
+/// process receives exactly the string that was validated.
 /// Returns [`LaunchOutcome::DryRun`] when the process is dry-running (lab
 /// or `ZUG_DRY_RUN=1`); the production runner then only records the call.
 pub fn launch_url(
@@ -236,8 +362,9 @@ pub fn launch_url(
     url: &str,
     target: &LaunchTarget,
 ) -> Result<LaunchOutcome, LinksError> {
-    validate_launch_target(url)?;
-    let command = build_launch_command(url, target);
+    let target_url = normalized_launch_target(url)?;
+    validate_launch_request(&target_url, target)?;
+    let command = build_launch_command(&target_url, target);
     runner.run(&command.file, &command.parameters)?;
     Ok(if zug_platform::dry_run_enabled() {
         LaunchOutcome::DryRun
@@ -316,6 +443,87 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_with_spaces_are_quoted_and_injection_is_rejected() {
+        // `Profile 1` is the real Chromium directory name: it must stay one
+        // argv token for the browser.
+        let command = build_launch_command(
+            "https://example.test",
+            &LaunchTarget::browser_profile("Profile 1", false),
+        );
+        assert_eq!(
+            command.parameters,
+            "--profile-directory=\"Profile 1\" https://example.test"
+        );
+
+        // A quote / `=` / leading `-` would turn the profile into a browser
+        // flag, so it is refused before the shell sees it.
+        for bad in [
+            "work\" --disable-web-security",
+            "work=--disable-web-security",
+            "--new-window",
+            "work\r\nX",
+            "work\tX",
+            "work; & calc",
+        ] {
+            assert!(
+                validate_browser_profile(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        for ok in ["", "Default", "Profile 1", "Profile-2"] {
+            assert!(validate_browser_profile(ok).is_ok(), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn launch_url_refuses_parameter_injection_and_launches_nothing() {
+        let runner = FakeRunner::new();
+        let bad_profile = LaunchTarget::browser_profile("work\" --headless", false);
+        assert!(launch_url(&runner, "https://example.test", &bad_profile).is_err());
+        // A raw quote/newline in the rendered URL is rejected before the
+        // parser normalises it, and a quote-carrying app cannot be launched.
+        for bad_url in [
+            "https://example.test/?q=a\" --headless",
+            "https://example.test/a\nb",
+            "https://example.test/a\rb",
+        ] {
+            assert!(
+                launch_url(&runner, bad_url, &LaunchTarget::SystemUrl).is_err(),
+                "{bad_url:?} must be rejected"
+            );
+        }
+        let bad_app = LaunchTarget::open_with("code.exe\" --headless");
+        assert!(launch_url(&runner, "https://example.test", &bad_app).is_err());
+        assert!(runner.calls().is_empty(), "{runner:#?}");
+    }
+
+    #[test]
+    fn launch_url_hands_the_normalised_url_to_the_runner() {
+        let runner = FakeRunner::new();
+        launch_url(
+            &runner,
+            "  https://example.test/a b  ",
+            &LaunchTarget::SystemUrl,
+        )
+        .unwrap();
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].file, "https://example.test/a%20b");
+        // A drive path is opaque and passes through untrimmed metadata-free.
+        let runner = FakeRunner::new();
+        launch_url(&runner, r"C:\Docs\my file.txt", &LaunchTarget::SystemUrl).unwrap();
+        assert_eq!(runner.calls()[0].file, r"C:\Docs\my file.txt");
+    }
+
+    #[test]
+    fn quoting_escapes_embedded_quotes() {
+        assert_eq!(quote_if_spaced("plain"), "plain");
+        assert_eq!(quote_if_spaced("a b"), "\"a b\"");
+        assert_eq!(quote_if_spaced("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_if_spaced("say \"hi\" now"), "\"say \\\"hi\\\" now\"");
+    }
+
+    #[test]
     fn fake_runner_records_without_any_side_effect() {
         let runner = FakeRunner::new();
         let outcome =
@@ -323,7 +531,8 @@ mod tests {
         assert_eq!(
             runner.calls(),
             vec![LaunchCommand {
-                file: "https://example.test".to_owned(),
+                // `url::Url` re-serializes the parsed form (trailing `/`).
+                file: "https://example.test/".to_owned(),
                 parameters: String::new()
             }]
         );

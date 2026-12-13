@@ -330,7 +330,7 @@ pub fn apply_layout_multi(
                 )?);
             }
             OthersAction::Close => {
-                outcomes.push(win32::destroy_window_gated(window.hwnd)?);
+                outcomes.push(win32::close_window_gated(window.hwnd)?);
             }
         }
     }
@@ -493,13 +493,15 @@ mod tests {
         assert!(entries[3].detail.contains("SW_MINIMIZE"));
         assert_eq!(stack.depth(1), 1);
 
-        // Close variant destroys the unmatched window instead.
+        // Close variant posts WM_CLOSE to the unmatched window instead.
         zug_platform::log().clear();
         layout.others = OthersAction::Close;
         let _ =
             apply_layout_multi(&layout, &windows, &monitor, &WmGaps::zero(), &mut stack).unwrap();
         let entries = zug_platform::log().entries();
-        assert!(entries.iter().any(|e| e.api == "DestroyWindow"));
+        assert!(entries
+            .iter()
+            .any(|e| e.api == "PostMessageW" && e.detail.contains("WM_CLOSE")));
         // Leave variant only moves the matches (the maximized Arc
         // window restores first, so one ShowWindow leads the moves).
         zug_platform::log().clear();

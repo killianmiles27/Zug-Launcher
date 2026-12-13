@@ -13,8 +13,10 @@
 //!   damping = 40 }`), integrating in 60 Hz frames so any `advance`
 //!   sequence summing to the same total passes through identical frames.
 //! * **Compact -> expanded reveal** — `compact_expand_ms = 180` ms travel
-//!   (see [`window_mode::HeightAnimator`]) + `list_fade_delay_ms = 60` ms
-//!   stagger on rows via [`row_alpha`].
+//!   (see [`window_mode::HeightAnimator`]) + `list_fade_delay_ms = 50` ms
+//!   before row 0 fades, with the remaining travel shared out as the row
+//!   stagger ([`row_fade_delay_ms`]) so the whole list is opaque when the
+//!   travel ends.
 //! * **Specular rim sweep** — `rim_sweep_ms = 450`, `rim_sweep_opacity =
 //!   0.06`, off by default behind a settings toggle
 //!   ([`rim_sweep_enabled`] is `false`).
@@ -67,7 +69,7 @@ pub fn expand_duration_ms() -> u32 {
     Tokens::get().motion.compact_expand_ms
 }
 
-/// List fade-in delay from `[motion].list_fade_delay_ms` (60 ms).
+/// List fade-in delay from `[motion].list_fade_delay_ms` (50 ms).
 pub fn list_fade_delay_ms() -> u32 {
     Tokens::get().motion.list_fade_delay_ms
 }
@@ -301,16 +303,54 @@ pub fn close_scale_at(elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -
 
 // ── Compact -> expanded row stagger ──
 
-/// Fade for list row `row_index` after `elapsed_ms` of expansion travel.
+/// Milliseconds of stagger the rows may share before the travel is over.
 ///
-/// Row 0 starts fading at `list_fade_delay_ms` (60 ms); each later row
-/// staggers by one frame (16 ms), then fades with ease-out over the open
-/// duration. Reduced/fake snaps every row to `1.0`.
-pub fn row_alpha(row_index: usize, elapsed_ms: u64, reduced_motion: bool, fake_clock: bool) -> f32 {
+/// The reveal is the window travel ([`expand_duration_ms`], 180 ms): row 0
+/// waits [`list_fade_delay_ms`], then fades over [`open_duration_ms`]. Anything
+/// left over is the budget the per-row stagger may spend — 20 ms with the
+/// shipped tokens — so the last row is opaque exactly when the window settles
+/// instead of hundreds of milliseconds later.
+pub fn row_stagger_budget_ms() -> u64 {
+    u64::from(expand_duration_ms())
+        .saturating_sub(u64::from(list_fade_delay_ms()))
+        .saturating_sub(u64::from(open_duration_ms()))
+}
+
+/// Delay before row `row_index` of `rows` starts fading in, in ms.
+///
+/// [`row_stagger_budget_ms`] is spread evenly over the list (`row / (rows-1)`),
+/// so the whole stagger always fits the travel whatever the row count: with 20
+/// rows the last one starts ~1 ms after row 0, with 40 rows ~0.5 ms, and both
+/// are opaque at [`expand_duration_ms`]. A short list (`rows <= 1`) gets the
+/// plain [`list_fade_delay_ms`].
+pub fn row_fade_delay_ms(row_index: usize, rows: usize) -> u64 {
+    let base = u64::from(list_fade_delay_ms());
+    let budget = row_stagger_budget_ms();
+    if rows <= 1 || budget == 0 {
+        return base;
+    }
+    let last = (rows - 1) as u64;
+    let index = (row_index as u64).min(last);
+    base + budget * index / last
+}
+
+/// Fade for list row `row_index` of `rows` after `elapsed_ms` of expansion
+/// travel.
+///
+/// The row waits [`row_fade_delay_ms`], then fades with ease-out over the open
+/// duration, so every row of every list is opaque by [`expand_duration_ms`].
+/// Reduced/fake snaps every row to `1.0`.
+pub fn row_alpha(
+    row_index: usize,
+    rows: usize,
+    elapsed_ms: u64,
+    reduced_motion: bool,
+    fake_clock: bool,
+) -> f32 {
     if !should_animate(reduced_motion, fake_clock) {
         return 1.0;
     }
-    let delay = u64::from(list_fade_delay_ms()) + row_index as u64 * ANIMATION_FRAME_MS;
+    let delay = row_fade_delay_ms(row_index, rows);
     if elapsed_ms < delay {
         return 0.0;
     }
@@ -762,13 +802,18 @@ impl LiveMotion {
     }
 
     /// Advances the row fade clock, clearing it once every row is opaque.
+    ///
+    /// The clock ends at the *last row's* delay plus one fade, which
+    /// [`row_fade_delay_ms`] keeps inside [`expand_duration_ms`] — a long list
+    /// no longer ticks (and visibly keeps filling in) after the window has
+    /// finished expanding.
     fn advance_list_fade(&mut self, request: &FrameRequest, frame: &mut MotionFrame) {
         let Some(started) = self.list_fade else {
             return;
         };
         let elapsed = request.now_ms.saturating_sub(started);
-        let stagger = request.rows.saturating_sub(1) as u64 * ANIMATION_FRAME_MS;
-        let done = u64::from(list_fade_delay_ms()) + stagger + u64::from(open_duration_ms());
+        let done = row_fade_delay_ms(request.rows.saturating_sub(1), request.rows)
+            + u64::from(open_duration_ms());
         if elapsed >= done {
             self.list_fade = None;
             return;
@@ -925,8 +970,8 @@ mod tests {
             assert!(approx(open_scale_at(0, reduced, fake), 1.0));
             assert!(approx(close_alpha_at(0, reduced, fake), 0.0));
             assert!(approx(close_scale_at(0, reduced, fake), open_scale_from()));
-            assert!(approx(row_alpha(0, 0, reduced, fake), 1.0));
-            assert!(approx(row_alpha(5, 0, reduced, fake), 1.0));
+            assert!(approx(row_alpha(0, 1, 0, reduced, fake), 1.0));
+            assert!(approx(row_alpha(5, 20, 0, reduced, fake), 1.0));
             assert!(approx(rim_sweep_progress(0, reduced, fake), 1.0));
         }
         // Animated path follows the eased curve.
@@ -944,21 +989,54 @@ mod tests {
     }
 
     #[test]
-    fn row_stagger_delays_later_rows_by_one_frame() {
+    fn row_stagger_delays_later_rows_inside_the_travel_budget() {
+        // A short list still staggers: the budget is spread over the rows, so
+        // row 1 starts later than row 0.
+        let rows = 3;
         let delay = u64::from(list_fade_delay_ms());
-        assert!(approx(row_alpha(0, 0, false, false), 0.0));
-        assert!(approx(row_alpha(0, delay, false, false), 0.0));
-        let early = row_alpha(0, delay + 1, false, false);
+        assert!(approx(row_alpha(0, rows, 0, false, false), 0.0));
+        assert!(approx(row_alpha(0, rows, delay, false, false), 0.0));
+        let early = row_alpha(0, rows, delay + 1, false, false);
         assert!(early > 0.0 && early < 1.0, "row 0 mid fade {early}");
-        // Row 1 starts one frame later, so at delay + 1 ms it has not started.
-        assert!(approx(row_alpha(1, delay + 1, false, false), 0.0));
-        let row1 = row_alpha(1, delay + 17, false, false);
-        assert!(row1 > 0.0 && row1 < 1.0);
-        // Every row is fully faded by delay + n*16 + 110 ms.
-        for index in 0..5 {
-            let done = delay + index as u64 * 16 + 110;
-            assert!(approx(row_alpha(index, done, false, false), 1.0));
+        // Row 1 starts later, so at delay + 1 ms it has not started.
+        let second_delay = row_fade_delay_ms(1, rows);
+        assert!(second_delay > delay, "row 1 waits {second_delay} ms");
+        assert!(approx(row_alpha(1, rows, delay + 1, false, false), 0.0));
+        // Every row is fully faded once its own delay + one open duration
+        // has passed.
+        for index in 0..rows {
+            let done = row_fade_delay_ms(index, rows) + u64::from(open_duration_ms());
+            assert!(
+                approx(row_alpha(index, rows, done, false, false), 1.0),
+                "row {index} must be opaque at {done} ms"
+            );
         }
+    }
+
+    #[test]
+    fn row_stagger_never_outlives_the_window_travel() {
+        // The audit finding: a 20-row list kept fading for 474 ms and a 40-row
+        // one for 794 ms while the travel was over at 180 ms. The stagger is
+        // clamped to the travel budget now, for any list length.
+        for rows in [0_usize, 1, 2, 3, 8, 20, 40, 200] {
+            let last = rows.saturating_sub(1);
+            let done = row_fade_delay_ms(last, rows) + u64::from(open_duration_ms());
+            assert!(
+                done <= u64::from(expand_duration_ms()),
+                "{rows} rows finish fading at {done} ms, past the {} ms travel",
+                expand_duration_ms()
+            );
+            assert!(
+                approx(
+                    row_alpha(last, rows, u64::from(expand_duration_ms()), false, false),
+                    1.0
+                ),
+                "the last of {rows} rows must be opaque when the travel ends"
+            );
+        }
+        // The budget really is shared, not dropped: a long list still starts
+        // its last row after row 0.
+        assert!(row_fade_delay_ms(39, 40) > row_fade_delay_ms(0, 40));
     }
 
     #[test]
@@ -1296,20 +1374,20 @@ mod tests {
         let first = motion.frame(req);
         assert_eq!(first.list_fade_ms, Some(0));
         // Row 0 is still invisible for the whole `list_fade_delay_ms`.
-        assert!(approx(row_alpha(0, 0, false, false), 0.0));
+        assert!(approx(row_alpha(0, 3, 0, false, false), 0.0));
         assert!(approx(
-            row_alpha(0, u64::from(list_fade_delay_ms()), false, false),
+            row_alpha(0, 3, u64::from(list_fade_delay_ms()), false, false),
             0.0
         ));
 
         req.now_ms = 120;
         let later = motion.frame(req);
         assert_eq!(later.list_fade_ms, Some(120));
-        assert!(row_alpha(0, 120, false, false) > 0.0);
+        assert!(row_alpha(0, 3, 120, false, false) > 0.0);
 
-        // Every row is opaque at delay + stagger + open_ms; the clock then
-        // goes quiet so no frame is requested for a finished fade.
-        req.now_ms = u64::from(list_fade_delay_ms()) + 2 * ANIMATION_FRAME_MS + 110;
+        // Every row is opaque at its own delay + open_ms; the clock then goes
+        // quiet so no frame is requested for a finished fade.
+        req.now_ms = u64::from(expand_duration_ms());
         let done = motion.frame(req);
         assert!(done.list_fade_ms.is_none(), "the fade clock went quiet");
         assert!(
@@ -1318,7 +1396,7 @@ mod tests {
         );
         assert!(approx(done.height.unwrap_or(expanded()), expanded()));
         for index in 0..3 {
-            assert!(approx(row_alpha(index, req.now_ms, false, false), 1.0));
+            assert!(approx(row_alpha(index, 3, req.now_ms, false, false), 1.0));
         }
     }
 

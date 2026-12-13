@@ -17,8 +17,12 @@
 //! High-level helpers ([`send_chat`], [`crate::picker::fetch_models`]) sit
 //! on top of the seam and are themselves fully testable offline.
 
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::io::{BufRead, Read};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, OnceLock,
+};
+use std::time::{Duration, Instant};
 
 use crate::{
     adapter::{request_label, BuiltRequest, ChatResponse, LlmAdapter},
@@ -401,20 +405,95 @@ pub fn send_chat(
     Ok(parsed)
 }
 
+/// Longest silence tolerated between two streamed chunks before the stream
+/// is abandoned. Without it a provider that accepts the `POST` and then
+/// stalls (or a half-open TCP connection) parks the shell's worker thread
+/// inside `read` forever: the blocking client only bounds connection setup.
+pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often the cancellation flag is polled while a chunk is outstanding.
+pub const STREAM_CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Cancellation flag for one streaming request.
+///
+/// `Clone` shares the flag, so the shell keeps one handle (cancelled from the
+/// Esc handler) while [`send_chat_stream_cancellable`] holds the other and
+/// checks it between chunks — and within [`STREAM_CANCEL_POLL`] while the
+/// provider is silent.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    /// A fresh, un-cancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation; safe to call from any thread.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether cancellation was requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Clears the flag so one token can serve a sequence of requests.
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Sends one chat request with `stream: true`, invoking `on_delta` for each
 /// incremental text chunk as SSE / NDJSON lines arrive. Falls back cleanly
 /// to non-streaming JSON parsing if the provider responds with a single JSON
 /// body. Dry-run gated: refuses live network calls under lab/dry-run.
+///
+/// Every read is guarded by [`STREAM_IDLE_TIMEOUT`]. Callers that need a
+/// cancel handle use [`send_chat_stream_cancellable`].
 pub fn send_chat_stream<F>(
     adapter: &dyn LlmAdapter,
     base_url: &str,
     request: &crate::adapter::ChatRequest,
     api_key: Option<&crate::secret::SecretBuf>,
-    mut on_delta: F,
+    on_delta: F,
 ) -> Result<ChatResponse, AiError>
 where
     F: FnMut(&str),
 {
+    let cancel = CancelToken::new();
+    send_chat_stream_cancellable(
+        adapter,
+        base_url,
+        request,
+        api_key,
+        on_delta,
+        &cancel,
+        STREAM_IDLE_TIMEOUT,
+    )
+}
+
+/// [`send_chat_stream`] with an explicit cancellation token and idle bound.
+///
+/// Returns an error as soon as `cancel` is set or `idle_timeout` elapses
+/// without a new chunk, so a stalled stream can never block the caller
+/// indefinitely.
+pub fn send_chat_stream_cancellable<F>(
+    adapter: &dyn LlmAdapter,
+    base_url: &str,
+    request: &crate::adapter::ChatRequest,
+    api_key: Option<&crate::secret::SecretBuf>,
+    mut on_delta: F,
+    cancel: &CancelToken,
+    idle_timeout: Duration,
+) -> Result<ChatResponse, AiError>
+where
+    F: FnMut(&str),
+{
+    if cancel.is_cancelled() {
+        return Err(AiError::network("stream cancelled before send"));
+    }
     let mut streamed_req = request.clone();
     streamed_req.stream = true;
     let built = adapter.build_chat(base_url, &streamed_req, api_key);
@@ -431,7 +510,9 @@ where
     // `.timeout(..)` here aborted any SSE reply still streaming steadily
     // at the deadline; the request below therefore sets no timeout at
     // all (the pooled client's builder disables reqwest's 30 s default
-    // with `.timeout(None)`), so only connection setup is bounded.
+    // with `.timeout(None)`), so only connection setup is bounded. The
+    // per-chunk idle watchdog in `pump_stream` is what bounds a silent
+    // provider.
     static CLIENT: PooledClient = PooledClient::with_timeouts(Duration::from_secs(15), 60);
     let client = CLIENT
         .get()
@@ -451,7 +532,9 @@ where
         .unwrap_or("")
         .to_ascii_lowercase();
     if !status.is_success() {
-        let text = response.text().unwrap_or_default();
+        // The error body gets the same watchdog: a gateway can stall after
+        // sending the status line too.
+        let text = read_body_with_watchdog(response, cancel, idle_timeout).unwrap_or_default();
         let detail = extract_safe_error_detail(&text);
         let msg = match detail {
             Some(reason) => format!(
@@ -469,9 +552,7 @@ where
     }
     // If the provider ignored `stream: true` and returned a regular JSON object, parse it directly.
     if content_type.contains("application/json") && !content_type.contains("ndjson") {
-        let raw = response
-            .text()
-            .map_err(|err| AiError::network(format!("read response failed: {err}")))?;
+        let raw = read_body_with_watchdog(response, cancel, idle_timeout)?;
         let value: serde_json::Value = serde_json::from_str(&raw)?;
         let mut parsed = adapter.parse_chat(&value)?;
         if parsed.model.trim().is_empty() {
@@ -482,37 +563,38 @@ where
         }
         return Ok(parsed);
     }
-    use std::io::BufRead;
-    let reader = std::io::BufReader::new(response);
     let mut full_text = String::new();
     let mut event_buf = String::new();
-    for line_res in reader.lines() {
-        let line =
-            line_res.map_err(|err| AiError::network(format!("stream read interrupted: {err}")))?;
-        if line.is_empty() {
-            if !event_buf.is_empty() {
-                for delta in adapter.parse_sse_text(&event_buf) {
+    {
+        let mut on_line = |line: &str| -> Result<(), AiError> {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !event_buf.is_empty() {
+                    for delta in adapter.parse_sse_text(&event_buf) {
+                        if !delta.text.is_empty() {
+                            full_text.push_str(&delta.text);
+                            on_delta(&delta.text);
+                        }
+                    }
+                    event_buf.clear();
+                }
+                return Ok(());
+            }
+            if line.starts_with('{') {
+                // NDJSON (e.g. Ollama `/api/chat`)
+                for delta in adapter.parse_sse_text(line) {
                     if !delta.text.is_empty() {
                         full_text.push_str(&delta.text);
                         on_delta(&delta.text);
                     }
                 }
-                event_buf.clear();
+            } else {
+                event_buf.push_str(line);
+                event_buf.push('\n');
             }
-            continue;
-        }
-        if line.starts_with('{') {
-            // NDJSON (e.g. Ollama `/api/chat`)
-            for delta in adapter.parse_sse_text(&line) {
-                if !delta.text.is_empty() {
-                    full_text.push_str(&delta.text);
-                    on_delta(&delta.text);
-                }
-            }
-        } else {
-            event_buf.push_str(&line);
-            event_buf.push('\n');
-        }
+            Ok(())
+        };
+        pump_stream(response, cancel, idle_timeout, &mut on_line)?;
     }
     if !event_buf.is_empty() {
         for delta in adapter.parse_sse_text(&event_buf) {
@@ -529,24 +611,128 @@ where
     })
 }
 
+/// Reads a whole (non-streaming) body with the streaming watchdog applied.
+fn read_body_with_watchdog<R: Read + Send + 'static>(
+    reader: R,
+    cancel: &CancelToken,
+    idle: Duration,
+) -> Result<String, AiError> {
+    let mut raw = String::new();
+    pump_stream(reader, cancel, idle, |line| {
+        raw.push_str(line);
+        Ok(())
+    })?;
+    Ok(raw)
+}
+
+/// Streams `reader` line by line on a worker thread while enforcing an idle
+/// deadline and polling `cancel`.
+///
+/// `reqwest`'s blocking client has no per-read timeout (see [`PooledClient`]),
+/// so a silent provider blocks inside `read` forever. The worker thread owns
+/// the blocking read; the caller waits on a channel with a bounded timeout,
+/// which turns a stalled chunk into an error instead of a hung thread.
+/// `on_line` receives each line *with* its terminating newline (the SSE
+/// consumer trims it, the JSON consumer keeps it verbatim).
+///
+/// After a timeout or cancellation the worker is abandoned rather than
+/// joined: it exits as soon as its read returns, and dropping the response
+/// closes the connection.
+fn pump_stream<R, H>(
+    reader: R,
+    cancel: &CancelToken,
+    idle: Duration,
+    mut on_line: H,
+) -> Result<(), AiError>
+where
+    R: Read + Send + 'static,
+    H: FnMut(&str) -> Result<(), AiError>,
+{
+    let (tx, rx) = mpsc::channel::<Result<String, std::io::Error>>();
+    std::thread::Builder::new()
+        .name("zug-ai-stream".to_owned())
+        .spawn(move || {
+            let mut buffered = std::io::BufReader::new(reader);
+            loop {
+                let mut line = String::new();
+                match buffered.read_line(&mut line) {
+                    // An empty string is the EOF sentinel.
+                    Ok(0) => {
+                        let _ = tx.send(Ok(String::new()));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|err| AiError::network(format!("stream reader spawn failed: {err}")))?;
+
+    let poll = STREAM_CANCEL_POLL.min(idle).max(Duration::from_millis(1));
+    let mut deadline = Instant::now() + idle;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AiError::network("stream cancelled"));
+        }
+        match rx.recv_timeout(poll) {
+            Ok(Ok(line)) if line.is_empty() => return Ok(()),
+            Ok(Ok(line)) => {
+                deadline = Instant::now() + idle;
+                on_line(&line)?;
+            }
+            Ok(Err(err)) => {
+                return Err(AiError::network(format!("stream read interrupted: {err}")));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return Err(AiError::network(format!(
+                        "stream stalled: no data for {} ms",
+                        idle.as_millis()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// A short, safe reason from an error response body.
+///
+/// Only a JSON `error.message` / `error` / `message` **string** is echoed —
+/// the previous fallback returned the first 180 characters of *any* body,
+/// so a gateway's HTML or `<pre>` dump (request line, headers, prompt) could
+/// reach the UI and the applied log. A non-JSON body is described by size
+/// only.
 fn extract_safe_error_detail(body: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let raw = serde_json::from_str::<serde_json::Value>(trimmed)
-        .ok()
-        .and_then(|v| {
-            v.get("error")
-                .and_then(|e| {
-                    e.get("message")
-                        .and_then(|m| m.as_str())
-                        .or_else(|| e.as_str())
-                })
-                .or_else(|| v.get("message").and_then(|m| m.as_str()))
-                .map(ToOwned::to_owned)
+    let Some(value) = serde_json::from_str::<serde_json::Value>(trimmed).ok() else {
+        return Some(format!("non-JSON error body ({} bytes)", trimmed.len()));
+    };
+    let raw = value
+        .get("error")
+        .and_then(|e| {
+            e.get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| e.as_str())
         })
-        .unwrap_or_else(|| trimmed.to_owned());
+        .or_else(|| value.get("message").and_then(|m| m.as_str()))
+        .map(ToOwned::to_owned);
+    let Some(raw) = raw else {
+        return Some(format!(
+            "JSON error body ({} bytes) without a message",
+            trimmed.len()
+        ));
+    };
     let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let clipped: String = single_line.chars().take(180).collect();
     if clipped.is_empty() {
@@ -696,5 +882,141 @@ mod tests {
             !log.iter().any(|entry| entry.detail.contains("sk must not")),
             "dry-run details must never contain the key"
         );
+    }
+
+    /// A reader that never produces data: models a provider that accepted
+    /// the POST (or a half-open socket) and then went silent.
+    struct SilentReader;
+
+    impl std::io::Read for SilentReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn stalled_stream_errors_on_the_idle_deadline() {
+        let cancel = CancelToken::new();
+        let started = Instant::now();
+        let err = pump_stream(SilentReader, &cancel, Duration::from_millis(80), |_line| {
+            Ok(())
+        })
+        .expect_err("a silent provider must not park the caller");
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle watchdog took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancel_token_aborts_a_silent_stream_before_the_idle_deadline() {
+        let cancel = CancelToken::new();
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            flag.cancel();
+        });
+        let started = Instant::now();
+        let err = pump_stream(SilentReader, &cancel, Duration::from_secs(30), |_| Ok(()))
+            .expect_err("cancellation must abort the read");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel poll took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancel_token_stops_streaming_between_chunks() {
+        let cancel = CancelToken::new();
+        let flag = cancel.clone();
+        let mut seen: Vec<String> = Vec::new();
+        let err = pump_stream(
+            std::io::Cursor::new("one\ntwo\nthree\n"),
+            &cancel,
+            Duration::from_secs(5),
+            |line| {
+                seen.push(line.trim_end().to_owned());
+                flag.cancel();
+                Ok(())
+            },
+        )
+        .expect_err("the loop must see the flag before the next chunk");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert_eq!(seen, vec!["one".to_owned()]);
+    }
+
+    #[test]
+    fn pump_stream_delivers_every_line_until_eof() {
+        let cancel = CancelToken::new();
+        let mut seen: Vec<String> = Vec::new();
+        pump_stream(
+            std::io::Cursor::new("a\r\nb\n"),
+            &cancel,
+            Duration::from_secs(5),
+            |line| {
+                seen.push(line.to_owned());
+                Ok(())
+            },
+        )
+        .expect("a finite reader ends cleanly");
+        assert_eq!(seen, vec!["a\r\n".to_owned(), "b\n".to_owned()]);
+    }
+
+    #[test]
+    fn cancelled_token_refuses_to_send() {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let request = ChatRequest::single("m", "hi");
+        let err = send_chat_stream_cancellable(
+            &OpenAiAdapter,
+            "https://api.openai.com/v1",
+            &request,
+            None,
+            |_| {},
+            &cancel,
+            STREAM_IDLE_TIMEOUT,
+        )
+        .expect_err("a cancelled token must not start a request");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        // A cloned handle shares the flag.
+        assert!(cancel.clone().is_cancelled());
+        cancel.reset();
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
+    fn error_detail_never_echoes_a_non_json_body() {
+        let html = "<html><pre>Authorization: Bearer sk-live-123\nprompt: secret plan</pre></html>";
+        let detail = extract_safe_error_detail(html).expect("non-JSON body is described");
+        assert!(!detail.contains("sk-live"), "{detail}");
+        assert!(!detail.contains("secret plan"), "{detail}");
+        assert_eq!(
+            detail,
+            format!("non-JSON error body ({} bytes)", html.trim().len())
+        );
+        // JSON strings still surface, normalised to one line.
+        assert_eq!(
+            extract_safe_error_detail(r#"{"error":{"message":"bad\nkey"}}"#).as_deref(),
+            Some("bad key")
+        );
+        assert_eq!(
+            extract_safe_error_detail(r#"{"message":"plain"}"#).as_deref(),
+            Some("plain")
+        );
+        // A JSON body without a message is described, not echoed.
+        let json_no_message = r#"{"error":{"code":"x"}}"#;
+        assert_eq!(
+            extract_safe_error_detail(json_no_message),
+            Some(format!(
+                "JSON error body ({} bytes) without a message",
+                json_no_message.len()
+            ))
+        );
+        assert_eq!(extract_safe_error_detail("   "), None);
     }
 }

@@ -81,6 +81,7 @@ pub struct HostCall {
 pub struct HostState {
     manifest: CapabilityManifest,
     calls: Vec<HostCall>,
+    dropped: u64,
 }
 
 impl HostState {
@@ -89,6 +90,7 @@ impl HostState {
         Self {
             manifest,
             calls: Vec::new(),
+            dropped: 0,
         }
     }
 
@@ -97,9 +99,17 @@ impl HostState {
         &self.manifest
     }
 
-    /// Recorded capability checks, in order.
+    /// Recorded capability checks, in order. Bounded by
+    /// [`MAX_HOST_CALLS`]; see [`HostState::dropped_calls`].
     pub fn calls(&self) -> &[HostCall] {
         &self.calls
+    }
+
+    /// How many checks were refused a log slot after the cap was hit.
+    /// The guest controls the call rate, so the log is bounded on
+    /// purpose; a non-zero count means the guest was noisy.
+    pub fn dropped_calls(&self) -> u64 {
+        self.dropped
     }
 
     /// Recorded checks filtered to one capability kind.
@@ -255,6 +265,7 @@ impl ExtensionRuntime {
             engine: self.engine.clone(),
             store,
             instance,
+            fuel: self.limits.fuel,
         })
     }
 
@@ -270,12 +281,20 @@ pub struct ExtensionInstance {
     engine: Engine,
     store: Store<HostState>,
     instance: Instance,
+    /// Per-call fuel budget, re-armed before every [`ExtensionInstance::call`].
+    fuel: u64,
 }
 
 impl ExtensionInstance {
     /// The engine behind this instance.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Fuel left in the current call's budget. `None` only when fuel
+    /// metering is off, which this runtime never does.
+    pub fn fuel_remaining(&mut self) -> Option<u64> {
+        self.store.get_fuel().ok()
     }
 
     /// Read-only host state (manifest + recorded calls).
@@ -315,6 +334,12 @@ impl ExtensionInstance {
         params: &[Val],
         result_tys: &[ValType],
     ) -> Result<Vec<Val>, RuntimeError> {
+        // `RuntimeLimits::fuel` is a per-call budget, so re-arm it before
+        // every call: fuel set once at instantiation is a lifetime budget,
+        // and a guest `start`/first command that burns it would leave every
+        // later command on the same instance trapping "out of fuel" with no
+        // error the user can act on.
+        self.store.set_fuel(self.fuel).map_err(RuntimeError::from)?;
         let func = self
             .instance
             .get_func(&mut self.store, func)
@@ -363,6 +388,12 @@ fn default_val(ty: ValType) -> Result<Val, RuntimeError> {
 pub const HOST_MODULE: &str = "zug::host";
 /// Text cap for a single guest string argument (fail-closed above).
 const MAX_STRING_LEN: usize = 1024 * 1024;
+/// Most capability checks kept per store. The guest controls the call
+/// rate, so an unbounded log lets it allocate without limit (each entry
+/// copies up to [`MAX_STRING_LEN`] bytes) inside one fuel budget.
+pub const MAX_HOST_CALLS: usize = 4096;
+/// Most `char`s of a guest argument kept in one log entry.
+pub const MAX_HOST_CALL_DETAIL_CHARS: usize = 256;
 
 fn define_host_functions(
     engine: &Engine,
@@ -442,11 +473,25 @@ fn gated_call(
 }
 
 fn record(caller: &mut Caller<'_, HostState>, capability: &str, detail: &str, allowed: bool) {
-    caller.data_mut().calls.push(HostCall {
+    let state = caller.data_mut();
+    if state.calls.len() >= MAX_HOST_CALLS {
+        state.dropped = state.dropped.saturating_add(1);
+        return;
+    }
+    state.calls.push(HostCall {
         capability: capability.to_owned(),
-        detail: detail.to_owned(),
+        detail: truncate_detail(detail),
         allowed,
     });
+}
+
+/// Bounds one log entry to [`MAX_HOST_CALL_DETAIL_CHARS`] `char`s (never
+/// splitting a UTF-8 sequence, so the record stays printable).
+fn truncate_detail(detail: &str) -> String {
+    match detail.char_indices().nth(MAX_HOST_CALL_DETAIL_CHARS) {
+        Some((cut, _)) => detail[..cut].to_owned(),
+        None => detail.to_owned(),
+    }
 }
 
 fn read_string_arg(caller: &mut Caller<'_, HostState>, params: &[Val]) -> Option<String> {
@@ -665,6 +710,121 @@ mod tests {
             .run_i32()
             .expect_err("loop must trap at the epoch deadline");
         assert!(err.is_epoch_trap(), "expected an epoch trap, got: {err}");
+    }
+
+    /// Burns an arbitrary amount of fuel, then returns its iteration count.
+    const SPIN_GUEST: &str = concat!(
+        "(module ",
+        "(func (export \"spin\") (param $n i32) (result i32) ",
+        "(local $i i32) ",
+        "(block $done (loop $l ",
+        "(br_if $done (i32.ge_s (local.get $i) (local.get $n))) ",
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) ",
+        "(br $l))) ",
+        "(local.get $i)))",
+    );
+
+    /// Calls `net_fetch("https://api.github.com")` `n` times.
+    const SPAM_GUEST: &str = concat!(
+        "(module ",
+        "(import \"zug::host\" \"net_fetch\" (func $net (param i32 i32) (result i32))) ",
+        "(memory (export \"memory\") 1) ",
+        "(data (i32.const 0) \"https://api.github.com\") ",
+        "(func (export \"spam\") (param $n i32) (result i32) ",
+        "(local $i i32) ",
+        "(block $done (loop $l ",
+        "(br_if $done (i32.ge_s (local.get $i) (local.get $n))) ",
+        "(drop (call $net (i32.const 0) (i32.const 22))) ",
+        "(local.set $i (i32.add (local.get $i) (i32.const 1))) ",
+        "(br $l))) ",
+        "(local.get $i)))",
+    );
+
+    #[test]
+    fn fuel_is_rearmed_for_every_call_on_the_same_instance() {
+        // Regression (EXT audit F5/F35): fuel used to be a *lifetime*
+        // budget, so one heavy call poisoned every later command.
+        let budget = 50_000u64;
+        let runtime = ExtensionRuntime::new(
+            CapabilityManifest::default(),
+            RuntimeLimits::with_fuel(budget),
+        )
+        .expect("runtime");
+        let mut instance = runtime
+            .compile_and_instantiate(SPIN_GUEST.as_bytes())
+            .expect("instantiate");
+        assert_eq!(
+            instance
+                .call_i32("spin", &[Val::I32(100)])
+                .expect("first call"),
+            100
+        );
+        let remaining = instance.fuel_remaining().expect("fuel metering is on");
+        let used = budget.saturating_sub(remaining);
+        assert!(used > 0, "the guest must consume fuel ({remaining} left)");
+        // Enough calls that a cumulative budget would run dry.
+        let calls = budget / used + 5;
+        for round in 1..=calls {
+            let result = instance.call_i32("spin", &[Val::I32(100)]);
+            assert_eq!(
+                result.unwrap_or_else(|err| panic!("call {round}/{calls} trapped: {err}")),
+                100,
+                "every call gets its own fuel budget"
+            );
+        }
+        assert_eq!(instance.state().dropped_calls(), 0);
+    }
+
+    #[test]
+    fn host_call_log_is_capped_and_details_truncated() {
+        // Regression (EXT audit F19): the guest controls the call rate, so
+        // the dry-run log must not grow without bound.
+        let runtime = plain_runtime();
+        let mut instance = runtime
+            .compile_and_instantiate(SPAM_GUEST.as_bytes())
+            .expect("instantiate");
+        let total = MAX_HOST_CALLS + 64;
+        assert_eq!(
+            instance
+                .call_i32("spam", &[Val::I32(total as i32)])
+                .expect("spam call"),
+            total as i32
+        );
+        let state = instance.state();
+        assert_eq!(state.calls().len(), MAX_HOST_CALLS, "log stops at the cap");
+        assert_eq!(state.dropped_calls(), 64, "overflow is counted, not stored");
+        assert!(
+            state
+                .calls()
+                .iter()
+                .all(|call| call.detail == "https://api.github.com"),
+            "short details are stored verbatim"
+        );
+        // A guest argument longer than the cap keeps only the prefix.
+        let long_path = format!("c:/{}/", "n".repeat(MAX_HOST_CALL_DETAIL_CHARS * 2));
+        let mut wide = runtime
+            .compile_and_instantiate(
+                format!(
+                    "(module (import \"zug::host\" \"fs_read\" (func $fs (param i32 i32) (result i32))) \
+                     (memory (export \"memory\") 2) \
+                     (data (i32.const 0) \"{long_path}\") \
+                     (func (export \"run\") (result i32) (call $fs (i32.const 0) (i32.const {}))))",
+                    long_path.len()
+                )
+                .as_bytes(),
+            )
+            .expect("instantiate wide guest");
+        assert_eq!(
+            wide.run_i32().expect("call"),
+            1,
+            "undeclared path is denied"
+        );
+        let detail = &wide.state().calls()[0].detail;
+        assert_eq!(detail.chars().count(), MAX_HOST_CALL_DETAIL_CHARS);
+        assert!(
+            long_path.starts_with(detail.as_str()),
+            "the truncation keeps the guest's prefix"
+        );
     }
 
     #[test]

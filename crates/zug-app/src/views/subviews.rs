@@ -656,19 +656,19 @@ pub fn clipboard_rows_for_filter(
     query: &str,
     filter: zug_clip::view::KindFilter,
 ) -> Vec<desktop_shell::ClipboardRow> {
+    // Render path: a poisoned lock must degrade to the last snapshot, never
+    // take the launcher down on every later frame (F27).
     let store = {
-        let guard = exec.lock().expect("desktop exec lock poisoned");
-        guard.desktop_hooks.as_ref().and_then(|hooks| {
-            hooks
-                .lock()
-                .expect("desktop hooks lock poisoned")
-                .clipboard_store()
-        })
+        let guard = crate::ui_root::render_lock(exec);
+        guard
+            .desktop_hooks
+            .as_ref()
+            .and_then(|hooks| crate::ui_root::render_lock(hooks).clipboard_store())
     };
     let Some(store) = store else {
         return Vec::new();
     };
-    let store_guard = store.lock().expect("clipboard store lock poisoned");
+    let store_guard = crate::ui_root::render_lock(&store);
     desktop_shell::clipboard_rows_with_filter(&store_guard, query, filter)
 }
 

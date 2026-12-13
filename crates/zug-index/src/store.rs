@@ -5,6 +5,7 @@
 //! touching the volume, and the keep-removed-volumes cache (FILE-10)
 //! survives reboots.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, Error as SqliteError, TransactionBehavior};
@@ -90,6 +91,47 @@ impl IndexStore {
             self.indexed_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// The USN-path upsert
+    ///
+    /// A USN record carries no size and no access time, so `0` here means
+    /// "unknown", never "the file became empty". That is why a `0` never
+    /// overwrites a known value: the shared [`Self::upsert_row`] used to zero
+    /// a real MFT size (and accessed time) on every rename, breaking `size:`
+    /// filters until the next full rebuild. The plain upsert keeps overwriting
+    /// unconditionally because an MFT snapshot does know a 0-byte file.
+    fn upsert_row_usn(conn: &Connection, entry: &FileEntry) -> Result<usize, SqliteError> {
+        conn.execute(
+            "INSERT INTO files (path, file_name, parent_path, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume, extension)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(path) DO UPDATE SET
+                 file_name = excluded.file_name,
+                 parent_path = excluded.parent_path,
+                 is_dir = excluded.is_dir,
+                 size_bytes = CASE WHEN excluded.size_bytes = 0
+                     THEN files.size_bytes ELSE excluded.size_bytes END,
+                 modified_unix = excluded.modified_unix,
+                 accessed_unix = CASE WHEN excluded.accessed_unix = 0
+                     THEN files.accessed_unix ELSE excluded.accessed_unix END,
+                 frn = excluded.frn,
+                 parent_frn = excluded.parent_frn,
+                 volume = excluded.volume,
+                 extension = excluded.extension",
+            rusqlite::params![
+                entry.path_string(),
+                entry.file_name(),
+                entry.parent_dir(),
+                i64::from(entry.is_dir()),
+                entry.size_bytes as i64,
+                entry.modified_unix,
+                entry.accessed_unix,
+                entry.frn as i64,
+                entry.parent_frn as i64,
+                entry.volume,
+                entry.extension(),
+            ],
+        )
     }
 
     /// The one upsert statement (shared by the single, snapshot and USN
@@ -216,30 +258,27 @@ impl IndexStore {
         records: &[UsnRecord],
         volume: &str,
     ) -> Result<(usize, usize), SqliteError> {
-        use std::collections::HashMap;
         let volume_prefix = volume.trim_end_matches(':');
-        // Existing FRN -> full path for this volume (parent resolution
-        // for incremental chains; refreshed as new rows are written).
-        let mut db_path: HashMap<u64, String> = HashMap::new();
-        {
-            let mut stmt =
-                conn.prepare("SELECT frn, path FROM files WHERE volume = ?1 COLLATE NOCASE")?;
-            let rows = stmt.query_map(rusqlite::params![volume], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (frn, path) = row?;
-                db_path.insert(crate::usn::normalize_frn(frn as u64), path);
-            }
-        }
+        // FRN -> full path, resolved per-FRN from the `idx_files_frn` index
+        // and cached for the batch. The old code copied the *entire* volume
+        // table into a HashMap on every ~1 s poll while holding the store
+        // mutex the pipe loop needs to answer keystrokes.
+        let mut db_path = ParentResolver::new(conn, volume);
+        // Only the newest record per FRN decides its path: a create followed
+        // by a rename in one poll must end at the new name (the old code
+        // resolved the create first and then applied that stale path to the
+        // rename record too). `RENAME_OLD_NAME` records only name what a row
+        // is leaving, so they never take part in resolution.
+        let targets = Self::resolution_targets(records);
         // Fixed-point resolution: chains spanning batch + DB resolve
         // regardless of parent/child order in the batch.
-        let resolved = Self::resolve_fixed_point(records, &db_path, volume_prefix);
-        let creates: Vec<&UsnRecord> = records
+        let resolved = Self::resolve_fixed_point(&targets, &mut db_path, volume_prefix);
+        // Counted over distinct FRNs: a batch holding two records for one FRN
+        // (a rename pair) is fully resolved, not `2 - 1 = 1` unresolved.
+        let unresolved = targets
             .iter()
-            .filter(|r| !r.is_delete() && crate::usn::normalize_frn(r.frn) != crate::usn::ROOT_FRN)
-            .collect();
-        let unresolved = creates.len() - resolved.len();
+            .filter(|record| !resolved.contains_key(&crate::usn::normalize_frn(record.frn)))
+            .count();
         let mut changed = 0usize;
         // Reconcile the batch in USN order (stable sort, so equal USNs keep
         // batch order). Windows writes a create before the delete/recreate
@@ -254,17 +293,16 @@ impl IndexStore {
             if record.is_delete() {
                 // Deletes are FRN + volume scoped, then path fallback (a row
                 // whose FRN changed still disappears by path).
-                let prior_path = db_path.get(&key).cloned();
+                let prior_path = db_path.get(key);
                 let mut deleted = 0usize;
                 if key != 0 {
                     deleted += conn.execute(
                         "DELETE FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE",
                         rusqlite::params![key as i64, volume],
                     )?;
-                    db_path.remove(&key);
+                    db_path.forget(key);
                 }
-                let full = resolved.get(&key).cloned().or(prior_path);
-                if let Some(full) = full {
+                if let Some(full) = prior_path {
                     deleted += conn.execute(
                         "DELETE FROM files WHERE path = ?1 COLLATE NOCASE",
                         rusqlite::params![full],
@@ -283,17 +321,32 @@ impl IndexStore {
             let Some(full) = resolved.get(&key).cloned() else {
                 continue;
             };
-            // Prior path for this FRN on this volume (rename detection).
-            let old_path: Option<String> = if key != 0 {
+            // Prior row for this FRN on this volume: its path drives rename
+            // detection/cascade, and its size/accessed are carried into the
+            // upsert. A USN record carries neither, so writing 0 here turned
+            // every rename into a "0-byte file" until the next MFT rebuild.
+            let prior: Option<(String, u64, i64)> = if key != 0 {
                 conn.query_row(
-                    "SELECT path FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE LIMIT 1",
+                    "SELECT path, size_bytes, accessed_unix FROM files
+                     WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE LIMIT 1",
                     rusqlite::params![key as i64, volume],
-                    |row| row.get(0),
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
                 )
                 .ok()
             } else {
                 None
             };
+            let (prior_size, prior_accessed) = prior
+                .as_ref()
+                .map(|(_, size, accessed)| (*size, *accessed))
+                .unwrap_or((0, 0));
+            let old_path = prior.map(|(path, _, _)| path);
             // Keyed by FRN (volume-scoped): drop stale rows for this FRN
             // whose path is no longer current (rename ghost).
             if key != 0 {
@@ -308,7 +361,7 @@ impl IndexStore {
                 if let Some(old) = old_path.as_deref() {
                     if !old.eq_ignore_ascii_case(&full) {
                         Self::cascade_rename(conn, volume, old, &full)?;
-                        Self::rewrite_db_prefix(&mut db_path, old, &full);
+                        db_path.rewrite_prefix(old, &full);
                     }
                 }
             }
@@ -319,36 +372,62 @@ impl IndexStore {
                 } else {
                     crate::entry::EntryKind::File
                 },
-                0,
+                prior_size,
                 record.timestamp_unix(),
-                0,
+                prior_accessed,
                 record.frn,
                 record.parent_frn,
                 volume.to_owned(),
             );
-            Self::upsert_row(conn, &entry)?;
-            db_path.insert(key, full);
+            Self::upsert_row_usn(conn, &entry)?;
+            db_path.remember(key, full);
             changed += 1;
         }
         Ok((changed, unresolved))
     }
 
+    /// The records that decide the final path of their FRN.
+    ///
+    /// Deletes are handled by their own branch, `RENAME_OLD_NAME` only names
+    /// the path a row is leaving, and the root itself has no path to resolve.
+    /// For the rest the newest USN wins: Windows emits `CREATE` before the
+    /// rename pair for a file created and renamed inside one poll interval,
+    /// so resolving every record leaves the old name cached for the FRN and
+    /// the rename record then re-applies it.
+    fn resolution_targets(records: &[UsnRecord]) -> Vec<&UsnRecord> {
+        let mut newest: HashMap<u64, &UsnRecord> = HashMap::new();
+        for record in records {
+            if record.is_delete() || record.is_rename_old() {
+                continue;
+            }
+            let key = crate::usn::normalize_frn(record.frn);
+            if key == crate::usn::ROOT_FRN {
+                continue;
+            }
+            match newest.get(&key) {
+                Some(winner) if winner.usn > record.usn => {}
+                _ => {
+                    newest.insert(key, record);
+                }
+            }
+        }
+        newest.into_values().collect()
+    }
+
     /// Fixed-point parent resolution over batch records + DB. Returns
-    /// `frn -> full path` for every non-delete record that resolves.
-    /// Order-independent: parents may appear after children in the batch.
+    /// `frn -> full path` for every target that resolves, built from that
+    /// record's own `file_name` (a moved + renamed file must not borrow the
+    /// old name). Order-independent: parents may appear after children in the
+    /// batch.
     fn resolve_fixed_point(
-        records: &[UsnRecord],
-        db_path: &std::collections::HashMap<u64, String>,
+        targets: &[&UsnRecord],
+        db_path: &mut ParentResolver<'_>,
         volume_prefix: &str,
-    ) -> std::collections::HashMap<u64, String> {
-        let mut resolved: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
-        let creates: Vec<&UsnRecord> = records
-            .iter()
-            .filter(|r| !r.is_delete() && crate::usn::normalize_frn(r.frn) != crate::usn::ROOT_FRN)
-            .collect();
+    ) -> HashMap<u64, String> {
+        let mut resolved: HashMap<u64, String> = HashMap::new();
         loop {
             let mut progress = false;
-            for record in &creates {
+            for record in targets {
                 let key = crate::usn::normalize_frn(record.frn);
                 if resolved.contains_key(&key) {
                     continue;
@@ -359,7 +438,7 @@ impl IndexStore {
                 } else if let Some(parent) = resolved.get(&parent_key) {
                     Some(parent.clone())
                 } else {
-                    db_path.get(&parent_key).cloned()
+                    db_path.get(parent_key)
                 };
                 let Some(parent_full) = parent_full else {
                     continue;
@@ -411,27 +490,6 @@ impl IndexStore {
         Ok(updated)
     }
 
-    /// Rewrites `db_path` entries under `old` to `new` after a cascade.
-    ///
-    /// Char-boundary safe: the old code sliced `path[..old_prefix.len()]`,
-    /// which panics the moment that byte offset lands inside a multibyte
-    /// character (a rename of `C:\a` next to any indexed path containing a
-    /// 3-byte char such as `\u{20ac}` was enough).
-    fn rewrite_db_prefix(
-        db_path: &mut std::collections::HashMap<u64, String>,
-        old: &str,
-        new: &str,
-    ) {
-        let old_prefix = format!("{old}\\");
-        let new_prefix = format!("{new}\\");
-        for path in db_path.values_mut() {
-            if let Some(suffix) = strip_prefix_ignore_case(path, &old_prefix) {
-                // Preserve original case for the suffix.
-                *path = format!("{new_prefix}{suffix}");
-            }
-        }
-    }
-
     /// Entry at an exact path, if indexed.
     pub fn get_by_path(&self, path: &str) -> Result<Option<FileEntry>, SqliteError> {
         let mut stmt = self.conn.prepare(
@@ -463,78 +521,156 @@ impl IndexStore {
         }
     }
 
-    /// Files whose name starts with `prefix` (case-insensitive).
+    /// One page of files whose name starts with `prefix` (case-insensitive).
     ///
     /// A half-open range scan rather than `LIKE 'prefix%'`: only a range can
     /// use the `file_name COLLATE NOCASE` index
     /// (`idx_files_name_nocase`), and `%` / `_` in the prefix then stay
     /// literal instead of turning into wildcards.
-    pub fn query_by_name_prefix(
+    ///
+    /// `limit` / `offset` page the *candidate* set: the protocol filters each
+    /// page in memory, so a fixed 500-row page silently hid every hit past row
+    /// 500 on a real volume (the alphabetically-first 500 `a*` files are not
+    /// the best 10 `a*` hits). `volume` is empty for "every volume".
+    pub fn query_by_name_prefix_page(
         &self,
         prefix: &str,
+        volume: &str,
         limit: usize,
+        offset: usize,
     ) -> Result<Vec<FileEntry>, SqliteError> {
         // Every string that starts with `prefix` sorts below
         // `prefix + char::MAX` (the largest scalar value), so this pair is
         // exactly the prefix range.
         let mut upper = prefix.to_owned();
         upper.push(char::MAX);
-        self.query_files(
-            NAME_PREFIX_SQL,
-            rusqlite::params![prefix, upper, limit as i64],
-        )
+        if volume.is_empty() {
+            self.query_files(
+                NAME_PREFIX_PAGE_SQL,
+                rusqlite::params![prefix, upper, limit as i64, offset as i64],
+            )
+        } else {
+            self.query_files(
+                NAME_PREFIX_VOLUME_PAGE_SQL,
+                rusqlite::params![prefix, upper, volume, limit as i64, offset as i64],
+            )
+        }
     }
 
-    /// Files whose name contains `needle` (case-insensitive substring).
+    /// Files whose name starts with `prefix` (first page, every volume).
+    pub fn query_by_name_prefix(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Vec<FileEntry>, SqliteError> {
+        self.query_by_name_prefix_page(prefix, "", limit, 0)
+    }
+
+    /// One page of files whose name contains `needle` (case-insensitive).
     ///
     /// The substring fallback for a name search: prefix hits alone miss
     /// `invoice.pdf` for the query `voice`. This is a full scan by nature
     /// (SQLite cannot index `%needle%`), so callers only run it when the
-    /// prefix query came back short and then cap it with `limit`.
+    /// prefix pages came back short of matches and then cap it with `limit`.
+    pub fn query_by_name_contains_page(
+        &self,
+        needle: &str,
+        volume: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FileEntry>, SqliteError> {
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = format!("%{}%", escape_like(needle));
+        if volume.is_empty() {
+            self.query_files(
+                "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+                 FROM files WHERE file_name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY file_name COLLATE NOCASE LIMIT ?2 OFFSET ?3",
+                rusqlite::params![pattern, limit as i64, offset as i64],
+            )
+        } else {
+            self.query_files(
+                "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+                 FROM files WHERE file_name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                   AND volume = ?2 COLLATE NOCASE
+                 ORDER BY file_name COLLATE NOCASE LIMIT ?3 OFFSET ?4",
+                rusqlite::params![pattern, volume, limit as i64, offset as i64],
+            )
+        }
+    }
+
+    /// Files whose name contains `needle` (first page, every volume).
     pub fn query_by_name_contains(
         &self,
         needle: &str,
         limit: usize,
     ) -> Result<Vec<FileEntry>, SqliteError> {
-        if needle.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.query_files(
-            "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
-             FROM files WHERE file_name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-             ORDER BY file_name COLLATE NOCASE LIMIT ?2",
-            rusqlite::params![format!("%{}%", escape_like(needle)), limit as i64],
-        )
+        self.query_by_name_contains_page(needle, "", limit, 0)
     }
 
-    /// Files with extension `ext` (no dot, case-insensitive).
+    /// One page of files with extension `ext` (no dot, case-insensitive).
+    pub fn query_by_extension_page(
+        &self,
+        ext: &str,
+        volume: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FileEntry>, SqliteError> {
+        let ext = ext.trim_start_matches('.');
+        if volume.is_empty() {
+            self.query_files(
+                "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+                 FROM files WHERE extension = ?1 COLLATE NOCASE
+                 ORDER BY file_name LIMIT ?2 OFFSET ?3",
+                rusqlite::params![ext, limit as i64, offset as i64],
+            )
+        } else {
+            self.query_files(
+                "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+                 FROM files WHERE extension = ?1 COLLATE NOCASE AND volume = ?2 COLLATE NOCASE
+                 ORDER BY file_name LIMIT ?3 OFFSET ?4",
+                rusqlite::params![ext, volume, limit as i64, offset as i64],
+            )
+        }
+    }
+
+    /// Files with extension `ext` (first page, every volume).
     pub fn query_by_extension(
         &self,
         ext: &str,
         limit: usize,
     ) -> Result<Vec<FileEntry>, SqliteError> {
-        self.query_files(
-            "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
-             FROM files WHERE extension = ?1 COLLATE NOCASE ORDER BY file_name LIMIT ?2",
-            rusqlite::params![ext.trim_start_matches('.'), limit as i64],
-        )
+        self.query_by_extension_page(ext, "", limit, 0)
     }
 
-    /// All entries for `volume` (or every volume when `volume` is empty).
-    pub fn query_volume(&self, volume: &str, limit: usize) -> Result<Vec<FileEntry>, SqliteError> {
+    /// One page of entries for `volume` (or every volume when empty).
+    pub fn query_volume_page(
+        &self,
+        volume: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<FileEntry>, SqliteError> {
         if volume.is_empty() {
             self.query_files(
                 "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
-                 FROM files ORDER BY path LIMIT ?1",
-                rusqlite::params![limit as i64],
+                 FROM files ORDER BY path LIMIT ?1 OFFSET ?2",
+                rusqlite::params![limit as i64, offset as i64],
             )
         } else {
             self.query_files(
                 "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
-                 FROM files WHERE volume = ?1 COLLATE NOCASE ORDER BY path LIMIT ?2",
-                rusqlite::params![volume, limit as i64],
+                 FROM files WHERE volume = ?1 COLLATE NOCASE
+                 ORDER BY path LIMIT ?2 OFFSET ?3",
+                rusqlite::params![volume, limit as i64, offset as i64],
             )
         }
+    }
+
+    /// All entries for `volume` (first page).
+    pub fn query_volume(&self, volume: &str, limit: usize) -> Result<Vec<FileEntry>, SqliteError> {
+        self.query_volume_page(volume, limit, 0)
     }
 
     fn query_files(
@@ -651,6 +787,74 @@ impl IndexStore {
     }
 }
 
+/// Lazily resolves `FRN -> full path` for one volume inside an open
+/// transaction, with a batch-local cache.
+///
+/// Each miss is one point query on `idx_files_frn`; the old code copied every
+/// row of the volume into a `HashMap` before each batch, so a ~1 s USN poll on
+/// a large volume scanned the whole table while holding the store mutex that
+/// the pipe loop needs to answer keystrokes.
+struct ParentResolver<'a> {
+    conn: &'a Connection,
+    volume: &'a str,
+    /// `Some(path)` once a row/path is known, `None` once a row is gone.
+    paths: HashMap<u64, Option<String>>,
+}
+
+impl<'a> ParentResolver<'a> {
+    fn new(conn: &'a Connection, volume: &'a str) -> Self {
+        Self {
+            conn,
+            volume,
+            paths: HashMap::new(),
+        }
+    }
+
+    /// Cached path for `frn` (indexed point query on first use).
+    fn get(&mut self, frn: u64) -> Option<String> {
+        if let Some(cached) = self.paths.get(&frn) {
+            return cached.clone();
+        }
+        let path = self
+            .conn
+            .query_row(
+                FRN_PATH_SQL,
+                rusqlite::params![frn as i64, self.volume],
+                |row| row.get::<_, String>(0),
+            )
+            .ok();
+        self.paths.insert(frn, path.clone());
+        path
+    }
+
+    /// Records the path this batch just wrote for `frn`.
+    fn remember(&mut self, frn: u64, path: String) {
+        self.paths.insert(frn, Some(path));
+    }
+
+    /// Marks `frn` as gone (its rows were deleted in this batch).
+    fn forget(&mut self, frn: u64) {
+        self.paths.insert(frn, None);
+    }
+
+    /// Rewrites cached paths under `old` to `new` after a directory cascade
+    /// (the rows themselves were already rewritten by `cascade_rename`).
+    ///
+    /// Char-boundary safe: comparing bytes here would panic the moment the old
+    /// prefix length lands inside a multibyte character (a rename of `C:\a`
+    /// next to any indexed path containing `\u{20ac}` was enough).
+    fn rewrite_prefix(&mut self, old: &str, new: &str) {
+        let old_prefix = format!("{old}\\");
+        let new_prefix = format!("{new}\\");
+        for path in self.paths.values_mut().flatten() {
+            if let Some(suffix) = strip_prefix_ignore_case(path, &old_prefix) {
+                // Preserve the original case of the suffix.
+                *path = format!("{new_prefix}{suffix}");
+            }
+        }
+    }
+}
+
 fn escape_like(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -658,14 +862,31 @@ fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// SQL for [`IndexStore::query_by_name_prefix`]. A `const` so the query-plan
-/// test can prove `idx_files_name_nocase` answers it (a regression to a plain
-/// `LIKE 'prefix%'` would silently scan every row again).
-const NAME_PREFIX_SQL: &str = "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+/// Point lookup behind [`ParentResolver::get`]. A `const` so the query-plan
+/// test can prove `idx_files_frn` answers it: materialising the whole volume
+/// map per ~1 s USN poll was the O(volume) cost this replaced.
+const FRN_PATH_SQL: &str =
+    "SELECT path FROM files WHERE frn = ?1 AND volume = ?2 COLLATE NOCASE LIMIT 1";
+
+/// SQL for [`IndexStore::query_by_name_prefix_page`] (all volumes). A `const`
+/// so the query-plan test can prove `idx_files_name_nocase` answers it (a
+/// regression to a plain `LIKE 'prefix%'` would silently scan every row
+/// again). `OFFSET` keeps it a single index-ordered window, so paging never
+/// materialises the whole prefix range.
+const NAME_PREFIX_PAGE_SQL: &str = "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
      FROM files
      WHERE file_name COLLATE NOCASE >= ?1 COLLATE NOCASE
        AND file_name COLLATE NOCASE < ?2 COLLATE NOCASE
-     ORDER BY file_name COLLATE NOCASE LIMIT ?3";
+     ORDER BY file_name COLLATE NOCASE LIMIT ?3 OFFSET ?4";
+
+/// [`NAME_PREFIX_PAGE_SQL`] with the volume predicate the protocol filter
+/// needs (the `volume` field used to be a silent no-op on name searches).
+const NAME_PREFIX_VOLUME_PAGE_SQL: &str = "SELECT path, file_name, is_dir, size_bytes, modified_unix, accessed_unix, frn, parent_frn, volume
+     FROM files
+     WHERE file_name COLLATE NOCASE >= ?1 COLLATE NOCASE
+       AND file_name COLLATE NOCASE < ?2 COLLATE NOCASE
+       AND volume = ?3 COLLATE NOCASE
+     ORDER BY file_name COLLATE NOCASE LIMIT ?4 OFFSET ?5";
 
 /// Case-insensitive `strip_prefix` that never panics on a char boundary.
 ///
@@ -1188,12 +1409,13 @@ mod tests {
         let store = IndexStore::open_in_memory().expect("memory store");
         let mut stmt = store
             .conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {NAME_PREFIX_SQL}"))
+            .prepare(&format!("EXPLAIN QUERY PLAN {NAME_PREFIX_PAGE_SQL}"))
             .expect("prepare plan");
         let plan: Vec<String> = stmt
-            .query_map(rusqlite::params!["inv", "inv\u{10ffff}", 10i64], |row| {
-                row.get::<_, String>(3)
-            })
+            .query_map(
+                rusqlite::params!["inv", "inv\u{10ffff}", 10i64, 0i64],
+                |row| row.get::<_, String>(3),
+            )
             .expect("plan rows")
             .collect::<Result<Vec<_>, _>>()
             .expect("plan detail");
@@ -1313,5 +1535,274 @@ mod tests {
             .expect("lookup")
             .is_some());
         assert_eq!(store.indexed_count(), 3);
+    }
+
+    /// F17: a real rename emits `RENAME_OLD_NAME` then `RENAME_NEW_NAME` for
+    /// one FRN. The old name used to win the FRN-keyed resolution map, so the
+    /// new record upserted the OLD path and the file stayed searchable only
+    /// under the name it no longer had.
+    #[test]
+    fn rename_pair_in_one_batch_ends_at_the_new_name() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        store
+            .apply_usn_records(
+                &[usn_record(
+                    300,
+                    crate::usn::ROOT_FRN,
+                    crate::usn::USN_REASON_FILE_CREATE,
+                    "old.txt",
+                    false,
+                )],
+                "C:",
+            )
+            .expect("seed");
+        // Both records of the rename pair, OLD first, exactly as Windows
+        // writes them.
+        let pair = vec![
+            usn_record_at(
+                300,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_RENAME_OLD_NAME,
+                "old.txt",
+                false,
+                10,
+            ),
+            usn_record_at(
+                300,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_RENAME_NEW_NAME,
+                "new.txt",
+                false,
+                11,
+            ),
+        ];
+        let (changed, unresolved) = store
+            .apply_usn_records_detailed(&pair, "C:")
+            .expect("rename pair");
+        assert_eq!(unresolved, 0, "a rename pair is fully resolved");
+        assert_eq!(changed, 1, "only the new name is written");
+        assert_eq!(store.count().expect("count"), 1, "no ghost row");
+        assert!(store.get_by_path(r"C:\old.txt").expect("old").is_none());
+        assert!(store.get_by_path(r"C:\new.txt").expect("new").is_some());
+        // The wrapper (which turns unresolved into Err) accepts the pair too.
+        assert!(store.apply_usn_records(&pair, "C:").is_ok());
+    }
+
+    /// F17: a directory rename pair must cascade too. The pair used to resolve
+    /// to the old name, so the cascade compared old == new and skipped every
+    /// descendant.
+    #[test]
+    fn directory_rename_pair_cascades_to_descendants() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        store
+            .apply_usn_records(
+                &[
+                    usn_record(
+                        200,
+                        crate::usn::ROOT_FRN,
+                        crate::usn::USN_REASON_FILE_CREATE,
+                        "Docs",
+                        true,
+                    ),
+                    usn_record(201, 200, crate::usn::USN_REASON_FILE_CREATE, "n.txt", false),
+                ],
+                "C:",
+            )
+            .expect("seed");
+        let pair = vec![
+            usn_record_at(
+                200,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_RENAME_OLD_NAME,
+                "Docs",
+                true,
+                20,
+            ),
+            usn_record_at(
+                200,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_RENAME_NEW_NAME,
+                "Archive",
+                true,
+                21,
+            ),
+        ];
+        let (changed, unresolved) = store
+            .apply_usn_records_detailed(&pair, "C:")
+            .expect("dir rename pair");
+        assert_eq!((changed, unresolved), (1, 0));
+        assert_eq!(store.count().expect("count"), 2);
+        assert!(store.get_by_path(r"C:\Docs").expect("old").is_none());
+        assert!(store
+            .get_by_path(r"C:\Archive\n.txt")
+            .expect("child cascaded")
+            .is_some());
+    }
+
+    /// F17/F4: `unresolved` counts distinct FRNs, not records. A create plus
+    /// its rename inside one 1 s poll is one FRN and fully resolved.
+    #[test]
+    fn unresolved_counts_distinct_frns_not_records() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        let batch = vec![
+            usn_record_at(
+                600,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_FILE_CREATE,
+                "a.txt",
+                false,
+                10,
+            ),
+            usn_record_at(
+                600,
+                crate::usn::ROOT_FRN,
+                crate::usn::USN_REASON_RENAME_NEW_NAME,
+                "b.txt",
+                false,
+                11,
+            ),
+        ];
+        let (_, unresolved) = store
+            .apply_usn_records_detailed(&batch, "C:")
+            .expect("apply");
+        assert_eq!(unresolved, 0, "one FRN, resolved");
+        assert!(store.apply_usn_records(&batch, "C:").is_ok());
+        // The newest record decides the path: `a.txt` is never indexed.
+        assert!(store.get_by_path(r"C:\a.txt").expect("a").is_none());
+        assert!(store.get_by_path(r"C:\b.txt").expect("b").is_some());
+    }
+
+    /// F32: a USN record carries no size/access time. The upsert used to write
+    /// 0 into both columns, so a plain rename turned a real 48 KB PDF into a
+    /// 0-byte file (and broke `size:` filters) until the next MFT rebuild.
+    #[test]
+    fn usn_upsert_preserves_size_and_accessed_time() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        let mut entry = FileEntry::new(
+            Path::new(r"C:\budget-2026.pdf"),
+            crate::entry::EntryKind::File,
+            48_211,
+        );
+        entry.accessed_unix = 1_700_000_000;
+        entry.frn = 300;
+        entry.parent_frn = crate::usn::ROOT_FRN;
+        store.upsert(&entry).expect("seed");
+        store
+            .apply_usn_records(
+                &[
+                    usn_record_at(
+                        300,
+                        crate::usn::ROOT_FRN,
+                        crate::usn::USN_REASON_RENAME_OLD_NAME,
+                        "budget-2026.pdf",
+                        false,
+                        10,
+                    ),
+                    usn_record_at(
+                        300,
+                        crate::usn::ROOT_FRN,
+                        crate::usn::USN_REASON_RENAME_NEW_NAME,
+                        "budget-final.pdf",
+                        false,
+                        11,
+                    ),
+                ],
+                "C:",
+            )
+            .expect("rename");
+        let hit = store
+            .get_by_path(r"C:\budget-final.pdf")
+            .expect("lookup")
+            .expect("renamed row");
+        assert_eq!(hit.size_bytes, 48_211, "the MFT size survives a rename");
+        assert_eq!(hit.accessed_unix, 1_700_000_000);
+        assert_eq!(store.count().expect("count"), 1);
+    }
+
+    /// F32: parent resolution is one indexed point query per unknown FRN, not
+    /// a full copy of the volume's rows per batch.
+    #[test]
+    fn parent_resolution_uses_the_frn_index() {
+        let store = IndexStore::open_in_memory().expect("memory store");
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {FRN_PATH_SQL}"))
+            .expect("prepare plan");
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params![200i64, "C:"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("plan rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("plan detail");
+        assert!(
+            plan.iter().any(|detail| detail.contains("idx_files_frn")),
+            "parent resolution must be answered by idx_files_frn, plan: {plan:?}"
+        );
+    }
+
+    /// F32: paging hands out disjoint windows (no repeats, no gaps) and the
+    /// volume predicate narrows every page query.
+    #[test]
+    fn page_queries_are_disjoint_and_volume_scoped() {
+        let mut store = IndexStore::open_in_memory().expect("memory store");
+        let mut entries = Vec::new();
+        for n in 0..12 {
+            entries.push(FileEntry::new(
+                Path::new(&format!(r"C:\Docs\report-{n:02}.txt")),
+                crate::entry::EntryKind::File,
+                1,
+            ));
+            entries.push(FileEntry::new(
+                Path::new(&format!(r"D:\Docs\report-{n:02}.txt")),
+                crate::entry::EntryKind::File,
+                1,
+            ));
+        }
+        entries.push(FileEntry::new(
+            Path::new(r"C:\Pictures\sunset.png"),
+            crate::entry::EntryKind::File,
+            1,
+        ));
+        entries.push(FileEntry::new(
+            Path::new(r"D:\Pictures\sunset.png"),
+            crate::entry::EntryKind::File,
+            1,
+        ));
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+
+        // Two pages cover the 24 text files exactly once each.
+        let mut names: Vec<String> = Vec::new();
+        for page in 0..3 {
+            let rows = store
+                .query_by_name_prefix_page("report", "", 10, page * 10)
+                .expect("page");
+            names.extend(rows.iter().map(|entry| entry.path_string()));
+        }
+        assert_eq!(names.len(), 24, "no repeats across pages: {names:?}");
+        let unique: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), 24);
+
+        // The volume predicate applies to every page query.
+        let d_only = store
+            .query_by_name_prefix_page("report", "D:", 100, 0)
+            .expect("page");
+        assert_eq!(d_only.len(), 12);
+        assert!(d_only.iter().all(|entry| entry.volume == "D:"));
+        let ext = store
+            .query_by_extension_page("png", "C:", 100, 0)
+            .expect("ext page");
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext[0].path_string(), r"C:\Pictures\sunset.png");
+        let volume = store.query_volume_page("D:", 100, 0).expect("volume page");
+        assert_eq!(volume.len(), 13);
+        assert!(volume.iter().all(|entry| entry.volume == "D:"));
+        let contains = store
+            .query_by_name_contains_page("report", "D:", 100, 0)
+            .expect("contains page");
+        assert_eq!(contains.len(), 12);
+        assert!(contains.iter().all(|entry| entry.volume == "D:"));
     }
 }

@@ -787,15 +787,47 @@ pub mod datetime {
     pub fn add_workdays(from: NaiveDate, workdays: i64) -> NaiveDate {
         let mut day = from;
         let step: i64 = if workdays >= 0 { 1 } else { -1 };
-        let mut remaining = workdays.abs();
+        // `unsigned_abs` never panics (unlike `i64::MIN.abs()`). The walk
+        // is one calendar day per iteration, so the count is capped: beyond
+        // `MAX_WORKDAYS` the answer (~385 years) is meaningless anyway, and
+        // an uncapped `i64::MIN` would spin for hours. `checked_add_signed`
+        // stops at the end of `NaiveDate`'s range instead of overflowing.
+        let mut remaining = workdays.unsigned_abs().min(MAX_WORKDAYS as u64);
         while remaining > 0 {
-            day += Duration::days(step);
+            let Some(next) = day.checked_add_signed(Duration::days(step)) else {
+                break;
+            };
+            day = next;
             if !matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
                 remaining -= 1;
             }
         }
         day
     }
+    /// Seconds in one linear duration unit (`minute` … `week`).
+    fn linear_unit_seconds(unit: &str) -> Option<i64> {
+        match unit {
+            "minute" | "minutes" | "min" => Some(60),
+            "hour" | "hours" | "hr" => Some(3_600),
+            "day" | "days" => Some(86_400),
+            "week" | "weeks" => Some(604_800),
+            _ => None,
+        }
+    }
+    /// Workday units (walked one calendar day at a time, so they need
+    /// their own bound).
+    fn is_workday_unit(unit: &str) -> bool {
+        matches!(
+            unit,
+            "workday" | "workdays" | "businessday" | "businessdays"
+        )
+    }
+    /// Longest relative duration these queries answer (10 000 years).
+    /// Anything larger is an invalid query rather than a saturating cast.
+    pub const MAX_DURATION_SECONDS: i64 = 366 * 86_400 * 10_000;
+    /// Longest `N workdays` count accepted (`add_workdays` walks one
+    /// calendar day per step, so a huge count must be refused, not run).
+    pub const MAX_WORKDAYS: i64 = 100_000;
     pub fn format_time(dt: &chrono::DateTime<Tz>) -> String {
         dt.format("%H:%M").to_string()
     }
@@ -1082,18 +1114,32 @@ pub mod datetime {
                 return None;
             };
         let _ = explicit;
+        // `parse_number` accepts `NaN`/`inf`; neither is a duration.
+        if !amount.is_finite() {
+            return None;
+        }
         let base_date = now.date_naive();
-        let future = match unit {
-            "minute" | "minutes" | "min" => now + Duration::minutes(amount as i64),
-            "hour" | "hours" | "hr" => now + Duration::hours(amount as i64),
-            "day" | "days" => now + Duration::days(amount as i64),
-            "week" | "weeks" => now + Duration::weeks(amount as i64),
-            "workday" | "workdays" | "businessday" | "businessdays" => {
-                let landed = add_workdays(base_date, amount as i64);
-                let naive = NaiveDateTime::new(landed, now.naive_utc().time());
-                chrono::DateTime::from_naive_utc_and_offset(naive, Utc)
+        let future = if let Some(per_unit) = linear_unit_seconds(unit) {
+            // Fractional amounts are honoured (`1.5 hours` = 90 minutes)
+            // instead of silently truncated, and the total is bounded
+            // before the cast, so huge inputs return `None`.
+            let total = amount * per_unit as f64;
+            if !total.is_finite() || total.abs() > MAX_DURATION_SECONDS as f64 {
+                return None;
             }
-            _ => return None,
+            let seconds = total.round() as i64;
+            // `checked_add_signed` returns `None` past chrono's calendar
+            // range instead of panicking (the old `now + Duration` did).
+            now.checked_add_signed(Duration::seconds(seconds))?
+        } else if is_workday_unit(unit) {
+            if amount.abs() > MAX_WORKDAYS as f64 {
+                return None;
+            }
+            let landed = add_workdays(base_date, amount.round() as i64);
+            let naive = NaiveDateTime::new(landed, now.naive_utc().time());
+            chrono::DateTime::from_naive_utc_and_offset(naive, Utc)
+        } else {
+            return None;
         };
         Some(result(future.format("%Y-%m-%d %H:%M UTC").to_string()))
     }
@@ -1214,6 +1260,70 @@ pub mod datetime {
                     .unwrap()
                     .display,
                 "2025-06-15 14:00 UTC"
+            );
+        }
+        #[test]
+        fn fractional_duration_amounts_are_honoured() {
+            // 1.5 hours used to answer "1 hour" (silent `as i64` truncation).
+            assert_eq!(
+                convert_datetime_query("in 1.5 hours", fixed_now())
+                    .unwrap()
+                    .display,
+                "2025-06-15 13:30 UTC"
+            );
+            assert_eq!(
+                convert_datetime_query("in 0.5 hours", fixed_now())
+                    .unwrap()
+                    .display,
+                "2025-06-15 12:30 UTC"
+            );
+            assert_eq!(
+                convert_datetime_query("1.5 days from now", fixed_now())
+                    .unwrap()
+                    .display,
+                "2025-06-17 00:00 UTC"
+            );
+            // Workdays round to the nearest whole day (Sun + 2 = Tue).
+            assert_eq!(
+                convert_datetime_query("in 1.5 workdays", fixed_now())
+                    .unwrap()
+                    .display,
+                "2025-06-17 12:00 UTC"
+            );
+        }
+        #[test]
+        fn duration_amounts_that_cannot_be_represented_are_rejected() {
+            // `NaN`/`inf` parse as `f64` but are not durations.
+            for query in ["in NaN days", "in nan hours", "in inf minutes"] {
+                assert_eq!(convert_datetime_query(query, fixed_now()), None, "{query}");
+            }
+            // Huge amounts used to saturate into a chrono overflow panic on
+            // the live-typing preview path.
+            for query in [
+                "in 99999999999999999999 days",
+                "in 1e300 weeks",
+                "in 9223372036854775807 hours",
+                "in 9999999 workdays",
+            ] {
+                assert_eq!(convert_datetime_query(query, fixed_now()), None, "{query}");
+            }
+        }
+        #[test]
+        fn add_workdays_never_overflows() {
+            let base = NaiveDate::from_ymd_opt(2025, 6, 15).unwrap();
+            // `i64::MIN.abs()` used to panic here; the capped walk
+            // must still move in the right direction and stay finite.
+            let far_future = add_workdays(base, i64::MAX);
+            let far_past = add_workdays(base, i64::MIN);
+            assert!(far_future > base, "{far_future}");
+            assert!(far_past < base, "{far_past}");
+            assert_eq!(
+                add_workdays(base, 1),
+                NaiveDate::from_ymd_opt(2025, 6, 16).unwrap()
+            );
+            assert_eq!(
+                add_workdays(base, -5),
+                NaiveDate::from_ymd_opt(2025, 6, 9).unwrap()
             );
         }
         #[test]

@@ -3,10 +3,10 @@
 //! Pure reading helpers ([`enumerate_windows`], [`frame_inset_for`])
 //! only run on Windows. Every *writing* helper ([`move_window_gated`],
 //! [`show_window_gated`], [`set_foreground_gated`],
-//! [`destroy_window_gated`]) is dry-run aware: when
-//! `zug_platform::dry_run_enabled()` it records the intended call via
-//! `skip_if_dry_run` and returns without touching Win32; otherwise it
-//! performs the call and records it via `zug_platform::applied()`.
+//! [`close_window_gated`], [`destroy_window_gated`]) is dry-run aware:
+//! when `zug_platform::dry_run_enabled()` it records the intended call
+//! via `skip_if_dry_run` and returns without touching Win32; otherwise
+//! it performs the call and records it via `zug_platform::applied()`.
 //! That is the AGENTS.md §2.4 contract every WIN executor honours.
 //!
 //! [`fixture_windows`] and [`fixture_monitors`] feed the planner and
@@ -63,6 +63,100 @@ pub fn enumerate_windows() -> Vec<DesktopWindow> {
     #[cfg(not(windows))]
     {
         Vec::new()
+    }
+}
+
+/// Index of `target` in the enumerated `monitors` list.
+///
+/// Matches the `HMONITOR` handle first (the identity Win32 guarantees)
+/// and falls back to rect equality for handle-less fake monitors, so a
+/// window never silently claims to be on the primary display. `0` when
+/// nothing matches, which is the documented "primary" default.
+pub fn monitor_index_for(
+    monitors: &[zug_platform::monitor::MonitorInfo],
+    target: &zug_platform::monitor::MonitorInfo,
+) -> usize {
+    if monitors.is_empty() {
+        return 0;
+    }
+    if target.handle != 0 {
+        if let Some(index) = monitors
+            .iter()
+            .position(|monitor| monitor.handle == target.handle)
+        {
+            return index;
+        }
+    }
+    monitors
+        .iter()
+        .position(|monitor| {
+            monitor.monitor_rect == target.monitor_rect || monitor.work_area == target.work_area
+        })
+        .unwrap_or(0)
+}
+
+/// Monitor index for one live window: `MonitorFromWindow` mapped onto the
+/// enumerated monitor list, so per-display commands can target a
+/// secondary monitor.
+#[cfg(windows)]
+fn monitor_index_of_window(hwnd: isize, monitors: &[zug_platform::monitor::MonitorInfo]) -> usize {
+    zug_platform::monitor::monitor_from_window(hwnd)
+        .map(|info| monitor_index_for(monitors, &info))
+        .unwrap_or(0)
+}
+
+/// Image file stem of a process (`Code` for `Code.exe`), cached per pid
+/// for the duration of one enumeration pass (an app usually owns several
+/// windows, and `OpenProcess` is not free).
+#[cfg(windows)]
+fn app_name_for_pid(pid: u32, cache: &mut std::collections::HashMap<u32, String>) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    cache
+        .entry(pid)
+        .or_insert_with(|| process_image_stem(pid))
+        .clone()
+}
+
+/// Image file stem for `pid`; empty when the process cannot be queried
+/// (protected/UIPI-elevated processes stay app-less rather than lying).
+#[cfg(windows)]
+fn process_image_stem(pid: u32) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: Win32 validates the pid; only a handle is returned on success.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return String::new();
+    };
+    let mut wide = [0u16; 512];
+    let mut len = wide.len() as u32;
+    // SAFETY: `wide`/`len` are valid out-storage for the call.
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(wide.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    // SAFETY: `process` came from OpenProcess and is closed exactly once.
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    if queried.is_err() || len == 0 {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&wide[..len as usize]);
+    let exe = path.rsplit('\\').next().unwrap_or(&path);
+    // `Arc.exe` -> `Arc`, `explorer.EXE` -> `explorer`; no other changes.
+    match exe.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") && !stem.is_empty() => stem.to_owned(),
+        _ => exe.to_owned(),
     }
 }
 
@@ -157,6 +251,11 @@ fn enumerate_windows_live() -> Vec<DesktopWindow> {
     }
 
     let mut out = Vec::new();
+    // Enumerated once per pass: each window resolves its own monitor
+    // through `MonitorFromWindow`, and its owning process supplies the app
+    // name, so live windows are no longer all "primary, app unknown".
+    let monitors = zug_platform::monitor::all_monitors();
+    let mut app_names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     for hwnd in &collector.0 {
         let hwnd = *hwnd;
         let handle = HWND(hwnd as *mut _);
@@ -208,7 +307,7 @@ fn enumerate_windows_live() -> Vec<DesktopWindow> {
             out.push(DesktopWindow {
                 hwnd,
                 title: String::from_utf16_lossy(&buffer[..title_len as usize]),
-                app: String::new(),
+                app: app_name_for_pid(pid, &mut app_names),
                 pid,
                 rect,
                 visible,
@@ -218,7 +317,7 @@ fn enumerate_windows_live() -> Vec<DesktopWindow> {
                 has_owner: !owner.unwrap_or(HWND::default()).0.is_null(),
                 is_minimized: unsafe { IsIconic(handle).as_bool() },
                 is_maximized: unsafe { IsZoomed(handle).as_bool() },
-                monitor_index: 0,
+                monitor_index: monitor_index_of_window(hwnd, &monitors),
                 mru_rank: 0,
             });
         }
@@ -343,7 +442,12 @@ pub fn set_foreground_gated(hwnd: isize) -> Result<ApplyOutcome, WmError> {
     }
 }
 
-/// Destroys `hwnd` (`DestroyWindow`, switcher Close action), dry-run aware.
+/// Destroys `hwnd` (`DestroyWindow`, layout "close other windows"),
+/// dry-run aware.
+///
+/// `DestroyWindow` only works on windows created by the calling thread,
+/// so it is **not** the right call for another app's window; use
+/// [`close_window_gated`] for that.
 pub fn destroy_window_gated(hwnd: isize) -> Result<ApplyOutcome, WmError> {
     if hwnd == 0 {
         return Err(WmError::InvalidHwnd);
@@ -360,6 +464,39 @@ pub fn destroy_window_gated(hwnd: isize) -> Result<ApplyOutcome, WmError> {
         let _ = unsafe { DestroyWindow(HWND(hwnd as *mut _)) };
         zug_platform::applied().record("DestroyWindow", detail.clone());
         Ok(ApplyOutcome::applied("DestroyWindow", detail))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = detail;
+        Err(WmError::Unsupported)
+    }
+}
+
+/// Asks `hwnd` to close with `PostMessageW(WM_CLOSE)`, dry-run aware.
+///
+/// This is the close that works for **other processes'** windows: a real
+/// app runs its own save/confirm handling for `WM_CLOSE`, whereas
+/// `DestroyWindow` only destroys windows owned by the calling thread and
+/// silently fails for every real application window. `PostMessageW`
+/// returns as soon as the message is queued, so a hung target can never
+/// wedge the caller.
+pub fn close_window_gated(hwnd: isize) -> Result<ApplyOutcome, WmError> {
+    if hwnd == 0 {
+        return Err(WmError::InvalidHwnd);
+    }
+    let detail = format!("hwnd=0x{hwnd:X} msg=WM_CLOSE flags=POST");
+    if zug_platform::skip_if_dry_run("PostMessageW", detail.clone()) {
+        return Ok(ApplyOutcome::dry_run("PostMessageW", detail));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        // SAFETY: `hwnd` is caller-validated; WM_CLOSE takes no payload.
+        unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|err| WmError::Win32(format!("PostMessageW(WM_CLOSE) failed: {err}")))?;
+        zug_platform::applied().record("PostMessageW", detail.clone());
+        Ok(ApplyOutcome::applied("PostMessageW", detail))
     }
     #[cfg(not(windows))]
     {
@@ -1941,6 +2078,65 @@ fn format_guid(guid: windows::core::GUID) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_index_matches_handle_then_rect() {
+        use zug_platform::monitor::{MonitorInfo, WorkArea};
+        let primary = MonitorInfo {
+            work_area: WorkArea::new(0, 0, 1920, 1040),
+            monitor_rect: WorkArea::new(0, 0, 1920, 1080),
+            is_primary: true,
+            dpi: 96,
+            handle: 0x11,
+        };
+        let secondary = MonitorInfo {
+            work_area: WorkArea::new(1920, 0, 3360, 860),
+            monitor_rect: WorkArea::new(1920, 0, 3360, 900),
+            is_primary: false,
+            dpi: 144,
+            handle: 0x22,
+        };
+        let monitors = vec![primary, secondary];
+        assert_eq!(monitor_index_for(&monitors, &primary), 0);
+        assert_eq!(monitor_index_for(&monitors, &secondary), 1);
+        // The handle wins over rect drift (taskbar/DPI changes).
+        let mut drifted = secondary;
+        drifted.monitor_rect = WorkArea::new(1920, 0, 3360, 880);
+        assert_eq!(monitor_index_for(&monitors, &drifted), 1);
+        // Handle-less fake monitors fall back to rect matching.
+        let mut fake = MonitorInfo::fake(WorkArea::new(1920, 0, 3360, 900), false, 96);
+        fake.handle = 0;
+        assert_eq!(monitor_index_for(&monitors, &fake), 1);
+        // An unknown monitor and an empty list both default to primary.
+        let unknown = MonitorInfo::fake(WorkArea::new(-4000, 0, -2000, 900), false, 96);
+        assert_eq!(monitor_index_for(&monitors, &unknown), 0);
+        assert_eq!(monitor_index_for(&[], &secondary), 0);
+    }
+
+    #[test]
+    fn close_posts_wm_close_and_is_dry_run_gated() {
+        let _guard = crate::env_lock();
+        let prior = zug_platform::lab_mode();
+        zug_platform::set_lab_mode(true);
+        zug_platform::log().clear();
+        let hwnd: isize = 0x1001_A001;
+        let outcome = close_window_gated(hwnd).expect("dry-run close");
+        assert!(outcome.dry_run);
+        assert_eq!(outcome.api, "PostMessageW");
+        let entries = zug_platform::log().entries();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].api, "PostMessageW");
+        assert!(
+            entries[0].detail.contains("WM_CLOSE"),
+            "{:?}",
+            entries[0].detail
+        );
+        // Invalid handles refuse before any call (and log nothing).
+        assert_eq!(close_window_gated(0), Err(WmError::InvalidHwnd));
+        assert_eq!(zug_platform::log().entries().len(), 1);
+        zug_platform::log().clear();
+        zug_platform::set_lab_mode(prior);
+    }
 
     #[test]
     fn fixture_monitors_match_fake_window_bounds() {

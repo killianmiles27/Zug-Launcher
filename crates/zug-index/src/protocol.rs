@@ -32,8 +32,16 @@ pub const ERROR_PIPE_BUSY: u32 = 231;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 /// Coarse prefilter size: how many rows the store hands the in-memory
-/// FILE-04 filter/score pass before ranking/truncating.
+/// FILE-04 filter/score pass per page.
 const PREFILTER_LIMIT: usize = 500;
+
+/// Hard cap on how many prefilter rows one request may walk while paging for
+/// `limit` post-filter matches.
+///
+/// Ten pages bound the keystroke latency on a huge volume (a filter such as
+/// `kind:image` can match one row in a hundred) while still reaching hits far
+/// past the single 500-row window that used to hide them.
+const MAX_PREFILTER_SCAN: usize = PREFILTER_LIMIT * 10;
 
 /// How long the client waits for a free pipe instance (`WaitNamedPipeW`)
 /// before its single retry.
@@ -268,10 +276,18 @@ pub fn read_frame<R: std::io::Read>(reader: &mut R) -> Result<Vec<u8>, ProtocolE
 /// Answers one request by querying the store (the service's non-IO
 /// core, tested without named pipes). Store errors are propagated.
 ///
-/// Every branch ranks one candidate page through [`FileQuery::matches`] +
+/// Every branch ranks one candidate window through [`FileQuery::matches`] +
 /// [`FileQuery::score_matched`], so a structured filter never silently
 /// drops the free-text part of the query (`ext:pdf invoice` used to answer
 /// with every PDF on the volume).
+///
+/// The candidate window is paged with `OFFSET` until `limit` rows survive the
+/// in-memory filters or the scan cap is reached: a single 500-row page in
+/// alphabetical/volume order meant a volume with more than 500 PDFs, 500 files
+/// starting with the typed letter, or 500 files before the first `kind:image`
+/// match answered "no results" while `indexed_count` looked healthy. The
+/// `volume` field now also filters the `ext:` and free-text branches instead
+/// of only the empty/filters-only ones.
 pub fn answer_request(
     store: &crate::store::IndexStore,
     request: &IndexRequest,
@@ -283,41 +299,45 @@ pub fn answer_request(
     let parsed = crate::query::parse_query(&request.query);
     let now = crate::lab_now();
     let entries = if let Some(ext) = &parsed.ext {
-        // The extension narrows the candidate page; the remaining tokens and
+        // The extension narrows the candidate pages; the remaining tokens and
         // filters still decide which of those rows match.
-        let candidates = store
-            .query_by_extension(ext, PREFILTER_LIMIT)
-            .map_err(store_error)?;
+        let candidates = collect_matches(&parsed, limit, now, |page, offset| {
+            store.query_by_extension_page(ext, volume, page, offset)
+        })?;
         rank_candidates(&parsed, candidates, limit, now)
     } else if request.query.trim().is_empty() {
-        store.query_volume(volume, limit).map_err(store_error)?
+        store
+            .query_volume_page(volume, limit, 0)
+            .map_err(store_error)?
     } else {
-        // Name-prefix query as the store's coarse prefilter (index answered),
+        // Name-prefix pages as the store's coarse prefilter (index answered),
         // then the full FILE-04 filter/score pass in memory.
         let first_token = parsed.tokens.first().map(String::as_str).unwrap_or("");
         let mut candidates = if first_token.is_empty() {
             // Filters only (`kind:image`, `in:~\Work modified:<7d`): no name
             // text to probe, so page the volume instead of querying for the
             // raw filter text (which matched nothing).
-            store
-                .query_volume(volume, PREFILTER_LIMIT)
-                .map_err(store_error)?
+            collect_matches(&parsed, limit, now, |page, offset| {
+                store.query_volume_page(volume, page, offset)
+            })?
         } else {
-            store
-                .query_by_name_prefix(first_token, PREFILTER_LIMIT)
-                .map_err(store_error)?
+            collect_matches(&parsed, limit, now, |page, offset| {
+                store.query_by_name_prefix_page(first_token, volume, page, offset)
+            })?
         };
-        // Prefix hits miss `invoice.pdf` for the query `voice`. When the page
-        // came back short, supplement it with a substring scan (deduped by
-        // path, so a row never appears twice).
+        // Prefix hits miss `invoice.pdf` for the query `voice`. The substring
+        // scan is a full table scan, so it only runs when the prefix pages came
+        // back with fewer *matching* rows than requested (the old gate compared
+        // raw candidate rows, so one page of 500 non-matching prefixes skipped
+        // the supplement entirely).
         if !first_token.is_empty() && candidates.len() < limit {
             let seen: std::collections::HashSet<String> = candidates
                 .iter()
                 .map(|entry| entry.path_string().to_ascii_lowercase())
                 .collect();
-            let extra = store
-                .query_by_name_contains(first_token, PREFILTER_LIMIT)
-                .map_err(store_error)?;
+            let extra = collect_matches(&parsed, limit, now, |page, offset| {
+                store.query_by_name_contains_page(first_token, volume, page, offset)
+            })?;
             candidates.extend(
                 extra
                     .into_iter()
@@ -343,6 +363,37 @@ pub fn answer_request(
         indexed_count: store.indexed_count(),
         elapsed_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
     })
+}
+
+/// Pages one store query until `limit` rows survive [`FileQuery::matches`].
+///
+/// `page(limit, offset)` is the store's prefilter (extension/prefix/volume
+/// page). A short page means the store is exhausted, and
+/// [`MAX_PREFILTER_SCAN`] bounds a request that keeps finding non-matches.
+fn collect_matches<F>(
+    parsed: &crate::query::FileQuery,
+    limit: usize,
+    now_unix: i64,
+    mut page: F,
+) -> Result<Vec<crate::entry::FileEntry>, ProtocolError>
+where
+    F: FnMut(usize, usize) -> Result<Vec<crate::entry::FileEntry>, rusqlite::Error>,
+{
+    let mut matches: Vec<crate::entry::FileEntry> = Vec::with_capacity(limit.min(PREFILTER_LIMIT));
+    let mut offset = 0usize;
+    while matches.len() < limit && offset < MAX_PREFILTER_SCAN {
+        let rows = page(PREFILTER_LIMIT, offset).map_err(store_error)?;
+        let short_page = rows.len() < PREFILTER_LIMIT;
+        offset += rows.len();
+        matches.extend(
+            rows.into_iter()
+                .filter(|entry| parsed.matches(entry, now_unix)),
+        );
+        if short_page {
+            break;
+        }
+    }
+    Ok(matches)
 }
 
 /// Filters, scores and ranks one candidate page (best first, then name).
@@ -969,6 +1020,169 @@ mod tests {
         // No duplicate when the row is both a prefix and a substring hit.
         let both = answer_request(&store, &IndexRequest::new("invoice", 10)).expect("answer");
         assert_eq!(both.hits.len(), 1);
+    }
+
+    /// F18: `ext:` queries page past the first prefilter window.
+    ///
+    /// `ext:pdf needle` used to look at the alphabetically first 500 PDFs only,
+    /// so a hit sorted last was never a candidate and the answer was "no
+    /// results" even though the index held it.
+    #[test]
+    fn ext_queries_page_past_the_first_prefilter_window() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let mut entries: Vec<FileEntry> = (1..=599)
+            .map(|n| {
+                FileEntry::new(
+                    Path::new(&format!(r"C:\Docs\invoice-{n:04}.pdf")),
+                    EntryKind::File,
+                    1,
+                )
+            })
+            .collect();
+        // Sorts after every `invoice-*` name, i.e. past the 500-row window.
+        entries.push(FileEntry::new(
+            Path::new(r"C:\Docs\zzz-needle.pdf"),
+            EntryKind::File,
+            1,
+        ));
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        let response =
+            answer_request(&store, &IndexRequest::new("ext:pdf needle", 10)).expect("answer");
+        assert_eq!(response.indexed_count, 600);
+        assert_eq!(response.hits.len(), 1, "the last PDF must be a candidate");
+        assert_eq!(response.hits[0].file_name, "zzz-needle.pdf");
+    }
+
+    /// F18: name-prefix queries page too (the prefix window used to stop at
+    /// 500 rows, so a `report` hit sorted last could never be seen).
+    #[test]
+    fn prefix_queries_page_past_the_first_prefilter_window() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let mut entries: Vec<FileEntry> = (1..=599)
+            .map(|n| {
+                FileEntry::new(
+                    Path::new(&format!(r"C:\Docs\report-{n:04}.txt")),
+                    EntryKind::File,
+                    1,
+                )
+            })
+            .collect();
+        entries.push(FileEntry::new(
+            Path::new(r"C:\Docs\report-zzz-needle.txt"),
+            EntryKind::File,
+            1,
+        ));
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        let response =
+            answer_request(&store, &IndexRequest::new("report needle", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1, "hits: {:?}", response.hits);
+        assert_eq!(response.hits[0].file_name, "report-zzz-needle.txt");
+    }
+
+    /// F18: a filter-only query pages the volume until it has matching rows, so
+    /// `kind:image` finds an image that lives past the first 500 paths.
+    #[test]
+    fn filter_only_queries_page_until_they_have_matches() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let mut entries: Vec<FileEntry> = (1..=600)
+            .map(|n| {
+                FileEntry::new(
+                    Path::new(&format!(r"C:\Docs\note-{n:04}.md")),
+                    EntryKind::File,
+                    1,
+                )
+            })
+            .collect();
+        entries.push(FileEntry::new(
+            Path::new(r"C:\Pictures\zzz-sunset.png"),
+            EntryKind::File,
+            1,
+        ));
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        let response =
+            answer_request(&store, &IndexRequest::new("kind:image", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].file_name, "zzz-sunset.png");
+    }
+
+    /// F18: the substring supplement is gated on post-filter *matches*.
+    ///
+    /// 600 `budget-*` rows filled the prefix page but none matched the second
+    /// token, and the old gate (`candidates.len() < limit`) saw 500 >= 10 and
+    /// skipped the substring scan — so `budget invoice` missed
+    /// `invoice-budget.pdf` even though its name matched both tokens.
+    #[test]
+    fn contains_supplement_runs_when_prefix_rows_do_not_match() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let mut entries: Vec<FileEntry> = (1..=600)
+            .map(|n| {
+                FileEntry::new(
+                    Path::new(&format!(r"C:\Docs\budget-{n:04}.txt")),
+                    EntryKind::File,
+                    1,
+                )
+            })
+            .collect();
+        entries.push(FileEntry::new(
+            Path::new(r"C:\Docs\invoice-budget.pdf"),
+            EntryKind::File,
+            1,
+        ));
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        let response =
+            answer_request(&store, &IndexRequest::new("budget invoice", 10)).expect("answer");
+        assert_eq!(response.hits.len(), 1, "hits: {:?}", response.hits);
+        assert_eq!(response.hits[0].file_name, "invoice-budget.pdf");
+    }
+
+    /// F32: the protocol `volume` field filters the `ext:` and free-text
+    /// branches too (it used to be a silent no-op on them, so a `D:` request
+    /// answered with `C:` rows).
+    #[test]
+    fn volume_filter_applies_to_every_branch() {
+        use crate::entry::{EntryKind, FileEntry, IndexSnapshot};
+        let mut store = crate::store::IndexStore::open_in_memory().expect("store");
+        let entries = vec![
+            FileEntry::new(Path::new(r"C:\Docs\a.pdf"), EntryKind::File, 1),
+            FileEntry::new(Path::new(r"D:\Docs\a.pdf"), EntryKind::File, 1),
+            FileEntry::new(Path::new(r"C:\Docs\notes.md"), EntryKind::File, 1),
+            FileEntry::new(Path::new(r"D:\Docs\notes.md"), EntryKind::File, 1),
+        ];
+        store
+            .upsert_snapshot(&IndexSnapshot::new(entries, "C:"))
+            .expect("upsert");
+        let d_request = || {
+            let mut request = IndexRequest::new("ext:pdf", 10);
+            request.volume = "D:".to_owned();
+            request
+        };
+        let ext = answer_request(&store, &d_request()).expect("ext answer");
+        assert_eq!(ext.hits.len(), 1);
+        assert_eq!(ext.hits[0].path, r"D:\Docs\a.pdf");
+
+        let mut text = IndexRequest::new("notes", 10);
+        text.volume = "C:".to_owned();
+        let text = answer_request(&store, &text).expect("text answer");
+        assert_eq!(text.hits.len(), 1);
+        assert_eq!(text.hits[0].path, r"C:\Docs\notes.md");
+
+        let mut filters = IndexRequest::new("kind:file", 10);
+        filters.volume = "D:".to_owned();
+        let filters = answer_request(&store, &filters).expect("filter answer");
+        assert_eq!(filters.hits.len(), 2);
+        assert!(filters.hits.iter().all(|hit| hit.path.starts_with("D:")));
     }
 
     #[test]

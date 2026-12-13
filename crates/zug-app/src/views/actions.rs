@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    div, px, svg, Div, FontWeight, InteractiveElement, ParentElement, ScrollHandle,
+    div, point, px, svg, Div, FontWeight, InteractiveElement, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled,
 };
 use zug_lab::state::{Row, StateSnapshot};
@@ -33,6 +33,17 @@ static CURRENT_ACTION_QUERY: Mutex<String> = Mutex::new(String::new());
 
 /// Action index the panel list last scrolled to (see [`reveal_action`]).
 static LAST_REVEALED_ACTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Forgets the panel's scroll position and its last-revealed action.
+///
+/// Called when the Action Panel opens *and* closes (F25). The ordinal used to
+/// survive both, so re-opening a panel on a short selection after scrolling far
+/// down returned early from [`reveal_action`] and painted the panel scrolled to
+/// the bottom with the highlighted row 0 off-screen.
+pub fn reset_reveal() {
+    LAST_REVEALED_ACTION.store(usize::MAX, Ordering::Relaxed);
+    panel_scroll_handle().set_offset(point(px(0.0), px(0.0)));
+}
 
 /// Publishes the desktop Action Panel's inline filter query (`Search for actions…`).
 pub fn set_action_query(query: &str) {
@@ -335,7 +346,6 @@ fn reveal_action(scroll: &ScrollHandle, action_index: usize, child_index: usize)
     LAST_REVEALED_ACTION.store(action_index, Ordering::Relaxed);
     scroll.scroll_to_item(child_index);
 }
-
 fn action_panel_selected_with(
     snapshot: &StateSnapshot,
     selected_index: usize,
@@ -424,10 +434,10 @@ fn action_panel_selected_with(
             ),
     );
     panel = panel.child(hairline());
-    // A freshly opened panel starts from the top: forget the previous
-    // reveal so the highlighted row is brought into view again.
+    // A freshly opened panel starts from the top: forget the previous reveal
+    // *and* scroll offset so the highlighted row is brought into view again.
     if progress < 1.0 {
-        LAST_REVEALED_ACTION.store(usize::MAX, Ordering::Relaxed);
+        reset_reveal();
     }
     // The panel scrolls instead of truncating at 12 rows: the list shows
     // about eight 32 px rows and then scrolls (wheel or selection follow),
@@ -625,6 +635,25 @@ mod tests {
             events: Vec::new(),
             idle: true,
         }
+    }
+
+    #[test]
+    fn closing_the_panel_forgets_the_scroll_and_the_last_reveal() {
+        // F25: scroll far down, close, reopen on row 0 — the ordinal and the
+        // panel offset must both be back at the top, or `reveal_action` returns
+        // early and the highlighted row 0 is never painted.
+        let scroll = panel_scroll_handle();
+        scroll.set_offset(point(px(0.0), px(-260.0)));
+        reveal_action(&scroll, 9, 9);
+        assert_eq!(LAST_REVEALED_ACTION.load(Ordering::Relaxed), 9);
+        assert_ne!(scroll.offset().y, px(0.0), "the panel is scrolled down");
+
+        reset_reveal();
+        assert_eq!(LAST_REVEALED_ACTION.load(Ordering::Relaxed), usize::MAX);
+        assert_eq!(scroll.offset().y, px(0.0), "the panel is back at the top");
+        // The next selection is revealed again instead of being swallowed.
+        reveal_action(&scroll, 0, 0);
+        assert_eq!(LAST_REVEALED_ACTION.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -103,6 +103,11 @@ pub enum ExecOutcome {
     /// Screenshots). The shell owns each view's state and paints it, exactly
     /// like `OpenClipboardHistory` above.
     OpenSubView(ActiveSubView),
+    /// Open the inline Switch Windows sub-view (WIN-17). The shell owns its
+    /// state ([`crate::desktop_shell::WindowSwitcherState`]) and paints it, so
+    /// the listed `Switch Windows` command lands on a mounted view instead of
+    /// an error.
+    OpenWindowSwitcher,
     /// Paint an extension view that the host just produced for an
     /// `ext:…` / `script:…` row (EXT-01). Boxed because the state holds the
     /// declarative view plus its cached match rows, and the outcome is
@@ -300,9 +305,8 @@ fn dispatch_desktop_row(id: &str, query: &str, ctx: &mut DesktopExecContext) -> 
         // WIN-17: `Switch Windows` mounts the switcher view; it is not a
         // window move. It must never reach `execute_window`, which would
         // toast a dry-run record and hide the launcher
-        // (EVALUATION_VS_RAYCAST.md §2.3). Wave 2 replaces this outcome
-        // with the mounted view (see `WindowSwitcherView`).
-        SWITCH_WINDOWS_ROW_ID => ExecOutcome::Failed(SWITCH_WINDOWS_UNWIRED.to_owned()),
+        // (EVALUATION_VS_RAYCAST.md §2.3).
+        SWITCH_WINDOWS_ROW_ID => ExecOutcome::OpenWindowSwitcher,
         _ => {
             if let Some(rest) = id.strip_prefix("settings:") {
                 let page_id = rest.split('/').next().unwrap_or("");
@@ -1310,7 +1314,7 @@ fn live_windows_and_monitors() -> (Vec<DesktopWindow>, Vec<MonitorWorkArea>) {
     let windows = enumerate_windows();
     let live: Vec<MonitorWorkArea> = zug_platform::monitor::all_monitors()
         .iter()
-        .map(|info| MonitorWorkArea::from(info.work_area))
+        .map(MonitorWorkArea::from)
         .collect();
     let monitors = if live.is_empty() {
         fixture_monitors()
@@ -1403,8 +1407,9 @@ fn execute_app(app: &App) -> ExecOutcome {
 /// The WIN-17 `Switch Windows` row id (`zug_wm::all_wm_commands`).
 pub const SWITCH_WINDOWS_ROW_ID: &str = "switch-windows";
 
-/// Footer text for [`SWITCH_WINDOWS_ROW_ID`] until the shell mounts the
-/// switcher view (Wave 2 wiring; EVALUATION_VS_RAYCAST.md §2.3).
+/// Footer text the WIN-17 row used to fail with before the switcher was
+/// mounted. Kept as the negative evidence in the executor's tests: a listed
+/// catalog command must never come back as this string.
 pub const SWITCH_WINDOWS_UNWIRED: &str = "Switch Windows: switcher view not mounted yet";
 
 /// Whether `id` is the `Switch Windows` row, which opens a view instead
@@ -3955,11 +3960,12 @@ mod tests {
         assert!(!is_window_switcher_row("window-left-half"));
         let mut ctx = test_ctx(test_catalog());
         let outcome = execute_desktop_row(SWITCH_WINDOWS_ROW_ID, "", &mut ctx);
-        // No fake "Dry run" and no hidden launcher: the row reports that
-        // the view is not mounted yet (Wave 2 mounts it).
-        assert_eq!(
-            outcome,
-            ExecOutcome::Failed(SWITCH_WINDOWS_UNWIRED.to_owned())
+        // No fake "Dry run" and no hidden launcher: the row asks the shell to
+        // mount the switcher view (F10 — it used to always fail).
+        assert_eq!(outcome, ExecOutcome::OpenWindowSwitcher);
+        assert!(
+            !matches!(&outcome, ExecOutcome::Failed(err) if err == SWITCH_WINDOWS_UNWIRED),
+            "a listed command must never come back as the unwired error"
         );
         assert!(!dry_run_log()
             .iter()

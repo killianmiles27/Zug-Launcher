@@ -103,10 +103,39 @@ impl MonitorWorkArea {
 }
 
 impl From<zug_platform::monitor::WorkArea> for MonitorWorkArea {
-    /// Bridges the platform `WorkArea` (`rcWork`) into this crate's type;
-    /// DPI and the fullscreen rect default to 96 and the work rect.
+    /// Bridges the platform `WorkArea` (`rcWork`) into this crate's type.
+    ///
+    /// This conversion is **lossy**: `WorkArea` carries neither the DPI
+    /// nor `rcMonitor`, so both default to 96 and the work rect. Prefer
+    /// [`From<zug_platform::monitor::MonitorInfo>`] wherever the live
+    /// monitor list is available — that is the one that keeps per-monitor
+    /// DPI scaling and fullscreen targets correct.
     fn from(area: zug_platform::monitor::WorkArea) -> Self {
         Self::with_dpi(area.left, area.top, area.width(), area.height(), 96)
+    }
+}
+
+impl From<zug_platform::monitor::MonitorInfo> for MonitorWorkArea {
+    /// Bridges a full platform [`MonitorInfo`](zug_platform::monitor::MonitorInfo)
+    /// (`rcWork` + `rcMonitor` + effective DPI + `HMONITOR`).
+    ///
+    /// Live monitors keep their real DPI (so `map_rect_with_dpi` engages
+    /// across mixed-DPI setups) and their full monitor rect (so a
+    /// fullscreen target covers the taskbar strip too).
+    fn from(info: zug_platform::monitor::MonitorInfo) -> Self {
+        Self::from(&info)
+    }
+}
+
+impl From<&zug_platform::monitor::MonitorInfo> for MonitorWorkArea {
+    /// Borrowed form of [`From<zug_platform::monitor::MonitorInfo>`], for
+    /// mapping over an already-enumerated monitor slice.
+    fn from(info: &zug_platform::monitor::MonitorInfo) -> Self {
+        let work = info.work_area;
+        let full = info.monitor_rect;
+        Self::with_dpi(work.left, work.top, work.width(), work.height(), info.dpi).with_full_rect(
+            WindowRect::new(full.left, full.top, full.width(), full.height()),
+        )
     }
 }
 
@@ -601,6 +630,43 @@ mod tests {
         let area = zug_platform::monitor::WorkArea::new(0, 0, 1920, 1080);
         let monitor = MonitorWorkArea::from(area);
         assert_eq!(monitor.rect(), WindowRect::new(0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn platform_monitor_info_keeps_dpi_and_full_rect() {
+        let info = zug_platform::monitor::MonitorInfo {
+            work_area: zug_platform::monitor::WorkArea::new(0, 0, 1920, 1040),
+            monitor_rect: zug_platform::monitor::WorkArea::new(0, 0, 1920, 1080),
+            is_primary: true,
+            dpi: 144,
+            handle: 0x0BAD_F00D,
+        };
+        let monitor = MonitorWorkArea::from(info);
+        assert_eq!(monitor.rect(), WindowRect::new(0, 0, 1920, 1040));
+        assert_eq!(monitor.dpi, 144, "real DPI must survive the bridge");
+        assert_eq!(
+            monitor.full_rect,
+            WindowRect::new(0, 0, 1920, 1080),
+            "rcMonitor (not rcWork) is the fullscreen rect"
+        );
+        // Borrowed conversion is identical.
+        assert_eq!(MonitorWorkArea::from(&info), monitor);
+        // Mixed-DPI scaling and fullscreen both depend on the preserved
+        // values, so a secondary monitor at 150% really scales.
+        let secondary = zug_platform::monitor::MonitorInfo {
+            work_area: zug_platform::monitor::WorkArea::new(1920, 0, 3360, 860),
+            monitor_rect: zug_platform::monitor::WorkArea::new(1920, 0, 3360, 900),
+            is_primary: false,
+            dpi: 120,
+            handle: 0x0BAD_F00E,
+        };
+        let secondary = MonitorWorkArea::from(secondary);
+        assert_eq!(secondary.dpi, 120);
+        assert_ne!(secondary.dpi, monitor.dpi);
+        assert_eq!(
+            crate::planner::fullscreen_rect(&secondary),
+            WindowRect::new(1920, 0, 1440, 900)
+        );
     }
 
     #[test]

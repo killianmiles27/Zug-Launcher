@@ -680,7 +680,9 @@ fn rebuild_volume(
 /// instead of silently skipping from `0` to `next_usn`. A
 /// changed journal id or a wrapped (`first_usn > cursor`)
 /// journal also triggers a full rebuild, and the cursor only
-/// advances after a successful DB commit. Exits when
+/// advances after a successful DB commit whose records all
+/// resolved (`Ok((_, 0))`); a batch with unresolved records falls
+/// back to a rebuild instead of being skipped. Exits when
 /// [`request_stop`] fires.
 fn spawn_usn_tailer(
     store: SharedStore,
@@ -765,12 +767,27 @@ fn spawn_usn_tailer(
                             guard.apply_usn_records_detailed(&records, &volume)
                         };
                         match applied {
-                            // Only advance past committed USNs; a failed
-                            // commit retries the same records next poll.
-                            Ok(_) => {
+                            // Only advance past committed USNs whose records
+                            // all resolved. A batch with unresolved records
+                            // does not get skipped: the store contract is that
+                            // unresolved records are never silently dropped, so
+                            // the tailer drops back to a full MFT rebuild (the
+                            // one path that re-derives the volume from truth)
+                            // instead of advancing past them forever.
+                            Ok((_, 0)) => {
                                 if let Some(last) = max_usn {
                                     cursor = last.saturating_add(1);
                                 }
+                            }
+                            Ok((_, unresolved)) => {
+                                eprintln!(
+                                    "zug-indexer: USN batch on {volume} left {unresolved} unresolved record(s); rebuilding the volume instead of skipping them"
+                                );
+                                // Re-entering the `!have_state` branch resamples
+                                // the journal (`next_usn` is taken BEFORE the
+                                // enumeration) and prunes + re-applies the
+                                // volume in one transaction.
+                                have_state = false;
                             }
                             Err(error) => {
                                 eprintln!("zug-indexer: USN journal commit failed: {error}");

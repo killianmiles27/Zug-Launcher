@@ -280,16 +280,46 @@ pub fn normalize_host(entry: &str) -> Option<String> {
 /// Normalizes a URL (or bare host) for [`CapabilityManifest::allows_net`].
 /// Strips scheme, userinfo, path, query and fragment, lowercases, and
 /// drops the port. Returns `None` for undecodable input (fail-closed).
+///
+/// Every real client (WHATWG `url`, browsers, `reqwest`) treats `\` as a
+/// path separator for special schemes, so `https://evil.test\@api.github.com/`
+/// fetches `evil.test` while a naive authority split would read
+/// `api.github.com`. Input carrying any backslash is therefore rejected
+/// outright instead of being authorized under a host it will not reach.
 fn normalize_host_url(url: &str) -> Option<String> {
     let url = url.trim();
-    if url.is_empty() || url.chars().any(char::is_whitespace) {
+    // Whitespace and control characters never appear in a URL a client
+    // would accept; a host containing one is a parser-confusion attempt.
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
         return None;
     }
+    // Only a syntactically valid scheme is stripped; anything else is
+    // treated as part of the input and will fail the host check below.
     let after_scheme = match url.split_once("://") {
-        Some((_scheme, rest)) => rest,
+        Some((scheme, rest)) => {
+            let mut chars = scheme.chars();
+            let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+            if !valid {
+                return None;
+            }
+            rest
+        }
         None => url,
     };
+    // The authority ends at the first path, query or fragment delimiter
+    // (the scheme is already gone, so `/` here is the authority boundary).
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    // Userinfo is delimited by the *last* `@` — the same split real
+    // clients perform (`https://user:pass@api.github.com/` keeps the
+    // host, `https://api.github.com@evil.test/` yields `evil.test`).
     let host_port = match authority.rsplit_once('@') {
         Some((_userinfo, rest)) => rest,
         None => authority,
@@ -310,17 +340,21 @@ pub fn normalize_path(path: &str) -> Option<String> {
         return None;
     }
     let unified = path.replace('\\', "/");
-    // Only absolute spellings are scopes: `/…` or `X:/…`.
+    // Only absolute spellings are scopes: `/…` or `X:/…`. The drive test
+    // works on bytes (never `&unified[..1]`), so a multi-byte first
+    // character (`é:/…`, `日本/x`) fails closed instead of panicking on a
+    // non-char-boundary slice — both manifests and guest `fs_read` args
+    // reach this function.
+    let bytes = unified.as_bytes();
     let (prefix_len, rest) = if let Some(rest) = unified.strip_prefix('/') {
         (1usize, rest.to_owned())
-    } else if unified.len() >= 3
-        && unified[..1]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        && unified.as_bytes()[1] == b':'
-        && unified.as_bytes()[2] == b'/'
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
     {
+        // Bytes 0..3 are ASCII by the check above, so index 3 is a
+        // char boundary and this slice cannot panic.
         (3usize, unified[3..].to_owned())
     } else {
         return None;
@@ -468,5 +502,52 @@ mod tests {
         assert_eq!(normalize_path("c:/a/./b"), Some("c:/a/b".to_owned()));
         assert_eq!(normalize_path("/home/sam"), Some("/home/sam".to_owned()));
         assert_eq!(normalize_path("a/b"), None);
+    }
+
+    #[test]
+    fn multi_byte_paths_fail_closed_without_panicking() {
+        // Regression (EXT audit F1): `normalize_path` used to slice
+        // `unified[..1]`, which panics ("byte index 1 is not a char
+        // boundary") on any multi-byte first character. Manifests and
+        // guest `fs_read` arguments both reach this function.
+        for path in ["é:/x", "é:/notes", "π", "é", "日本/x", "日本:/x"] {
+            assert_eq!(normalize_path(path), None, "{path:?} must not panic");
+        }
+        // A non-ASCII drive letter is not a scope, so nothing matches it.
+        let manifest = manifest();
+        assert!(!manifest.allows_fs("é:/notes"));
+        assert!(!manifest.allows_fs("日本/x"));
+        assert!(!manifest.allows_fs(r"\é\x"));
+    }
+
+    #[test]
+    fn a_manifest_declaring_multi_byte_paths_loads_without_panicking() {
+        let source = "id = \"walls\"\nversion = \"1.0.0\"\nfs_paths = [\"é:/notes\", \"日本/x\"]\n";
+        let loaded = CapabilityManifest::load_toml(source).expect("parse must not panic");
+        assert!(
+            loaded.fs_paths.is_empty(),
+            "unscoped multi-byte paths are dropped, got: {:?}",
+            loaded.fs_paths
+        );
+        assert!(!loaded.allows_fs("é:/notes/x.md"));
+    }
+
+    #[test]
+    fn net_authority_parsing_is_client_equivalent() {
+        // Regression (EXT audit F19): a backslash is a path separator for
+        // every real client, so the declared host must not be read from
+        // the part after it.
+        let manifest = manifest();
+        assert!(!manifest.allows_net(r"https://evil.test\@api.github.com/"));
+        assert!(!manifest.allows_net(r"https://api.github.com\@evil.test/"));
+        assert!(!manifest.allows_net(r"api.github.com\"));
+        // Userinfo keeps the host it is attached to (last `@` wins).
+        assert!(manifest.allows_net("https://user:pass@api.github.com/repos"));
+        assert!(!manifest.allows_net("https://api.github.com@evil.test/repos"));
+        // Empty authorities, control characters and bogus schemes fail closed.
+        assert!(!manifest.allows_net("//api.github.com/x"));
+        assert!(!manifest.allows_net("https://"));
+        assert!(!manifest.allows_net("1bad://api.github.com"));
+        assert!(!manifest.allows_net("https://api.github.com\u{0}/x"));
     }
 }

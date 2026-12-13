@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::paths::{atomic_write, ConfigFile};
+use crate::paths::{atomic_write, atomic_write_bytes, ConfigFile};
 use crate::ConfigError;
 
 /// Name of the revision manifest written into the sync folder.
@@ -218,7 +218,7 @@ pub fn sync_dirs(local_dir: &Path, sync_dir: &Path) -> Result<SyncReport, Config
         match (local, remote) {
             (None, None) => {}
             (Some(candidate), None) => {
-                atomic_write(&remote_path, &String::from_utf8_lossy(&candidate.bytes))?;
+                atomic_write_bytes(&remote_path, &candidate.bytes)?;
                 manifest.bump(file);
                 manifest_dirty = true;
                 outcomes.push(FileSyncOutcome::Pushed {
@@ -227,7 +227,7 @@ pub fn sync_dirs(local_dir: &Path, sync_dir: &Path) -> Result<SyncReport, Config
                 });
             }
             (None, Some(candidate)) => {
-                atomic_write(&local_path, &String::from_utf8_lossy(&candidate.bytes))?;
+                atomic_write_bytes(&local_path, &candidate.bytes)?;
                 manifest.bump(file);
                 manifest_dirty = true;
                 outcomes.push(FileSyncOutcome::Pulled {
@@ -246,10 +246,7 @@ pub fn sync_dirs(local_dir: &Path, sync_dir: &Path) -> Result<SyncReport, Config
                 let now = SystemTime::now();
                 if local_wins {
                     let backup = backup_conflict(&remote_path, &remote_candidate.bytes, now)?;
-                    atomic_write(
-                        &remote_path,
-                        &String::from_utf8_lossy(&local_candidate.bytes),
-                    )?;
+                    atomic_write_bytes(&remote_path, &local_candidate.bytes)?;
                     manifest.bump(file);
                     manifest_dirty = true;
                     outcomes.push(FileSyncOutcome::ConflictResolved {
@@ -259,10 +256,7 @@ pub fn sync_dirs(local_dir: &Path, sync_dir: &Path) -> Result<SyncReport, Config
                     });
                 } else {
                     let backup = backup_conflict(&local_path, &local_candidate.bytes, now)?;
-                    atomic_write(
-                        &local_path,
-                        &String::from_utf8_lossy(&remote_candidate.bytes),
-                    )?;
+                    atomic_write_bytes(&local_path, &remote_candidate.bytes)?;
                     manifest.bump(file);
                     manifest_dirty = true;
                     outcomes.push(FileSyncOutcome::ConflictResolved {
@@ -403,5 +397,94 @@ mod tests {
         assert!(name.ends_with(".bak"), "{name}");
         assert_eq!(fs::read(&first).unwrap(), b"loser-v1");
         assert_eq!(fs::read(&second).unwrap(), b"loser-v2");
+    }
+
+    /// Two scratch directories that clean themselves up.
+    struct Scratch {
+        local: PathBuf,
+        sync: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("zug-sync-{}-{tag}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let local = root.join("local");
+            let sync = root.join("sync");
+            fs::create_dir_all(&local).expect("local dir");
+            fs::create_dir_all(&sync).expect("sync dir");
+            Self { local, sync }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if let Some(root) = self.local.parent() {
+                let _ = fs::remove_dir_all(root);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_copies_non_utf8_bytes_verbatim() {
+        // Regression (EXT audit F6): every copy used to round-trip through
+        // `String::from_utf8_lossy`, so a UTF-16LE config (Notepad's
+        // "Unicode") came out full of U+FFFD on both push and pull.
+        let scratch = Scratch::new("lossless");
+        let utf16 = b"\xFF\xFEh\x00o\x00t\x00k\x00e\x00y\x00\x00\x00";
+        let local_config = scratch.local.join(ConfigFile::Config.filename());
+        fs::write(&local_config, utf16).expect("seed utf-16 config");
+
+        let report = sync_dirs(&scratch.local, &scratch.sync).expect("sync");
+        assert!(matches!(
+            report.outcomes.as_slice(),
+            [FileSyncOutcome::Pushed { .. }]
+        ));
+        let remote_config = scratch.sync.join(ConfigFile::Config.filename());
+        assert_eq!(fs::read(&remote_config).expect("remote bytes"), utf16);
+        assert_eq!(fs::read(&local_config).expect("local bytes"), utf16);
+
+        // Pull direction: delete the local copy, sync restores the same bytes.
+        fs::remove_file(&local_config).expect("drop local copy");
+        let report = sync_dirs(&scratch.local, &scratch.sync).expect("pull");
+        assert!(matches!(
+            report.outcomes.as_slice(),
+            [FileSyncOutcome::Pulled { .. }]
+        ));
+        assert_eq!(fs::read(&local_config).expect("restored bytes"), utf16);
+    }
+
+    #[test]
+    fn sync_conflict_keeps_the_losers_bytes_exactly() {
+        let scratch = Scratch::new("conflict-bytes");
+        let local_config = scratch.local.join(ConfigFile::Config.filename());
+        let remote_config = scratch.sync.join(ConfigFile::Config.filename());
+        // Latin-1 bytes (0xE9 is not valid UTF-8) on both sides, local newer.
+        let loser = b"theme = 'caf\xE9'\n".to_vec();
+        let winner = b"theme = 'caf\xE9 old'\n".to_vec();
+        fs::write(&remote_config, &loser).expect("seed remote");
+        fs::write(&local_config, &winner).expect("seed local");
+        let now = SystemTime::now();
+        fs::File::options()
+            .write(true)
+            .open(&remote_config)
+            .and_then(|file| file.set_modified(now - std::time::Duration::from_secs(60)))
+            .expect("age the remote file");
+
+        let report = sync_dirs(&scratch.local, &scratch.sync).expect("sync");
+        let backup = match report.outcomes.as_slice() {
+            [FileSyncOutcome::ConflictResolved {
+                winner: SyncSide::Local,
+                backup,
+                ..
+            }] => backup.clone(),
+            other => panic!("expected a local-wins conflict, got {other:?}"),
+        };
+        assert_eq!(fs::read(&remote_config).expect("remote bytes"), winner);
+        assert_eq!(fs::read(&backup).expect("backup bytes"), loser);
     }
 }

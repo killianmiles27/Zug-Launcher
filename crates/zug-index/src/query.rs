@@ -313,8 +313,11 @@ pub fn parse_query(query: &str) -> FileQuery {
                 exact = Some(quoted);
                 i = j + 1;
             } else {
-                // Unterminated quote: treat as token text.
-                remainder.push_str(&raw[i..]);
+                // Unterminated quote: treat as token text. `i` indexes the
+                // `chars` vector, so it is a CHAR index, never a byte offset:
+                // slicing `raw` with it reads the wrong range and panics when
+                // it lands inside a multibyte character (`€ "abc`).
+                remainder.extend(chars[i..].iter().copied());
                 break;
             }
         } else {
@@ -836,5 +839,28 @@ mod tests {
         assert!(query.ext.is_none() && query.kind.is_none());
         assert!(query.tokens.contains(&"foo:bar".to_owned()));
         assert!(query.tokens.contains(&"baz".to_owned()));
+    }
+
+    /// Unicode safety: the quote scanner walks `Vec<char>` indexes but used to
+    /// slice `raw` (bytes) with them, so an unterminated quote after a
+    /// multibyte character either produced a wrong remainder or panicked
+    /// inside a `€` (byte 5 of `€ abc` has no char boundary).
+    #[test]
+    fn unterminated_quote_after_multibyte_text_is_token_text() {
+        // No quote at all: the plain multibyte path.
+        let plain = parse_query("€ abc");
+        assert_eq!(plain.exact, None);
+        assert_eq!(plain.tokens, vec!["€".to_owned(), "abc".to_owned()]);
+
+        // Unterminated quote right after the multibyte char: `i` (2 chars in)
+        // is byte offset 2, i.e. inside the 3-byte `€`.
+        let dangling = parse_query("€ \"abc");
+        assert_eq!(dangling.exact, None, "an unterminated quote is not exact");
+        assert_eq!(dangling.tokens, vec!["€".to_owned(), "\"abc".to_owned()]);
+
+        // And a terminated quoted segment after multibyte text still parses.
+        let quoted = parse_query("€ \"exact name\" tail");
+        assert_eq!(quoted.exact.as_deref(), Some("exact name"));
+        assert_eq!(quoted.tokens, vec!["€".to_owned(), "tail".to_owned()]);
     }
 }

@@ -32,6 +32,19 @@ pub const CHATGPT_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 /// Default loopback callback port (matches Codex CLI / Hermes).
 pub const CHATGPT_CALLBACK_PORT: u16 = 1455;
 
+/// Credential-store id for the ChatGPT OAuth refresh token.
+///
+/// It lives under its own Credential Manager target
+/// (`ZugLauncher/ai/openai-codex-refresh`) instead of sharing the access
+/// token's entry, so rotating the short-lived access token can never lose
+/// the long-lived refresh token that recovers the session. (`secret::
+/// credential_target` rejects `/`, hence the `-` separator.)
+pub const CHATGPT_REFRESH_CREDENTIAL_ID: &str = "openai-codex-refresh";
+
+/// How long before its `exp` an access token counts as expired, so a
+/// long-running request cannot outlive the token it was built with.
+pub const REFRESH_LEEWAY_SECS: u64 = 60;
+
 /// PKCE verifier + S256 challenge pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PkcePair {
@@ -262,7 +275,21 @@ pub fn run_chatgpt_oauth_login() -> Result<OAuthToken, AiError> {
         return Err(AiError::offline("OAuth login is blocked in dry-run/lab"));
     }
     if let Some(token) = import_existing_cli_token() {
-        return Ok(token);
+        // An imported CLI token can already be past its `exp` (Codex writes a
+        // token pair and refreshes it lazily): rotate it here instead of
+        // connecting a credential every later call would reject.
+        if access_token_is_expired(&token.access_token, REFRESH_LEEWAY_SECS) {
+            if let Some(fresh) = token
+                .refresh_token
+                .as_deref()
+                .and_then(|refresh| refresh_chatgpt_token(refresh).ok())
+            {
+                return Ok(fresh);
+            }
+            // Expired and unrefreshable: fall through to a fresh browser login.
+        } else {
+            return Ok(token);
+        }
     }
     let pkce = generate_pkce();
     let state =
@@ -339,6 +366,79 @@ pub fn run_chatgpt_oauth_login() -> Result<OAuthToken, AiError> {
         )));
     }
     parse_oauth_token_json(&body)
+}
+
+/// Reads the `exp` claim (unix seconds) from a JWT access token.
+///
+/// Returns `None` for an opaque token (no `exp` to read) or a payload that
+/// is not base64url-encoded JSON — callers then keep the old behaviour
+/// instead of guessing an expiry.
+pub fn access_token_expires_at(access_token: &str) -> Option<u64> {
+    let mut parts = access_token.trim().split('.');
+    let (_header, payload) = (parts.next()?, parts.next()?);
+    let decoded = base64url_decode(payload)?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value.get("exp").and_then(serde_json::Value::as_u64)
+}
+
+/// Whether `access_token` is a JWT that expires at or before
+/// `now + leeway_secs`. Opaque tokens are never reported as expired.
+pub fn access_token_is_expired(access_token: &str, leeway_secs: u64) -> bool {
+    let Some(expires_at) = access_token_expires_at(access_token) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    expires_at <= now.saturating_add(leeway_secs)
+}
+
+/// Exchanges a stored refresh token for a fresh access token
+/// (`grant_type=refresh_token`), the same way Codex CLI and Hermes do.
+///
+/// The returned token keeps the supplied refresh token when the provider does
+/// not rotate it, so the caller can always store the pair again. Dry-run
+/// gated: returns [`AiError::Offline`] in lab/tests.
+pub fn refresh_chatgpt_token(refresh_token: &str) -> Result<OAuthToken, AiError> {
+    let refresh_token = refresh_token.trim();
+    if refresh_token.is_empty() {
+        return Err(AiError::not_found("no ChatGPT refresh token stored"));
+    }
+    if refresh_token.chars().any(char::is_whitespace) || refresh_token.chars().any(char::is_control)
+    {
+        return Err(AiError::parse("stored ChatGPT refresh token is malformed"));
+    }
+    if zug_platform::skip_if_dry_run("oauth_refresh", "openai-codex grant_type=refresh_token") {
+        return Err(AiError::offline("OAuth refresh is blocked in dry-run/lab"));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|err| AiError::network(format!("oauth http client: {err}")))?;
+    let response = client
+        .post(CHATGPT_TOKEN_URL)
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", CHATGPT_OAUTH_CLIENT_ID),
+            ("refresh_token", refresh_token),
+        ])
+        .send()
+        .map_err(|err| AiError::network(format!("oauth refresh failed: {err}")))?;
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .map_err(|err| AiError::network(format!("oauth refresh body: {err}")))?;
+    if !(200..300).contains(&status) {
+        return Err(AiError::network(format!(
+            "ChatGPT OAuth refresh failed (HTTP {status})"
+        )));
+    }
+    let mut token = parse_oauth_token_json(&body)?;
+    if token.refresh_token.is_none() {
+        token.refresh_token = Some(refresh_token.to_owned());
+    }
+    Ok(token)
 }
 
 fn open_browser_url(url: &str) -> Result<(), AiError> {
@@ -481,6 +581,36 @@ pub fn base64url_no_pad(bytes: &[u8]) -> String {
     out
 }
 
+/// Pure-Rust base64url decoder (padding optional, `-`/`_` alphabet).
+///
+/// Returns `None` for input that is not valid base64url. Used only to read
+/// the unauthenticated `exp` claim of an OAuth access token — nothing here
+/// trusts the token's contents beyond deciding whether to refresh.
+pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        buffer = (buffer << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 /// Pure-Rust SHA-256 (FIPS 180-4) for PKCE S256 challenges.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
@@ -619,6 +749,60 @@ mod tests {
             Some(v) => std::env::set_var("ZUG_DRY_RUN", v),
             None => std::env::remove_var("ZUG_DRY_RUN"),
         }
+    }
+
+    #[test]
+    fn access_token_expiry_is_read_from_the_jwt() {
+        let payload = base64url_no_pad(br#"{"exp":1700000000,"sub":"acct"}"#);
+        let token = format!("header.{payload}.signature");
+        assert_eq!(access_token_expires_at(&token), Some(1_700_000_000));
+        assert!(access_token_is_expired(&token, 0));
+        assert!(access_token_is_expired(&token, REFRESH_LEEWAY_SECS));
+
+        let future = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+            + 3600;
+        let payload = base64url_no_pad(format!(r#"{{"exp":{future}}}"#).as_bytes());
+        let fresh = format!("header.{payload}.signature");
+        assert_eq!(access_token_expires_at(&fresh), Some(future));
+        assert!(!access_token_is_expired(&fresh, REFRESH_LEEWAY_SECS));
+
+        // Opaque tokens carry no readable expiry, so they are never "expired".
+        assert_eq!(access_token_expires_at("opaque-token"), None);
+        assert!(!access_token_is_expired(
+            "opaque-token",
+            REFRESH_LEEWAY_SECS
+        ));
+        // Round-trip + invalid alphabet.
+        assert!(base64url_decode(&payload).is_some());
+        assert!(base64url_decode("!!not-base64!!").is_none());
+    }
+
+    #[test]
+    fn refresh_is_dry_run_gated_and_rejects_malformed_tokens() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let result = refresh_chatgpt_token("refresh-token-abc");
+        match prior {
+            Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
+        assert!(
+            matches!(result, Err(AiError::Offline(_))),
+            "a live refresh must never run in dry-run: {result:?}"
+        );
+        // The token shape is checked before any network call.
+        assert!(matches!(
+            refresh_chatgpt_token("  "),
+            Err(AiError::NotFound(_))
+        ));
+        assert!(matches!(
+            refresh_chatgpt_token("a\nb"),
+            Err(AiError::Parse(_))
+        ));
     }
 
     #[test]

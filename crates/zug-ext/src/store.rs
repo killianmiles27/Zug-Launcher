@@ -32,6 +32,19 @@ pub enum StoreError {
     SignatureMismatch { source: String, tag: String },
     /// The descriptor was not a valid manifest.
     InvalidManifest { source: String, message: String },
+    /// The update asked for capabilities the installed version did not
+    /// declare. Widening needs explicit user approval
+    /// ([`WideningPolicy::Approved`]), so a silent hot update can never
+    /// hand an extension `net_domains = ["*"]`-style new reach.
+    CapabilityWidening {
+        source: String,
+        tag: String,
+        /// Version of the currently installed extension.
+        from: String,
+        /// Normalized capabilities the new descriptor adds, sorted
+        /// (`net:notion.so`, `fs:c:/notes`, `clipboard`, `shell`).
+        added: Vec<String>,
+    },
     /// Transport / I/O failure (message only, no path leakage beyond
     /// the caller-supplied source).
     Transport { source: String, message: String },
@@ -48,6 +61,18 @@ impl fmt::Display for StoreError {
             }
             Self::InvalidManifest { source, message } => {
                 write!(f, "invalid manifest from {source:?}: {message}")
+            }
+            Self::CapabilityWidening {
+                source,
+                tag,
+                from,
+                added,
+            } => {
+                write!(
+                    f,
+                    "update of {source:?} at tag {tag:?} adds capabilities over {from}: {}",
+                    added.join(", ")
+                )
             }
             Self::Transport { source, message } => {
                 write!(f, "transport failed for {source:?}: {message}")
@@ -164,6 +189,23 @@ impl RepoTransport for LocalFolderTransport {
     }
 }
 
+/// Whether a reinstall/update may widen an installed extension's
+/// capabilities.
+///
+/// The safe default ([`WideningPolicy::Refuse`]) fails closed on any
+/// added `net` domain, `fs` scope, or a `clipboard`/`shell` flag
+/// flipping on: an update is otherwise a silent privilege escalation
+/// (`installed.insert` replaces the pinned entry wholesale). Narrowing
+/// (removed capabilities) and same-scope version bumps always pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WideningPolicy {
+    /// Refuse an install that adds any capability (default).
+    #[default]
+    Refuse,
+    /// The user re-approved the new capability list explicitly.
+    Approved,
+}
+
 fn read_first(dir: &Path, names: &[&str]) -> Option<Vec<u8>> {
     names
         .iter()
@@ -199,7 +241,9 @@ impl ExtensionStore {
 
     /// Installs (or reinstalls) `source` at `tag` through `transport`,
     /// verifying `expected_sha256` first when given. Fails closed: on
-    /// any error nothing is stored.
+    /// any error nothing is stored. A reinstall of an already-installed
+    /// id that widens capabilities is refused — see
+    /// [`ExtensionStore::install_with`].
     pub fn install(
         &mut self,
         source: &str,
@@ -207,18 +251,65 @@ impl ExtensionStore {
         expected_sha256: Option<&str>,
         transport: &dyn RepoTransport,
     ) -> Result<(), StoreError> {
+        self.install_with(
+            source,
+            tag,
+            expected_sha256,
+            WideningPolicy::Refuse,
+            transport,
+        )
+    }
+
+    /// [`ExtensionStore::install`] with an explicit widening policy.
+    ///
+    /// With [`WideningPolicy::Refuse`] an install over an id that is
+    /// already present must not add a capability; the caller passes
+    /// [`WideningPolicy::Approved`] only after showing the user the new
+    /// declarations.
+    pub fn install_with(
+        &mut self,
+        source: &str,
+        tag: &str,
+        expected_sha256: Option<&str>,
+        policy: WideningPolicy,
+        transport: &dyn RepoTransport,
+    ) -> Result<(), StoreError> {
         let fetched = transport.fetch(source, tag)?;
-        install_fetched(&mut self.installed, source, fetched, expected_sha256)
+        let checked = check_fetched(source, &fetched, expected_sha256)?;
+        store_checked(&mut self.installed, source, fetched, checked, policy)
     }
 
     /// Updates an already-installed extension to a new tag. Like
-    /// [`ExtensionStore::install`] but refuses unknown ids.
+    /// [`ExtensionStore::install`] but refuses unknown ids, **requires**
+    /// the expected manifest digest (an update is never accepted on the
+    /// transport's word alone), and refuses capability widening.
     pub fn update(
         &mut self,
         id: &str,
         source: &str,
         tag: &str,
-        expected_sha256: Option<&str>,
+        expected_sha256: &str,
+        transport: &dyn RepoTransport,
+    ) -> Result<(), StoreError> {
+        self.update_with(
+            id,
+            source,
+            tag,
+            expected_sha256,
+            WideningPolicy::Refuse,
+            transport,
+        )
+    }
+
+    /// [`ExtensionStore::update`] with an explicit widening policy
+    /// (the approval path for a release that declares more).
+    pub fn update_with(
+        &mut self,
+        id: &str,
+        source: &str,
+        tag: &str,
+        expected_sha256: &str,
+        policy: WideningPolicy,
         transport: &dyn RepoTransport,
     ) -> Result<(), StoreError> {
         if !self.installed.contains_key(id) {
@@ -227,7 +318,18 @@ impl ExtensionStore {
                 tag: tag.to_owned(),
             });
         }
-        self.install(source, tag, expected_sha256, transport)
+        let fetched = transport.fetch(source, tag)?;
+        let checked = check_fetched(source, &fetched, Some(expected_sha256))?;
+        if checked.manifest.id != id {
+            return Err(StoreError::InvalidManifest {
+                source: source.to_owned(),
+                message: format!(
+                    "manifest id {:?} does not match the installed id {id:?}",
+                    checked.manifest.id
+                ),
+            });
+        }
+        store_checked(&mut self.installed, source, fetched, checked, policy)
     }
 
     /// Removes an extension; returns whether one was present.
@@ -268,13 +370,17 @@ impl ExtensionStore {
     }
 }
 
-fn install_fetched(
-    installed: &mut BTreeMap<String, InstalledExtension>,
+/// One fetched payload that passed the signature + parse gate.
+struct CheckedFetched {
+    manifest: CapabilityManifest,
+    signature: String,
+}
+
+fn check_fetched(
     source: &str,
-    fetched: FetchedExtension,
+    fetched: &FetchedExtension,
     expected_sha256: Option<&str>,
-) -> Result<(), StoreError> {
-    let signature = manifest_signature(&fetched.manifest_bytes);
+) -> Result<CheckedFetched, StoreError> {
     if let Some(expected) = expected_sha256 {
         if !verify_signature(&fetched.manifest_bytes, expected) {
             return Err(StoreError::SignatureMismatch {
@@ -288,18 +394,67 @@ fn install_fetched(
             source: source.to_owned(),
             message,
         })?;
+    Ok(CheckedFetched {
+        signature: manifest_signature(&fetched.manifest_bytes),
+        manifest,
+    })
+}
+
+fn store_checked(
+    installed: &mut BTreeMap<String, InstalledExtension>,
+    source: &str,
+    fetched: FetchedExtension,
+    checked: CheckedFetched,
+    policy: WideningPolicy,
+) -> Result<(), StoreError> {
+    let manifest = checked.manifest;
     let id = manifest.id.clone();
+    if let Some(existing) = installed.get(&id) {
+        if !matches!(policy, WideningPolicy::Approved) {
+            let added = capability_widening(&existing.manifest, &manifest);
+            if !added.is_empty() {
+                return Err(StoreError::CapabilityWidening {
+                    source: source.to_owned(),
+                    tag: fetched.tag,
+                    from: existing.manifest.version.clone(),
+                    added,
+                });
+            }
+        }
+    }
     installed.insert(
         id,
         InstalledExtension {
             manifest,
             source: source.to_owned(),
             tag: fetched.tag,
-            signature,
+            signature: checked.signature,
             artifact_len: fetched.artifact_bytes.len(),
         },
     );
     Ok(())
+}
+
+/// Normalized capabilities `new` adds over `old`, sorted (`net:…`,
+/// `fs:…`, `clipboard`, `shell`). Removals are narrowing and never
+/// listed: they cannot expand what the extension can reach.
+fn capability_widening(old: &CapabilityManifest, new: &CapabilityManifest) -> Vec<String> {
+    let diff = dev_reload_changes(old, new);
+    let mut added = Vec::new();
+    for domain in diff.domains_added {
+        added.push(format!("net:{domain}"));
+    }
+    for path in diff.fs_added {
+        added.push(format!("fs:{path}"));
+    }
+    if new.clipboard && !old.clipboard {
+        added.push("clipboard".to_owned());
+    }
+    if new.shell && !old.shell {
+        added.push("shell".to_owned());
+    }
+    added.sort();
+    added
 }
 
 /// Parses raw manifest bytes (TOML, or JSON when they start with `{`).
@@ -683,7 +838,24 @@ mod tests {
 
     #[test]
     fn update_moves_the_installed_tag() {
-        let transport = mock_with_both_versions();
+        // A version bump that keeps the same capabilities is allowed with a
+        // matching signature; the manifest is signed, so the digest is not
+        // optional on the update path.
+        const SAME_CAPS_V2: &str =
+            "id = \"walls\"\nversion = \"1.0.1\"\nnet_domains = [\"api.github.com\"]\n";
+        let transport = MockTransport::new()
+            .with_entry(
+                "git://example.test/walls",
+                "1.0.0",
+                MANIFEST_V1.as_bytes().to_vec(),
+                b"(module)".to_vec(),
+            )
+            .with_entry(
+                "git://example.test/walls",
+                "1.0.1",
+                SAME_CAPS_V2.as_bytes().to_vec(),
+                b"(module)".to_vec(),
+            );
         let mut store = ExtensionStore::new();
         store
             .install("git://example.test/walls", "1.0.0", None, &transport)
@@ -692,26 +864,182 @@ mod tests {
             .update(
                 "walls",
                 "git://example.test/walls",
-                "2.0.0",
-                None,
+                "1.0.1",
+                &sha256_hex(SAME_CAPS_V2.as_bytes()),
                 &transport,
             )
             .expect("update v2");
         let walls = store.get("walls").expect("walls installed");
-        assert_eq!(walls.manifest.version, "2.0.0");
-        assert_eq!(walls.tag, "2.0.0");
-        assert!(walls.manifest.allows_clipboard());
+        assert_eq!(walls.manifest.version, "1.0.1");
+        assert_eq!(walls.tag, "1.0.1");
+        assert_eq!(walls.signature, sha256_hex(SAME_CAPS_V2.as_bytes()));
 
         let err = store
             .update(
                 "missing",
                 "git://example.test/walls",
-                "2.0.0",
-                None,
+                "1.0.1",
+                &sha256_hex(SAME_CAPS_V2.as_bytes()),
                 &transport,
             )
             .expect_err("unknown id must fail");
         assert!(matches!(err, StoreError::NotFound { .. }));
+    }
+
+    #[test]
+    fn update_rejects_a_wrong_or_stale_signature_and_keeps_the_old_entry() {
+        let transport = mock_with_both_versions();
+        let mut store = ExtensionStore::new();
+        store
+            .install("git://example.test/walls", "1.0.0", None, &transport)
+            .expect("install v1");
+        // Signature of the *installed* manifest does not authorize v2.
+        let err = store
+            .update(
+                "walls",
+                "git://example.test/walls",
+                "2.0.0",
+                &sha256_hex(MANIFEST_V1.as_bytes()),
+                &transport,
+            )
+            .expect_err("stale signature must fail");
+        assert!(matches!(err, StoreError::SignatureMismatch { .. }));
+        assert_eq!(
+            store
+                .get("walls")
+                .expect("still installed")
+                .manifest
+                .version,
+            "1.0.0",
+            "a rejected update never touches the installed entry"
+        );
+    }
+
+    #[test]
+    fn capability_widening_is_refused_without_approval() {
+        // MANIFEST_V2 adds notion.so and turns clipboard on.
+        let transport = mock_with_both_versions();
+        let mut store = ExtensionStore::new();
+        store
+            .install("git://example.test/walls", "1.0.0", None, &transport)
+            .expect("install v1");
+        let err = store
+            .update(
+                "walls",
+                "git://example.test/walls",
+                "2.0.0",
+                &sha256_hex(MANIFEST_V2.as_bytes()),
+                &transport,
+            )
+            .expect_err("widening must be refused");
+        match err {
+            StoreError::CapabilityWidening { from, added, .. } => {
+                assert_eq!(from, "1.0.0");
+                assert_eq!(
+                    added,
+                    vec!["clipboard".to_owned(), "net:notion.so".to_owned()]
+                );
+            }
+            other => panic!("expected CapabilityWidening, got {other:?}"),
+        }
+        assert_eq!(
+            store
+                .get("walls")
+                .expect("still installed")
+                .manifest
+                .version,
+            "1.0.0"
+        );
+        assert!(
+            !store
+                .get("walls")
+                .expect("still installed")
+                .manifest
+                .allows_clipboard(),
+            "the old, narrower capability set is still pinned"
+        );
+    }
+
+    #[test]
+    fn approved_widening_installs_and_reinstall_refuses_by_default() {
+        let transport = mock_with_both_versions();
+        let mut store = ExtensionStore::new();
+        store
+            .install("git://example.test/walls", "1.0.0", None, &transport)
+            .expect("install v1");
+        store
+            .update_with(
+                "walls",
+                "git://example.test/walls",
+                "2.0.0",
+                &sha256_hex(MANIFEST_V2.as_bytes()),
+                WideningPolicy::Approved,
+                &transport,
+            )
+            .expect("approved widening installs");
+        let walls = store.get("walls").expect("walls installed");
+        assert_eq!(walls.manifest.version, "2.0.0");
+        assert!(walls.manifest.allows_net("notion.so"));
+        assert!(walls.manifest.allows_clipboard());
+
+        // Now go back down: narrowing never needs approval.
+        store
+            .update(
+                "walls",
+                "git://example.test/walls",
+                "1.0.0",
+                &sha256_hex(MANIFEST_V1.as_bytes()),
+                &transport,
+            )
+            .expect("narrowing is always allowed");
+        let walls = store.get("walls").expect("walls installed");
+        assert_eq!(walls.manifest.version, "1.0.0");
+        assert!(!walls.manifest.allows_clipboard());
+
+        // A plain reinstall over the same id may not widen again.
+        let err = store
+            .install(
+                "git://example.test/walls",
+                "2.0.0",
+                Some(&sha256_hex(MANIFEST_V2.as_bytes())),
+                &transport,
+            )
+            .expect_err("install() defaults to refusing widening");
+        assert!(matches!(err, StoreError::CapabilityWidening { .. }));
+    }
+
+    #[test]
+    fn update_of_a_different_id_is_rejected() {
+        const OTHER_ID: &str =
+            "id = \"walls-tools\"\nversion = \"3.0.0\"\nnet_domains = [\"api.github.com\"]\n";
+        let transport = MockTransport::new()
+            .with_entry(
+                "git://example.test/walls",
+                "1.0.0",
+                MANIFEST_V1.as_bytes().to_vec(),
+                b"(module)".to_vec(),
+            )
+            .with_entry(
+                "git://example.test/walls",
+                "3.0.0",
+                OTHER_ID.as_bytes().to_vec(),
+                b"(module)".to_vec(),
+            );
+        let mut store = ExtensionStore::new();
+        store
+            .install("git://example.test/walls", "1.0.0", None, &transport)
+            .expect("install v1");
+        let err = store
+            .update(
+                "walls",
+                "git://example.test/walls",
+                "3.0.0",
+                &sha256_hex(OTHER_ID.as_bytes()),
+                &transport,
+            )
+            .expect_err("a renamed id must not slip in");
+        assert!(matches!(err, StoreError::InvalidManifest { .. }));
+        assert_eq!(store.len(), 1, "no second entry appeared");
     }
 
     #[test]

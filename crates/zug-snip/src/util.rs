@@ -30,12 +30,20 @@ impl SplitMix64 {
     }
 
     /// Uniform value in `min..=max` (inclusive both ends).
+    ///
+    /// The span is computed in `u128`, so a range wider than `i64`
+    /// (`i64::MIN..=i64::MAX` is `2^64` values) neither overflows in
+    /// debug builds nor wraps to a zero modulus in release builds. A
+    /// range that does not fit in a `u64` cannot exist, so the modulo
+    /// is always well defined.
     pub fn next_inclusive(&mut self, min: i64, max: i64) -> i64 {
         if min > max {
             return min;
         }
-        let span = (max - min) as u64 + 1;
-        min + (self.next_u64() % span) as i64
+        let span = (max as i128 - min as i128 + 1) as u128; // 1..=2^64
+        let offset = (self.next_u64() as u128) % span;
+        // `min as i128 + offset` lies in `min..=max`, i.e. inside `i64`.
+        (min as i128 + offset as i128) as i64
     }
 
     /// RFC 4122 version-4 UUID (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-…`) from
@@ -304,6 +312,25 @@ mod tests {
         }
         assert_eq!(rng.next_inclusive(5, 5), 5);
         assert_eq!(rng.next_inclusive(9, 3), 9);
+    }
+
+    #[test]
+    fn random_range_handles_the_whole_i64_span() {
+        // `(max - min)` used to overflow for wide ranges: debug builds
+        // panicked on the arithmetic, release builds wrapped the span to
+        // 0 and then panicked dividing by zero.
+        let mut rng = SplitMix64::new(11);
+        for _ in 0..64 {
+            let _ = rng.next_inclusive(i64::MIN, i64::MAX);
+        }
+        assert_eq!(rng.next_inclusive(i64::MIN, i64::MIN), i64::MIN);
+        assert_eq!(rng.next_inclusive(i64::MAX, i64::MAX), i64::MAX);
+        for _ in 0..64 {
+            let high = rng.next_inclusive(-5, i64::MAX);
+            assert!((-5..=i64::MAX).contains(&high));
+            let low = rng.next_inclusive(i64::MIN, 5);
+            assert!((i64::MIN..=5).contains(&low));
+        }
     }
 
     #[test]
