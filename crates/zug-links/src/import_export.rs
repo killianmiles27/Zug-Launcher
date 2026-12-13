@@ -42,6 +42,62 @@ fn default_icon_name() -> String {
     DEFAULT_ICON_NAME.to_owned()
 }
 
+/// Interpreter and signed-binary-proxy executables that must never arrive
+/// through an imported `openWith`.
+///
+/// A quicklink's rendered URL becomes that program's argument, so importing
+/// `mshta.exe` (or `cmd.exe`, `powershell.exe`, …) from a shared Raycast
+/// export is arbitrary command execution on the next launch, with no build
+/// step and no user confirmation in between.
+const BLOCKED_OPEN_WITH: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "mshta",
+    "mshta.exe",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "rundll32",
+    "rundll32.exe",
+    "regsvr32",
+    "regsvr32.exe",
+];
+
+/// Script extensions Windows runs through an interpreter anyway, so the
+/// same injection works with any file the import names.
+const BLOCKED_OPEN_WITH_EXTENSIONS: &[&str] = &[
+    "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "hta", "scr", "reg",
+];
+
+/// Whether `app` names a command interpreter (bare name, `PATH` name, or a
+/// full path such as `C:\Windows\System32\cmd.exe`) or a script file that
+/// Windows would run through one.
+fn is_blocked_open_with(app: &str) -> bool {
+    let file = app.trim().trim_matches('"');
+    let base = file.rsplit(['\\', '/']).next().unwrap_or(file);
+    let base = base.trim().to_ascii_lowercase();
+    if BLOCKED_OPEN_WITH.contains(&base.as_str()) {
+        return true;
+    }
+    base.rsplit_once('.')
+        .is_some_and(|(_, ext)| BLOCKED_OPEN_WITH_EXTENSIONS.contains(&ext))
+}
+
+/// Rejects an imported `openWith` that would hand the shell an interpreter.
+pub(crate) fn validate_open_with(app: &str, entry_name: &str) -> Result<(), LinksError> {
+    if is_blocked_open_with(app) {
+        return Err(LinksError::Import(format!(
+            "entry {entry_name:?} asks to open with {app:?}: command interpreters cannot be imported"
+        )));
+    }
+    Ok(())
+}
+
 impl From<&ExtendedQuicklink> for RaycastEntry {
     fn from(link: &ExtendedQuicklink) -> Self {
         Self {
@@ -77,9 +133,19 @@ pub fn export_raycast_json(links: &[ExtendedQuicklink]) -> Result<String, LinksE
 ///
 /// Empty arrays parse to an empty list. A single non-array object is a
 /// hard error (it is likely a typo'd export), while per-entry `iconName`
-/// and `openWith` may be omitted.
+/// and `openWith` may be omitted. An `openWith` naming a command
+/// interpreter (`cmd.exe`, `powershell.exe`, `mshta.exe`, `wscript.exe`, …)
+/// fails the whole import instead of silently launching it later — such an
+/// entry turns a shared quicklink file into arbitrary command execution.
 pub fn import_raycast_json(text: &str) -> Result<Vec<ExtendedQuicklink>, LinksError> {
     let entries: Vec<RaycastEntry> = serde_json::from_str(text).map_err(LinksError::from)?;
+    for entry in &entries {
+        if let Some(app) = entry.open_with.as_deref() {
+            if !app.trim().is_empty() {
+                validate_open_with(app, &entry.name)?;
+            }
+        }
+    }
     Ok(entries.into_iter().map(ExtendedQuicklink::from).collect())
 }
 
@@ -171,6 +237,51 @@ mod tests {
         ] {
             assert!(import_raycast_json(bad).is_err(), "{bad:?} must fail");
         }
+    }
+
+    #[test]
+    fn import_rejects_command_interpreters_in_open_with() {
+        let entry = |app: &str| {
+            serde_json::json!([{
+                "name": "Shared link",
+                "link": "https://example.test",
+                "openWith": app,
+            }])
+            .to_string()
+        };
+        for app in [
+            "cmd.exe",
+            "CMD",
+            "powershell.exe",
+            "pwsh",
+            r"C:\Windows\System32\mshta.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "wscript.exe",
+            "cscript",
+            "rundll32.exe",
+            r"C:\Windows\System32\regsvr32.exe",
+            // Script files Windows still runs through an interpreter.
+            r"C:\Temp\dropped.cmd",
+            "payload.bat",
+            "run.ps1",
+            "evil.vbs",
+            "evil.js",
+            "evil.hta",
+        ] {
+            let err = import_raycast_json(&entry(app))
+                .err()
+                .unwrap_or_else(|| panic!("{app:?} must be rejected"));
+            assert!(matches!(err, LinksError::Import(_)), "{app:?}: {err}");
+        }
+        // Ordinary apps still import, including a full path.
+        for app in ["notepad.exe", "code.exe", r"C:\Apps\My Thing.exe"] {
+            let links =
+                import_raycast_json(&entry(app)).unwrap_or_else(|err| panic!("{app:?}: {err}"));
+            assert_eq!(links[0].open_with.as_deref(), Some(app));
+        }
+        // The substring trick does not slip past the basename check.
+        assert!(!is_blocked_open_with("notcmd.exe"));
+        assert!(is_blocked_open_with(r#""cmd.exe""#));
     }
 
     #[test]

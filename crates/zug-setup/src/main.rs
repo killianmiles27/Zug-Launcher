@@ -157,16 +157,85 @@ fn resolve_autostart_action(args: &SetupArgs, ask: impl FnOnce() -> bool) -> Aut
     }
 }
 
-/// Picks the installer's own images out of `tasklist /FO CSV /NH` output.
+/// Picks the installer's own processes out of a `PID|ExecutablePath` listing.
 ///
-/// `tasklist` prints `INFO: No tasks are running ...` (which contains no image
-/// name) when nothing matches, so a quoted-name search only matches real rows.
-fn owned_images_in(tasklist_csv: &str) -> Vec<&'static str> {
-    let listing = tasklist_csv.to_ascii_lowercase();
-    OWNED_IMAGES
-        .into_iter()
-        .filter(|image| listing.contains(&format!("\"{image}\"")))
-        .collect()
+/// Image names alone cannot tell this install apart from a portable copy, a
+/// second install or a developer build, so `taskkill /IM` used to kill the
+/// user's *other* Zug copies too. The PID is kept only when its executable is
+/// `<install_dir>\zug.exe` or `<install_dir>\zug-indexer.exe` (direct child,
+/// case-insensitive), and the installer's own PID is never returned.
+fn owned_pids_in(listing: &str, install_dir: &Path) -> Vec<u32> {
+    let install = install_dir
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    if install.is_empty() {
+        return Vec::new();
+    }
+    let mut pids = Vec::new();
+    for line in listing.lines() {
+        let Some((pid, path)) = line.trim().split_once('|') else {
+            continue;
+        };
+        let Ok(pid) = pid.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let path = path.trim().trim_matches('"').to_ascii_lowercase();
+        let Some(name) = path.strip_prefix(&install) else {
+            continue;
+        };
+        let Some(name) = name.strip_prefix('\\').or_else(|| name.strip_prefix('/')) else {
+            continue;
+        };
+        if name.contains(['\\', '/']) {
+            continue;
+        }
+        if OWNED_IMAGES.contains(&name) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Force-stops `pids` and waits for them to exit, failing closed.
+///
+/// A process that is still alive at the deadline is an `io::Error`, never a
+/// warning: continuing would make the caller `File::create` over a locked
+/// `zug.exe` and leave a half-old/half-new install directory behind.
+fn stop_processes(
+    pids: Vec<u32>,
+    mut kill: impl FnMut(&[u32]),
+    mut alive: impl FnMut(&[u32]) -> Vec<u32>,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> io::Result<()> {
+    if pids.is_empty() {
+        return Ok(());
+    }
+    kill(&pids);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut remaining = pids;
+    loop {
+        remaining = alive(&remaining);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let list = remaining
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("Zug is still running (PID {list}); close it and run the installer again"),
+            ));
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 /// Batch script that retries until the install folder can be deleted.
@@ -241,9 +310,9 @@ mod win_impl {
     };
 
     use super::{
-        directory_removal_script, extract_payload, owned_images_in, resolve_autostart_action,
-        resolve_install_dir, resolve_shortcut_path, AutostartAction, SetupArgs, APP_VERSION,
-        LEGACY_RUN_VALUE_NAME, PAYLOAD_ZIP, RUN_VALUE_NAME, TASK_NAME,
+        directory_removal_script, extract_payload, owned_pids_in, resolve_autostart_action,
+        resolve_install_dir, resolve_shortcut_path, stop_processes, AutostartAction, SetupArgs,
+        APP_VERSION, LEGACY_RUN_VALUE_NAME, PAYLOAD_ZIP, RUN_VALUE_NAME, TASK_NAME,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -275,39 +344,55 @@ mod win_impl {
         }
     }
 
-    /// Stops `zug.exe` and `zug-indexer.exe` and waits (at most 2 s) for them to exit.
+    /// Stops the Zug processes that run *this* install's binaries and waits
+    /// (at most 2 s) for them to exit.
     ///
-    /// A locked `zug.exe` used to make the payload extraction fail mid-upgrade, and
-    /// `zug-indexer.exe` holds the same install directory open.
-    fn stop_running_zug() {
-        let running = running_owned_images();
-        if running.is_empty() {
-            return;
-        }
-        for image in running.iter().copied() {
-            let _ = Command::new("taskkill.exe")
-                .args(["/IM", image, "/F"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-        }
-        let deadline = std::time::Instant::now() + EXIT_POLL_TIMEOUT;
-        loop {
-            if running_owned_images().is_empty() || std::time::Instant::now() >= deadline {
-                return;
-            }
-            std::thread::sleep(EXIT_POLL_INTERVAL);
-        }
+    /// Only the install directory's own `zug.exe` / `zug-indexer.exe` are
+    /// killed — a portable copy or a dev build of Zug is none of the
+    /// installer's business — and a process that survives the deadline aborts
+    /// the install (`Err`) instead of leaving the payload extraction to fail
+    /// half-way over a locked binary.
+    fn stop_running_zug(install_dir: &Path) -> io::Result<()> {
+        let pids = owned_pids_in(&process_listing(), install_dir);
+        stop_processes(
+            pids,
+            |pids| {
+                for pid in pids {
+                    let _ = Command::new("taskkill.exe")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                }
+            },
+            |want| {
+                let listing = process_listing();
+                owned_pids_in(&listing, install_dir)
+                    .into_iter()
+                    .filter(|pid| want.contains(pid))
+                    .collect()
+            },
+            EXIT_POLL_TIMEOUT,
+            EXIT_POLL_INTERVAL,
+        )
     }
 
-    /// Owned images currently running, as reported by a single hidden `tasklist` call.
-    fn running_owned_images() -> Vec<&'static str> {
-        match Command::new("tasklist.exe")
-            .args(["/FO", "CSV", "/NH"])
+    /// `PID|ExecutablePath` for every `zug.exe` / `zug-indexer.exe`.
+    ///
+    /// `tasklist` reports image names but no path, and the path is exactly
+    /// what tells this install's process from a portable or dev copy, so this
+    /// is the one place the installer shells out to PowerShell.
+    fn process_listing() -> String {
+        const SCRIPT: &str = concat!(
+            "Get-CimInstance -ClassName Win32_Process -Filter \"Name='zug.exe' OR Name='zug-indexer.exe'\" ",
+            "| ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.ExecutablePath }"
+        );
+        match Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
-            Ok(output) => owned_images_in(&String::from_utf8_lossy(&output.stdout)),
-            Err(_) => Vec::new(),
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(_) => String::new(),
         }
     }
 
@@ -502,7 +587,7 @@ mod win_impl {
         let install_dir = resolve_install_dir(None)?;
         let shortcut = resolve_shortcut_path(None)?;
 
-        stop_running_zug();
+        stop_running_zug(&install_dir)?;
         extract_payload(PAYLOAD_ZIP, &install_dir)?;
 
         let zug_exe = install_dir.join("zug.exe");
@@ -548,7 +633,7 @@ mod win_impl {
         let install_dir = resolve_install_dir(None)?;
         let shortcut = resolve_shortcut_path(None)?;
 
-        stop_running_zug();
+        stop_running_zug(&install_dir)?;
         clear_autostart();
         unregister_uninstall();
         let _ = std::fs::remove_file(&shortcut);
@@ -626,24 +711,90 @@ mod tests {
     }
 
     #[test]
-    fn tasklist_rows_identify_owned_images() {
-        let listing = "\"zug.exe\",\"1234\",\"Console\",\"1\",\"12,345 K\"\r\n\
-                       \"zug-setup.exe\",\"4321\",\"Console\",\"1\",\"8,000 K\"\r\n\
-                       \"zug-indexer.exe\",\"5678\",\"Console\",\"1\",\"9,000 K\"\r\n";
+    fn only_this_installs_processes_are_stopped() {
+        let install = Path::new(r"C:\Users\Demo\AppData\Local\Programs\Zug");
+        let listing = "1234|C:\\Users\\Demo\\AppData\\Local\\Programs\\Zug\\zug.exe\r\n\
+                       5678|C:\\Users\\Demo\\AppData\\Local\\Programs\\Zug\\zug-indexer.exe\r\n";
         assert_eq!(
-            owned_images_in(listing),
-            vec!["zug.exe", "zug-indexer.exe"],
-            "both owned images must be stopped before the payload is replaced"
+            owned_pids_in(listing, install),
+            vec![1234, 5678],
+            "both owned images of this install must be stopped"
         );
+        // Other installs, portable copies and nested binaries are not ours:
+        // killing them by image name (`taskkill /IM`) was the bug.
+        assert!(owned_pids_in("42|C:\\Tools\\Zug\\zug.exe", install).is_empty());
+        assert!(owned_pids_in(
+            "42|C:\\Users\\Demo\\AppData\\Local\\Programs\\Zug-old\\zug.exe",
+            install
+        )
+        .is_empty());
+        assert!(owned_pids_in(
+            "42|C:\\Users\\Demo\\AppData\\Local\\Programs\\Zug\\sub\\zug.exe",
+            install
+        )
+        .is_empty());
+        // The installer must never kill itself, nor an unrelated process.
+        assert!(owned_pids_in("4321|C:\\...\\zug-setup.exe", install).is_empty());
         assert!(
-            owned_images_in("\"zug-setup.exe\",\"4321\",\"Console\",\"1\",\"8,000 K\"").is_empty(),
-            "the installer must never kill itself"
+            owned_pids_in(
+                &format!(
+                    "{}|C:\\Users\\Demo\\AppData\\Local\\Programs\\Zug\\zug.exe",
+                    std::process::id()
+                ),
+                install
+            )
+            .is_empty(),
+            "never kill our own PID"
         );
-        assert!(
-            owned_images_in("INFO: No tasks are running which match the specified criteria.")
-                .is_empty()
+        // Non-rows and a missing path never match.
+        assert!(owned_pids_in("INFO: No tasks are running which match", install).is_empty());
+        assert!(owned_pids_in("99|", install).is_empty());
+        // Case-insensitive on both sides.
+        assert_eq!(
+            owned_pids_in(
+                "7|C:\\USERS\\demo\\appdata\\local\\programs\\zug\\ZUG.EXE",
+                install
+            ),
+            vec![7]
         );
-        assert_eq!(owned_images_in("\"ZUG.EXE\",\"1\""), vec!["zug.exe"]);
+    }
+
+    /// A process that outlives the stop deadline aborts the install instead of
+    /// letting the payload overwrite a locked binary.
+    #[test]
+    fn a_process_that_never_exits_fails_closed() {
+        let mut killed: Vec<u32> = Vec::new();
+        let err = stop_processes(
+            vec![42, 43],
+            |pids| killed.extend_from_slice(pids),
+            |pids| pids.to_vec(),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(1),
+        )
+        .expect_err("a surviving process must fail the install");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("42"), "{err}");
+        assert_eq!(killed, vec![42, 43], "the PIDs are killed before waiting");
+
+        // Processes that do exit are fine.
+        stop_processes(
+            vec![1, 2],
+            |_| {},
+            |_| Vec::new(),
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(1),
+        )
+        .expect("exited processes are not an error");
+
+        // Nothing to stop is not an error either.
+        stop_processes(
+            Vec::new(),
+            |_| panic!("nothing to kill"),
+            |_| panic!("nothing to wait for"),
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        )
+        .expect("no running Zug is fine");
     }
 
     #[test]

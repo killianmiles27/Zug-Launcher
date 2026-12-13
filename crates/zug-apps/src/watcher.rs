@@ -17,7 +17,9 @@
 //! never watch the real filesystem.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use notify::Watcher;
@@ -26,6 +28,15 @@ use crate::index::{deduplicate, App};
 
 /// Default debounce window between the last change and the refresh.
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long the watcher thread blocks on the ingress channel before it
+/// re-checks the stop flag.
+///
+/// The notify callback closure owns a clone of the ingress sender, so the
+/// channel is never disconnected on its own: a blocking `recv()` would wait
+/// forever after [`AppWatcher`] was dropped. A short timeout keeps the join in
+/// `Drop` bounded (at most this long) without busy-waiting.
+const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// User/common Start Menu + Desktop roots on this host.
 pub fn watch_dirs() -> Vec<PathBuf> {
@@ -165,7 +176,9 @@ fn scan_dir(root: &Path, apps: &mut Vec<App>) {
 pub struct AppWatcher {
     /// Change ingress: `notify_package_event` funnels through here.
     tx: Option<mpsc::Sender<()>>,
-    _thread: Option<std::thread::JoinHandle<()>>,
+    /// Set on drop; the thread checks it on every [`STOP_POLL`] wake-up.
+    stop: Option<Arc<AtomicBool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AppWatcher {
@@ -175,6 +188,31 @@ impl AppWatcher {
         let _ = event;
         if let Some(tx) = &self.tx {
             let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for AppWatcher {
+    /// Stops and joins the watcher thread.
+    ///
+    /// A disconnected receiver is *not* a shutdown signal here: the `notify`
+    /// callback closure owns a clone of the ingress sender and lives on the
+    /// spawned thread, so dropping the handle's clone left the old
+    /// `while recv().is_ok()` loop blocked forever and leaked one watching
+    /// thread (plus its recursive watches) per spawn/drop cycle. The stop flag
+    /// plus the bounded `recv_timeout` makes the shutdown deterministic, and
+    /// joining means no watcher outlives its handle.
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        // Wake the loop out of `recv_timeout` right away (may fail if the
+        // thread already exited: harmless).
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -199,7 +237,8 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
         return (
             AppWatcher {
                 tx: None,
-                _thread: None,
+                stop: None,
+                thread: None,
             },
             rx,
         );
@@ -207,6 +246,8 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
     let (notify_tx, notify_rx) = mpsc::channel::<()>();
     let (list_tx, list_rx) = mpsc::channel::<Vec<App>>();
     let ingress = notify_tx.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
     let dirs_clone = dirs.clone();
     let thread = std::thread::spawn(move || {
         let watched = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
@@ -218,11 +259,19 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
                 // Unavailable FS watcher: poll instead so the loop
                 // below still terminates normally on disconnect.
                 let _ = list_tx.send(scan_dirs(&dirs_clone));
-                while notify_rx.recv().is_ok() {
-                    std::thread::sleep(debounce);
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match notify_rx.recv_timeout(STOP_POLL) {
+                        Ok(()) => {}
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    sleep_unless_stopped(debounce, &stop_flag);
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
+                    }
                     drain(&notify_rx);
                     if list_tx.send(scan_dirs(&dirs_clone)).is_err() {
-                        break;
+                        return;
                     }
                 }
                 return;
@@ -233,10 +282,19 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
         }
         let _ = list_tx.send(scan_dirs(&dirs_clone));
         let mut debouncer = Debouncer::new(debounce);
-        while notify_rx.recv().is_ok() {
+        while !stop_flag.load(Ordering::SeqCst) {
+            match notify_rx.recv_timeout(STOP_POLL) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
             debouncer.push(std::time::Instant::now());
-            // Wait for the burst to quiet, coalescing hooks events.
-            std::thread::sleep(debounce.max(Duration::from_millis(50)));
+            // Wait for the burst to quiet, coalescing hook events. The wait is
+            // stop-aware so a drop is never stuck behind a debounce window.
+            sleep_unless_stopped(debounce.max(Duration::from_millis(50)), &stop_flag);
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
             drain(&notify_rx);
             debouncer.reset();
             if list_tx.send(scan_dirs(&dirs_clone)).is_err() {
@@ -247,7 +305,8 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
     (
         AppWatcher {
             tx: Some(ingress),
-            _thread: Some(thread),
+            stop: Some(stop),
+            thread: Some(thread),
         },
         list_rx,
     )
@@ -255,6 +314,18 @@ pub fn spawn(dirs: Vec<PathBuf>, debounce: Duration) -> (AppWatcher, Receiver<Ve
 
 fn drain(rx: &Receiver<()>) {
     while rx.try_recv().is_ok() {}
+}
+
+/// Sleeps up to `total`, waking early when the watcher is being dropped.
+fn sleep_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let end = std::time::Instant::now() + total;
+    while !stop.load(Ordering::SeqCst) {
+        let now = std::time::Instant::now();
+        if now >= end {
+            break;
+        }
+        std::thread::sleep(STOP_POLL.min(end - now));
+    }
 }
 
 #[cfg(test)]
@@ -314,8 +385,50 @@ mod tests {
         // Watcher construction without a running thread is harmless.
         let watcher = AppWatcher {
             tx: None,
-            _thread: None,
+            stop: None,
+            thread: None,
         };
         watcher.notify_package_event(&event); // must not panic
+    }
+
+    /// Dropping the handle must stop the thread.
+    ///
+    /// The old loop blocked on `recv()` while the notify callback owned a
+    /// sender clone, so a drop left the thread watching the directory (and the
+    /// join handle was never joined). `Drop` sets the stop flag, wakes the
+    /// loop and joins, so the call returns promptly and the list channel is
+    /// closed afterwards.
+    #[test]
+    fn dropping_the_watcher_stops_its_thread() {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let id = N.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("zug-watch-drop-{}-{}", std::process::id(), id));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Live.exe"), [0u8]).unwrap();
+
+        let (watcher, rx) = spawn(vec![root.clone()], Duration::from_millis(20));
+        // The first scan arrives before the watch loop is entered.
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        let started = Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "dropping AppWatcher must join the watcher thread, took {:?}",
+            started.elapsed()
+        );
+        // Drain whatever the thread sent, then the channel must be closed:
+        // the thread (and with it `list_tx`) is gone.
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(2)),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "the watcher thread must exit on drop"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -540,12 +540,31 @@ fn strip_tags(raw: &str) -> String {
     let mut i = 0;
     while i < raw.len() {
         if raw[i..].starts_with('<') {
-            if lowered[i..].starts_with("<script") || lowered[i..].starts_with("<style") {
+            let close_tag = if lowered[i..].starts_with("<script") {
+                Some("</script")
+            } else if lowered[i..].starts_with("<style") {
+                Some("</style")
+            } else {
+                None
+            };
+            if let Some(close_tag) = close_tag {
+                // `end` is the offset of the `>` that closes the *opening*
+                // tag, so the body starts at `i + end + 1`. Searching from
+                // `i + end` (the old code) found that same `>` at offset 0
+                // and skipped only `<script …>`, leaving the JS/CSS body in
+                // the text handed to the model.
                 if let Some(end) = lowered[i..].find('>') {
-                    if let Some(close) = lowered[i + end..].find('>') {
-                        i += end + close + 1;
-                        continue;
-                    }
+                    let body_start = i + end + 1;
+                    let Some(close_rel) = lowered[body_start..].find(close_tag) else {
+                        // Unterminated script/style: drop the remainder
+                        // rather than inlining code as page text.
+                        break;
+                    };
+                    let Some(close_end) = lowered[body_start + close_rel..].find('>') else {
+                        break;
+                    };
+                    i = body_start + close_rel + close_end + 1;
+                    continue;
                 }
             }
             if let Some(end) = raw[i..].find('>') {
@@ -823,6 +842,32 @@ mod tests {
         assert!(markdown.contains("- One"), "{markdown}");
         assert!(!markdown.contains("evil"), "{markdown}");
         assert!(!markdown.contains("<"), "{markdown}");
+    }
+
+    #[test]
+    fn script_and_style_bodies_inside_paragraphs_are_never_inlined() {
+        // `tagged_texts` hands `<p>` inner HTML to `strip_tags`, so a script
+        // nested in a paragraph used to leak its body into the markdown fed
+        // to the model.
+        let markdown = html_to_markdown(
+            "<p>Before <script>alert('secret-token')</script> middle \
+             <style>.x{color:red}</style> after</p>",
+        );
+        assert!(markdown.contains("Before"), "{markdown}");
+        assert!(markdown.contains("after"), "{markdown}");
+        assert!(
+            !markdown.contains("alert"),
+            "script body must be skipped: {markdown}"
+        );
+        assert!(
+            !markdown.contains("color:red"),
+            "style body must be skipped: {markdown}"
+        );
+        // Multi-attribute opening tags and an unterminated script both work.
+        let attrs = html_to_markdown("<p>a<script type=\"text/javascript\">x()</script>b</p>");
+        assert!(!attrs.contains("x()"), "{attrs}");
+        let unterminated = html_to_markdown("<p>a<script>leak()</p>");
+        assert!(!unterminated.contains("leak()"), "{unterminated}");
     }
 
     #[test]

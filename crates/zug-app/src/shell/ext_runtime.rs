@@ -1754,15 +1754,24 @@ fn slugify(text: &str) -> String {
 }
 
 /// `dup`, `dup-2`, `dup-3` — two scripts with the same stem keep their own row.
+///
+/// The candidate is checked against `used` before it is handed out: a file
+/// literally named `a-2.ps1` already owns the name the second `a.ps1` would
+/// derive, and a duplicate id means `script_by_item_id` runs the wrong file.
 fn unique_slug(stem: &str, used: &mut BTreeMap<String, usize>) -> String {
     let slug = slugify(stem);
-    let count = used.entry(slug.clone()).or_insert(0);
-    *count += 1;
-    if *count == 1 {
-        slug
+    let mut count = used.get(&slug).copied().unwrap_or(0) + 1;
+    let mut candidate = if count == 1 {
+        slug.clone()
     } else {
         format!("{slug}-{count}")
+    };
+    while used.contains_key(&candidate) {
+        count += 1;
+        candidate = format!("{slug}-{count}");
     }
+    used.insert(candidate.clone(), count);
+    candidate
 }
 
 #[cfg(test)]
@@ -2090,6 +2099,44 @@ mod tests {
                 .script_by_item_id("script:dup-2")
                 .map(|script| script.title().to_owned()),
             Some("Second Dup".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_derived_slug_never_collides_with_a_real_file_name() {
+        // Regression (EXT audit F6): files `a.py`, `a-2.py`, `a.py` (different
+        // folders) used to yield ids `a`, `a-2`, `a-2`, so selecting the last
+        // row ran the second file.
+        let scratch = Scratch::new("slug-collision");
+        scratch.write("scripts/a.py", "# @zug.title First A\nprint(1)\n");
+        scratch.write(
+            "scripts/one/a-2.py",
+            "# @zug.title Literal A Two\nprint(2)\n",
+        );
+        scratch.write("scripts/two/a.py", "# @zug.title Third A\nprint(3)\n");
+        let host =
+            ExtensionsHost::discover(scratch.path().join("ext"), scratch.path().join("scripts"));
+        let ids: Vec<&str> = host
+            .catalog()
+            .scripts()
+            .iter()
+            .map(|script| script.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["script:a", "script:a-2", "script:a-3"]);
+        let titles: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                host.catalog()
+                    .script_by_item_id(id)
+                    .unwrap_or_else(|| panic!("{id} resolves to a script"))
+                    .title()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["First A", "Literal A Two", "Third A"],
+            "each row keeps its own file"
         );
     }
 

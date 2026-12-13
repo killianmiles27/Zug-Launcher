@@ -324,13 +324,38 @@ fn normalized_query(query: &str) -> String {
     normalize(query).trim().to_owned()
 }
 
-/// Every non-empty prefix of `query` (`"te"` -> `["t", "te"]`).
+/// Longest prefix recorded per launch.
+///
+/// Every prefix of a query becomes its own `query_picks` row, so a pasted
+/// multi-KB query used to cost O(n^2) bytes of `String`s plus thousands of
+/// rows. The first 64 characters carry all the learning a launch can use
+/// (nobody types 64+ characters into the launcher).
+pub const MAX_LEARNED_PREFIX_CHARS: usize = 64;
+/// Queries longer than this record no prefix learning at all.
+///
+/// Such a query cannot have been typed keystroke by keystroke (it is a paste
+/// or a paste-adjacent filter blob), so its prefixes say nothing about what
+/// the user will search next, and expanding it is pure cost.
+pub const MAX_LEARNED_QUERY_CHARS: usize = 256;
+
+/// Every non-empty prefix of `query` (`"te"` -> `["t", "te"]`), bounded.
 fn query_prefixes(query: &str) -> Vec<String> {
     let norm = normalized_query(query);
     if norm.is_empty() {
         return Vec::new();
     }
-    let chars: Vec<char> = norm.chars().collect();
+    let mut prefix_chars = 0usize;
+    let mut chars: Vec<char> = Vec::new();
+    for ch in norm.chars() {
+        prefix_chars += 1;
+        if prefix_chars > MAX_LEARNED_QUERY_CHARS {
+            // Pasted blob: learn nothing rather than thousands of rows.
+            return Vec::new();
+        }
+        if chars.len() < MAX_LEARNED_PREFIX_CHARS {
+            chars.push(ch);
+        }
+    }
     (1..=chars.len())
         .map(|n| chars[..n].iter().collect())
         .collect()
@@ -1005,6 +1030,55 @@ mod tests {
                 .query_learning_contribution(" TE ", "next-track", 100)
                 .unwrap(),
             QUERY_LEARNING_CAP
+        ));
+    }
+
+    /// F33: query learning is bounded.
+    ///
+    /// `record_pick` inserts one `query_picks` row per prefix and every prefix
+    /// used to be its own `String`, so a pasted multi-KB query cost O(n^2)
+    /// bytes and thousands of rows for one launch. Prefixes are now capped at
+    /// [`MAX_LEARNED_PREFIX_CHARS`], and a query longer than
+    /// [`MAX_LEARNED_QUERY_CHARS`] (a paste, not typing) records none at all.
+    #[test]
+    fn query_prefix_learning_is_bounded() {
+        // The pure helper: 1..=64 prefixes, no more.
+        let long = "a".repeat(200);
+        assert_eq!(query_prefixes(&long).len(), MAX_LEARNED_PREFIX_CHARS);
+        assert_eq!(query_prefixes(&long)[0], "a");
+        assert_eq!(
+            query_prefixes(&long).last().unwrap().len(),
+            MAX_LEARNED_PREFIX_CHARS
+        );
+        // Short queries keep their full prefix set (no behaviour change).
+        assert_eq!(query_prefixes("te"), vec!["t".to_owned(), "te".to_owned()]);
+        assert!(query_prefixes("   ").is_empty());
+
+        // A 200-char query writes exactly the capped number of rows.
+        let store = Store::open_in_memory().unwrap();
+        store.record_pick(&long, "arc", 0).unwrap();
+        let rows: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM query_picks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, MAX_LEARNED_PREFIX_CHARS as i64);
+        // Longer than the paste threshold: one frecency row, no prefix rows.
+        let pasted = "p".repeat(MAX_LEARNED_QUERY_CHARS + 1);
+        store.record_pick(&pasted, "vscode", 0).unwrap();
+        let rows: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM query_picks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            rows, MAX_LEARNED_PREFIX_CHARS as i64,
+            "pastes learn nothing"
+        );
+        // The launch itself is still counted (frecency is never dropped).
+        assert!(approx(
+            store.frecency_contribution("vscode", 0).unwrap(),
+            FRECENCY_CAP
         ));
     }
 

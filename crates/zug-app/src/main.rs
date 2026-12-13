@@ -231,44 +231,68 @@ enum InstanceStart {
 /// clipboard capture thread). `--console` is a local debugging flag and is
 /// never forwarded.
 fn acquire_instance(cli_args: &[String], log_enabled: bool) -> InstanceStart {
-    match instance_lock::try_acquire_instance() {
-        Ok(lock) => InstanceStart::Primary(lock),
-        Err(err) if err.is_already_running() => {
-            let args = forwarded_args(cli_args);
-            match instance_lock::forward_to_primary(&args) {
-                Ok(instance_lock::ForwardOutcome::Forwarded) => {
-                    if log_enabled {
-                        diag(format!("zug: forwarded {args:?} to the running instance"));
+    // The lock can outlive the process that created it: after a crash or a
+    // kill, a stale mutex object with no pipe behind it makes forwarding
+    // report `Primary`. Exiting there loses the user's launch, so the mutex
+    // is retried a bounded number of times instead (the previous primary may
+    // also still be coming up, and its pipe appears within this window).
+    let mut retry_logged = false;
+    for attempt in 0..=INSTANCE_ACQUIRE_RETRIES {
+        match instance_lock::try_acquire_instance() {
+            Ok(lock) => return InstanceStart::Primary(lock),
+            Err(err) if err.is_already_running() => {
+                let args = forwarded_args(cli_args);
+                match instance_lock::forward_to_primary(&args) {
+                    Ok(instance_lock::ForwardOutcome::Forwarded) => {
+                        if log_enabled {
+                            diag(format!("zug: forwarded {args:?} to the running instance"));
+                        }
+                        return InstanceStart::Forwarded;
                     }
-                    InstanceStart::Forwarded
-                }
-                Ok(instance_lock::ForwardOutcome::Primary) => {
-                    if log_enabled {
-                        diag(
-                            "zug: another instance holds the lock but its pipe is not up; \
-                             exiting instead of opening a second window",
-                        );
+                    Ok(instance_lock::ForwardOutcome::Primary) => {
+                        if attempt < INSTANCE_ACQUIRE_RETRIES {
+                            if log_enabled && !retry_logged {
+                                diag(
+                                    "zug: instance lock held without a pipe; retrying the lock \
+                                     instead of losing this launch",
+                                );
+                                retry_logged = true;
+                            }
+                            std::thread::sleep(INSTANCE_ACQUIRE_RETRY_DELAY);
+                        } else if log_enabled {
+                            diag(
+                                "zug: another process holds the instance lock without a \
+                                 forward pipe; exiting",
+                            );
+                        }
                     }
-                    InstanceStart::Forwarded
-                }
-                Err(err) => {
-                    if log_enabled {
-                        diag(format!(
-                            "zug: could not forward to the running instance: {err}"
-                        ));
+                    Err(err) => {
+                        if log_enabled {
+                            diag(format!(
+                                "zug: could not forward to the running instance: {err}"
+                            ));
+                        }
+                        return InstanceStart::Forwarded;
                     }
-                    InstanceStart::Forwarded
                 }
             }
-        }
-        Err(err) => {
-            if log_enabled {
-                diag(format!("zug: could not take the instance lock: {err}"));
+            Err(err) => {
+                if log_enabled {
+                    diag(format!("zug: could not take the instance lock: {err}"));
+                }
+                return InstanceStart::Unlocked;
             }
-            InstanceStart::Unlocked
         }
     }
+    InstanceStart::Forwarded
 }
+
+/// How many extra times a launch retries the instance mutex when the lock is
+/// held but no primary pipe answers.
+const INSTANCE_ACQUIRE_RETRIES: u32 = 3;
+/// Delay between those retries (each forward attempt already spends up to
+/// ~500 ms waiting for a starting primary's pipe).
+const INSTANCE_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(40);
 
 /// The argv a second instance forwards to the primary: `--show` for a plain
 /// second launch, otherwise the user's own arguments without the local
@@ -760,7 +784,15 @@ fn main() -> ExitCode {
     let rollback_guard = if lab.is_none() {
         let guard = update::RollbackGuard::with_default_path();
         if guard.begin_startup() {
-            diag("zug: previous start crashed at start; update rollback check wanted");
+            // The previous launch died before it proved healthy, typically
+            // right after the swap helper replaced `zug.exe`. Restore the
+            // `zug.exe.bak` undo file now, so the *next* launch runs the build
+            // that worked instead of crash-looping the bad one.
+            diag("zug: previous start crashed at start; restoring the update backup");
+            match update::restore_backup_after_crash_at_start() {
+                Ok(detail) => diag(format!("zug: rollback check: {detail}")),
+                Err(err) => diag(format!("zug: no update rollback applied: {err}")),
+            }
         }
         Some(guard)
     } else {
@@ -1022,11 +1054,9 @@ fn main() -> ExitCode {
                 // window (see the `windows_subsystem` note at the top).
                 diag("zug: ready (Alt+Space to toggle)");
             }
-            // Kept alive by the App registry; held here across the poll loop so
-            // the handle outlives every toggle.
-            if let Some(guard) = rollback_guard.as_ref() {
-                guard.mark_healthy();
-            }
+            // Kept alive by the App registry; handed to the poll loop below,
+            // which flips the marker to healthy only after a full tick.
+            let mut rollback_guard = rollback_guard;
             let quick_ai_signals = handle
                 .update(cx, |view, _, _| view.quick_ai_signals())
                 .expect("launcher window is initialized")
@@ -1639,6 +1669,15 @@ fn main() -> ExitCode {
                         } else {
                             last_clip_height = None;
                             root_files.cancel();
+                        }
+                        // CORE-19: only now — after a complete poll tick, a
+                        // window that painted and every startup side effect —
+                        // is this launch healthy. Marking it before the loop
+                        // ran (the old behaviour) meant a build that crashed
+                        // on its first tick or first show was never detected
+                        // as a crash-at-start on the next launch.
+                        if let Some(guard) = rollback_guard.take() {
+                            guard.mark_healthy();
                         }
                     }
                 }

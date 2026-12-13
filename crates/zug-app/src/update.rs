@@ -376,7 +376,10 @@ impl VelopackTransport {
     /// Builds the velopack manager for `channel` (non-dry-run only).
     fn build_manager(&self, channel: UpdateChannel) -> Result<velopack::UpdateManager, String> {
         let url = self.repo_url.trim();
-        if url.is_empty() || !(url.starts_with("https://") || url.starts_with("http://")) {
+        // https only: the feed carries the install payload, and a plain-http
+        // source can be rewritten in transit (the GitHub path validates with
+        // [`valid_download_url`] for the same reason).
+        if url.is_empty() || !url.starts_with("https://") {
             return Err(format!("invalid update source URL: {url:?}"));
         }
         let source =
@@ -849,10 +852,30 @@ pub fn repo_url() -> String {
     format!("https://github.com/{repo}")
 }
 
+/// Absolute path to the system `curl.exe` (`%SystemRoot%\System32\curl.exe`).
+///
+/// CreateProcess resolves a bare `curl` against the launching executable's own
+/// directory and the current working directory *before* System32, so a
+/// `curl.exe` planted next to a portable Zug (or in the install folder) would
+/// win the lookup and run with the updater's URL. Resolving the absolute
+/// System32 path removes that search order entirely.
+fn system_curl_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    system32_curl_in(&root)
+}
+
+/// `curl.exe` under `<windows dir>\System32` (pure, so the shape is testable).
+fn system32_curl_in(windows_dir: &Path) -> PathBuf {
+    windows_dir.join("System32").join("curl.exe")
+}
+
 /// A `curl` invocation that never shows a console window and refuses any
 /// non-TLS hop (a redirect cannot downgrade the download to plain http).
 fn curl_command(timeout_secs: u64) -> std::process::Command {
-    let mut command = std::process::Command::new("curl");
+    let mut command = std::process::Command::new(system_curl_path());
     command
         .arg("--silent")
         .arg("--show-error")
@@ -861,6 +884,11 @@ fn curl_command(timeout_secs: u64) -> std::process::Command {
         .arg("--max-redirs")
         .arg("10")
         .arg("--proto")
+        .arg("=https")
+        // `--proto` only constrains the first hop; redirects need their own
+        // pin or an attacker-controlled https host could answer `Location:
+        // http://…` and the asset would arrive in the clear.
+        .arg("--proto-redir")
         .arg("=https")
         .arg("--max-time")
         .arg(timeout_secs.to_string())
@@ -1167,6 +1195,14 @@ pub fn download_and_launch_update(info: &GithubUpdateInfo) -> Result<String, Str
 /// Strictly dry-run gated: lab/tests record the `UpdateInstall` intent and
 /// spawn no helper process.
 pub fn launch_update_helper(prepared: &PreparedUpdate) -> Result<(), String> {
+    // Fail closed: an asset that no `SHA256SUMS.txt` vouched for is never
+    // executed or swapped in. A dry-run intent is still recorded below.
+    if !prepared.dry_run && !prepared.checksum_verified {
+        return Err(format!(
+            "refusing to install the unverified update asset {} (no SHA-256 match)",
+            prepared.path.display()
+        ));
+    }
     let current_exe =
         std::env::current_exe().map_err(|err| format!("current executable: {err}"))?;
     let script = update_apply_script(&current_exe, &prepared.path, prepared.kind);
@@ -1205,22 +1241,130 @@ pub fn launch_update_helper(prepared: &PreparedUpdate) -> Result<(), String> {
 
 /// `zug.exe.bak` next to the running binary: the swap's undo file.
 fn update_backup_path(current_exe: &Path) -> PathBuf {
-    let mut name = current_exe
+    sibling_with_suffix(current_exe, UPDATE_BACKUP_SUFFIX)
+}
+
+/// `exe`'s path with `suffix` appended to its file name.
+fn sibling_with_suffix(exe: &Path, suffix: &str) -> PathBuf {
+    let mut name = exe
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_else(|| "zug.exe".into());
-    name.push(UPDATE_BACKUP_SUFFIX);
-    current_exe.with_file_name(name)
+    name.push(suffix);
+    exe.with_file_name(name)
+}
+
+/// Restores `zug.exe.bak` over the running binary after a crash-at-start.
+///
+/// A swap helper replaced `zug.exe`, the new build died before it proved
+/// healthy, and this launch is the detector. Windows refuses to overwrite a
+/// mapped image in place, but it does allow *renaming* one, so the restore is
+/// ordered to never leave the install without a binary:
+///
+/// 1. copy the backup to a staging file (proves a complete copy exists),
+/// 2. rename the running image aside,
+/// 3. copy the staging file into place; on failure move the original back.
+///
+/// Best-effort by design: the caller keeps running either way, and the
+/// restored build is what the next launch starts. Dry-run gated, so lab and
+/// tests never touch `zug.exe`.
+pub fn restore_backup_after_crash_at_start() -> Result<String, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("current executable: {err}"))?;
+    restore_backup_for_exe(&current_exe)
+}
+
+/// [`restore_backup_after_crash_at_start`] for an explicit binary (tests use a
+/// temp dir, so the helpers below are exercised without touching a real one).
+fn restore_backup_for_exe(current_exe: &Path) -> Result<String, String> {
+    let backup = update_backup_path(current_exe);
+    if !backup.is_file() {
+        return Err(format!(
+            "no rollback backup at {} (nothing was ever swapped)",
+            backup.display()
+        ));
+    }
+    if zug_platform::skip_if_dry_run(
+        "RollbackRestore",
+        format!(
+            "backup={} exe={} (dry-run: no file swapped)",
+            backup.display(),
+            current_exe.display()
+        ),
+    ) {
+        return Ok(format!(
+            "dry-run: would restore {} over {}",
+            backup.display(),
+            current_exe.display()
+        ));
+    }
+    let stamp = std::process::id();
+    sweep_crash_copies(current_exe);
+    let crashed = sibling_with_suffix(current_exe, &format!(".crashed-{stamp}"));
+    let staging = sibling_with_suffix(current_exe, &format!(".restore-{stamp}"));
+    std::fs::copy(&backup, &staging).map_err(|err| format!("stage the backup: {err}"))?;
+    if let Err(err) = std::fs::rename(current_exe, &crashed) {
+        std::fs::remove_file(&staging).ok();
+        return Err(format!("move the running binary aside: {err}"));
+    }
+    match std::fs::copy(&staging, current_exe) {
+        Ok(_) => {
+            std::fs::remove_file(&staging).ok();
+            // Fails while this process still maps the crashed image; the next
+            // launch's sweep removes it.
+            std::fs::remove_file(&crashed).ok();
+            Ok(format!(
+                "restored {} over {}",
+                backup.display(),
+                current_exe.display()
+            ))
+        }
+        Err(err) => {
+            // Never strand the install: put the original image back.
+            std::fs::remove_file(current_exe).ok();
+            std::fs::rename(&crashed, current_exe).ok();
+            std::fs::remove_file(&staging).ok();
+            Err(format!("copy the backup into place: {err}"))
+        }
+    }
+}
+
+/// Removes `<exe>.crashed-<pid>` copies an earlier rollback could not delete.
+fn sweep_crash_copies(current_exe: &Path) {
+    let Some(dir) = current_exe.parent() else {
+        return;
+    };
+    let Some(prefix) = current_exe
+        .file_name()
+        .map(|name| format!("{}.crashed-", name.to_string_lossy()))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(&prefix) {
+                std::fs::remove_file(entry.path()).ok();
+            }
+        }
+    }
 }
 
 /// The PowerShell the hidden swap helper runs.
 ///
 /// Structure: wait for this process to exit → `Unblock-File` the download
 /// (Mark-of-the-Web would otherwise get the installer or the new binary
-/// blocked) → install → relaunch when the payload does not relaunch itself.
-/// All of it sits in `try`/`catch`: on any failure the `zug.exe.bak` backup is
-/// restored and whatever binary is left is started, so a half-applied update
-/// still leaves the user with a running Zug instead of a stranded install.
+/// blocked) → back up the current binary → install → relaunch when the payload
+/// does not relaunch itself.
+///
+/// All of it sits in `try`/`catch`, and every kind (installer included) takes
+/// the `zug.exe.bak` backup first. The catch restores the backup over `$exe`
+/// *unconditionally* — not only when the binary is missing — because
+/// `Copy-Item -Force` truncates the destination in place: a mid-copy failure
+/// (disk full, AV lock, killed helper) leaves a corrupt `zug.exe` that exists,
+/// and the old `-not (Test-Path $exe)` guard would happily relaunch it.
 fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAssetKind) -> String {
     let exe = ps_quote(&current_exe.display().to_string());
     let asset = ps_quote(&downloaded.display().to_string());
@@ -1231,26 +1375,35 @@ fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAsset
             .display()
             .to_string(),
     );
+    // Every kind copies the binary that is about to be replaced, so the catch
+    // below always has a build to go back to.
+    let backup_step = format!(
+        "if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination {backup} -Force }}; "
+    );
     let install = match kind {
         WindowsAssetKind::Installer => format!(
-            "$proc = Start-Process -FilePath {asset} -ArgumentList '/S' -Wait -PassThru; \
+            "{backup_step}\
+             $proc = Start-Process -FilePath {asset} -ArgumentList '/S' -Wait -PassThru; \
              if ($null -eq $proc -or $proc.ExitCode -ne 0) {{ \
                  $code = if ($null -eq $proc) {{ 'unknown' }} else {{ $proc.ExitCode }}; \
                  throw \"installer exited with code $code\" \
              }}"
         ),
+        // A fresh random directory per run: a predictable `%TEMP%` path could
+        // be pre-created (or replaced by a junction) by another process, and
+        // `Remove-Item -Recurse -Force` on it would then delete their target.
+        // The binary that gets swapped in is the archive-root `zug.exe` only —
+        // never "first recursive match in filesystem order".
         WindowsAssetKind::PortableZip => format!(
-            "$extract = Join-Path $env:TEMP 'zug-update-extract'; \
-             if (Test-Path -LiteralPath $extract) {{ Remove-Item -LiteralPath $extract -Recurse -Force }}; \
+            "$extract = Join-Path $env:TEMP ('zug-update-' + [guid]::NewGuid().ToString('N')); \
              Expand-Archive -LiteralPath {asset} -DestinationPath $extract -Force; \
-             $new = Get-ChildItem -LiteralPath $extract -Recurse -Filter 'zug.exe' | Select-Object -First 1; \
-             if ($null -eq $new) {{ throw 'zug.exe missing from the portable archive' }}; \
-             if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination {backup} -Force }}; \
-             Copy-Item -LiteralPath $new.FullName -Destination $exe -Force"
+             $new = Join-Path $extract 'zug.exe'; \
+             if (-not (Test-Path -LiteralPath $new -PathType Leaf)) {{ throw 'zug.exe missing from the portable archive root' }}; \
+             {backup_step}Copy-Item -LiteralPath $new -Destination $exe -Force; \
+             Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue"
         ),
         WindowsAssetKind::RawExe => format!(
-            "if (Test-Path -LiteralPath $exe) {{ Copy-Item -LiteralPath $exe -Destination {backup} -Force }}; \
-             Copy-Item -LiteralPath {asset} -Destination $exe -Force"
+            "{backup_step}Copy-Item -LiteralPath {asset} -Destination $exe -Force"
         ),
     };
     // `zug-setup.exe /S` already relaunches Zug after installing, so only the
@@ -1276,7 +1429,7 @@ fn update_apply_script(current_exe: &Path, downloaded: &Path, kind: WindowsAsset
            {relaunch} \
          }} catch {{ \
            Add-Content -LiteralPath {log} -Value ('zug update failed: ' + $_.Exception.Message) -ErrorAction SilentlyContinue; \
-           if ((Test-Path -LiteralPath {backup}) -and -not (Test-Path -LiteralPath $exe)) {{ Move-Item -LiteralPath {backup} -Destination $exe -Force }}; \
+           if (Test-Path -LiteralPath {backup}) {{ Copy-Item -LiteralPath {backup} -Destination $exe -Force -ErrorAction SilentlyContinue }}; \
            if (Test-Path -LiteralPath $exe) {{ Start-Process -FilePath $exe }}; \
            exit 1 \
          }}",
@@ -2510,6 +2663,12 @@ mod tests {
             installer.contains(r"'C:\Users\me\AppData\Local\Programs\Zug\zug.exe'"),
             "{installer}"
         );
+        // The installer takes the undo copy *before* it runs too, so its catch
+        // never has to relaunch whatever partial binary the installer left.
+        assert!(
+            installer.contains(r"Copy-Item -LiteralPath $exe -Destination 'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak' -Force }; $proc = Start-Process"),
+            "{installer}"
+        );
 
         let portable = update_apply_script(
             exe,
@@ -2520,9 +2679,21 @@ mod tests {
             portable.contains("Expand-Archive -LiteralPath"),
             "{portable}"
         );
-        assert!(portable.contains("-Filter 'zug.exe'"), "{portable}");
+        // The extract dir is unique per run and the swapped binary is the
+        // archive-root `zug.exe`, never "first recursive match".
         assert!(
-            portable.contains("Copy-Item -LiteralPath $new.FullName -Destination"),
+            portable.contains("[guid]::NewGuid().ToString('N')"),
+            "{portable}"
+        );
+        assert!(!portable.contains("'zug-update-extract'"), "{portable}");
+        assert!(
+            portable.contains("Join-Path $extract 'zug.exe'"),
+            "{portable}"
+        );
+        assert!(!portable.contains("Get-ChildItem"), "{portable}");
+        assert!(!portable.contains("-Recurse -Filter"), "{portable}");
+        assert!(
+            portable.contains("Copy-Item -LiteralPath $new -Destination $exe -Force"),
             "{portable}"
         );
         // The in-place swap backs the binary up first and relaunches after.
@@ -2530,6 +2701,7 @@ mod tests {
             portable.contains(r"Copy-Item -LiteralPath $exe -Destination 'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak' -Force"),
             "{portable}"
         );
+        // One relaunch in `try` (after swap) and one in `catch` (after rollback).
         assert_eq!(
             portable.matches("Start-Process -FilePath $exe").count(),
             2,
@@ -2584,8 +2756,14 @@ mod tests {
                 script.contains(r"Add-Content -LiteralPath 'C:\Temp\zug-updates\update.log'"),
                 "{kind:?}: {script}"
             );
+            // The catch restores the backup *over* the binary, whatever state
+            // a truncated `Copy-Item -Force` left it in (the old guard also
+            // required the binary to be missing, so a corrupt one was
+            // relaunched instead of rolled back).
+            let restore = r"if (Test-Path -LiteralPath 'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak') { Copy-Item -LiteralPath 'C:\Users\me\AppData\Local\Programs\Zug\zug.exe.bak' -Destination $exe -Force";
+            assert!(script.contains(restore), "{kind:?}: {script}");
             assert!(
-                script.contains("Move-Item -LiteralPath"),
+                !script.contains("-and -not (Test-Path -LiteralPath $exe)"),
                 "{kind:?}: {script}"
             );
             // It waits for this exact process before touching the binary.
@@ -2606,6 +2784,10 @@ mod tests {
             PathBuf::from(r"C:\Apps\Zug\zug.exe.bak")
         );
         assert_eq!(
+            sibling_with_suffix(Path::new(r"C:\Apps\Zug\zug.exe"), ".crashed-7"),
+            PathBuf::from(r"C:\Apps\Zug\zug.exe.crashed-7")
+        );
+        assert_eq!(
             update_backup_path(Path::new(r"C:\Apps\Zug\Zug-0.3.0.exe")),
             PathBuf::from(r"C:\Apps\Zug\Zug-0.3.0.exe.bak")
         );
@@ -2613,5 +2795,119 @@ mod tests {
             ps_quote(r"C:\it's here\zug.exe"),
             r"'C:\it''s here\zug.exe'"
         );
+    }
+
+    /// The download cannot be hijacked by a planted `curl.exe`, and a redirect
+    /// cannot downgrade the asset to plain http.
+    #[test]
+    fn curl_is_the_system32_binary_and_refuses_non_tls_redirects() {
+        assert_eq!(
+            system32_curl_in(Path::new(r"C:\Windows")),
+            PathBuf::from(r"C:\Windows\System32\curl.exe")
+        );
+        let resolved = system_curl_path();
+        assert!(resolved.is_absolute(), "{}", resolved.display());
+        assert_eq!(
+            resolved.file_name().and_then(|name| name.to_str()),
+            Some("curl.exe")
+        );
+        assert_eq!(
+            resolved
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str()),
+            Some("System32"),
+            "a bare `curl` would search the exe/install dir before System32"
+        );
+        let command = curl_command(30);
+        assert_eq!(command.get_program(), resolved.as_os_str());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let index = args
+            .iter()
+            .position(|arg| arg == "--proto-redir")
+            .expect("--proto-redir must pin redirect hops");
+        assert_eq!(args.get(index + 1).map(String::as_str), Some("=https"));
+        assert!(args.contains(&"--proto".to_string()), "{args:?}");
+        // `--proto` only covers the first hop; both pins must be present.
+        assert_eq!(args.iter().filter(|arg| *arg == "=https").count(), 2);
+    }
+
+    /// A plain-http feed can carry the install payload, so it is refused.
+    #[test]
+    fn velopack_feed_rejects_plain_http() {
+        for bad in [
+            "http://github.com/killianmiles27/Zug-Launcher",
+            "ftp://example.invalid/zug",
+            "",
+            "   ",
+        ] {
+            let transport = VelopackTransport::new(bad, UpdatePolicy::default());
+            assert!(
+                transport.build_manager(UpdateChannel::Stable).is_err(),
+                "{bad:?} must not become an update source"
+            );
+        }
+    }
+
+    /// No `SHA256SUMS.txt` match means no install: the helper is not launched.
+    #[test]
+    fn unverified_downloads_are_never_launched() {
+        let prepared = PreparedUpdate {
+            path: std::env::temp_dir().join("zug-unverified-update.exe"),
+            kind: WindowsAssetKind::RawExe,
+            sha256: None,
+            checksum_verified: false,
+            dry_run: false,
+        };
+        let err = launch_update_helper(&prepared).expect_err("an unverified asset must be refused");
+        assert!(err.contains("unverified"), "{err}");
+        assert!(err.contains("zug-unverified-update.exe"), "{err}");
+    }
+
+    /// A detected crash-at-start only ever rolls back to a real backup, and it
+    /// never swaps files in dry-run/lab.
+    #[test]
+    fn startup_rollback_needs_a_backup_and_is_dry_run_gated() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
+        let prior_flag = zug_platform::lab_mode() && !prior_env;
+        let dir = std::env::temp_dir().join(format!(
+            "zug-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let exe = dir.join("zug.exe");
+        std::fs::write(&exe, b"crashed build").expect("write exe");
+
+        // No `zug.exe.bak`: nothing is swapped and the caller just logs it.
+        let err = restore_backup_for_exe(&exe).expect_err("no backup means no rollback");
+        assert!(err.contains("no rollback backup"), "{err}");
+        assert_eq!(std::fs::read(&exe).expect("exe"), b"crashed build");
+
+        std::fs::write(dir.join("zug.exe.bak"), b"good build").expect("write backup");
+        zug_platform::set_lab_mode(true);
+        let detail = restore_backup_for_exe(&exe).expect("dry-run restore");
+        assert!(detail.contains("dry-run"), "{detail}");
+        assert_eq!(
+            std::fs::read(&exe).expect("exe"),
+            b"crashed build",
+            "dry-run must not swap the binary"
+        );
+        assert!(
+            !dir.read_dir()
+                .expect("listing")
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().contains(".crashed-")),
+            "dry-run must not rename the binary"
+        );
+        zug_platform::set_lab_mode(prior_flag);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,9 @@ pub fn quick_ai_shell(
         available_models,
         notice,
     ) = {
-        let guard = shared.lock().expect("quick ai lock poisoned");
+        // A poisoned lock must not kill the launcher: paint the last
+        // (possibly stale) snapshot instead of panicking on every frame (F27).
+        let guard = crate::ui_root::render_lock(&shared);
         let model_ref = guard.session.model().clone();
         let connected = model_ref.is_set();
         (
@@ -941,7 +943,7 @@ fn render_empty_state(
                 .font_family(fonts.family.clone())
                 .text_size(px(14.0))
                 .font_weight(FontWeight(600.0))
-                .text_color(gpui_color(palette.accent_ink))
+                .text_color(gpui_color(palette.accent_btn_ink()))
                 .child("Open AI Settings")
                 .child(
                     div()

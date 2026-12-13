@@ -27,7 +27,6 @@
 //!   (`palette.compact_bg`, `radii.modal`, 1 px `palette.border`); the
 //!   expanded canvas behind it belongs to `glass::glass_root`, never here.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gpui::{
@@ -43,9 +42,9 @@ use crate::{
     DesktopActionExt,
 };
 
-/// Row index the result list last scrolled to, so the selection is revealed
-/// exactly once per move instead of fighting the user's wheel on every frame.
-static LAST_REVEALED_SELECTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+// The static `LAST_REVEALED_SELECTION` guard that used to live here is gone:
+// the list now reveals the selection when the row is outside the viewport
+// (see `reveal_selection`), so a stale ordinal can never swallow a reveal.
 
 /// Optical edge of a real extracted app/file icon (`[layout].row_icon` is
 /// 20 px; real shell icons read a hair larger, like Raycast's).
@@ -464,6 +463,19 @@ pub fn kbd_combo(shortcut: &str) -> impl IntoElement {
     combo
 }
 
+/// A shared-state guard for a **render path**.
+///
+/// A panic anywhere while one of the shell's shared `Mutex`es was held poisons
+/// it; `lock().expect(..)` then panics on *every* later frame, which leaves the
+/// launcher permanently un-summmonable (F27). Recovering the guard paints the
+/// last — possibly stale — snapshot instead, which is always better than a dead
+/// window.
+pub(crate) fn render_lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Muted empty placeholder line (`"No results"`, `"Searching…"`,
 /// `No settings match …`) — `row_subtitle` size/weight in `palette.muted`,
 /// truncated so long queries cannot overflow the pane. Callers keep their
@@ -547,37 +559,75 @@ pub fn result_list_motion(
         // Never invent a "Commands" header for an empty list.
         return list.child(empty_results(&snapshot.query));
     }
-    let pill = motion
-        .selection_y
-        .and_then(|y| selection_pill(y, snapshot.rows.len()));
+    let rows = snapshot.rows.len();
+    let plan = list_plan(snapshot);
+    // Child (not row) index of every row: section headers are children too and
+    // `ScrollHandle` indexes every painted child, so both the reveal and the
+    // pill's band lookup need the header-aware index.
+    let mut row_child = Vec::with_capacity(rows);
+    for (child, item) in plan.iter().enumerate() {
+        if matches!(item, ListItem::Row(_)) {
+            row_child.push(child);
+        }
+    }
+    // The pill follows the *painted* bands, not the bare grid: the list
+    // interleaves ~26 px headers and one 96 px calculator card, so arithmetic
+    // alone would anchor it in the wrong row while it crosses either.
+    let pill = motion.selection_y.and_then(|y| {
+        selection_pill_in_bands(y, rows, |row| {
+            let child = *row_child.get(row)?;
+            scroll
+                .and_then(|scroll| scroll.bounds_for_item(child))
+                .map(|band| (f32::from(band.top()), f32::from(band.size.height)))
+        })
+    });
     let fade_ms = motion.list_fade_ms;
     let mut index = 0_usize;
-    // Child (not row) index: section headers are children too, and
-    // `ScrollHandle::scroll_to_item` counts every painted child.
-    let mut child = 0_usize;
+    for item in plan {
+        match item {
+            ListItem::Header(title) => list = list.child(section_header(title)),
+            ListItem::Row(row) => {
+                let selected = index == snapshot.selection;
+                let is_calc = row.tag == "Calculator";
+                reveal_selection(scroll, snapshot.selection, index, row_child[index]);
+                list = list.child(list_row(
+                    row,
+                    index,
+                    selected,
+                    &snapshot.query,
+                    desktop_state.clone(),
+                    RowPaint::for_row(index, rows, selected, is_calc, pill, fade_ms),
+                ));
+                index += 1;
+            }
+        }
+    }
+    list
+}
+
+/// One painted child of the result list: a section header or a result row.
+///
+/// The plan is built once per frame so the header rules live in exactly one
+/// place — the row→child mapping (which the reveal and the pill both need)
+/// cannot drift from what is painted.
+enum ListItem<'a> {
+    Header(&'a str),
+    Row(&'a Row),
+}
+
+/// Section headers and rows in paint order.
+fn list_plan(snapshot: &StateSnapshot) -> Vec<ListItem<'_>> {
+    let mut plan = Vec::with_capacity(snapshot.rows.len() + snapshot.sections.len());
     if snapshot.sections.len() <= 1 {
         let title = snapshot
             .sections
             .first()
             .map_or("", |section| section.title.as_str());
         if !title.is_empty() {
-            list = list.child(section_header(title));
-            child += 1;
+            plan.push(ListItem::Header(title));
         }
-        for row in &snapshot.rows {
-            reveal_selection(scroll, snapshot.selection, index, child);
-            list = list.child(list_row(
-                row,
-                index,
-                index == snapshot.selection,
-                &snapshot.query,
-                desktop_state.clone(),
-                RowPaint::for_row(index, index == snapshot.selection, pill, fade_ms),
-            ));
-            index += 1;
-            child += 1;
-        }
-        return list;
+        plan.extend(snapshot.rows.iter().map(ListItem::Row));
+        return plan;
     }
     let favorite_ids = if snapshot
         .sections
@@ -596,41 +646,34 @@ pub fn result_list_motion(
             search::section_for_tag(&row.tag).1
         };
         if current != Some(title) {
-            list = list.child(section_header(title));
+            plan.push(ListItem::Header(title));
             current = Some(title);
-            child += 1;
         }
-        reveal_selection(scroll, snapshot.selection, index, child);
-        list = list.child(list_row(
-            row,
-            index,
-            index == snapshot.selection,
-            &snapshot.query,
-            desktop_state.clone(),
-            RowPaint::for_row(index, index == snapshot.selection, pill, fade_ms),
-        ));
-        index += 1;
-        child += 1;
+        plan.push(ListItem::Row(row));
     }
-    list
+    plan
 }
 
 /// The sliding selection highlight, anchored to the row band that hosts it.
 ///
-/// Rows are laid out on an exact [`animations::y_for_row`] grid (one
-/// `[layout].row_height` band per row, no gaps), so the animator's offset in
-/// row-band pixels maps straight onto a row index and a top offset inside it.
-/// The pill is then painted *inside* that row as its first child, never as a
-/// list-level overlay: everything painted later (the row's own text, and the
-/// rows below it) stays on top of it, which is what keeps a moving highlight
-/// from washing out a line of text mid-slide — and it needs no section-header
-/// geometry at all.
+/// The animator's offset is a position on the [`animations::y_for_row`] grid:
+/// one `[layout].row_height` step per row. The list itself is *not* that grid
+/// (section headers and a 96 px calculator card sit between rows), so
+/// [`selection_pill_in_bands`] resolves the grid position against the bands the
+/// scroll handle actually painted, and [`selection_pill`] keeps the bare-grid
+/// arithmetic for callers without geometry. Either way the pill is painted
+/// *inside* the hosting row as its first child, never as a list-level overlay:
+/// everything painted later (the row's own text, and the rows below it) stays
+/// on top of it, which is what keeps a moving highlight from washing out a
+/// line of text mid-slide.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionPill {
     /// Row index the pill is anchored in.
     pub row: usize,
-    /// Top offset inside that row's band (`0.0..=row_height`).
+    /// Top offset inside that row's band, in px.
     pub offset: f32,
+    /// Height of the pill (the hosting row's own band height).
+    pub height: f32,
 }
 
 /// Maps an [`animations::SelectionAnimator`] offset (row-band pixels) onto the
@@ -652,15 +695,85 @@ pub fn selection_pill(selection_y: f32, rows: usize) -> Option<SelectionPill> {
     // past the last row still anchors to it (its offset carries the overshoot).
     let row = (selection_y / row_height).floor().clamp(0.0, last) as usize;
     let offset = (selection_y - animations::y_for_row(row)).clamp(0.0, row_height);
-    Some(SelectionPill { row, offset })
+    Some(SelectionPill {
+        row,
+        offset,
+        height: row_height,
+    })
 }
 
-/// Scrolls `list` to the selected row, once per selection change.
+/// [`selection_pill`] against the row bands the list actually painted.
 ///
-/// `scroll_to_item` asks GPUI to reveal that child on prepaint; doing it on
-/// every frame would snap the list back while the user is wheel-scrolling,
-/// so the last revealed index is remembered process-wide (the list is a
-/// singleton) and only a real selection move re-triggers it.
+/// `band_of(row)` returns that row's `(top, height)` in content-space px, which
+/// the shell reads from [`ScrollHandle::bounds_for_item`] (headers included in
+/// the child index). The grid position picks the hosting row and how far along
+/// its travel we are; the travel itself runs from the hosting row's painted top
+/// to the next row's painted top, so a section header between them is crossed
+/// in the same time the bare grid would spend on it and the 96 px calculator
+/// card is never assumed to be 40 px tall. A row whose geometry is missing (the
+/// first frame after the list changed) falls back to [`selection_pill`].
+pub fn selection_pill_in_bands(
+    selection_y: f32,
+    rows: usize,
+    band_of: impl Fn(usize) -> Option<(f32, f32)>,
+) -> Option<SelectionPill> {
+    let grid = selection_pill(selection_y, rows)?;
+    let Some((top, height)) = band_of(grid.row) else {
+        return Some(grid);
+    };
+    if !top.is_finite() || !height.is_finite() || height <= 0.0 {
+        return Some(grid);
+    }
+    if grid.row >= rows.saturating_sub(1) {
+        // The last row has nowhere to slide to: it hosts the pill at its top.
+        return Some(SelectionPill {
+            row: grid.row,
+            offset: 0.0,
+            height,
+        });
+    }
+    // How far along the *grid* between this row and the next the pill is
+    // (`0.0..1.0`), then that fraction applies to the real distance instead.
+    let row_height = Tokens::get().layout.row_height;
+    let frac = if row_height > 0.0 {
+        (selection_y - animations::y_for_row(grid.row)) / row_height
+    } else {
+        0.0
+    }
+    .clamp(0.0, 1.0);
+    let span = band_of(grid.row + 1)
+        .map(|(next_top, _)| next_top - top)
+        .filter(|span| *span > 0.0)
+        .unwrap_or(height);
+    Some(SelectionPill {
+        row: grid.row,
+        offset: frac * span,
+        height,
+    })
+}
+
+/// Whether the selected child sits outside the scroll viewport.
+///
+/// Split out as a pure predicate so the reveal rule is unit-testable without a
+/// window: all four arguments are content-space px (the scroll handle's child
+/// bounds and its viewport shifted by the current offset).
+fn band_out_of_view(
+    band_top: f32,
+    band_bottom: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+) -> bool {
+    band_top < viewport_top || band_bottom > viewport_bottom
+}
+
+/// Scrolls `list` so the selected row is inside the viewport.
+///
+/// This replaced a process-wide "last revealed selection" ordinal (F9): keyed
+/// on the selection *value*, it swallowed every later reveal of a selection it
+/// had already seen once, so wheel-scrolling away and then typing a query left
+/// the highlighted row off-screen. Asking the viewport instead is idempotent —
+/// a visible selection is left alone (the wheel is never fought) and an
+/// invisible one is always brought back.
 fn reveal_selection(
     scroll: Option<&ScrollHandle>,
     selection: usize,
@@ -670,11 +783,30 @@ fn reveal_selection(
     let Some(scroll) = scroll else {
         return;
     };
-    if row_index != selection || LAST_REVEALED_SELECTION.load(Ordering::Relaxed) == selection {
+    if row_index != selection {
         return;
     }
-    LAST_REVEALED_SELECTION.store(selection, Ordering::Relaxed);
-    scroll.scroll_to_item(child_index);
+    let offset = scroll.offset();
+    let viewport = scroll.bounds();
+    // `child_bounds` are content-space (offset-free), so shift the viewport by
+    // the current scroll offset before comparing (the same space `top_item`
+    // uses: `bounds.top() - offset.y`).
+    let viewport_top = f32::from(viewport.top() - offset.y);
+    let viewport_bottom = f32::from(viewport.bottom() - offset.y);
+    let Some(band) = scroll.bounds_for_item(child_index) else {
+        // Nothing painted yet (first frame of a new list): ask once, which for
+        // an already visible row is a no-op (`scroll_to_item` splices).
+        scroll.scroll_to_item(child_index);
+        return;
+    };
+    if band_out_of_view(
+        f32::from(band.top()),
+        f32::from(band.bottom()),
+        viewport_top,
+        viewport_bottom,
+    ) {
+        scroll.scroll_to_item(child_index);
+    }
 }
 
 /// Calm Archivo empty state: what missed, and the two ways forward.
@@ -942,29 +1074,39 @@ fn real_icon_slot(image: Arc<RenderImage>) -> Div {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowPaint {
     /// The row paints its own `accent_soft` selection fill. Off while the
-    /// sliding pill owns the highlight, so the two can never stack.
+    /// sliding pill owns the highlight, so the two can never stack — except for
+    /// the calculator card, which never hosts the pill and must keep its own
+    /// fill for the whole travel (F26).
     fill: bool,
     /// Top of the sliding pill inside this row's band, when the pill is
-    /// anchored here (see [`selection_pill`]).
+    /// anchored here (see [`selection_pill_in_bands`]).
     pill: Option<f32>,
+    /// Height of the pill when it is anchored here.
+    pill_height: f32,
     /// Reveal opacity (`animations::row_alpha`); `None` paints opaque.
     alpha: Option<f32>,
 }
 
 impl RowPaint {
-    /// The paint for `index` from the list-wide pill and fade clock.
+    /// The paint for `index` of `rows` from the list-wide pill and fade clock.
     fn for_row(
         index: usize,
+        rows: usize,
         selected: bool,
+        is_calc: bool,
         pill: Option<SelectionPill>,
         fade_ms: Option<u64>,
     ) -> Self {
+        let hosted = pill.filter(|pill| !is_calc && pill.row == index);
         Self {
-            fill: selected && pill.is_none(),
-            pill: pill
-                .filter(|pill| pill.row == index)
-                .map(|pill| pill.offset),
-            alpha: fade_ms.map(|elapsed| animations::row_alpha(index, elapsed, false, false)),
+            // The card paints its own surface and never takes the pill, so it
+            // keeps the selection wash while the pill is elsewhere: otherwise a
+            // slide out of (or across) the card left the list with no highlight
+            // at all for the whole travel.
+            fill: selected && (pill.is_none() || is_calc),
+            pill: hosted.map(|pill| pill.offset),
+            pill_height: hosted.map_or(0.0, |pill| pill.height),
+            alpha: fade_ms.map(|elapsed| animations::row_alpha(index, rows, elapsed, false, false)),
         }
     }
 }
@@ -982,11 +1124,20 @@ fn list_row(
     if row.tag == "Calculator" {
         // The card owns its own click in desktop mode (select, then copy the
         // answer through `desktop-activate`); a second row-level handler
-        // would dispatch twice. The card also paints its own selection, so it
-        // never takes the sliding pill — it only shares the reveal fade.
+        // would dispatch twice. It also never hosts the sliding pill: the card
+        // is 96 px tall and paints its own `palette.card` surface, so it keeps
+        // the list's selection wash instead (`RowPaint::fill`), re-painting it
+        // over that surface.
         let card = match desktop_state.as_ref() {
             Some(state) => ui_calc::calculator_card_clickable(row, selected, query, index, state),
             None => ui_calc::calculator_card(row, selected, query).id(("zug-row", index)),
+        };
+        // `accent_soft` is translucent and the card paints `palette.card`, so
+        // the wash has to land on top of the card surface (last style wins).
+        let card = if paint.fill {
+            card.bg(gpui_color(active_palette().accent_soft))
+        } else {
+            card
         };
         return match paint.alpha {
             Some(alpha) => card.opacity(alpha),
@@ -1006,15 +1157,28 @@ fn list_row(
 /// Absolutely positioned against its own row (`relative`), spanning the row's
 /// full width with the same `radii.card` pill as the settled fill, so the
 /// highlight looks identical before, during and after a slide.
-fn selection_pill_layer(offset: f32) -> Div {
+/// The sliding highlight, painted inside the row band that hosts it.
+///
+/// Absolutely positioned against its own row (`relative`), spanning the row's
+/// full width with the same `radii.card` pill as the settled fill, so the
+/// highlight looks identical before, during and after a slide. `height` comes
+/// from the hosting row's painted band, and `offset` may exceed it while the
+/// pill crosses the gap (a section header) below the row: the row does not clip,
+/// so the pill keeps travelling instead of snapping.
+fn selection_pill_layer(offset: f32, height: f32) -> Div {
     let palette = active_palette();
     let tokens = Tokens::get();
+    let height = if height > 0.0 {
+        height
+    } else {
+        tokens.layout.row_height
+    };
     div()
         .absolute()
         .top(px(offset))
         .left_0()
         .right_0()
-        .h(px(tokens.layout.row_height))
+        .h(px(height))
         .rounded(px(tokens.radii.card))
         .bg(gpui_color(palette.accent_soft))
 }
@@ -1047,7 +1211,9 @@ fn result_row(row: &Row, selected: bool, query: &str, paint: RowPaint) -> Div {
         .rounded(px(tokens.radii.card));
     if let Some(offset) = paint.pill {
         // First child, so the row's icon and text always paint above it.
-        row_div = row_div.relative().child(selection_pill_layer(offset));
+        row_div = row_div
+            .relative()
+            .child(selection_pill_layer(offset, paint.pill_height));
     }
     if paint.fill {
         // Soft translucent blue pill, no border: the highlight is the fill.
@@ -1613,7 +1779,8 @@ mod tests {
             selection_pill(animations::y_for_row(2), 6),
             Some(SelectionPill {
                 row: 2,
-                offset: 0.0
+                offset: 0.0,
+                height: row_height,
             })
         );
         // Mid-slide: still anchored in row 2, 17.5 px down its band.
@@ -1629,7 +1796,8 @@ mod tests {
             selection_pill(-4.0, 3),
             Some(SelectionPill {
                 row: 0,
-                offset: 0.0
+                offset: 0.0,
+                height: row_height,
             })
         );
         // No list (sub-view, empty list), no pill; non-finite never panics.
@@ -1639,8 +1807,106 @@ mod tests {
     }
 
     #[test]
+    fn the_pill_crosses_section_headers_and_the_96_px_card_on_real_bands() {
+        // Painted bands for a three-row list whose row 1 is the 96 px
+        // calculator card, with a 26 px section header above and between:
+        //
+        //   26 header | 0..40 row 0 | 40..136 card | 136..162 header | 162..202 row 2
+        let bands = [(26.0, 40.0), (66.0, 96.0), (188.0, 40.0)];
+        let band_of = |row: usize| bands.get(row).copied();
+
+        // Row 0 at its top: the pill starts at the row's painted top, not at
+        // the assumed grid origin (which would be y = 0).
+        let start = selection_pill_in_bands(animations::y_for_row(0), 3, band_of).expect("pill");
+        assert_eq!(start.row, 0);
+        assert!((start.offset - 0.0).abs() < 1e-3, "{}", start.offset);
+        assert!((start.height - 40.0).abs() < 1e-3);
+
+        // Halfway to the next row the pill is halfway down the *real* span
+        // (row 0's top -> the card's top), not the assumed 40 px band.
+        let mid = selection_pill_in_bands(
+            animations::y_for_row(0) + Tokens::get().layout.row_height / 2.0,
+            3,
+            band_of,
+        )
+        .expect("pill");
+        assert_eq!(mid.row, 0);
+        assert!((mid.offset - 20.0).abs() < 1e-3, "{}", mid.offset);
+
+        // Landing on the card: it hosts at its own top and reports its own
+        // 96 px height (the shell skips the pill there and lets the card keep
+        // its fill, but the geometry must not pretend it is 40 px).
+        let card = selection_pill_in_bands(animations::y_for_row(1), 3, band_of).expect("pill");
+        assert_eq!(card.row, 1);
+        assert!((card.offset - 0.0).abs() < 1e-3);
+        assert!((card.height - 96.0).abs() < 1e-3);
+
+        // Crossing the header after the card: the travel uses the painted
+        // distance (26 px gap + the row), so the last leg is not clamped to a
+        // 40 px band.
+        let crossing = selection_pill_in_bands(
+            animations::y_for_row(1) + Tokens::get().layout.row_height,
+            3,
+            band_of,
+        );
+        // Row 2 is the last row: it hosts at offset 0.
+        let crossing = crossing.expect("pill");
+        assert_eq!(crossing.row, 2);
+        assert!((crossing.offset - 0.0).abs() < 1e-3);
+
+        // The last row never overflows its own band.
+        let last = selection_pill_in_bands(animations::y_for_row(9), 3, band_of).expect("pill");
+        assert_eq!(last.row, 2);
+        assert!(last.offset.abs() < 1e-3, "{}", last.offset);
+
+        // No geometry (first frame): the bare grid is the fallback.
+        assert_eq!(
+            selection_pill_in_bands(animations::y_for_row(1) + 5.0, 3, |_| None),
+            selection_pill(animations::y_for_row(1) + 5.0, 3)
+        );
+        // A zero-height band is treated as missing geometry, never a divide
+        // by zero or a NaN offset.
+        let bad =
+            selection_pill_in_bands(40.0, 3, |row| (row == 0).then_some((0.0, 0.0))).expect("pill");
+        assert!(bad.offset.is_finite());
+    }
+
+    #[test]
+    fn a_poisoned_render_lock_still_hands_back_its_state() {
+        // F27: a panic while a shared lock was held used to leave the launcher
+        // panicking on every later frame. `render_lock` recovers the guard, so
+        // the shell keeps painting the last snapshot.
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(7_usize));
+        let poisoner = std::sync::Arc::clone(&shared);
+        let poisoned = std::thread::spawn(move || {
+            let _guard = poisoner.lock().expect("fresh lock");
+            panic!("poison the mutex");
+        });
+        assert!(poisoned.join().is_err(), "the helper thread panicked");
+        assert!(shared.lock().is_err(), "the mutex is poisoned");
+        let guard = render_lock(&shared);
+        assert_eq!(*guard, 7, "the stale snapshot is still readable");
+    }
+
+    #[test]
+    fn the_reveal_predicate_only_fires_for_a_row_outside_the_viewport() {
+        // Inside the viewport: nothing to do (the wheel is never fought).
+        assert!(!band_out_of_view(40.0, 80.0, 0.0, 240.0));
+        assert!(!band_out_of_view(0.0, 40.0, 0.0, 240.0), "flush at the top");
+        assert!(
+            !band_out_of_view(200.0, 240.0, 0.0, 240.0),
+            "flush at the bottom"
+        );
+        // Above or below the viewport: reveal.
+        assert!(band_out_of_view(0.0, 40.0, 120.0, 360.0));
+        assert!(band_out_of_view(400.0, 440.0, 0.0, 240.0));
+        // A spring overshoot can never make a visible row look invisible.
+        assert!(!band_out_of_view(120.0, 160.0, 100.0, 380.0));
+    }
+
+    #[test]
     fn rows_hand_the_highlight_to_the_pill_only_while_it_slides() {
-        let settled = RowPaint::for_row(0, true, None, None);
+        let settled = RowPaint::for_row(0, 4, true, false, None, None);
         assert!(settled.fill, "a settled selected row paints its own fill");
         assert_eq!(settled.pill, None);
         assert_eq!(settled.alpha, None);
@@ -1648,25 +1914,42 @@ mod tests {
         let pill = SelectionPill {
             row: 0,
             offset: 12.0,
+            height: 40.0,
         };
-        let sliding = RowPaint::for_row(0, true, Some(pill), None);
+        let sliding = RowPaint::for_row(0, 4, true, false, Some(pill), None);
         assert!(!sliding.fill, "the pill owns the highlight, not the row");
         assert_eq!(sliding.pill, Some(12.0));
+        assert!((sliding.pill_height - 40.0).abs() < 1e-3);
         // The row below the pill keeps no fill and no pill.
-        let other = RowPaint::for_row(1, false, Some(pill), None);
+        let other = RowPaint::for_row(1, 4, false, false, Some(pill), None);
         assert!(!other.fill);
         assert_eq!(other.pill, None);
 
+        // The calculator card never hosts the pill (96 px, paints its own
+        // surface), so it keeps the selection wash for the whole travel — that
+        // was the F26 bug: sliding off the card left no highlight anywhere.
+        let card = RowPaint::for_row(0, 4, true, true, Some(pill), None);
+        assert!(
+            card.fill && card.pill.is_none(),
+            "the card keeps its fill while the pill rides elsewhere"
+        );
+        let unselected_card = RowPaint::for_row(0, 4, false, true, Some(pill), None);
+        assert!(!unselected_card.fill);
+
         // The reveal stagger is per row (`row_alpha`), so row 0 leads.
         let fade = Some(u64::from(animations::list_fade_delay_ms()) + 20);
-        let first = RowPaint::for_row(0, false, None, fade).alpha.expect("fade");
-        let second = RowPaint::for_row(1, false, None, fade).alpha.expect("fade");
+        let first = RowPaint::for_row(0, 4, false, false, None, fade)
+            .alpha
+            .expect("fade");
+        let second = RowPaint::for_row(3, 4, false, false, None, fade)
+            .alpha
+            .expect("fade");
         assert!(
             first > second,
             "row 0 leads the stagger: {first} vs {second}"
         );
         // An unselected row still paints no selection fill on its own.
-        let unselected = RowPaint::for_row(0, false, None, None);
+        let unselected = RowPaint::for_row(0, 4, false, false, None, None);
         assert!(!unselected.fill);
     }
 
@@ -1725,8 +2008,18 @@ mod tests {
         // empty string for a row that has a tag at all.
         let row = test_row("glaze", "Application");
         assert_eq!(tag_label(&row.tag), "Application");
-        let _ = result_row(&row, true, "", RowPaint::for_row(0, true, None, None));
-        let _ = result_row(&row, false, "", RowPaint::for_row(0, false, None, None));
+        let _ = result_row(
+            &row,
+            true,
+            "",
+            RowPaint::for_row(0, 2, true, false, None, None),
+        );
+        let _ = result_row(
+            &row,
+            false,
+            "",
+            RowPaint::for_row(1, 2, false, false, None, None),
+        );
     }
 
     #[test]

@@ -6,11 +6,15 @@
 //! is already present returns [`InsertOutcome::Duplicate`] and writes
 //! nothing.
 //!
-//! Encrypted storage (CLIP-03) is per-store: [`ClipboardStore::set_encryption`]
-//! toggles DPAPI (dry-run test transform in tests/lab) on every blob
-//! written after the call. The `data` column then holds ciphertext; old
-//! rows stay readable because decryption is attempted only when the
-//! current mode expects ciphertext — mixed stores are out of scope.
+//! Encrypted storage (CLIP-03) is per blob: [`ClipboardStore::set_encryption`]
+//! toggles DPAPI (dry-run test transform in tests/lab) for every blob
+//! written **after** the call, and each encrypted blob is stamped with
+//! [`ENCRYPTED_PREFIX`]. Reads therefore decide per blob whether to
+//! decrypt, independent of the current toggle: turning encryption off
+//! still reads what was written while it was on, and turning it on still
+//! reads rows written while it was off. Rows written before the marker
+//! existed fall back to the old behaviour (decrypt only when the store
+//! currently expects ciphertext and the bytes really decrypt).
 //! Foreign keys are ON so [`ClipboardStore::prune_older_than`] cascades
 //! into `clipboard_formats`.
 
@@ -20,6 +24,11 @@ use crate::item::{build_item, content_hash, ClipboardItem, FormatBlob, FORMAT_UN
 use crate::kind::ItemKind;
 use crate::snippet_ai::SnippetDraft;
 use rusqlite::{params, Connection};
+
+/// Marker on every DPAPI-encrypted blob (CLIP-03). The marker sits
+/// outside the ciphertext, so a read knows per blob whether decryption
+/// applies without trusting the store's current `encrypt_blobs` toggle.
+const ENCRYPTED_PREFIX: &[u8] = b"ZUG-ENC\x01\x00";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS clipboard_items (
@@ -157,7 +166,12 @@ impl ClipboardStore {
         let mut stored: Vec<(&str, Vec<u8>)> = Vec::with_capacity(item.formats.len());
         for blob in &item.formats {
             let data = if self.encrypt_blobs {
-                protect_bytes(&blob.data)?
+                // Stamp first: the marker lives outside the ciphertext so
+                // the read path can tell per blob what it is looking at.
+                let mut stamped = Vec::with_capacity(ENCRYPTED_PREFIX.len() + blob.data.len());
+                stamped.extend_from_slice(ENCRYPTED_PREFIX);
+                stamped.extend_from_slice(&protect_bytes(&blob.data)?);
+                stamped
             } else {
                 blob.data.clone()
             };
@@ -466,14 +480,30 @@ impl ClipboardStore {
         let mut formats = Vec::new();
         for row in rows {
             let blob = row?;
-            let data = if self.encrypt_blobs {
-                unprotect_bytes(&blob.data)?
-            } else {
-                blob.data.clone()
-            };
+            let data = self.decode_blob(&blob.data)?;
             formats.push(FormatBlob::new(blob.format, data));
         }
         Ok(formats)
+    }
+
+    /// Reverses [`ClipboardStore::insert`]'s per-blob encoding.
+    ///
+    /// The marker decides, not the current `encrypt_blobs` toggle, so a
+    /// store that mixes encrypted and plaintext rows keeps reading both
+    /// after the setting is flipped either way. Legacy rows (written
+    /// before the marker existed) are decrypted only when the store
+    /// currently expects ciphertext *and* the bytes actually decrypt; a
+    /// plaintext row is returned untouched.
+    fn decode_blob(&self, data: &[u8]) -> Result<Vec<u8>, ClipError> {
+        if let Some(payload) = data.strip_prefix(ENCRYPTED_PREFIX) {
+            return unprotect_bytes(payload);
+        }
+        if self.encrypt_blobs {
+            if let Ok(plain) = unprotect_bytes(data) {
+                return Ok(plain);
+            }
+        }
+        Ok(data.to_vec())
     }
 }
 
@@ -571,6 +601,10 @@ mod tests {
         let plain_bytes = text_blob(plain).data;
         assert_ne!(raw, plain_bytes, "stored blob must be encrypted");
         assert!(
+            raw.starts_with(ENCRYPTED_PREFIX),
+            "encrypted blobs carry the per-blob marker"
+        );
+        assert!(
             !raw.windows(plain_bytes.len())
                 .any(|window| window == plain_bytes),
             "plaintext must not appear inside the encrypted blob"
@@ -578,9 +612,63 @@ mod tests {
         let raw_formats = store.formats_for(&item.id).expect("formats");
         assert_eq!(raw_formats[0].data, plain_bytes);
 
-        // Toggling encryption off does not decrypt what was written.
+        // Toggling encryption off keeps the marked blob readable: the
+        // marker decides per blob, so reads do not turn into ciphertext.
         store.set_encryption(false);
         assert!(!store.encryption_enabled());
+        let after_toggle = store.get(&item.id).expect("get after toggle");
+        assert_eq!(after_toggle.expect("present").preview(), plain);
+
+        if !prior_env {
+            std::env::remove_var("ZUG_DRY_RUN");
+        }
+    }
+
+    #[test]
+    fn per_blob_marker_decides_decryption_independent_of_the_toggle() {
+        let _env_guard = crate::test_env_lock();
+        let prior_env = std::env::var_os("ZUG_DRY_RUN").is_some();
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let mut store = ClipboardStore::in_memory().expect("store");
+
+        // One encrypted row, then one plaintext row in the same store.
+        store.set_encryption(true);
+        let secret = build_item(vec![text_blob("secret encrypted")], "A", 1_000).expect("item");
+        assert_eq!(store.insert(&secret), Ok(InsertOutcome::Inserted));
+        store.set_encryption(false);
+        let plain = build_item(vec![text_blob("plain text row")], "B", 2_000).expect("item");
+        assert_eq!(store.insert(&plain), Ok(InsertOutcome::Inserted));
+
+        // Whichever way the toggle points, both rows read back as text.
+        for encrypted in [true, false] {
+            store.set_encryption(encrypted);
+            let loaded_secret = store.get(&secret.id).expect("get").expect("present");
+            assert_eq!(
+                loaded_secret.preview(),
+                "secret encrypted",
+                "toggle={encrypted}"
+            );
+            let loaded_plain = store.get(&plain.id).expect("get").expect("present");
+            assert_eq!(
+                loaded_plain.preview(),
+                "plain text row",
+                "toggle={encrypted}"
+            );
+        }
+
+        // On disk only the encrypted row carries the marker.
+        let raw_for = |id: &str| -> Vec<u8> {
+            store
+                .conn
+                .query_row(
+                    "SELECT data FROM clipboard_formats WHERE item_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .expect("raw blob")
+        };
+        assert!(raw_for(&secret.id).starts_with(ENCRYPTED_PREFIX));
+        assert!(!raw_for(&plain.id).starts_with(ENCRYPTED_PREFIX));
 
         if !prior_env {
             std::env::remove_var("ZUG_DRY_RUN");

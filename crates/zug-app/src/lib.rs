@@ -910,6 +910,13 @@ impl LauncherView {
                 }
                 (true, None)
             }
+            // WIN-17: the switcher is its own view (not an `ActiveSubView`), so
+            // it mounts through `open_window_switcher` — the same entry point
+            // the root row uses.
+            ExecOutcome::OpenWindowSwitcher => {
+                self.open_window_switcher(&state);
+                (true, None)
+            }
             ExecOutcome::Quit => {
                 quit_requested.store(true, Ordering::Relaxed);
                 (false, None)
@@ -1225,6 +1232,9 @@ impl LauncherView {
         }
         self.action_selection = 0;
         self.pending_confirm = None;
+        // F25: a closed panel must not remember where it was scrolled to, or
+        // the next `Ctrl+K` opens on row 0 with the list still at the bottom.
+        ui_actions::reset_reveal();
     }
 
     /// Dispatches the selected root row exactly like `Enter`
@@ -1346,6 +1356,11 @@ impl LauncherView {
                 if let Some(desktop) = &mut self.desktop {
                     desktop.open_extension_view(*state);
                 }
+                cx.notify();
+            }
+            desktop_exec::ExecOutcome::OpenWindowSwitcher => {
+                crate::desktop_catalog::record_desktop_pick(&snapshot.query, &row.id);
+                self.open_window_switcher(state);
                 cx.notify();
             }
             desktop_exec::ExecOutcome::Quit => {
@@ -1899,6 +1914,7 @@ impl LauncherView {
                     desktop.open_extension_view(*state);
                 }
             }
+            ExecOutcome::OpenWindowSwitcher => self.open_window_switcher(state),
             ExecOutcome::Quit => quit_requested.store(true, Ordering::Relaxed),
             ExecOutcome::Failed(err) => {
                 self.show_desktop_toast(format!("Error: {err}"), hud::ToastKind::Failure);
@@ -2154,6 +2170,9 @@ impl LauncherView {
                     self.action_selection = 0;
                     self.action_query.clear();
                     self.action_submenu = None;
+                    // Opening starts the panel at row 0 of a list scrolled to
+                    // the top (F25), whichever way it was last left.
+                    ui_actions::reset_reveal();
                     cx.notify();
                 }
                 "desktop-subview-back" => {

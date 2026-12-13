@@ -59,6 +59,14 @@ pub const PRODUCTION_MUTEX_NAME: &str = r"Local\ZugLauncher";
 /// Pipe name for the production instance.
 pub const PRODUCTION_PIPE_NAME: &str = r"\\.\pipe\zug-instance";
 
+/// How long one `CallNamedPipeW` attempt may block before the retry loop takes
+/// over. Win32 treats `nTimeOut = 0` as *infinite*, so a pipe holder that
+/// never reads (a squatter, or a primary that died between `CreateNamedPipeW`
+/// and `ReadFile`) used to hang the second launch forever.
+pub const FORWARD_CALL_TIMEOUT_MS: u32 = 250;
+/// How many times [`forward_to_primary_named`] retries a busy/absent pipe.
+pub const FORWARD_ATTEMPTS: u32 = 20;
+
 /// Sanitizes a lab instance name into a name suffix (`Core_16` → `core-16`),
 /// capped at 48 chars so mutex/pipe names stay well under Win32 limits.
 /// The empty string means "production names" (no suffix).
@@ -570,6 +578,15 @@ pub fn decode_forwarded_args(message: &str) -> Result<Vec<String>, ForwardError>
 
 // ── argv forwarding over the named pipe ───────────────────────────────────
 
+/// Whether a forwarded-argv reply proves the primary accepted the arguments.
+///
+/// Only the exact `OK` frame counts: `ERR` is the primary rejecting a frame,
+/// and an empty (or foreign) reply means something other than our primary
+/// answered, so the caller must not treat the launch as delivered.
+pub fn forward_reply_is_ok(reply: &[u8]) -> bool {
+    reply == b"OK"
+}
+
 /// Forwards this process's `args` to the primary instance on [`pipe_name`].
 /// `Ok(ForwardOutcome::Primary)` means "no server: you are the primary".
 pub fn forward_to_primary(args: &[String]) -> Result<ForwardOutcome, ForwardError> {
@@ -595,10 +612,11 @@ pub fn forward_to_primary_named(
         // The primary may still be starting (it creates the pipe after its
         // mutex), so busy/not-found is retried briefly; a pipe that never
         // appears means there is no primary.
-        for _ in 0..20 {
+        for _ in 0..FORWARD_ATTEMPTS {
             let mut read = 0_u32;
             // SAFETY: `wide`, `message` and `reply` are alive for the call;
-            // `read` is valid output storage.
+            // `read` is valid output storage. The timeout is finite on
+            // purpose: `0` means "wait forever" to Win32.
             let ok = unsafe {
                 CallNamedPipeW(
                     PCWSTR(wide.as_ptr()),
@@ -607,15 +625,29 @@ pub fn forward_to_primary_named(
                     Some(reply.as_mut_ptr().cast::<std::ffi::c_void>()),
                     reply.len() as u32,
                     &mut read,
-                    0,
+                    FORWARD_CALL_TIMEOUT_MS,
                 )
                 .as_bool()
             };
             if ok {
-                return Ok(ForwardOutcome::Forwarded);
+                let answered = (read as usize).min(reply.len());
+                let answer = &reply[..answered];
+                // The primary replies `OK` for a frame it accepted and `ERR`
+                // for one it rejected. Anything else came from something that
+                // is not our primary, so this launch must not report success
+                // and vanish.
+                if forward_reply_is_ok(answer) {
+                    return Ok(ForwardOutcome::Forwarded);
+                }
+                return Err(ForwardError::InvalidMessage(format!(
+                    "unexpected reply {:?} on {pipe} (a foreign process may own the pipe)",
+                    String::from_utf8_lossy(answer)
+                )));
             }
             last_code = unsafe { GetLastError().0 };
-            if !matches!(last_code, 2 | 3 | 231) {
+            // 2/3 = not found, 121 = semaphore timeout, 231 = pipe busy,
+            // 1460 = timeout: all "try again" while the primary comes up.
+            if !matches!(last_code, 2 | 3 | 121 | 231 | 1460) {
                 return Err(ForwardError::Pipe {
                     code: last_code,
                     context: format!("CallNamedPipeW on {pipe}"),
@@ -652,7 +684,9 @@ where
         use windows::core::PCWSTR;
         use windows::Win32::{
             Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-            Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES},
+            Storage::FileSystem::{
+                ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
+            },
             System::Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
                 PIPE_TYPE_MESSAGE, PIPE_WAIT,
@@ -663,10 +697,15 @@ where
         // SAFETY: `wide` is terminated and alive for the call. `0x3` is
         // PIPE_ACCESS_DUPLEX (same literal `zug-lab` uses); message mode so
         // one CallNamedPipeW is exactly one forwarded argv frame.
+        //
+        // `FILE_FLAG_FIRST_PIPE_INSTANCE` makes creation fail when the name is
+        // already taken, so a same-session squatter that created
+        // `\\.\pipe\zug-instance` first cannot be mistaken for (or fed the
+        // argv of) the real primary: this side fails fast instead.
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(0x3),
+                FILE_FLAGS_AND_ATTRIBUTES(0x3) | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                 1,
                 65_536,
@@ -882,6 +921,17 @@ mod tests {
             assert!(
                 decode_forwarded_args(bad).is_err(),
                 "frame {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn forward_reply_must_be_the_ok_frame() {
+        assert!(forward_reply_is_ok(b"OK"));
+        for reply in [b"".as_slice(), b"ERR", b"ok", b"OK\n", b"HTTP/1.1 200 OK"] {
+            assert!(
+                !forward_reply_is_ok(reply),
+                "reply {reply:?} must not count as a delivered launch"
             );
         }
     }

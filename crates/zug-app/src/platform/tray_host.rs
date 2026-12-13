@@ -90,10 +90,50 @@ pub fn tooltip_for(chord: &str, paused: bool) -> String {
     clamp_chars(&text, TRAY_TOOLTIP_MAX_CHARS)
 }
 
-/// Truncates `text` to at most `max` chars on a char boundary (never splits a
-/// character, never panics).
-pub fn clamp_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
+/// Truncates `text` so its **UTF-16** encoding fits in `max_units` code units
+/// (never splits a surrogate pair, never panics).
+///
+/// Win32 sizes these tray fields in `WCHAR`s, not in Rust `char`s: counting
+/// `chars` let 127 non-BMP characters encode to 254 units and overran `szTip`
+/// (`szInfoTitle`/`szInfo` the same way), which also left no room for the
+/// terminating NUL — `Shell_NotifyIconW` then read past the field. The `max`
+/// arguments below are already "units that fit next to the NUL".
+pub fn clamp_chars(text: &str, max_units: usize) -> String {
+    clamp_utf16_units(text, max_units)
+}
+
+/// [`clamp_chars`] by its real meaning: truncate to `max_units` UTF-16 units.
+pub fn clamp_utf16_units(text: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let width = ch.len_utf16();
+        if used + width > max_units {
+            break;
+        }
+        used += width;
+        out.push(ch);
+    }
+    out
+}
+
+/// Copies `text` into a fixed `WCHAR` field, clamped by UTF-16 units so the
+/// last unit always stays NUL and a surrogate pair is never split.
+#[cfg(windows)]
+fn write_wide_field(field: &mut [u16], text: &str, max_units: usize) {
+    if field.is_empty() {
+        return;
+    }
+    let capacity = max_units.min(field.len() - 1);
+    let mut written = 0usize;
+    for unit in clamp_utf16_units(text, capacity).encode_utf16() {
+        if written >= capacity {
+            break;
+        }
+        field[written] = unit;
+        written += 1;
+    }
+    field[written] = 0;
 }
 
 /// Icon uid inside the helper window (one icon per host).
@@ -631,8 +671,13 @@ fn send_tray_action(action: TrayAction) {
 
 /// Creates the tray `HICON` from the 32x32 PNG in `zug.ico`, falling back
 /// to the stock application icon.
+///
+/// Returns the handle and whether this process **owns** it. The stock
+/// `LoadIconW(None, IDI_APPLICATION)` handle is shared by the system and must
+/// never be passed to `DestroyIcon`; only `CreateIconFromResourceEx` produces
+/// a handle the tray thread may destroy.
 #[cfg(windows)]
-fn create_hicon_windows() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+fn create_hicon_windows() -> (windows::Win32::UI::WindowsAndMessaging::HICON, bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateIconFromResourceEx, LoadIconW, IDI_APPLICATION, LR_DEFAULTCOLOR,
     };
@@ -651,12 +696,16 @@ fn create_hicon_windows() -> windows::Win32::UI::WindowsAndMessaging::HICON {
         };
         if let Ok(hicon) = created {
             if !hicon.0.is_null() {
-                return hicon;
+                return (hicon, true);
             }
         }
     }
-    // SAFETY: `None`/`IDI_APPLICATION` needs no live storage.
-    unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() }
+    // SAFETY: `None`/`IDI_APPLICATION` needs no live storage. The returned
+    // handle is shared, hence `owned = false`.
+    (
+        unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        false,
+    )
 }
 
 #[cfg(windows)]
@@ -678,13 +727,7 @@ fn add_tray_icon_windows(
         hIcon: hicon,
         ..Default::default()
     };
-    let tip: Vec<u16> = clamp_chars(tooltip, TRAY_TOOLTIP_MAX_CHARS)
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    for (index, unit) in tip.iter().copied().take(data.szTip.len()).enumerate() {
-        data.szTip[index] = unit;
-    }
+    write_wide_field(&mut data.szTip, tooltip, TRAY_TOOLTIP_MAX_CHARS);
     // SAFETY: `data` is valid out-storage and outlives the call; the
     // handle is validated by Win32.
     let added = unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_ADD, &data as *const _) }
@@ -714,13 +757,7 @@ fn update_tray_tooltip_windows(hwnd: windows::Win32::Foundation::HWND, tooltip: 
         uFlags: NIF_TIP | NIF_SHOWTIP,
         ..Default::default()
     };
-    let tip: Vec<u16> = clamp_chars(tooltip, TRAY_TOOLTIP_MAX_CHARS)
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    for (index, unit) in tip.iter().copied().take(data.szTip.len()).enumerate() {
-        data.szTip[index] = unit;
-    }
+    write_wide_field(&mut data.szTip, tooltip, TRAY_TOOLTIP_MAX_CHARS);
     // SAFETY: `data` outlives the call; the handle is validated by Win32.
     unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_MODIFY, &data as *const _) }.as_bool()
 }
@@ -737,25 +774,8 @@ fn show_balloon_windows(hwnd: windows::Win32::Foundation::HWND, title: &str, bod
         dwInfoFlags: NIIF_INFO,
         ..Default::default()
     };
-    let title: Vec<u16> = clamp_chars(title, BALLOON_TITLE_MAX_CHARS)
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    for (index, unit) in title
-        .iter()
-        .copied()
-        .take(data.szInfoTitle.len())
-        .enumerate()
-    {
-        data.szInfoTitle[index] = unit;
-    }
-    let body: Vec<u16> = clamp_chars(body, BALLOON_BODY_MAX_CHARS)
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    for (index, unit) in body.iter().copied().take(data.szInfo.len()).enumerate() {
-        data.szInfo[index] = unit;
-    }
+    write_wide_field(&mut data.szInfoTitle, title, BALLOON_TITLE_MAX_CHARS);
+    write_wide_field(&mut data.szInfo, body, BALLOON_BODY_MAX_CHARS);
     // SAFETY: `data` outlives the call; the handle is validated by Win32.
     unsafe { windows::Win32::UI::Shell::Shell_NotifyIconW(NIM_MODIFY, &data as *const _) }.as_bool()
 }
@@ -1053,7 +1073,7 @@ fn tray_thread_main(
         return;
     }
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let hicon = create_hicon_windows();
+    let (hicon, hicon_owned) = create_hicon_windows();
     TRAY_THREAD_STATE.with(|cell| {
         *cell.borrow_mut() = Some(TrayThreadState {
             sender,
@@ -1093,7 +1113,9 @@ fn tray_thread_main(
             TRAY_THREAD_STATE.with(|cell| {
                 *cell.borrow_mut() = None;
             });
-            if !hicon.0.is_null() {
+            // Only a handle this process created may be destroyed: the stock
+            // `IDI_APPLICATION` icon is shared with every other process.
+            if hicon_owned && !hicon.0.is_null() {
                 let _ = unsafe { DestroyIcon(hicon) };
             }
             let _ = ready.send(0);
@@ -1130,8 +1152,10 @@ fn tray_thread_main(
     }
     let _ = remove_tray_icon_windows(hwnd);
     TRAY_ICON_ADDED.with(|cell| cell.set(false));
-    if !hicon.0.is_null() {
-        // SAFETY: created once above; destroyed exactly once here.
+    if hicon_owned && !hicon.0.is_null() {
+        // SAFETY: `hicon_owned` is true only for a handle from
+        // `CreateIconFromResourceEx`; it is destroyed exactly once, here. The
+        // `LoadIconW` fallback is a shared system icon and is left alone.
         let _ = unsafe { DestroyIcon(hicon) };
     }
     TRAY_THREAD_STATE.with(|cell| {
@@ -1235,6 +1259,45 @@ mod tests {
         assert_eq!(clamp_chars("abcdef", 3), "abc");
         // Char-boundary safe (a multi-byte char is never split).
         assert_eq!(clamp_chars("aé€𝄞", 3), "aé€");
+    }
+
+    /// Win32 sizes the tray fields in UTF-16 units, so the clamp does too: a
+    /// non-BMP character costs two units and a surrogate pair is never split.
+    #[test]
+    fn clamps_by_utf16_units_not_chars() {
+        // `😀` is two code units: it cannot fit in a one-unit budget.
+        assert_eq!(clamp_utf16_units("😀", 1), "");
+        assert_eq!(clamp_utf16_units("a😀", 2), "a");
+        assert_eq!(clamp_utf16_units("a😀", 3), "a😀");
+        assert_eq!(clamp_utf16_units("é😀", 3), "é😀");
+        // 200 astral characters are 400 units, so only 63 whole ones fit 127.
+        let astral = "😀".repeat(200);
+        let clamped = clamp_chars(&astral, TRAY_TOOLTIP_MAX_CHARS);
+        assert!(clamped.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS);
+        assert_eq!(clamped.chars().count(), 63);
+        // A tooltip built from astral text never overruns `szTip`.
+        let tooltip = tooltip_for(&astral, true);
+        assert!(tooltip.encode_utf16().count() <= TRAY_TOOLTIP_MAX_CHARS);
+    }
+
+    /// A fixed `WCHAR` field always ends in NUL and never holds half a pair.
+    #[cfg(windows)]
+    #[test]
+    fn wide_fields_stay_nul_terminated() {
+        let mut field = [0xFFFF_u16; 8];
+        write_wide_field(&mut field, "ab😀", 7);
+        assert_eq!(&field[..5], &[b'a' as u16, b'b' as u16, 0xD83D, 0xDE00, 0]);
+        assert_eq!(field[5], 0xFFFF, "untouched tail keeps its value");
+
+        // A full budget still leaves the last unit for the NUL.
+        let mut full = [0xFFFF_u16; 4];
+        write_wide_field(&mut full, "abcdef", 4);
+        assert_eq!(full, [b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+
+        // An empty text clears the field.
+        let mut empty = [b'x' as u16; 4];
+        write_wide_field(&mut empty, "", 4);
+        assert_eq!(empty, [0, b'x' as u16, b'x' as u16, b'x' as u16]);
     }
 
     #[test]

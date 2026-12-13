@@ -840,67 +840,277 @@ fn replace_windows(
     Ok(())
 }
 
-/// Puts `body` on the clipboard as `CF_UNICODETEXT` (paste path).
+/// One saved clipboard format: the Win32 format id plus its bytes.
+///
+/// Clipboard formats are kept as raw bytes so `CF_UNICODETEXT`, `CF_DIB`,
+/// `CF_HDROP` and registered formats (`HTML Format`, …) all round-trip
+/// without decoding them here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardFormatData {
+    /// Win32 clipboard format id (`CF_UNICODETEXT` is 13).
+    pub format: u32,
+    /// Format payload as stored by the OS.
+    pub data: Vec<u8>,
+}
+
+/// Everything the clipboard held before a long paste was written.
+pub type ClipboardSnapshot = Vec<ClipboardFormatData>;
+
+/// How long the pasted snippet text stays on the clipboard while the
+/// target app reads it (matches `zug-clip`'s paste restore window).
+const CLIPBOARD_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The slice of the clipboard the long-body paste path needs, so the
+/// save/write/restore ordering is unit-testable without touching the
+/// real (user-owned) clipboard.
+pub trait ClipboardBackend {
+    /// Everything currently on the clipboard, or `None` when it is empty
+    /// or cannot be read.
+    fn snapshot(&mut self) -> Option<ClipboardSnapshot>;
+    /// Replaces the clipboard with `body` as `CF_UNICODETEXT`.
+    fn write_text(&mut self, body: &str) -> Result<(), HookError>;
+    /// Puts a previous snapshot back.
+    fn restore(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), HookError>;
+}
+
+/// Puts `body` on the clipboard and returns the snapshot to restore.
+///
+/// The snapshot is taken **before** `EmptyClipboard`, and a failed write
+/// puts it straight back, so a long snippet expansion can never swallow
+/// what the user had copied. The caller restores the snapshot once the
+/// paste chord has been delivered.
+pub fn paste_with_restore(
+    clipboard: &mut dyn ClipboardBackend,
+    body: &str,
+) -> Result<Option<ClipboardSnapshot>, HookError> {
+    let previous = clipboard.snapshot();
+    if let Err(err) = clipboard.write_text(body) {
+        if let Some(previous) = &previous {
+            let _ = clipboard.restore(previous);
+        }
+        return Err(err);
+    }
+    Ok(previous)
+}
+
+/// Puts `body` on the clipboard as `CF_UNICODETEXT`, keeping whatever was
+/// there before so a deferred restore can put it back after the paste.
 #[cfg(windows)]
 fn paste_via_clipboard(body: &str) -> Result<(), HookError> {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE};
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    const CF_UNICODETEXT: u32 = 13;
-    let wide: Vec<u16> = body.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: GMEM_MOVEABLE handle; the OS owns it after a
-    // successful SetClipboardData, freed here only on failure.
-    let handle = unsafe {
-        match GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            Ok(handle) => handle,
-            Err(_) => {
-                return Err(HookError::Win32 {
-                    api: "GlobalAlloc".to_owned(),
-                    win32_code: windows::Win32::Foundation::GetLastError().0,
-                })
+    let mut clipboard = WindowsClipboard;
+    let previous = paste_with_restore(&mut clipboard, body)?;
+    if let Some(previous) = previous {
+        // The caller injects Ctrl+V immediately after this returns, so the
+        // restore waits offline (the hook thread must never sleep): 500 ms
+        // is enough for the target app to drain the clipboard.
+        std::thread::spawn(move || {
+            std::thread::sleep(CLIPBOARD_RESTORE_DELAY);
+            let mut clipboard = WindowsClipboard;
+            let _ = clipboard.restore(&previous);
+        });
+    }
+    Ok(())
+}
+
+/// Real Windows clipboard: enumerates formats for the snapshot and writes
+/// them back byte-for-byte on restore.
+#[cfg(windows)]
+struct WindowsClipboard;
+
+#[cfg(windows)]
+impl ClipboardBackend for WindowsClipboard {
+    fn snapshot(&mut self) -> Option<ClipboardSnapshot> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EnumClipboardFormats, GetClipboardData,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        if !open_clipboard_retrying() {
+            return None;
+        }
+        let mut snapshot = ClipboardSnapshot::new();
+        let mut format = 0u32;
+        loop {
+            // SAFETY: 0 asks for the first format; each later call passes
+            // the previous id. 0 means "no more formats".
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
             }
+            // SAFETY: `format` came from the enumeration; the handle is
+            // owned by the clipboard for as long as it stays open.
+            let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+                continue;
+            };
+            if handle.is_invalid() {
+                continue;
+            }
+            let block = HGLOBAL(handle.0);
+            // SAFETY: read-only size query on a clipboard HGLOBAL.
+            let size = unsafe { GlobalSize(block) };
+            if size == 0 {
+                // GDI-handle formats (CF_BITMAP, …) are not HGLOBALs.
+                continue;
+            }
+            // SAFETY: the clipboard block stays locked by us until the
+            // GlobalUnlock below; `size` bounds the copy.
+            let ptr = unsafe { GlobalLock(block) };
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: `ptr` addresses `size` readable bytes in that block.
+            let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, size) }.to_vec();
+            // SAFETY: balances the GlobalLock above on the same block.
+            unsafe {
+                let _ = GlobalUnlock(block);
+            }
+            snapshot.push(ClipboardFormatData { format, data });
+        }
+        // SAFETY: balances the successful OpenClipboard in
+        // `open_clipboard_retrying`.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        // An empty clipboard has nothing to restore.
+        if snapshot.is_empty() {
+            None
+        } else {
+            Some(snapshot)
+        }
+    }
+
+    fn write_text(&mut self, body: &str) -> Result<(), HookError> {
+        const CF_UNICODETEXT: u32 = 13;
+        let bytes: Vec<u8> = body
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        write_clipboard_formats(&[(CF_UNICODETEXT, bytes)])
+    }
+
+    fn restore(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), HookError> {
+        let formats: Vec<(u32, Vec<u8>)> = snapshot
+            .iter()
+            .map(|saved| (saved.format, saved.data.clone()))
+            .collect();
+        write_clipboard_formats(&formats)
+    }
+}
+
+/// Opens the clipboard, retrying briefly: another app (or the shell) can
+/// hold it for a few milliseconds after a copy.
+#[cfg(windows)]
+fn open_clipboard_retrying() -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..5 {
+        // SAFETY: NULL owner inserts this thread into the clipboard owner
+        // chain atomically; no handle is dereferenced.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+    false
+}
+
+/// Replaces the whole clipboard with `formats` (each id + payload).
+#[cfg(windows)]
+fn write_clipboard_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), HookError> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard};
+
+    if !open_clipboard_retrying() {
+        return Err(HookError::Win32 {
+            api: "OpenClipboard".to_owned(),
+            win32_code: unsafe { windows::Win32::Foundation::GetLastError() }.0,
+        });
+    }
+    // SAFETY: the clipboard is open and owned by this thread.
+    if unsafe { EmptyClipboard() }.is_err() {
+        let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+        // SAFETY: balances the successful OpenClipboard above.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        return Err(HookError::Win32 {
+            api: "EmptyClipboard".to_owned(),
+            win32_code: code,
+        });
+    }
+    let mut placed = 0usize;
+    let mut last_error = None;
+    for (format, data) in formats {
+        match set_clipboard_bytes(*format, data) {
+            Ok(()) => placed += 1,
+            Err(err) => last_error = Some(err),
+        }
+    }
+    // SAFETY: balances the successful OpenClipboard above.
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    if placed > 0 || formats.is_empty() {
+        Ok(())
+    } else {
+        Err(last_error.unwrap_or(HookError::Win32 {
+            api: "SetClipboardData".to_owned(),
+            win32_code: 0,
+        }))
+    }
+}
+
+/// Places one format's bytes on the already-open clipboard.
+#[cfg(windows)]
+fn set_clipboard_bytes(format: u32, data: &[u8]) -> Result<(), HookError> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    // SAFETY: GMEM_MOVEABLE block; the OS owns it after a successful
+    // SetClipboardData, so it is freed here only on failure.
+    let handle = match unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len().max(1)) } {
+        Ok(handle) => handle,
+        Err(_) => {
+            return Err(HookError::Win32 {
+                api: "GlobalAlloc".to_owned(),
+                win32_code: unsafe { windows::Win32::Foundation::GetLastError() }.0,
+            })
         }
     };
-    // SAFETY: handle is valid, wide.len()*2 bytes were allocated.
+    // SAFETY: `handle` is the block just allocated; GlobalLock returns
+    // writable storage for its whole size.
     let ptr = unsafe { GlobalLock(handle) };
     if ptr.is_null() {
         let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
-        let _ = unsafe { GlobalFree(Some(handle)) };
+        // SAFETY: the block was never handed to the clipboard.
+        unsafe {
+            let _ = GlobalFree(Some(handle));
+        }
         return Err(HookError::Win32 {
             api: "GlobalLock".to_owned(),
             win32_code: code,
         });
     }
-    // SAFETY: ptr points at wide.len()*2 writable bytes.
+    // SAFETY: `ptr` addresses `data.len()` writable bytes in that block;
+    // `data` is a valid source of the same length.
     unsafe {
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
         let _ = GlobalUnlock(handle);
     }
-    // SAFETY: GetForegroundWindow returns an OS-owned HWND.
-    let hwnd = unsafe { GetForegroundWindow() };
-    // SAFETY: documented clipboard sequence; the handle is freed
-    // only when SetClipboardData fails.
-    unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
+    // SAFETY: the clipboard is open; on success it owns `handle`.
+    if unsafe { SetClipboardData(format, Some(HANDLE(handle.0))) }.is_err() {
+        let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+        // SAFETY: the set failed, so the block is still ours.
+        unsafe {
             let _ = GlobalFree(Some(handle));
-            return Err(HookError::Win32 {
-                api: "OpenClipboard".to_owned(),
-                win32_code: windows::Win32::Foundation::GetLastError().0,
-            });
         }
-        let _ = EmptyClipboard();
-        let set = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(handle.0)));
-        let _ = CloseClipboard();
-        if set.is_err() {
-            let _ = GlobalFree(Some(handle));
-            return Err(HookError::Win32 {
-                api: "SetClipboardData".to_owned(),
-                win32_code: windows::Win32::Foundation::GetLastError().0,
-            });
-        }
+        return Err(HookError::Win32 {
+            api: "SetClipboardData".to_owned(),
+            win32_code: code,
+        });
     }
     Ok(())
 }
@@ -1002,6 +1212,43 @@ mod tests {
 
     static LAB_SWITCH: Mutex<()> = Mutex::new(());
 
+    /// Recording clipboard so the save/write/restore ordering is provable
+    /// without touching the real (user-owned) clipboard.
+    struct FakeClipboard {
+        saved: ClipboardSnapshot,
+        events: Vec<String>,
+        fail_write: bool,
+    }
+
+    impl ClipboardBackend for FakeClipboard {
+        fn snapshot(&mut self) -> Option<ClipboardSnapshot> {
+            self.events.push("snapshot".to_owned());
+            // Same contract as the Windows backend: an empty clipboard has
+            // nothing to restore and reports `None`.
+            if self.saved.is_empty() {
+                None
+            } else {
+                Some(self.saved.clone())
+            }
+        }
+
+        fn write_text(&mut self, body: &str) -> Result<(), HookError> {
+            self.events.push(format!("write:{body}"));
+            if self.fail_write {
+                return Err(HookError::Win32 {
+                    api: "SetClipboardData".to_owned(),
+                    win32_code: 5,
+                });
+            }
+            Ok(())
+        }
+
+        fn restore(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), HookError> {
+            self.events.push(format!("restore:{}", snapshot.len()));
+            Ok(())
+        }
+    }
+
     #[test]
     fn lab_or_dry_run_never_installs_a_hook() {
         let _guard = LAB_SWITCH.lock().expect("lab switch lock");
@@ -1093,6 +1340,70 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].keyword, "br");
         assert!(drain_expansions().is_empty());
+    }
+
+    #[test]
+    fn long_paste_saves_and_restores_the_previous_clipboard() {
+        let saved = vec![ClipboardFormatData {
+            format: 13,
+            data: b"what the user had copied".to_vec(),
+        }];
+        let mut clipboard = FakeClipboard {
+            saved: saved.clone(),
+            events: Vec::new(),
+            fail_write: false,
+        };
+        let previous = paste_with_restore(&mut clipboard, "a very long snippet body")
+            .expect("paste")
+            .expect("snapshot taken before the write");
+        assert_eq!(previous, saved, "the previous clipboard is kept verbatim");
+        assert_eq!(
+            clipboard.events,
+            vec![
+                "snapshot".to_owned(),
+                "write:a very long snippet body".to_owned()
+            ]
+        );
+        // The deferred restore runs after the paste chord was injected.
+        clipboard.restore(&previous).expect("restore");
+        assert_eq!(
+            clipboard.events.last().map(String::as_str),
+            Some("restore:1")
+        );
+    }
+
+    #[test]
+    fn failed_clipboard_write_puts_the_snapshot_back() {
+        let saved = vec![ClipboardFormatData {
+            format: 13,
+            data: b"keep me".to_vec(),
+        }];
+        let mut clipboard = FakeClipboard {
+            saved,
+            events: Vec::new(),
+            fail_write: true,
+        };
+        assert!(paste_with_restore(&mut clipboard, "long body").is_err());
+        assert_eq!(
+            clipboard.events,
+            vec!["snapshot", "write:long body", "restore:1"]
+        );
+    }
+
+    #[test]
+    fn empty_clipboard_snapshot_schedules_no_restore() {
+        let mut clipboard = FakeClipboard {
+            saved: Vec::new(),
+            events: Vec::new(),
+            fail_write: false,
+        };
+        let previous = paste_with_restore(&mut clipboard, "long body").expect("paste");
+        assert_eq!(previous, None, "nothing to restore for an empty clipboard");
+        assert_eq!(
+            clipboard.events,
+            vec!["snapshot", "write:long body"],
+            "no restore is scheduled when there was no previous content"
+        );
     }
 
     #[test]

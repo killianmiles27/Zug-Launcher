@@ -65,6 +65,30 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    // ── Settings chrome ──
+    //
+    // The Settings window is the one surface with geometry the shared
+    // `[layout]` table does not describe (a fixed rail, a page H1, a lead
+    // ceiling, its own pane inset). Every `[layout]`/`[type]` key is mirrored
+    // field-for-field by `zug-config::theme` (`deny_unknown_fields`, plus a
+    // "Zug Night tokens must be verbatim design-tokens.toml" test), so a new
+    // key is a two-crate change. Until the schema grows, these live here — in
+    // the design crate, next to the token file — so no view hard-codes a
+    // pixel value (AGENTS.md §8) and promoting one later is a rename.
+
+    /// Settings rail (sidebar) width: 208 px, 26 steps of 8 px.
+    pub const SETTINGS_RAIL_WIDTH: f32 = 208.0;
+    /// Settings page H1 size, 22 px.
+    pub const SETTINGS_HEADING_SIZE: f32 = 22.0;
+    /// Settings page lead paragraph ceiling, 560 px.
+    pub const SETTINGS_LEAD_MAX_WIDTH: f32 = 560.0;
+    /// Settings pane inner padding: 20 px, one 24 px step less a 4 px step.
+    pub const SETTINGS_PANE_PADDING_X: f32 = 20.0;
+    /// Settings pane bottom inset: 32 px, so the footer never slices a card.
+    pub const SETTINGS_PANE_BOTTOM_INSET: f32 = 32.0;
+    /// Inset of a toggle knob inside its 36 × 20 track: (20 − 16) / 2 px.
+    pub const SETTINGS_TOGGLE_INSET: f32 = 2.0;
+
     /// Parses the token file embedded in this crate.
     pub fn load() -> Result<Self, TokenError> {
         Self::parse(crate::DESIGN_TOKENS_TOML)
@@ -398,6 +422,25 @@ pub struct ResolvedPalette {
     pub warning: Rgba,
     /// Footer bar background (usually the rail colour).
     pub footer_bg: Rgba,
+}
+
+impl ResolvedPalette {
+    /// The ink for text, icons and knobs drawn on the **solid accent button**
+    /// fill ([`Self::accent_btn`]).
+    ///
+    /// Crisp Ice puts white on its royal-blue button, which is what
+    /// [`Self::accent_ink`] already is. Midnight Blue's `accent_ink` is a deep
+    /// navy meant for the *luminous* [`Self::accent`]: on the cobalt
+    /// `accent_btn` fill (#2563EB) it measures 3.68:1, below the 4.5:1 text
+    /// floor. The dark theme therefore paints its primary button ink, which
+    /// clears AA on the same fill (4.72:1) — see the `accent_btn` pairs in
+    /// `mod contrast`.
+    pub fn accent_btn_ink(self) -> Rgba {
+        match self.mode {
+            ThemeMode::Light => self.accent_ink,
+            ThemeMode::Dark => self.ink,
+        }
+    }
 }
 
 /// Process-wide active theme. Views render dark (Zug Midnight Blue) until a
@@ -966,6 +1009,15 @@ mod contrast {
             (p.accent, "accent", p.card, "card"),
             (p.accent_ink, "accent_ink", p.accent, "accent"),
             (p.accent_ink, "accent_ink", p.accent_hover, "accent_hover"),
+            // Primary buttons and toggle tracks paint text/icons on the solid
+            // `accent_btn` fill; that pairing was unchecked until the audit
+            // found the dark theme at 3.68:1 (`accent_ink` on #2563EB).
+            (
+                p.accent_btn_ink(),
+                "accent_btn_ink",
+                p.accent_btn,
+                "accent_btn",
+            ),
             (p.tag_text, "tag_text", opaque(p.tag_bg, p.card), "tag_bg"),
             (p.danger, "danger", p.bg, "bg"),
             (p.success, "success", p.bg, "bg"),
@@ -977,6 +1029,12 @@ mod contrast {
             (p.accent, "accent", p.bg, "bg"),
             (p.accent, "accent", p.card, "card"),
             (p.accent_focus, "accent_focus", p.bg, "bg"),
+            (
+                p.accent_btn_ink(),
+                "accent_btn_ink",
+                p.accent_btn,
+                "accent_btn",
+            ),
             (p.danger, "danger", p.bg, "bg"),
             (p.success, "success", p.bg, "bg"),
             (p.warning, "warning", p.bg, "bg"),
@@ -989,8 +1047,21 @@ mod contrast {
     }
 
     /// Both Zug Midnight Blue and Zug Crisp Ice clear every WCAG AA floor with zero known gaps.
-    fn known_gaps(_p: ResolvedPalette) -> Vec<(Pair, f32)> {
-        Vec::new()
+    ///
+    /// The one recorded gap is `accent_ink` *on the solid `accent_btn` fill* in
+    /// Midnight Blue: a deep-navy ink built for the luminous `accent` measures
+    /// 3.68:1 on cobalt (#2563EB). Views paint [`ResolvedPalette::accent_btn_ink`]
+    /// there instead (4.72:1), so the pair stays listed to keep the hazard
+    /// visible: if the token ever clears AA, this entry fails and points at the
+    /// fix instead of letting the record rot.
+    fn known_gaps(p: ResolvedPalette) -> Vec<(Pair, f32)> {
+        match p.mode {
+            ThemeMode::Dark => vec![(
+                (p.accent_ink, "accent_ink", p.accent_btn, "accent_btn"),
+                TEXT,
+            )],
+            ThemeMode::Light => Vec::new(),
+        }
     }
 
     fn check(pairs: &[Pair], floor: f32, mode: ThemeMode, kind: &str) {
@@ -1024,6 +1095,45 @@ mod contrast {
             ThemeMode::Dark,
             "text",
         );
+    }
+
+    #[test]
+    fn accent_button_ink_clears_aa_in_both_themes() {
+        // The solid accent-button fill is the one pairing that shipped
+        // unchecked: the dark cobalt fill needs a light ink, the light royal
+        // fill needs white, and `accent_btn_ink` is that per-theme role.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = Tokens::get().palette(mode);
+            let ratio = palette
+                .accent_btn_ink()
+                .contrast_ratio_over(palette.accent_btn);
+            assert!(
+                ratio >= TEXT,
+                "{mode:?} accent_btn_ink on accent_btn measures {ratio:.2}:1 < {TEXT}:1"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_metrics_keep_the_settings_chrome_on_the_grid() {
+        // Every Settings metric that is *spacing* sits on the lint grid. The
+        // toggle knob inset (2 px = (20 − 16) / 2) and the two type sizes are
+        // geometry/type, not spacing, so they are deliberately not listed.
+        let grid = Tokens::get().lint.grid;
+        for (name, value) in [
+            ("SETTINGS_RAIL_WIDTH", Tokens::SETTINGS_RAIL_WIDTH),
+            ("SETTINGS_LEAD_MAX_WIDTH", Tokens::SETTINGS_LEAD_MAX_WIDTH),
+            ("SETTINGS_PANE_PADDING_X", Tokens::SETTINGS_PANE_PADDING_X),
+            (
+                "SETTINGS_PANE_BOTTOM_INSET",
+                Tokens::SETTINGS_PANE_BOTTOM_INSET,
+            ),
+        ] {
+            assert!(
+                (value % grid).abs() < f32::EPSILON,
+                "{name} = {value} is not a multiple of the {grid} px grid"
+            );
+        }
     }
 
     #[test]

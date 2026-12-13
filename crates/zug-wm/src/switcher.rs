@@ -175,7 +175,8 @@ pub enum SwitcherAction {
     Focus,
     /// Minimize the window (`ShowWindow(SW_MINIMIZE)`).
     Minimize,
-    /// Close the window (`DestroyWindow`).
+    /// Close the window (`PostMessageW WM_CLOSE`, so the owning app runs
+    /// its own save/confirm handling).
     Close,
     /// Toggle fullscreen (planner fullscreen rect).
     Fullscreen,
@@ -253,7 +254,7 @@ pub fn apply_switcher_action(
         SwitcherAction::MinimizeToTray => {
             win32::show_window_gated(window.hwnd, crate::types::SW_HIDE, "SW_HIDE")
         }
-        SwitcherAction::Close => win32::destroy_window_gated(window.hwnd),
+        SwitcherAction::Close => win32::close_window_gated(window.hwnd),
         SwitcherAction::Fullscreen => {
             let monitor = monitor.ok_or(WmError::NoMonitor)?;
             let target = planner::fullscreen_rect(&monitor);
@@ -413,7 +414,7 @@ mod tests {
                 "SetForegroundWindow",
                 "ShowWindow",
                 "ShowWindow",
-                "DestroyWindow",
+                "PostMessageW",
                 "SetWindowPos",
             ]
         );

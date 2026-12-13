@@ -1,6 +1,7 @@
 //! Config directory resolution and file names.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ConfigError;
@@ -134,6 +135,19 @@ impl ConfigPaths {
 /// Writes `contents` to `path` atomically via a temp file in the same
 /// directory followed by a rename. Readers never see a half-written file.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<(), ConfigError> {
+    atomic_write_bytes(path, contents.as_bytes())
+}
+
+/// Writes raw `bytes` to `path` atomically.
+///
+/// Temp file in the same directory, `write_all` + `sync_all`, then a
+/// rename over the target: after a power cut the target is either the
+/// old file or the complete new one (a rename alone is durable before
+/// the data is). Bytes are never decoded, so a UTF-16/legacy-encoded
+/// config copied by [`crate::sync`] round-trips unchanged. On any
+/// failure the temp file is removed instead of being leaked next to the
+/// user's config.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
     let dir = path
         .parent()
         .map(Path::to_owned)
@@ -149,8 +163,19 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<(), ConfigError> {
         .unwrap_or("config");
     let tmp_path = dir.join(format!(".{file_name}.tmp-{}-{n}", std::process::id()));
 
-    fs::write(&tmp_path, contents).map_err(|e| ConfigError::io(path.to_owned(), e))?;
-    fs::rename(&tmp_path, path).map_err(|e| ConfigError::io(path.to_owned(), e))
+    let written = write_synced(&tmp_path, bytes).and_then(|()| fs::rename(&tmp_path, path));
+    if let Err(err) = written {
+        // A failed write or rename must not litter the config dir.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ConfigError::io(path.to_owned(), err));
+    }
+    Ok(())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Commented starter templates for first-run files.
@@ -206,5 +231,75 @@ mod tests {
         let dir = ConfigPaths::lab_dir("data-01");
         let s = dir.to_string_lossy().replace('\\', "/");
         assert!(s.ends_with("ZugLab/data-01/config"), "{s}");
+    }
+
+    /// Temp folder that cleans itself up.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("zug-paths-{}-{tag}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("scratch dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn atomic_write_bytes_roundtrips_non_utf8_without_leaking_a_temp_file() {
+        // Regression (EXT audit F6/F7): the sync path must be able to copy
+        // a UTF-16LE (`\xFF\xFE` BOM) config verbatim, and no
+        // `.config.toml.tmp-*` may survive a successful or failed write.
+        let scratch = Scratch::new("atomic");
+        let target = scratch.0.join("config.toml");
+        let utf16 = b"\xFF\xFEh\x00o\x00t\x00\x00\x00";
+        atomic_write_bytes(&target, utf16).expect("write utf-16 bytes");
+        assert_eq!(fs::read(&target).expect("read back"), utf16);
+
+        // A second write replaces it whole.
+        atomic_write_bytes(&target, b"theme = \"dark\"\n").expect("rewrite");
+        assert_eq!(fs::read(&target).expect("read back"), b"theme = \"dark\"\n");
+
+        let leftovers: Vec<String> = fs::read_dir(&scratch.0)
+            .expect("list scratch")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp litter: {leftovers:?}");
+
+        // A failed rename (target is a non-empty directory) removes the temp
+        // file instead of leaving it behind.
+        let blocked = scratch.0.join("blocked.toml");
+        fs::create_dir_all(blocked.join("child")).expect("blocking dir");
+        assert!(atomic_write_bytes(&blocked, b"x").is_err());
+        let leftovers: Vec<String> = fs::read_dir(&scratch.0)
+            .expect("list scratch")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "failure cleaned up: {leftovers:?}");
+    }
+
+    #[test]
+    fn atomic_write_of_text_goes_through_the_byte_path() {
+        let scratch = Scratch::new("atomic-text");
+        let target = scratch.0.join("nested/dir/snippets.toml");
+        atomic_write(&target, "keyword = \"hi\"\n").expect("text write creates parents");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read back"),
+            "keyword = \"hi\"\n"
+        );
     }
 }

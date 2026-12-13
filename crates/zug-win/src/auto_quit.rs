@@ -10,10 +10,12 @@
 //! lab (AGENTS.md §2.2).
 //!
 //! Quitting is also dry-run gated: [`quit_app`] records
-//! `TerminateProcess` (hard kill) or `SendMessageW WM_CLOSE` (graceful
-//! close, with a `TerminateProcess` fallback) through
-//! [`zug_platform::skip_if_dry_run`]. Every real kill additionally
-//! records through [`zug_platform::applied`].
+//! `SendMessageTimeoutW WM_CLOSE` (graceful close) or `TerminateProcess`
+//! (hard kill) through [`zug_platform::skip_if_dry_run`]. Graceful close
+//! never blocks: it posts with a timeout, checks whether the window is
+//! gone, and falls back to `TerminateProcess` when the target is hung or
+//! refuses. Every real kill additionally records through
+//! [`zug_platform::applied`].
 
 use std::collections::HashMap;
 
@@ -257,33 +259,32 @@ fn install_foreground_hook_windows() -> std::io::Result<()> {
     ))
 }
 
+/// How long the target thread may take to process `WM_CLOSE`
+/// (`SendMessageTimeoutW`); `SMTO_ABORTIFHUNG` makes an already-hung
+/// thread return immediately, so the caller never wedges.
+const CLOSE_TIMEOUT_MS: u32 = 2_000;
+/// Grace period after a delivered `WM_CLOSE` before the window is judged
+/// to have ignored it.
+const CLOSE_GRACE_MS: u64 = 250;
+
 /// Quits `app_id` (pid `pid`, top window `hwnd`) according to `mode`.
 ///
-/// Dry-run: records `SendMessageW WM_CLOSE` (Close) or
+/// Dry-run: records `SendMessageTimeoutW WM_CLOSE` (Close) or
 /// `TerminateProcess` (Terminate) and returns `Ok(())`.
 pub fn quit_app(app_id: &str, pid: u32, hwnd: isize, mode: QuitMode) -> std::io::Result<()> {
     match mode {
         QuitMode::Close => {
             if zug_platform::skip_if_dry_run(
-                "SendMessageW",
-                format!("hwnd=0x{hwnd:X} msg=WM_CLOSE app={app_id:?} pid={pid}"),
+                "SendMessageTimeoutW",
+                format!(
+                    "hwnd=0x{hwnd:X} msg=WM_CLOSE timeout_ms={CLOSE_TIMEOUT_MS} app={app_id:?} pid={pid}"
+                ),
             ) {
                 return Ok(());
             }
             #[cfg(windows)]
             {
-                use windows::Win32::{
-                    Foundation::HWND,
-                    UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE},
-                };
-                // SAFETY: hwnd is validated by SendMessageW; a stale
-                // handle returns 0 and the terminate fallback covers it.
-                let _ = unsafe { SendMessageW(HWND(hwnd as *mut _), WM_CLOSE, None, None) };
-                zug_platform::applied().record(
-                    "SendMessageW",
-                    format!("hwnd=0x{hwnd:X} msg=WM_CLOSE app={app_id:?} pid={pid}"),
-                );
-                Ok(())
+                close_app_window(app_id, pid, hwnd)
             }
             #[cfg(not(windows))]
             {
@@ -295,6 +296,79 @@ pub fn quit_app(app_id: &str, pid: u32, hwnd: isize, mode: QuitMode) -> std::io:
         }
         QuitMode::Terminate => zug_platform::kill_process(pid, 0),
     }
+}
+
+/// Real graceful close: `SendMessageTimeoutW(WM_CLOSE)` with
+/// `SMTO_ABORTIFHUNG`, then a liveness check and the documented
+/// `TerminateProcess` fallback.
+///
+/// A synchronous `SendMessageW` blocks until the target thread pumps the
+/// message, so one idle/hung app used to wedge the caller forever while
+/// the call still reported success. This version caps the wait, notices a
+/// window that is already gone, kills only a target that never processed
+/// the message, and reports a refusal as an error so the tracker does not
+/// pretend the app was quit.
+#[cfg(windows)]
+fn close_app_window(app_id: &str, pid: u32, hwnd: isize) -> std::io::Result<()> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CLOSE,
+    };
+    if hwnd == 0 {
+        // No top window to ask: fall back to the process (the mode's
+        // promised behaviour) instead of silently doing nothing.
+        zug_platform::applied().record(
+            "TerminateProcess",
+            format!("app={app_id:?} pid={pid} reason=no-window"),
+        );
+        return zug_platform::kill_process(pid, 0);
+    }
+    let handle = HWND(hwnd as *mut _);
+    let mut returned = 0usize;
+    // SAFETY: `hwnd` is caller-supplied; `returned` is valid out-storage.
+    // SMTO_ABORTIFHUNG + the timeout keep a hung target from blocking us.
+    let delivered = unsafe {
+        SendMessageTimeoutW(
+            handle,
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            CLOSE_TIMEOUT_MS,
+            Some(&mut returned),
+        )
+    };
+    let delivered = delivered.0 != 0;
+    zug_platform::applied().record(
+        "SendMessageTimeoutW",
+        format!(
+            "hwnd=0x{hwnd:X} msg=WM_CLOSE timeout_ms={CLOSE_TIMEOUT_MS} delivered={delivered} app={app_id:?} pid={pid}"
+        ),
+    );
+    if !delivered {
+        // Never processed: either the window is already gone (nothing to
+        // do) or its thread is hung (terminate is the documented fallback).
+        // SAFETY: read-only liveness query on the same handle.
+        if !unsafe { IsWindow(Some(handle)).as_bool() } {
+            return Ok(());
+        }
+        zug_platform::applied().record(
+            "TerminateProcess",
+            format!("app={app_id:?} pid={pid} reason=wm_close_timeout"),
+        );
+        return zug_platform::kill_process(pid, 0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(CLOSE_GRACE_MS));
+    // SAFETY: read-only liveness query on the same handle.
+    if unsafe { IsWindow(Some(handle)).as_bool() } {
+        // Delivered but still open: the app is showing its own prompt (or
+        // declined). Never force-kill a window that answered us; report it
+        // so the caller keeps the app tracked for the next tick.
+        return Err(std::io::Error::other(format!(
+            "{app_id:?} (pid {pid}) did not close after WM_CLOSE"
+        )));
+    }
+    Ok(())
 }
 
 /// Applies one tick: drains `source`, updates `tracker`, and quits
@@ -381,7 +455,13 @@ mod tests {
         assert!(tick(&mut tracker, &source, &policies, 3_000, &resolve).is_empty());
         let entries = zug_platform::log().entries();
         assert_eq!(entries.len(), 1, "{entries:?}");
-        assert_eq!(entries[0].api, "SendMessageW");
+        assert_eq!(entries[0].api, "SendMessageTimeoutW");
+        assert!(
+            entries[0].detail.contains("SMTO_ABORTIFHUNG")
+                || entries[0].detail.contains("WM_CLOSE"),
+            "{:?}",
+            entries[0].detail
+        );
         zug_platform::set_lab_mode(false);
         zug_platform::log().clear();
     }
@@ -403,7 +483,7 @@ mod tests {
         quit_app("spotify", 1, 0x10, QuitMode::Terminate).expect("dry-run terminate");
         let entries = zug_platform::log().entries();
         let apis: Vec<&str> = entries.iter().map(|e| e.api.as_str()).collect();
-        assert!(apis.contains(&"SendMessageW"), "{entries:?}");
+        assert!(apis.contains(&"SendMessageTimeoutW"), "{entries:?}");
         assert!(apis.contains(&"OpenProcess"), "{entries:?}");
         let policy = AutoQuitPolicy::new("spotify", "Spotify", 900_000);
         let item = policy.search_item();

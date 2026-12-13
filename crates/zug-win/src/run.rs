@@ -295,40 +295,108 @@ fn execute_inner(command: &str, admin: bool) -> std::io::Result<()> {
     }
     // Expand %VAR% before the shell sees it, exactly like Win+R does.
     let expanded = expansion_preview(trimmed);
+    let (file, parameters) = split_command_line(&expanded);
     let detail = format!(
-        "file={expanded:?} verb={}",
+        "file={file:?} parameters={parameters:?} verb={}",
         if admin { "runas" } else { "open" }
     );
     if zug_platform::skip_if_dry_run("ShellExecuteExW", detail) {
         return Ok(());
     }
-    shell_execute(&trimmed_expanded(&expanded), admin)
+    shell_execute(&file, &parameters, admin)
 }
 
-/// The file portion of a Run command line (quoted exe or first token).
-fn trimmed_expanded(expanded: &str) -> String {
-    crate::settings::command_file(expanded)
+/// Splits an expanded Run command line into the executable (or document /
+/// URI) and its argument tail. The tail becomes `ShellExecuteW`'s
+/// `lpParameters`, so `notepad file.txt`, `cmd /c dir` and
+/// `"C:\Program Files\App\app.exe" --flag` launch what the user typed
+/// instead of dropping everything after the first token.
+///
+/// A quoted first token ends at the closing quote (`""` inside it is one
+/// literal quote, per the Windows command line). An unquoted path with
+/// spaces is still recovered: the longest prefix that exists on disk wins,
+/// and when nothing exists the first token is used.
+pub fn split_command_line(line: &str) -> (String, String) {
+    split_command_line_with(line, |candidate| std::path::Path::new(candidate).exists())
+}
+
+/// Testable core of [`split_command_line`]: `exists` decides whether a
+/// candidate prefix is a real path (injected so tests need no files).
+fn split_command_line_with(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    // The whole line may be one path with spaces and no arguments.
+    if exists(trimmed) {
+        return (trimmed.to_owned(), String::new());
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut file = String::new();
+        let mut chars = rest.char_indices().peekable();
+        while let Some((index, ch)) = chars.next() {
+            if ch != '"' {
+                file.push(ch);
+                continue;
+            }
+            if let Some((_, '"')) = chars.peek() {
+                // `""` inside a quoted path is one literal quote.
+                chars.next();
+                file.push('"');
+                continue;
+            }
+            let tail = rest[index + 1..].trim();
+            return (file, tail.to_owned());
+        }
+        // Unterminated quote: keep the text rather than drop it.
+        return (file, String::new());
+    }
+    // Unquoted: prefer the longest whitespace boundary that names a real
+    // file (`C:\Program Files\App\app.exe -x`), else the first token.
+    let boundaries: Vec<usize> = trimmed
+        .char_indices()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .map(|(index, _)| index)
+        .collect();
+    for &boundary in boundaries.iter().rev() {
+        let candidate = &trimmed[..boundary];
+        if exists(candidate) {
+            return (candidate.to_owned(), trimmed[boundary..].trim().to_owned());
+        }
+    }
+    match boundaries.first() {
+        Some(&boundary) => (
+            trimmed[..boundary].to_owned(),
+            trimmed[boundary..].trim().to_owned(),
+        ),
+        None => (trimmed.to_owned(), String::new()),
+    }
 }
 
 #[cfg(windows)]
-fn shell_execute(file: &str, admin: bool) -> std::io::Result<()> {
+fn shell_execute(file: &str, parameters: &str, admin: bool) -> std::io::Result<()> {
     use windows::{
         core::PCWSTR,
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
     };
     let file_wide: Vec<u16> = file.encode_utf16().chain(Some(0)).collect();
+    let params_wide: Vec<u16> = parameters.encode_utf16().chain(Some(0)).collect();
     let verb = if admin {
         windows::core::w!("runas")
     } else {
         windows::core::w!("open")
     };
-    // SAFETY: file_wide is terminated; verb is a static literal.
+    // SAFETY: both buffers are terminated; verb is a static literal.
     let result = unsafe {
         ShellExecuteW(
             None,
             verb,
             PCWSTR(file_wide.as_ptr()),
-            PCWSTR::null(),
+            if parameters.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params_wide.as_ptr())
+            },
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -342,7 +410,7 @@ fn shell_execute(file: &str, admin: bool) -> std::io::Result<()> {
     zug_platform::applied().record(
         "ShellExecuteExW",
         format!(
-            "file={file:?} verb={}",
+            "file={file:?} parameters={parameters:?} verb={}",
             if admin { "runas" } else { "open" }
         ),
     );
@@ -350,7 +418,7 @@ fn shell_execute(file: &str, admin: bool) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn shell_execute(_file: &str, _admin: bool) -> std::io::Result<()> {
+fn shell_execute(_file: &str, _parameters: &str, _admin: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Windows only",
@@ -551,14 +619,74 @@ mod tests {
     }
 
     #[test]
+    fn run_command_lines_split_into_file_and_argument_tail() {
+        // No arguments at all.
+        assert_eq!(
+            split_command_line("calc.exe"),
+            ("calc.exe".to_owned(), String::new())
+        );
+        // Arguments survive (`notepad file.txt` used to launch bare notepad).
+        assert_eq!(
+            split_command_line("notepad.exe  C:\\notes.txt"),
+            ("notepad.exe".to_owned(), "C:\\notes.txt".to_owned())
+        );
+        assert_eq!(
+            split_command_line("cmd /c dir /b"),
+            ("cmd".to_owned(), "/c dir /b".to_owned())
+        );
+        assert_eq!(split_command_line("   "), (String::new(), String::new()));
+        // A quoted first token keeps its spaces and loses the quotes.
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\App\app.exe" --flag "x y""#),
+            (
+                r"C:\Program Files\App\app.exe".to_owned(),
+                r#"--flag "x y""#.to_owned()
+            )
+        );
+        // `""` inside the quoted token is one literal quote.
+        assert_eq!(
+            split_command_line(r#""C:\a""b\app.exe" tail"#),
+            (r#"C:\a"b\app.exe"#.to_owned(), "tail".to_owned())
+        );
+        // Unterminated quote: keep everything rather than drop the tail.
+        assert_eq!(
+            split_command_line(r#""C:\Program Files\app.exe"#),
+            (r"C:\Program Files\app.exe".to_owned(), String::new())
+        );
+    }
+
+    #[test]
+    fn unquoted_paths_with_spaces_split_on_the_longest_real_prefix() {
+        let real = r"C:\Program Files\App\app.exe";
+        let exists = |candidate: &str| candidate == real;
+        // The whole line is one real path: no arguments.
+        assert_eq!(
+            split_command_line_with(real, exists),
+            (real.to_owned(), String::new())
+        );
+        // Path plus arguments: the longest existing prefix wins.
+        let with_args = format!("{real} --flag value");
+        assert_eq!(
+            split_command_line_with(&with_args, exists),
+            (real.to_owned(), "--flag value".to_owned())
+        );
+        // Nothing exists on disk: fall back to the first token.
+        assert_eq!(
+            split_command_line_with("missing app.exe -x", |_| false),
+            ("missing".to_owned(), "app.exe -x".to_owned())
+        );
+    }
+
+    #[test]
     fn execute_and_admin_record_dry_run_shell_calls_with_expansion() {
         let _guard = RUN_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
         zug_platform::log().clear();
         zug_platform::set_lab_mode(true);
         execute("%USERPROFILE%\\notepad.exe").expect("dry-run execute");
         execute_as_admin("cleanmgr.exe").expect("dry-run admin execute");
+        execute("notepad.exe %USERPROFILE%\\a.txt").expect("dry-run execute with args");
         let entries = zug_platform::log().entries();
-        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries.len(), 3, "{entries:?}");
         assert_eq!(entries[0].api, "ShellExecuteExW");
         assert!(entries[0].detail.contains("verb=open"), "{:?}", entries[0]);
         assert!(entries[1].detail.contains("verb=runas"), "{:?}", entries[1]);
@@ -566,6 +694,18 @@ mod tests {
             entries[1].detail.contains("cleanmgr.exe"),
             "{:?}",
             entries[1]
+        );
+        // Arguments are kept in the recorded intent: `notepad a.txt`
+        // used to lose everything after the file.
+        assert!(
+            entries[2].detail.contains("file=\"notepad.exe\""),
+            "{:?}",
+            entries[2].detail
+        );
+        assert!(
+            entries[2].detail.contains("parameters=\"") && entries[2].detail.contains("a.txt"),
+            "{:?}",
+            entries[2].detail
         );
         assert!(execute("   ").is_err());
         assert!(execute("bad\0cmd").is_err());

@@ -299,42 +299,64 @@ impl AiSettingsState {
             if guard.busy_provider.is_some() {
                 return;
             }
-            guard.busy_provider = Some("openai-codex".to_owned());
+            guard.busy_provider = Some(CHATGPT_PROVIDER_ID.to_owned());
             guard.status_message = Some(
                 "Signing in with ChatGPT (checking local Hermes/Codex auth or opening browser)..."
                     .to_owned(),
             );
         }
         std::thread::spawn(move || {
-            let outcome = oauth::run_chatgpt_oauth_login();
-            match outcome {
-                Ok(token) => {
-                    let store = CredentialManagerStore::new();
-                    let secret = SecretBuf::from_text(&token.access_token);
-                    let save_res = store.set("openai-codex", &secret);
-                    if let Err(err) = save_res {
-                        state.finish_connect("openai-codex", Err(err.to_string()));
-                        return;
+            let store = CredentialManagerStore::new();
+            // A stored but expired access token is rotated silently from the
+            // refresh token; only a missing/unrefreshable one runs the
+            // browser PKCE flow again (the old behaviour, which lost the
+            // refresh token and forced a manual reconnect).
+            let refreshed = if stored_chatgpt_token_is_expired(&store) {
+                match refresh_chatgpt_oauth_token(&store) {
+                    Ok(secret) => secret,
+                    Err(err) => {
+                        state.set_status(format!(
+                            "ChatGPT refresh failed ({err}) — signing in again..."
+                        ));
+                        None
                     }
-                    let base_url = preset("openai-codex")
-                        .map(|p| p.base_url.to_owned())
-                        .unwrap_or_default();
-                    let models = discover_models_live(
-                        "openai-codex",
-                        &base_url,
-                        Some(&secret),
-                        zug_ai::AdapterKind::OpenAi,
-                    );
-                    state.save_connected_provider("openai-codex", base_url, models);
-                    state.finish_connect(
-                        "openai-codex",
-                        Ok("Connected ChatGPT Subscription — models ready.".to_owned()),
-                    );
                 }
-                Err(err) => {
-                    state.finish_connect("openai-codex", Err(err.to_string()));
+            } else {
+                None
+            };
+            let secret = match refreshed {
+                Some(secret) => secret,
+                None => {
+                    let token = match oauth::run_chatgpt_oauth_login() {
+                        Ok(token) => token,
+                        Err(err) => {
+                            state.finish_connect(CHATGPT_PROVIDER_ID, Err(err.to_string()));
+                            return;
+                        }
+                    };
+                    match persist_chatgpt_oauth_token(&store, &token) {
+                        Ok(secret) => secret,
+                        Err(err) => {
+                            state.finish_connect(CHATGPT_PROVIDER_ID, Err(err));
+                            return;
+                        }
+                    }
                 }
-            }
+            };
+            let base_url = preset(CHATGPT_PROVIDER_ID)
+                .map(|p| p.base_url.to_owned())
+                .unwrap_or_default();
+            let models = discover_models_live(
+                CHATGPT_PROVIDER_ID,
+                &base_url,
+                Some(&secret),
+                zug_ai::AdapterKind::OpenAi,
+            );
+            state.save_connected_provider(CHATGPT_PROVIDER_ID, base_url, models);
+            state.finish_connect(
+                CHATGPT_PROVIDER_ID,
+                Ok("Connected ChatGPT Subscription — models ready.".to_owned()),
+            );
         });
     }
 
@@ -463,6 +485,12 @@ impl AiSettingsState {
     fn disconnect_provider(&self, provider_id: &str) {
         let store = CredentialManagerStore::new();
         let _ = store.delete(provider_id);
+        if provider_id.eq_ignore_ascii_case(CHATGPT_PROVIDER_ID) {
+            // The refresh token is a second credential: dropping only the
+            // access token would leave the session recoverable after
+            // "Disconnect".
+            let _ = store.delete(oauth::CHATGPT_REFRESH_CREDENTIAL_ID);
+        }
         if let Ok(mut guard) = self.inner.lock() {
             let registry = Arc::make_mut(&mut guard.registry);
             registry
@@ -540,6 +568,64 @@ impl AiSettingsState {
             });
         }
     }
+}
+
+/// ChatGPT provider id, also the access token's Credential Manager key.
+const CHATGPT_PROVIDER_ID: &str = "openai-codex";
+
+/// Persists an OAuth token pair and returns the access token.
+///
+/// The refresh token is written to its own Credential Manager target
+/// ([`oauth::CHATGPT_REFRESH_CREDENTIAL_ID`]) rather than beside the access
+/// token: the pair has different lifetimes, and a rotation of the access
+/// token must never be able to drop the credential that recovers the
+/// session when it expires.
+fn persist_chatgpt_oauth_token(
+    store: &dyn SecretStore,
+    token: &oauth::OAuthToken,
+) -> Result<SecretBuf, String> {
+    let access = SecretBuf::from_text(&token.access_token);
+    store
+        .set(CHATGPT_PROVIDER_ID, &access)
+        .map_err(|err| err.to_string())?;
+    if let Some(refresh) = token.refresh_token.as_deref() {
+        // Best effort: the access token alone still works until it expires,
+        // so a vault write failure must not undo a successful sign-in.
+        let _ = store.set(
+            oauth::CHATGPT_REFRESH_CREDENTIAL_ID,
+            &SecretBuf::from_text(refresh),
+        );
+    }
+    Ok(access)
+}
+
+/// Whether the stored ChatGPT access token is past its JWT `exp` (or gone).
+///
+/// Opaque tokens carry no readable expiry and report "not expired", which
+/// keeps the previous connect behaviour for them.
+fn stored_chatgpt_token_is_expired(store: &dyn SecretStore) -> bool {
+    match store.get(CHATGPT_PROVIDER_ID) {
+        Ok(Some(secret)) => {
+            oauth::access_token_is_expired(secret.as_str(), oauth::REFRESH_LEEWAY_SECS)
+        }
+        _ => false,
+    }
+}
+
+/// Rotates the expired ChatGPT access token with the stored refresh token.
+///
+/// `Ok(None)` means there was nothing stored to refresh (first connect); an
+/// `Err` means the refresh itself failed and the interactive flow should
+/// run instead.
+fn refresh_chatgpt_oauth_token(store: &dyn SecretStore) -> Result<Option<SecretBuf>, String> {
+    let Some(refresh) = store
+        .get(oauth::CHATGPT_REFRESH_CREDENTIAL_ID)
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    let token = oauth::refresh_chatgpt_token(refresh.as_str()).map_err(|err| err.to_string())?;
+    persist_chatgpt_oauth_token(store, &token).map(Some)
 }
 
 fn load_current_registry() -> ProviderRegistry {
@@ -1078,7 +1164,7 @@ fn provider_card(
                                         palette.border
                                     }))
                                     .text_size(px(10.0))
-                                    .text_color(gpui_color(palette.accent_ink))
+                                    .text_color(gpui_color(palette.accent_btn_ink()))
                                     .child(if model.enabled { "\u{2713}" } else { "" }),
                             )
                             .child(
@@ -1169,7 +1255,7 @@ fn action_button(
         .text_size(px(tokens.type_.type_tag.size))
         .font_weight(FontWeight(500.0))
         .text_color(gpui_color(if primary {
-            palette.accent_ink
+            palette.accent_btn_ink()
         } else {
             palette.ink
         }))
@@ -1183,6 +1269,89 @@ mod tests {
 
     /// `DIRTY` is process-wide, so the flag tests must not interleave.
     static DIRTY_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn oauth_pair_is_persisted_under_two_credential_targets() {
+        let store = zug_ai::MemorySecretStore::new();
+        let token = oauth::OAuthToken {
+            access_token: "access-token".to_owned(),
+            refresh_token: Some("refresh-token".to_owned()),
+            account_id: None,
+        };
+        let access = persist_chatgpt_oauth_token(&store, &token).expect("persisted");
+        assert_eq!(access.as_str(), "access-token");
+        assert_eq!(
+            store
+                .get(CHATGPT_PROVIDER_ID)
+                .unwrap()
+                .map(|secret| secret.as_str().to_owned()),
+            Some("access-token".to_owned())
+        );
+        // The refresh token lives under its own target, not beside the
+        // access token.
+        assert_ne!(oauth::CHATGPT_REFRESH_CREDENTIAL_ID, CHATGPT_PROVIDER_ID);
+        assert_eq!(
+            store
+                .get(oauth::CHATGPT_REFRESH_CREDENTIAL_ID)
+                .unwrap()
+                .map(|secret| secret.as_str().to_owned()),
+            Some("refresh-token".to_owned())
+        );
+    }
+
+    #[test]
+    fn rotating_the_access_token_keeps_the_stored_refresh_token() {
+        let store = zug_ai::MemorySecretStore::new();
+        let first = oauth::OAuthToken {
+            access_token: "access-1".to_owned(),
+            refresh_token: Some("refresh-1".to_owned()),
+            account_id: None,
+        };
+        persist_chatgpt_oauth_token(&store, &first).unwrap();
+        // A provider reply that omits the (unchanged) refresh token must not
+        // delete the stored one.
+        let rotated = oauth::OAuthToken {
+            access_token: "access-2".to_owned(),
+            refresh_token: None,
+            account_id: None,
+        };
+        persist_chatgpt_oauth_token(&store, &rotated).unwrap();
+        assert_eq!(
+            store
+                .get(CHATGPT_PROVIDER_ID)
+                .unwrap()
+                .map(|secret| secret.as_str().to_owned()),
+            Some("access-2".to_owned())
+        );
+        assert_eq!(
+            store
+                .get(oauth::CHATGPT_REFRESH_CREDENTIAL_ID)
+                .unwrap()
+                .map(|secret| secret.as_str().to_owned()),
+            Some("refresh-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn expired_stored_jwt_recommends_a_refresh() {
+        let store = zug_ai::MemorySecretStore::new();
+        let expired = format!(
+            "header.{}.signature",
+            oauth::base64url_no_pad(br#"{"exp":1700000000}"#)
+        );
+        store
+            .set(CHATGPT_PROVIDER_ID, &SecretBuf::from_text(&expired))
+            .unwrap();
+        assert!(stored_chatgpt_token_is_expired(&store));
+        // Opaque keys cannot be dated, so they keep the old behaviour.
+        store
+            .set(CHATGPT_PROVIDER_ID, &SecretBuf::from_text("opaque-key"))
+            .unwrap();
+        assert!(!stored_chatgpt_token_is_expired(&store));
+        assert!(!stored_chatgpt_token_is_expired(
+            &zug_ai::MemorySecretStore::new()
+        ));
+    }
 
     #[test]
     fn api_key_and_base_url_text_are_told_apart() {

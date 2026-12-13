@@ -307,14 +307,8 @@ impl SettingsState {
             .write()
             .expect("settings model lock")
             .select_page(page);
-        self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Page(page));
-        self.reset_focus();
-        if page == SettingsPage::Extensions {
-            // The folder can change while Settings is open; re-read it on
-            // every visit so the counts are never stale.
-            self.refresh_extensions();
-        }
+        self.after_navigation();
     }
 
     /// Selects a built-in feature page (info-only, recorded for
@@ -324,9 +318,25 @@ impl SettingsState {
             .write()
             .expect("settings model lock")
             .select_feature(feature);
-        self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.record_navigation(SettingsDestination::Feature(feature));
+        self.after_navigation();
+    }
+
+    /// The one post-navigation reset every way of changing page shares (F29).
+    ///
+    /// `select_page`/`select_feature` used to do this and `<` / `>` history did
+    /// not, so stepping back left the previous page's scroll offset, a focus
+    /// index that belonged to another list, and possibly stale extension
+    /// counts. Scrolling to the top and dropping focus cannot be wrong on a
+    /// fresh page, and the Extensions folder can change while Settings is open.
+    fn after_navigation(&self) {
+        self.pane_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reset_focus();
+        if self.model_snapshot().page == SettingsPage::Extensions {
+            // The folder can change while Settings is open; re-read it on
+            // every visit so the counts are never stale.
+            self.refresh_extensions();
+        }
     }
 
     /// Clears keyboard focus (every page / search change does this, so a new
@@ -348,6 +358,17 @@ impl SettingsState {
         // mutex would be re-entered (std's mutex is not reentrant).
         let index = (*self.focused.lock().expect("settings focus lock"))?;
         Some(index.min(count - 1))
+    }
+
+    /// Id of the entry the keyboard focus is on (F7).
+    ///
+    /// Rows that are not rendered by [`setting_row`] (the appearance picker,
+    /// the interface-size stepper, the hotkey recorder) compare their own
+    /// [`SettingEntry::id`] against this, so `Tab` always paints *some* row and
+    /// that row is the one `Enter` will act on.
+    pub fn focused_entry_id(&self) -> Option<&'static str> {
+        let index = self.focused_row()?;
+        self.visible_entries().get(index).map(|entry| entry.id)
     }
 
     /// Index of the keyboard-focused row among [`Self::visible_entries`]
@@ -403,7 +424,7 @@ impl SettingsState {
         // Enter is a focus statement too: it makes the row it acted on the
         // one the focus wash is on.
         let _ = self.set_focus_index(index);
-        let entry = *entries.get(index)?;
+        let entry = entries.get(index).copied()?;
         let model = self.model_snapshot();
         if !model.query.trim().is_empty() {
             // A search hit is a link: Enter lands on the page that owns it,
@@ -412,49 +433,14 @@ impl SettingsState {
             self.select_page(entry.page);
             return Some(format!("Opened {}", entry.page.title()));
         }
-        let current = model.value_text(entry);
-        let value = match entry.key.kind() {
-            SettingKind::Bool => SettingValue::Bool(current != "On"),
-            SettingKind::Percent => {
-                let pct = match entry.key.read(&model.config) {
-                    SettingValue::Percent(pct) => pct,
-                    _ => 100,
-                };
-                SettingValue::Percent(if pct >= 130 {
-                    50
-                } else {
-                    pct.saturating_add(10)
-                })
-            }
-            SettingKind::Pixels => {
-                let gap = match entry.key.read(&model.config) {
-                    SettingValue::Pixels(gap) => gap,
-                    _ => 0,
-                };
-                SettingValue::Pixels(if gap >= 64 { 0 } else { gap.saturating_add(4) })
-            }
-            SettingKind::Seconds => {
-                let secs = match entry.key.read(&model.config) {
-                    SettingValue::Seconds(secs) => secs,
-                    _ => 0,
-                };
-                SettingValue::Seconds(match secs {
-                    0 => 60,
-                    60 => 300,
-                    300 => u32::MAX,
-                    _ => 0,
-                })
-            }
-            SettingKind::Text | SettingKind::List => match next_choice_value(entry.id, &current) {
-                Some(next) => next,
-                None => {
-                    // A free-text value needs a typed value: say so instead
-                    // of pretending Enter edited something.
-                    let message = format!("{} is edited from its row", entry.title);
-                    self.set_notice(message.clone());
-                    return Some(message);
-                }
-            },
+        // One stepping rule for `Enter` and for a click on the row's pill (F8):
+        // whatever `next_step_value` says is exactly what the pill does.
+        let Some(value) = next_step_value(entry, &model) else {
+            // A free-text value needs a typed value: say so instead of
+            // pretending Enter edited something.
+            let message = format!("{} is edited from its row", entry.title);
+            self.set_notice(message.clone());
+            return Some(message);
         };
         match self.apply(entry.id, value) {
             Ok(()) => {
@@ -542,6 +528,9 @@ impl SettingsState {
             history.entries[history.index]
         };
         destination.apply_to(&mut self.model.write().expect("settings model lock"));
+        // `<` / `>` land on a page exactly like a click does: same scroll
+        // reset, same focus reset, same Extensions refresh (F29).
+        self.after_navigation();
         true
     }
 
@@ -558,6 +547,7 @@ impl SettingsState {
             history.entries[history.index]
         };
         destination.apply_to(&mut self.model.write().expect("settings model lock"));
+        self.after_navigation();
         true
     }
 
@@ -776,15 +766,19 @@ impl SettingsState {
             *self.error.lock().expect("settings error lock") = Some(message.clone());
             return Err(message);
         };
-        let config = {
+        let (config, previous) = {
             let mut model = self.model.write().expect("settings model lock");
+            // Snapshot the model so a failed save can put it back (F29): the row
+            // must never show a value that is not in `config.toml`, and the next
+            // save of another key must not silently persist this failed one.
+            let previous = model.config.clone();
             if !model.apply(entry, value) {
                 let message = format!("value does not fit setting {entry_id:?}");
                 *self.saved.lock().expect("settings saved lock") = false;
                 *self.error.lock().expect("settings error lock") = Some(message.clone());
                 return Err(message);
             }
-            model.config.clone()
+            (model.config.clone(), previous)
         };
         match self.store.save_app(&config) {
             Ok(_) => {
@@ -793,6 +787,9 @@ impl SettingsState {
                 Ok(())
             }
             Err(err) => {
+                // Roll the in-memory model back to the file's value, so the row,
+                // the model and the TOML agree after a failed write.
+                self.model.write().expect("settings model lock").config = previous;
                 let message = err.to_string();
                 *self.saved.lock().expect("settings saved lock") = false;
                 *self.error.lock().expect("settings error lock") = Some(message.clone());
@@ -927,20 +924,14 @@ fn mono_font(tokens: &Tokens) -> String {
     tokens.type_.family_mono.clone()
 }
 
-/// Sidebar column width (`208 px`, a multiple of the 4 px grid).
-const SIDEBAR_WIDTH: f32 = 208.0;
-
 /// Horizontal padding shared by every settings row, so every right-edge
 /// control (toggles, pills, Reset, dropdowns) lands on one column.
-const ROW_PADDING_X: f32 = 12.0;
-
-/// Bottom inset inside the scrollable pane: no card, row or section heading
-/// is ever sliced by the footer, even at the end of the list.
 ///
-/// This is deliberately generous (`32 px`, four 8 px steps): the last card on
-/// AI / Launcher / Applications / General carries pills and toggles that a
-/// 16 px inset let the footer's fade sit on top of.
-const PANE_BOTTOM_INSET: f32 = 32.0;
+/// `[layout].spacing[2]` (12 px) read at render time — the token file is the
+/// only place a size is defined (F30).
+fn row_padding() -> f32 {
+    Tokens::get().layout.spacing[2]
+}
 
 /// The full Settings window: a rail (sidebar) beside the content pane, then
 /// the footer.
@@ -1080,7 +1071,7 @@ fn settings_top_bar(state: &SettingsState) -> impl IntoElement {
         .justify_between()
         .flex_shrink_0()
         .h(px(40.0))
-        .px(px(20.0))
+        .px(px(Tokens::SETTINGS_PANE_PADDING_X))
         .child(
             div()
                 .flex()
@@ -1112,7 +1103,7 @@ fn sidebar_column(state: &SettingsState) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .w(px(SIDEBAR_WIDTH))
+        .w(px(Tokens::SETTINGS_RAIL_WIDTH))
         .h_full()
         .flex_shrink_0()
         .bg(gpui_color(palette.rail))
@@ -1335,7 +1326,7 @@ pub fn settings_sidebar(state: &SettingsState) -> impl IntoElement {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .gap(px(2.0))
+        .gap(px(Tokens::get().layout.spacing[0]))
         .px(px(layout.spacing[1]))
         .pb(px(layout.spacing[2]))
         .overflow_y_scroll();
@@ -1421,14 +1412,15 @@ fn section_label(text: &str) -> impl IntoElement {
         .child(text.to_string())
 }
 
-/// Crisp sans page title: the same 22 px / 700 H1 on every Settings page.
+/// Crisp sans page title: the same 22 px / 700 H1 on every Settings page
+/// (`Tokens::SETTINGS_HEADING_SIZE`).
 fn page_heading(title: &str) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     div().flex().flex_col().flex_shrink_0().child(
         div()
             .font_family(heading_font(tokens))
-            .text_size(px(22.0))
+            .text_size(px(Tokens::SETTINGS_HEADING_SIZE))
             .font_weight(FontWeight(700.0))
             .text_color(gpui_color(palette.ink))
             .child(title.to_string()),
@@ -1450,7 +1442,7 @@ fn page_header(title: &str, lead: Option<&str>) -> impl IntoElement {
     if let Some(lead) = lead {
         block = block.child(
             div()
-                .max_w(px(560.0))
+                .max_w(px(Tokens::SETTINGS_LEAD_MAX_WIDTH))
                 .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(400.0))
                 .text_color(gpui_color(palette.muted))
@@ -1617,7 +1609,7 @@ fn builtin_pack_row(pack: &BuiltinPack) -> impl IntoElement {
         .items_center()
         .gap(px(layout.spacing[2]))
         .min_h(px(44.0))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .py(px(layout.spacing[1]))
         .child(
             div()
@@ -1640,7 +1632,7 @@ fn builtin_pack_row(pack: &BuiltinPack) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap(px(2.0))
+                .gap(px(Tokens::get().layout.spacing[0]))
                 .overflow_hidden()
                 .child(
                     div()
@@ -1696,7 +1688,7 @@ fn extension_row(extension: &InstalledExtensionSummary) -> impl IntoElement {
         .items_center()
         .gap(px(layout.spacing[2]))
         .min_h(px(44.0))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .py(px(layout.spacing[1]))
         .child(
             div()
@@ -1719,7 +1711,7 @@ fn extension_row(extension: &InstalledExtensionSummary) -> impl IntoElement {
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap(px(2.0))
+                .gap(px(Tokens::get().layout.spacing[0]))
                 .overflow_hidden()
                 .child(
                     div()
@@ -1824,7 +1816,7 @@ fn extensions_pane(
         .child(installed)
         .child(
             div()
-                .px(px(ROW_PADDING_X))
+                .px(px(row_padding()))
                 .text_size(px(tokens.type_.row_subtitle.size))
                 .text_color(gpui_color(palette.muted))
                 .child(summary.note()),
@@ -1841,7 +1833,7 @@ fn extensions_pane(
     .child(packs)
     .child(
         div()
-            .px(px(ROW_PADDING_X))
+            .px(px(row_padding()))
             .text_size(px(tokens.type_.row_subtitle.size))
             .text_color(gpui_color(palette.muted))
             .child(format!(
@@ -1875,7 +1867,7 @@ fn page_lead(page: SettingsPage) -> &'static str {
 
 /// The pane: one scrolling column that always starts with the page H1.
 ///
-/// The bottom inset ([`PANE_BOTTOM_INSET`]) is what keeps the footer from
+/// The bottom inset (`Tokens::SETTINGS_PANE_BOTTOM_INSET`) is what keeps the footer from
 /// slicing the last card, row or section heading.
 pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
     let palette = active_palette();
@@ -1892,9 +1884,9 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .gap(px(layout.spacing[2]))
-        .px(px(20.0))
+        .px(px(Tokens::SETTINGS_PANE_PADDING_X))
         .pt(px(layout.spacing[0]))
-        .pb(px(PANE_BOTTOM_INSET))
+        .pb(px(Tokens::SETTINGS_PANE_BOTTOM_INSET))
         .overflow_y_scroll();
     if searching {
         let lead = format!("\u{201C}{}\u{201D}", model.query.trim());
@@ -1923,7 +1915,7 @@ pub fn settings_pane(state: &SettingsState) -> impl IntoElement {
                     card,
                     &mut first,
                     div()
-                        .px(px(ROW_PADDING_X))
+                        .px(px(row_padding()))
                         .pt(px(layout.spacing[1]))
                         .pb(px(layout.spacing[0]))
                         .font_family(mono_font(tokens))
@@ -2034,7 +2026,7 @@ fn row_shell_focused(
         .items_center()
         .gap(px(layout.spacing[2]))
         .min_h(px(48.0))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .py(px(layout.spacing[0]));
     if focused {
         row = row.bg(gpui_color(palette.accent_soft));
@@ -2044,7 +2036,7 @@ fn row_shell_focused(
             .flex()
             .flex_col()
             .flex_1()
-            .gap(px(2.0))
+            .gap(px(Tokens::get().layout.spacing[0]))
             .overflow_hidden()
             .child(
                 div()
@@ -2070,7 +2062,7 @@ fn row_shell_focused(
 /// Clicking a side switches the process-wide theme immediately — every view
 /// repaints from [`active_palette`] — and persists the choice in
 /// `config.toml`.
-fn appearance_row(state: &SettingsState) -> impl IntoElement {
+fn appearance_row(state: &SettingsState, focused: bool) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -2081,7 +2073,7 @@ fn appearance_row(state: &SettingsState) -> impl IntoElement {
         .items_center()
         .flex_shrink_0()
         .gap(px(layout.spacing[0]))
-        .p(px(2.0))
+        .p(px(Tokens::SETTINGS_TOGGLE_INSET))
         .rounded(px(tokens.radii.control))
         .border(px(hairline(tokens)))
         .border_color(gpui_color(palette.border))
@@ -2131,10 +2123,11 @@ fn appearance_row(state: &SettingsState) -> impl IntoElement {
         });
         picker = picker.child(option);
     }
-    row_shell(
+    row_shell_focused(
         "Appearance",
         "Zug Crisp Ice for daylight, Zug Midnight Blue after dark",
         picker,
+        focused,
     )
 }
 
@@ -2146,6 +2139,10 @@ fn general_pane(
     pane: gpui::Stateful<gpui::Div>,
 ) -> gpui::Stateful<gpui::Div> {
     let mut next = 0_usize;
+    // The rows this pane renders by hand (hotkey, appearance, interface size)
+    // still own a `visible_entries()` slot, so they paint the focus wash from
+    // the focused entry id instead of a hand-counted index (F7).
+    let focused_entry = state.focused_entry_id();
     let mut pane = pane
         .child(page_header(
             "General",
@@ -2163,7 +2160,11 @@ fn general_pane(
         next += 1;
         card = card_push(card, &mut first, setting_row(entry, model, state, next));
     }
-    card = card_push(card, &mut first, hotkey_row(model));
+    card = card_push(
+        card,
+        &mut first,
+        hotkey_row(model, focused_entry == Some("hotkey")),
+    );
     if let Some(entry) = entry_by_id("replace-start-menu") {
         next += 1;
         card = card_push(card, &mut first, setting_row(entry, model, state, next));
@@ -2172,7 +2173,12 @@ fn general_pane(
     pane = pane.child(section_label("Appearance"));
     let mut appearance = grouped_card();
     let mut first = true;
-    appearance = card_push(appearance, &mut first, appearance_row(state));
+    let appearance_focused = matches!(focused_entry, Some("theme" | "dark-theme" | "light-theme"));
+    appearance = card_push(
+        appearance,
+        &mut first,
+        appearance_row(state, appearance_focused),
+    );
     if let Some(entry) = entry_by_id("follow-system-appearance") {
         next += 1;
         appearance = card_push(
@@ -2181,7 +2187,11 @@ fn general_pane(
             setting_row(entry, model, state, next),
         );
     }
-    appearance = card_push(appearance, &mut first, interface_size_row(state, model));
+    appearance = card_push(
+        appearance,
+        &mut first,
+        interface_size_row(state, model, focused_entry == Some("interface-size")),
+    );
     pane = pane.child(appearance);
     let shown = [
         "show-in-system-tray",
@@ -2273,7 +2283,7 @@ fn launcher_pane(
                 .flex_row()
                 .items_center()
                 .h(px(tokens.layout.row_height))
-                .px(px(ROW_PADDING_X))
+                .px(px(row_padding()))
                 .child(
                     div()
                         .flex_1()
@@ -2346,14 +2356,14 @@ fn applications_pane(
         .items_center()
         .justify_between()
         .gap(px(layout.spacing[2]))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .py(px(layout.spacing[1]))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .flex_1()
-                .gap(px(2.0))
+                .gap(px(Tokens::get().layout.spacing[0]))
                 .child(
                     div()
                         .text_size(px(tokens.type_.row_title.size))
@@ -2396,7 +2406,7 @@ fn applications_pane(
                 .items_center()
                 .gap(px(layout.spacing[2]))
                 .min_h(px(44.0))
-                .px(px(ROW_PADDING_X))
+                .px(px(row_padding()))
                 .py(px(layout.spacing[1]))
                 .child(
                     div()
@@ -2440,7 +2450,7 @@ fn info_kv_row(label: &str, value: &str, value_color: Rgba) -> impl IntoElement 
         .justify_between()
         .gap(px(layout.spacing[2]))
         .min_h(px(30.0))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .py(px(Tokens::get().layout.spacing[0]))
         .child(
             div()
@@ -2579,7 +2589,7 @@ fn cloud_sync_pane(
     pane = pane
         .child(
             div()
-                .px(px(ROW_PADDING_X))
+                .px(px(row_padding()))
                 .text_size(px(tokens.type_.row_subtitle.size))
                 .text_color(gpui_color(palette.muted))
                 .child(
@@ -2642,7 +2652,7 @@ fn about_pane(
     let mut diag = grouped_card();
     diag = diag.child(
         div()
-            .px(px(ROW_PADDING_X))
+            .px(px(row_padding()))
             .pt(px(Tokens::get().layout.spacing[2]))
             .pb(px(Tokens::get().layout.spacing[1]))
             .font_family(mono_font(Tokens::get()))
@@ -2768,11 +2778,16 @@ fn diagnostics_rows() -> Vec<(&'static str, String, Rgba)> {
 }
 
 /// Zug hotkey row (General): a clean `[Alt] [Space]` keycap display.
-fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
-    row_shell(
+///
+/// `focused` comes from [`SettingsState::focused_entry_id`] (F7): this row is
+/// not rendered by [`setting_row`], but `Tab` can still land on its entry, so it
+/// has to paint the focus wash for `Enter` and the highlight to agree.
+fn hotkey_row(model: &SettingsModel, focused: bool) -> impl IntoElement {
+    row_shell_focused(
         "Zug Hotkey",
         "Global shortcut to open and close Zug",
         crate::ui_root::kbd_combo(&model.config.hotkey),
+        focused,
     )
 }
 
@@ -2780,7 +2795,11 @@ fn hotkey_row(model: &SettingsModel) -> impl IntoElement {
 /// small / medium / large. The presets map to 80 / 100 / 130 percent
 /// of `interface_scale_pct`, so the saved percent and the segmented
 /// control are the same binding.
-fn interface_size_row(state: &SettingsState, model: &SettingsModel) -> impl IntoElement {
+fn interface_size_row(
+    state: &SettingsState,
+    model: &SettingsModel,
+    focused: bool,
+) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -2837,10 +2856,11 @@ fn interface_size_row(state: &SettingsState, model: &SettingsModel) -> impl Into
         let _ = label;
         segmented = segmented.child(option);
     }
-    row_shell(
+    row_shell_focused(
         "Interface Size",
         "Adjust the size of the Zug interface",
         segmented,
+        focused,
     )
 }
 
@@ -2888,7 +2908,7 @@ fn fallback_add_row() -> impl IntoElement {
         .items_center()
         .gap(px(layout.spacing[2]))
         .h(px(layout.row_height))
-        .px(px(ROW_PADDING_X))
+        .px(px(row_padding()))
         .child(
             div()
                 .flex()
@@ -3024,6 +3044,57 @@ fn page_info(page: SettingsPage) -> Option<&'static str> {
     }
 }
 
+/// The next value a click on `entry` — or `Enter` while the row is focused —
+/// produces.
+///
+/// This is the *one* stepping rule (F8): booleans flip, percent / pixel /
+/// second rows walk their ladder, and a text/list row steps only when it has a
+/// known choice cycle ([`next_choice_value`]). `None` means the row has no
+/// click action at all (a free-text value), so its pill renders as a value
+/// display instead of a dead button. [`SettingsState::activate_focused`] and
+/// [`setting_row`] both call it, which is what keeps `Enter` and the mouse from
+/// disagreeing about what a row does.
+fn next_step_value(
+    entry: &zug_config::SettingEntry,
+    model: &SettingsModel,
+) -> Option<SettingValue> {
+    let current = model.value_text(entry);
+    Some(match entry.key.kind() {
+        SettingKind::Bool => SettingValue::Bool(current != "On"),
+        SettingKind::Percent => {
+            let pct = match entry.key.read(&model.config) {
+                SettingValue::Percent(pct) => pct,
+                _ => 100,
+            };
+            SettingValue::Percent(if pct >= 130 {
+                50
+            } else {
+                pct.saturating_add(10)
+            })
+        }
+        SettingKind::Pixels => {
+            let gap = match entry.key.read(&model.config) {
+                SettingValue::Pixels(gap) => gap,
+                _ => 0,
+            };
+            SettingValue::Pixels(if gap >= 64 { 0 } else { gap.saturating_add(4) })
+        }
+        SettingKind::Seconds => {
+            let secs = match entry.key.read(&model.config) {
+                SettingValue::Seconds(secs) => secs,
+                _ => 0,
+            };
+            SettingValue::Seconds(match secs {
+                0 => 60,
+                60 => 300,
+                300 => u32::MAX,
+                _ => 0,
+            })
+        }
+        SettingKind::Text | SettingKind::List => next_choice_value(entry.id, &current)?,
+    })
+}
+
 /// Next choice value when clicking a cycleable Settings dropdown pill.
 fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
     let cycle_text = |choices: &[&str]| {
@@ -3058,6 +3129,13 @@ fn next_choice_value(entry_id: &str, current: &str) -> Option<SettingValue> {
 /// right — a pill toggle for boolean values, a bordered dropdown for the
 /// rest. The raw TOML snake_case key never renders; the row reads as the
 /// human-readable title plus its help line.
+///
+/// `index` only names the row's element ids. The **keyboard focus** the row
+/// paints is derived from the entry's position in
+/// [`SettingsState::visible_entries`] — the same list
+/// [`SettingsState::activate_focused`] indexes (F7). The panes build their rows
+/// from hand-counted offsets and skip custom rows, so trusting the passed index
+/// made the washed row and the row `Enter` acted on different settings.
 fn setting_row(
     entry: &zug_config::SettingEntry,
     model: &SettingsModel,
@@ -3066,12 +3144,20 @@ fn setting_row(
 ) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
+    let focus_index = state
+        .visible_entries()
+        .iter()
+        .position(|candidate| candidate.id == entry.id);
+    let focused = focus_index.is_some_and(|index| state.focused_row() == Some(index));
     let control: gpui::AnyElement = if entry.key.kind() == SettingKind::Bool {
         let on = matches!(model.value_text(entry).as_str(), "On");
         bool_toggle(entry, on, state, index).into_any_element()
     } else {
         let current = model.value_text(entry);
-        let next_value = next_choice_value(entry.id, &current);
+        // The exact value `Enter` would apply. `None` = a free-text value: the
+        // pill reads as a value display (no rim, no hover, no caret) instead of
+        // a button that does nothing (F8).
+        let next_value = next_step_value(entry, model);
         let mut pill = div()
             .id(("setting-choice", index))
             .flex()
@@ -3083,10 +3169,7 @@ fn setting_row(
             .gap(px(tokens.layout.spacing[0]))
             .px(px(tokens.layout.spacing[2]))
             .rounded(px(tokens.radii.control))
-            .border(px(hairline(tokens)))
-            .border_color(gpui_color(palette.border))
             .bg(gpui_color(palette.surface))
-            .hover(|style| style.bg(gpui_color(palette.row_hover)))
             .child(
                 div()
                     .text_size(px(tokens.type_.type_tag.size))
@@ -3095,33 +3178,41 @@ fn setting_row(
                     .truncate()
                     .child(current),
             );
-        if let Some(next_val) = next_value {
-            let entry_id = entry.id;
-            let click_state = state.clone();
+        if next_value.is_some() {
             pill = pill
+                .border(px(hairline(tokens)))
+                .border_color(gpui_color(palette.border))
+                .hover(|style| style.bg(gpui_color(palette.row_hover)))
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.0))
+                        // The caret is a glyph: `section_header` size (the
+                        // smallest type token) keeps it off a literal.
+                        .text_size(px(tokens.type_.section_header.size))
                         .text_color(gpui_color(palette.muted))
                         .child("\u{25BE}"),
-                )
-                .on_click(move |_, window, _| {
-                    let _ = click_state.apply(entry_id, next_val.clone());
-                    window.refresh();
-                });
+                );
+        }
+        if let Some(next_val) = next_value {
+            let entry_id = entry.id;
+            let click_state = state.clone();
+            pill = pill.on_click(move |_, window, _| {
+                let _ = click_state.apply(entry_id, next_val.clone());
+                window.refresh();
+            });
         }
         pill.into_any_element()
     };
     // Keyboard focus (Tab / Up / Down) reads as the same soft accent pill a
     // selected launcher row uses; clicking the row body focuses it too, so
     // the mouse and the keyboard share one highlight.
-    let focused = state.focused_row() == Some(index);
     let focus_state = state.clone();
     row_shell_focused(entry.title, entry.description, control, focused)
         .id(("setting-row", index))
         .on_click(move |_, window, _| {
-            focus_state.set_focus_index(index);
+            if let Some(focus_index) = focus_index {
+                focus_state.set_focus_index(focus_index);
+            }
             window.refresh();
         })
 }
@@ -3145,7 +3236,7 @@ fn toggle_control(
         .flex_shrink_0()
         .w(px(36.0))
         .h(px(20.0))
-        .p(px(2.0))
+        .p(px(Tokens::SETTINGS_TOGGLE_INSET))
         .rounded(px(tokens.radii.pill))
         .child(
             div()
