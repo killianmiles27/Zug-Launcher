@@ -29,6 +29,7 @@ use zug_app::{
     desktop_exec::DesktopExecContext,
     desktop_hooks::{self, CommandHotkeyTrigger, DesktopHooks},
     desktop_shell::RootFileSearch,
+    diagnostics::redact as redact_log_line,
     game_mode,
     hotkey::{AnyTriggerWake, AppHotkey, HotkeyStatus, TriggerNotify},
     lab::LabRuntime,
@@ -64,12 +65,18 @@ static LOG_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// One startup/error diagnostic: the rolling log always, and stderr only when
 /// a console is attached (`--console`/`--lab`). Replaces the raw `eprintln!`s
 /// that used to be visible only to whoever happened to launch a debug build.
+///
+/// Every line is redacted first ([`redact_log_line`]): the rolling log is
+/// the file a user attaches to a support request, so it must never carry
+/// a secret, a search query, clipboard text, forwarded arguments, or an
+/// absolute file path (which names the Windows account), whatever error
+/// text a caller interpolated.
 fn diag(line: impl AsRef<str>) {
-    let line = line.as_ref();
+    let line = redact_log_line(line.as_ref());
     if CONSOLE_ATTACHED.load(Ordering::Relaxed) {
         eprintln!("{line}");
     }
-    append_log(line);
+    append_log(&line);
 }
 
 /// Points the rolling log at `%LOCALAPPDATA%\Zug\zug.log` (falling back to
@@ -245,7 +252,7 @@ fn acquire_instance(cli_args: &[String], log_enabled: bool) -> InstanceStart {
                 match instance_lock::forward_to_primary(&args) {
                     Ok(instance_lock::ForwardOutcome::Forwarded) => {
                         if log_enabled {
-                            diag(format!("zug: forwarded {args:?} to the running instance"));
+                            diag(forwarded_log_line(&args));
                         }
                         return InstanceStart::Forwarded;
                     }
@@ -285,6 +292,17 @@ fn acquire_instance(cli_args: &[String], log_enabled: bool) -> InstanceStart {
         }
     }
     InstanceStart::Forwarded
+}
+
+/// The diagnostic for a forwarded second launch. Only the argument
+/// *count* is logged: the arguments themselves can carry a `zug://`
+/// deep link (with its query) or a file path, and the rolling log is a
+/// shareable support artifact.
+fn forwarded_log_line(args: &[String]) -> String {
+    format!(
+        "zug: forwarded {} arg(s) to the running instance",
+        args.len()
+    )
 }
 
 /// How many extra times a launch retries the instance mutex when the lock is
@@ -681,7 +699,7 @@ fn sync_paste_target(
 /// Whether a poll tick should probe `config.toml` for hotkey/settings edits.
 ///
 /// `wanted` is set once per show; `since_last` is the time since the previous
-/// probe. Hidden ticks never probe unless a show just asked for it, which is
+/// probe. Only transitions request a probe while hidden, which is
 /// what keeps an idle launcher off the filesystem (Track 2, fix 1).
 fn config_check_due(visible: bool, since_last: Duration, wanted: bool) -> bool {
     wanted || (visible && since_last >= COMMAND_HOTKEY_REFRESH)
@@ -850,7 +868,9 @@ fn main() -> ExitCode {
             // Menu / Win+V / Hyper / snippets, command hotkeys).
             // Non-lab only — lab returned above, so none of this
             // installs while testing (AGENTS.md §2.2).
-            let desktop_hooks = Arc::new(Mutex::new(DesktopHooks::start()));
+            let desktop_hooks = Arc::new(Mutex::new(DesktopHooks::start(
+                initial_config.app.clipboard_history_enabled,
+            )));
             if let Ok(mut guard) = exec_ctx.lock() {
                 guard.desktop_hooks = Some(Arc::clone(&desktop_hooks));
             }
@@ -1104,6 +1124,7 @@ fn main() -> ExitCode {
                 // idle wake-ups than the lazy probe it would replace.)
                 let mut last_hotkey_refresh = Instant::now();
                 let mut config_check_wanted = true;
+                let mut config_was_visible = false;
                 let config_path = hotkey_config.paths().file(ConfigFile::Config);
                 let mut last_config_mtime = std::fs::metadata(&config_path)
                     .and_then(|meta| meta.modified())
@@ -1284,6 +1305,11 @@ fn main() -> ExitCode {
                         // A parse error keeps the last good snapshot;
                         // `set_command_hotkeys` ignores an unchanged set, so no
                         // handles churn.
+                        // Recheck once on hide, including a privacy toggle saved
+                        // just before Esc. Subsequent hidden ticks stay idle.
+                        let visible = warm.state().is_visible();
+                        config_check_wanted |= config_was_visible && !visible;
+                        config_was_visible = visible;
                         let config_due = config_check_due(
                             warm.state().is_visible(),
                             last_hotkey_refresh.elapsed(),
@@ -1303,6 +1329,10 @@ fn main() -> ExitCode {
                                     // the setting on reload, not just at boot.
                                     if let Ok(mut hooks) = desktop_hooks.lock() {
                                         hooks.set_start_menu(snapshot.app.replace_start_menu);
+                                        // Apply opt-out on reload. Only startup can enable capture.
+                                        if !snapshot.app.clipboard_history_enabled {
+                                            hooks.stop_clipboard_capture();
+                                        }
                                     }
                                     // CORE-01: a `hotkey =` edit rebinds the
                                     // launcher chord live. Re-registering is
@@ -1757,6 +1787,22 @@ mod tests {
             Some("Zug")
         );
         assert_eq!(LOG_ROTATED_NAME, "zug.log.1");
+    }
+
+    #[test]
+    fn forwarded_log_line_never_carries_the_arguments() {
+        // A forwarded deep link can embed a prompt/query or a path; the
+        // rolling log line it produces must contain none of it.
+        let args = vec![
+            "--deeplink".to_owned(),
+            "zug://search?q=canary-query-789".to_owned(),
+            r"C:\Users\alice\secret.txt".to_owned(),
+        ];
+        let line = forwarded_log_line(&args);
+        assert_eq!(line, "zug: forwarded 3 arg(s) to the running instance");
+        assert!(!line.contains("canary-query-789"), "{line}");
+        assert!(!line.contains("alice"), "{line}");
+        assert!(!line.contains("zug://"), "{line}");
     }
 
     #[test]

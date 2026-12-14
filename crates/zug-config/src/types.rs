@@ -145,6 +145,11 @@ pub struct AppConfig {
     /// Directories searched for applications.
     #[serde(default = "default_app_search_scopes")]
     pub app_search_scopes: Vec<String>,
+    /// Save clipboard history (privacy opt-in). Off by default, including
+    /// when the key is missing from an existing `config.toml`; changing
+    /// it takes effect after a restart, when capture starts.
+    #[serde(default)]
+    pub clipboard_history_enabled: bool,
 }
 
 impl AppConfig {
@@ -193,6 +198,7 @@ impl Default for AppConfig {
             auto_quit_apps: false,
             app_hotkey_action: default_app_hotkey_action(),
             app_search_scopes: default_app_search_scopes(),
+            clipboard_history_enabled: false,
         }
     }
 }
@@ -320,9 +326,31 @@ mod tests {
         assert_eq!(app.quick_ai_hotkey, "Tab");
         assert_eq!(app.actions_hotkey, "Ctrl+K");
         assert!(app.keyboard_navigation);
+        assert!(!app.clipboard_history_enabled);
         let rendered = toml::to_string(&app).unwrap();
         let back: AppConfig = toml::from_str(&rendered).unwrap();
         assert_eq!(back, app, "every CORE-22 field round-trips");
+    }
+
+    #[test]
+    fn clipboard_history_defaults_off_when_key_is_missing() {
+        // An existing config that predates the key stays private.
+        let app: AppConfig = toml::from_str("hotkey = \"Ctrl+Space\"\n").unwrap();
+        assert!(
+            !app.clipboard_history_enabled,
+            "missing key must default off"
+        );
+        assert!(!AppConfig::default().clipboard_history_enabled);
+        // Opting in loads and round-trips as a top-level true.
+        let on: AppConfig = toml::from_str("clipboard_history_enabled = true\n").unwrap();
+        assert!(on.clipboard_history_enabled);
+        let rendered = toml::to_string(&on).unwrap();
+        assert!(
+            rendered.contains("clipboard_history_enabled = true"),
+            "{rendered}"
+        );
+        let back: AppConfig = toml::from_str(&rendered).unwrap();
+        assert!(back.clipboard_history_enabled);
     }
 
     #[test]

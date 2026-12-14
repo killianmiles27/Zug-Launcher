@@ -17,11 +17,14 @@
 //!
 //! Geometry mirrors the real views, not a private grid:
 //!
-//! * the launcher tree follows `crates/zug-app/src/ui_root.rs`
+//! * the launcher tree follows `crates/zug-app/src/views/root.rs`
 //!   (`root_shell` → 56 px `search_bar`, 1 px divider, `result_list`, 40 px
 //!   footer) — full-width chrome, rows at the 40 px `row_height` pitch with
 //!   no gutter, one inline line per row (title + subtitle + right-aligned
-//!   type tag);
+//!   type tag), with the quiet-row rules of that file applied: a subtitle
+//!   or tag that only restates the title is omitted entirely (no empty
+//!   node), and a kept tag shows its human label (`files` → `Files`,
+//!   `display` → `Display`, …), never the raw search slug;
 //! * `snapshot.actions_open` appends the `Ctrl+K` panel as an `overlay`
 //!   node (320 px card, right 12 px, `footer_height + 8` from the bottom),
 //!   matching `crates/zug-app/src/ui_actions.rs`;
@@ -47,6 +50,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::row_text::{footer_count_label, primary_action_label, visible_subtitle, visible_tag};
 use crate::state::{Row, StateSnapshot};
 
 /// Logical-pixel rectangle. Coordinates are relative to the window origin
@@ -318,6 +322,27 @@ fn page_title(slug: &str) -> String {
     }
 }
 
+/// The footer text a toast paints, or `None` when the toast is noise
+/// (`root.rs::toast_tone`/`is_toast_noise` + `humanize_toast`): the
+/// initial/bookkeeping messages (`Ready`, `Zug opened`, `Idle`,
+/// `Actions open|closed`) are never news, and raw dispatch ids
+/// (`Action <id> invoked`) become `Action complete`. The semantic dot
+/// has no dump node, so only the human text is projected.
+fn footer_toast_text(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    if matches!(
+        trimmed,
+        "" | "Ready" | "Zug opened" | "Idle" | "Actions open" | "Actions closed"
+    ) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("action ") && lower.ends_with(" invoked") {
+        return Some("Action complete".to_owned());
+    }
+    Some(trimmed.to_owned())
+}
+
 /// Projects `snapshot` onto the token window tree. A closed launcher
 /// (`visible == false`) dumps as the bare window: none of its children
 /// exist on screen, so only the root is returned.
@@ -491,45 +516,66 @@ fn build_row(row: &Row, index: usize, row_y: f32, inner_w: f32, selection: usize
         ..LayoutNode::leaf("row-icon", icon_bounds)
     };
 
-    // The type tag is a right-aligned text column, not a chip: its box is
-    // the modelled text width, pinned to the row's right padding.
-    let tag_label = row.tag.clone();
-    let tag_width = text_width(&tag_label, 12.0).clamp(48.0, 96.0);
-    let tag_bounds = Bounds::new(
-        row_bounds.right() - ROW_PAD_X - tag_width,
-        row_y + 11.0,
-        tag_width,
-        18.0,
-    );
-    let tag = LayoutNode {
-        text: Some(tag_label),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
-        color: Some(
-            if selected {
-                TOKEN_COLOR_TEXT_PRIMARY
-            } else {
-                TOKEN_COLOR_TEXT_SECONDARY
-            }
-            .to_owned(),
-        ),
-        token_source: Some(
-            if selected {
-                "color.text_primary"
-            } else {
-                "color.text_secondary"
-            }
-            .to_owned(),
-        ),
-        baseline_y: Some(row_y + 26.0),
-        ..LayoutNode::leaf("row-tag", tag_bounds)
-    };
+    // Quiet rows (`root.rs::visible_subtitle`/`visible_tag`): a subtitle
+    // or tag that only restates the title paints nothing on screen, so
+    // the dump omits the node entirely instead of echoing the raw search
+    // data. A kept tag shows its human label, never the raw slug, and
+    // reserves only its own width; a suppressed one reserves nothing.
+    let subtitle_text = visible_subtitle(row).map(ToOwned::to_owned);
+    let tag = visible_tag(row).map(|label| {
+        // The type tag is a right-aligned text column, not a chip: its
+        // box is the modelled text width, pinned to the row's padding.
+        let tag_width = text_width(&label, 12.0).clamp(48.0, 96.0);
+        let tag_bounds = Bounds::new(
+            row_bounds.right() - ROW_PAD_X - tag_width,
+            row_y + 11.0,
+            tag_width,
+            18.0,
+        );
+        (
+            tag_bounds,
+            LayoutNode {
+                text: Some(label),
+                font: Some(Font::new(TOKEN_FONT_FAMILY, 12.0, 400)),
+                color: Some(
+                    if selected {
+                        TOKEN_COLOR_TEXT_PRIMARY
+                    } else {
+                        TOKEN_COLOR_TEXT_SECONDARY
+                    }
+                    .to_owned(),
+                ),
+                token_source: Some(
+                    if selected {
+                        "color.text_primary"
+                    } else {
+                        "color.text_secondary"
+                    }
+                    .to_owned(),
+                ),
+                baseline_y: Some(row_y + 26.0),
+                ..LayoutNode::leaf("row-tag", tag_bounds)
+            },
+        )
+    });
 
-    // Title and subtitle share one line (`result_middle`), so the subtitle
-    // starts after the modelled title width and both baselines coincide.
+    // Title and (visible) subtitle share one line (`result_middle`), so
+    // the subtitle starts after the modelled title width and both
+    // baselines coincide. With no subtitle the title may take the whole
+    // remaining line, as `row_text_layout` gives it the full width.
     let text_x = row_bounds.x + ROW_PAD_X + TOKEN_ROW_ICON + 12.0;
-    let text_budget = (tag_bounds.x - 12.0 - text_x).max(0.0);
+    let text_right = match &tag {
+        // The row's `spacing[2]` gap precedes a painted tag.
+        Some((tag_bounds, _)) => tag_bounds.x - 12.0,
+        None => row_bounds.right() - ROW_PAD_X,
+    };
+    let text_budget = (text_right - text_x).max(0.0);
     let title_measured = text_width(&row.title, 14.0);
-    let title_width = title_measured.min((text_budget * 0.6).max(0.0));
+    let title_width = if subtitle_text.is_none() {
+        title_measured.min(text_budget)
+    } else {
+        title_measured.min((text_budget * 0.6).max(0.0))
+    };
     let title_bounds = Bounds::new(text_x, row_y + 11.0, title_width, 18.0);
     let title = LayoutNode {
         text: Some(row.title.clone()),
@@ -541,34 +587,39 @@ fn build_row(row: &Row, index: usize, row_y: f32, inner_w: f32, selection: usize
         baseline_y: Some(row_y + 26.0),
         ..LayoutNode::leaf("row-title", title_bounds)
     };
-    let subtitle_x = title_bounds.right() + 8.0;
-    let subtitle_measured = text_width(&row.subtitle, 12.5);
-    let subtitle_width = subtitle_measured.min((text_budget - title_width - 8.0).max(0.0));
-    // A selected row sits on `accent_soft`; `text_secondary` is the muted
-    // ink, so the highlight promotes its subtitle to `text_primary`.
-    let (subtitle_color, subtitle_source) = if selected {
-        (TOKEN_COLOR_TEXT_PRIMARY, "color.text_primary")
-    } else {
-        (TOKEN_COLOR_TEXT_SECONDARY, "color.text_secondary")
-    };
-    let subtitle_bounds = Bounds::new(subtitle_x, row_y + 13.0, subtitle_width, 14.0);
-    let subtitle = LayoutNode {
-        text: Some(row.subtitle.clone()),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
-        color: Some(subtitle_color.to_owned()),
-        token_source: Some(subtitle_source.to_owned()),
-        truncated: subtitle_measured > subtitle_width + 0.5,
-        truncatable: true,
-        baseline_y: Some(row_y + 26.0),
-        ..LayoutNode::leaf("row-subtitle", subtitle_bounds)
-    };
+    let subtitle = subtitle_text.map(|text| {
+        let subtitle_x = title_bounds.right() + 8.0;
+        let subtitle_measured = text_width(&text, 12.5);
+        let subtitle_width = subtitle_measured.min((text_budget - title_width - 8.0).max(0.0));
+        // A selected row sits on `accent_soft`; `text_secondary` is the
+        // muted ink, so the highlight promotes its subtitle to primary.
+        let (subtitle_color, subtitle_source) = if selected {
+            (TOKEN_COLOR_TEXT_PRIMARY, "color.text_primary")
+        } else {
+            (TOKEN_COLOR_TEXT_SECONDARY, "color.text_secondary")
+        };
+        let subtitle_bounds = Bounds::new(subtitle_x, row_y + 13.0, subtitle_width, 14.0);
+        LayoutNode {
+            text: Some(text),
+            font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
+            color: Some(subtitle_color.to_owned()),
+            token_source: Some(subtitle_source.to_owned()),
+            truncated: subtitle_measured > subtitle_width + 0.5,
+            truncatable: true,
+            baseline_y: Some(row_y + 26.0),
+            ..LayoutNode::leaf("row-subtitle", subtitle_bounds)
+        }
+    });
 
+    let mut children = vec![icon, title];
+    children.extend(subtitle);
+    children.extend(tag.map(|(_, node)| node));
     LayoutNode {
         hit_target: true,
         padding: Some([0.0, ROW_PAD_X, 0.0, ROW_PAD_X]),
         background,
         background_token_source,
-        children: vec![icon, title, subtitle, tag],
+        children,
         ..LayoutNode::leaf("row", row_bounds)
     }
 }
@@ -576,22 +627,53 @@ fn build_row(row: &Row, index: usize, row_y: f32, inner_w: f32, selection: usize
 fn build_footer(snapshot: &StateSnapshot) -> LayoutNode {
     let y = TOKEN_WINDOW_HEIGHT - TOKEN_FOOTER_HEIGHT;
     let bounds = Bounds::new(0.0, y, TOKEN_WINDOW_WIDTH, TOKEN_FOOTER_HEIGHT);
-    let context = snapshot
+    // `root.rs::footer_interactive`: a real toast (humanised, primary
+    // ink, `row_subtitle` size) wins the left side; noise toasts
+    // (`Ready`, `Zug opened`, …) are never painted, so the quiet
+    // status count (`type_tag` size, muted ink) shows instead. The
+    // search bar already carries the mark, so the footer repeats no
+    // logo: the left text starts on the footer's `spacing[3]` gutter.
+    // Both inks keep their `token_source`, which ui-lint resolves
+    // through `[color]` and `[color_dark]` alike.
+    let toast = snapshot
         .toasts
         .last()
-        .map(|toast| toast.message.clone())
-        .unwrap_or_else(|| "Ready".to_owned());
-    // `ui_root::footer`: the 16 px logo, `spacing[1]` gap, then the toast
-    // text (max 320 px); the key hints are right-aligned on `spacing[3]`.
-    let left_bounds = Bounds::new(FOOTER_PAD_X + 16.0 + 8.0, y + 10.0, 320.0, 20.0);
+        .and_then(|toast| footer_toast_text(&toast.message));
+    let (context, font_size, color, token_source) = match &toast {
+        Some(message) => (
+            message.clone(),
+            12.5,
+            TOKEN_COLOR_TEXT_PRIMARY,
+            "color.text_primary",
+        ),
+        None => (
+            footer_count_label(snapshot),
+            12.0,
+            TOKEN_COLOR_TEXT_SECONDARY,
+            "color.text_secondary",
+        ),
+    };
+    let left_bounds = Bounds::new(FOOTER_PAD_X, y + 10.0, 320.0, 20.0);
     let left = LayoutNode {
         text: Some(context),
-        font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
-        color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
-        token_source: Some("color.text_secondary".to_owned()),
+        font: Some(Font::new(TOKEN_FONT_FAMILY, font_size, 400)),
+        color: Some(color.to_owned()),
+        token_source: Some(token_source.to_owned()),
         truncatable: true,
         baseline_y: Some(left_bounds.y + 14.0),
         ..LayoutNode::leaf("footer-context", left_bounds)
+    };
+    // Right side (`root.rs::footer_interactive`): the primary verb
+    // names the selected row, then `Enter`, a hairline, then
+    // `Actions` + `Ctrl K`; while the panel is open it reads
+    // `Run`/`Enter` and `Close`/`Esc` instead.
+    let actions_text = if snapshot.actions_open {
+        "Run  Enter   Close  Esc".to_owned()
+    } else {
+        format!(
+            "{}  Enter   Actions  Ctrl K",
+            primary_action_label(snapshot.rows.get(snapshot.selection))
+        )
     };
     let right_width = 250.0;
     let right_bounds = Bounds::new(
@@ -601,7 +683,7 @@ fn build_footer(snapshot: &StateSnapshot) -> LayoutNode {
         20.0,
     );
     let right = LayoutNode {
-        text: Some("Open  Enter   Actions  Ctrl K".to_owned()),
+        text: Some(actions_text),
         font: Some(Font::new(TOKEN_FONT_FAMILY, 12.5, 400)),
         color: Some(TOKEN_COLOR_TEXT_SECONDARY.to_owned()),
         token_source: Some("color.text_secondary".to_owned()),
@@ -1143,17 +1225,24 @@ mod tests {
         assert_eq!(first_row.role, "row");
         assert_eq!(first_row.bounds.height, TOKEN_ROW_HEIGHT);
         assert!(first_row.hit_target);
-        assert_eq!(first_row.children.len(), 4);
+        // `Search Files` is a quiet row on screen: its subtitle
+        // (`Find files by name`) and tag (`files`) only restate the
+        // title, so the dump carries icon + title only.
+        assert_eq!(first_row.children.len(), 2);
+        assert_eq!(first_row.children[0].role, "row-icon");
         assert_eq!(first_row.children[0].bounds.x, 20.0);
         assert_eq!(first_row.children[1].role, "row-title");
         assert_eq!(first_row.children[1].bounds.x, 52.0);
-        assert!(first_row.children[1].text.is_some());
-        // One inline line: title and subtitle baselines coincide.
+        assert_eq!(first_row.children[1].text.as_deref(), Some("Search Files"));
+        // One inline line: where a subtitle does paint, its baseline
+        // coincides with the title's (the Clipboard History row).
+        let clipboard_row = &list.children[4];
+        assert_eq!(clipboard_row.children[1].role, "row-title");
+        assert_eq!(clipboard_row.children[2].role, "row-subtitle");
         assert_eq!(
-            first_row.children[1].baseline_y,
-            first_row.children[2].baseline_y
+            clipboard_row.children[1].baseline_y,
+            clipboard_row.children[2].baseline_y
         );
-        assert_eq!(first_row.children[3].role, "row-tag");
     }
 
     #[test]
@@ -1316,7 +1405,12 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].children[1].text.as_deref(), Some("Toggle HDR"));
-        assert_eq!(rows[0].children[3].text.as_deref(), Some("display"));
+        // No subtitle node (`Switch HDR on/off` only restates the
+        // title); the kept tag, in its human label (`display` →
+        // `Display`, never the raw slug), follows the title.
+        assert_eq!(rows[0].children.len(), 3);
+        assert_eq!(rows[0].children[2].role, "row-tag");
+        assert_eq!(rows[0].children[2].text.as_deref(), Some("Display"));
     }
 
     #[test]
@@ -1413,6 +1507,235 @@ mod tests {
             }
         }
         check(&tree);
+    }
+
+    /// `(title, subtitle, tag)` as painted for each row node in `tree`.
+    fn painted_rows(tree: &LayoutNode) -> Vec<(String, Option<String>, Option<String>)> {
+        let list = &tree.children[2];
+        list.children
+            .iter()
+            .filter(|node| node.role == "row")
+            .map(|row| {
+                let text_of = |role: &str| {
+                    row.children
+                        .iter()
+                        .find(|child| child.role == role)
+                        .and_then(|child| child.text.clone())
+                };
+                (
+                    text_of("row-title").expect("every row has a title"),
+                    text_of("row-subtitle"),
+                    text_of("row-tag"),
+                )
+            })
+            .collect()
+    }
+
+    /// Footer `(left, right)` texts of `tree`.
+    fn footer_texts(tree: &LayoutNode) -> (String, String) {
+        let footer = tree
+            .children
+            .iter()
+            .find(|node| node.role == "footer")
+            .expect("launcher footer");
+        let text_of = |role: &str| {
+            footer
+                .children
+                .iter()
+                .find(|child| child.role == role)
+                .and_then(|child| child.text.clone())
+                .unwrap_or_default()
+        };
+        (text_of("footer-context"), text_of("footer-actions"))
+    }
+
+    #[test]
+    fn idle_fixture_rows_match_the_displayed_png() {
+        // `qa/after-dark/glass-idle.png`: quiet rows paint no subtitle
+        // and no tag at all; only useful context and a tag that adds
+        // the row's type (`Display` on Toggle HDR) survive, in human
+        // labels. The raw search data (`files`, `display`, …) must
+        // never leak into the dump as if it were displayed text.
+        let tree = build_layout(&open_snapshot());
+        assert_eq!(
+            painted_rows(&tree),
+            vec![
+                ("Search Files".to_owned(), None, None),
+                ("Search Applications".to_owned(), None, None),
+                ("Toggle HDR".to_owned(), None, Some("Display".to_owned())),
+                (
+                    "Clipboard History".to_owned(),
+                    Some("Search copied items".to_owned()),
+                    None
+                ),
+                (
+                    "Quick AI".to_owned(),
+                    Some("Ask AI about selection".to_owned()),
+                    None
+                ),
+                ("Open Settings".to_owned(), None, None),
+            ]
+        );
+        // No raw slug survives as a tag anywhere in the idle dump.
+        for (_, _, tag) in painted_rows(&tree) {
+            assert!(tag.is_none_or(|tag| !matches!(
+                tag.as_str(),
+                "files" | "apps" | "display" | "clipboard" | "ai" | "settings"
+            )));
+        }
+    }
+
+    #[test]
+    fn idle_and_hdr_footers_match_the_displayed_png() {
+        // Idle: the `Zug opened` toast is noise, so the count shows,
+        // and the primary verb names the selected row.
+        let idle = build_layout(&open_snapshot());
+        assert_eq!(
+            footer_texts(&idle),
+            (
+                "6 commands".to_owned(),
+                "Search Files  Enter   Actions  Ctrl K".to_owned()
+            )
+        );
+        let footer = idle.children.last().expect("footer");
+        assert_eq!(footer.children[0].bounds.x, FOOTER_PAD_X);
+
+        // `hdr` query: one result, Toggle HDR selected.
+        let state = crate::state::LabAppState::new();
+        state.open();
+        let snapshot = state.type_text("hdr").expect("type hdr");
+        let hdr = build_layout(&snapshot);
+        assert_eq!(
+            painted_rows(&hdr),
+            vec![("Toggle HDR".to_owned(), None, Some("Display".to_owned()))]
+        );
+        assert_eq!(
+            footer_texts(&hdr),
+            (
+                "1 result".to_owned(),
+                "Toggle HDR  Enter   Actions  Ctrl K".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn footer_shows_humanised_toasts_and_the_panel_actions() {
+        // A real toast wins over the count, humanised so the raw
+        // dispatch id never reaches the footer.
+        let mut snapshot = open_snapshot();
+        snapshot.toasts = vec![crate::state::Toast {
+            message: "Action toggle-hdr invoked".to_owned(),
+        }];
+        let tree = build_layout(&snapshot);
+        assert_eq!(footer_texts(&tree).0, "Action complete");
+
+        // While the panel is open, Enter belongs to it (`Run`) and Esc
+        // closes it; `Actions open` is noise, so the count still shows.
+        let mut snapshot = open_snapshot();
+        snapshot.actions_open = true;
+        snapshot.toasts = vec![crate::state::Toast {
+            message: "Actions open".to_owned(),
+        }];
+        let tree = build_layout(&snapshot);
+        assert_eq!(
+            footer_texts(&tree),
+            (
+                "6 commands".to_owned(),
+                "Run  Enter   Close  Esc".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn quiet_rows_keep_useful_context_and_file_paths() {
+        // The ported `root.rs` predicates: a publisher subtitle and
+        // an `Application` tag on a bare app title are context, kept;
+        // a file path subtitle is never dropped.
+        let row = |id: &str, title: &str, subtitle: &str, tag: &str| Row {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+            tag: tag.to_owned(),
+            score: crate::state::ScoreBreakdown {
+                total: 0.5,
+                match_score: 0.5,
+                frecency: 0.5,
+            },
+        };
+        let arc = row("arc", "Arc", "The Browser Company", "Application");
+        assert_eq!(visible_subtitle(&arc), Some("The Browser Company"));
+        assert_eq!(visible_tag(&arc).as_deref(), Some("Application"));
+        let file = row(
+            "root-file:C:/temp/notes.txt",
+            "notes.txt",
+            "C:/temp/notes.txt",
+            "File",
+        );
+        assert_eq!(visible_subtitle(&file), Some("C:/temp/notes.txt"));
+        assert_eq!(visible_tag(&file).as_deref(), Some("File"));
+        // Human labels for the lower-case kind slugs the search emits.
+        assert_eq!(crate::row_text::tag_label("files"), "Files");
+        assert_eq!(crate::row_text::tag_label("apps"), "Applications");
+        assert_eq!(crate::row_text::tag_label("ai"), "Quick AI");
+        assert_eq!(crate::row_text::tag_label("whatever"), "Whatever");
+    }
+
+    #[test]
+    fn every_colored_node_keeps_a_token_source_for_both_palettes() {
+        // The dump mirrors the light `[color]` hex values, but every
+        // colour must carry its `token_source` so ui-lint can resolve
+        // the same name through `[color_dark]` (the default theme,
+        // `qa/after-dark/*.png`) as well as `[color]`.
+        let state = crate::state::LabAppState::new();
+        state.open();
+        let trees = [
+            build_layout(&open_snapshot()),
+            build_layout(&state.type_text("hdr").expect("type hdr")),
+        ];
+        let raw = include_str!("../../../docs/spec/design-tokens.toml");
+        let tokens: toml::Value = toml::from_str(raw).expect("design tokens");
+        let light = tokens["color"].as_table().expect("light palette");
+        let dark = tokens["color_dark"].as_table().expect("dark palette");
+        // The `[color]` → `[color_dark]` renames ui-lint applies.
+        fn dark_name(name: &str) -> &str {
+            match name {
+                "window_tint" => "bg",
+                "text_primary" => "ink",
+                "text_secondary" | "text_tertiary" => "muted",
+                other => other,
+            }
+        }
+        fn walk(node: &LayoutNode, sources: &mut Vec<String>) {
+            if node.color.is_some() {
+                sources.push(
+                    node.token_source
+                        .clone()
+                        .unwrap_or_else(|| panic!("{} has a color but no token_source", node.role)),
+                );
+            }
+            if node.background.is_some() {
+                sources.push(node.background_token_source.clone().unwrap_or_else(|| {
+                    panic!("{} has a background but no token_source", node.role)
+                }));
+            }
+            for child in &node.children {
+                walk(child, sources);
+            }
+        }
+        let mut sources = Vec::new();
+        for tree in &trees {
+            walk(tree, &mut sources);
+        }
+        assert!(!sources.is_empty());
+        for source in &sources {
+            let name = source.strip_prefix("color.").expect("color token");
+            assert!(light.contains_key(name), "{name} missing in [color]");
+            assert!(
+                dark.contains_key(dark_name(name)),
+                "{name} (as {}) missing in [color_dark] ({source})",
+                dark_name(name)
+            );
+        }
     }
 
     #[test]

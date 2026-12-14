@@ -306,7 +306,12 @@ impl Serialize for ModelEntry {
 
 /// One provider endpoint. `id` falls back to `name` for Raycast files
 /// that name the provider only once.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` redacts `base_url`: a hand-written entry may embed
+/// credentials (`https://user:pass@host`, `?api_key=…`), and those must
+/// not reach logs via a derived Debug. Serialisation is unaffected —
+/// the entry still round-trips to `providers.toml` verbatim.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderEntry {
     /// Provider id (`"openai"`, `"anthropic"`, custom slug).
     #[serde(default)]
@@ -324,6 +329,18 @@ pub struct ProviderEntry {
     /// Models offered (names only or full ability/pricing tables).
     #[serde(default)]
     pub models: Vec<ModelEntry>,
+}
+
+impl std::fmt::Debug for ProviderEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderEntry")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &crate::error::redact_secrets(&self.base_url))
+            .field("kind", &self.kind)
+            .field("models", &self.models)
+            .finish()
+    }
 }
 
 impl ProviderEntry {
@@ -1157,5 +1174,35 @@ output_per_mtok = 15.0
         save_providers_toml(&plain_dir, &ProviderRegistry::empty()).unwrap();
         let text = std::fs::read_to_string(plain_dir.join(PROVIDERS_TOML)).unwrap();
         assert!(!text.contains("[defaults]"), "got: {text}");
+    }
+
+    #[test]
+    fn provider_entry_debug_redacts_credentials_in_base_url() {
+        let entry = ProviderEntry {
+            id: "custom".to_owned(),
+            name: "Custom".to_owned(),
+            base_url: "https://user:p4ssw0rd@api.example.com/v1?api_key=url-secret-111".to_owned(),
+            kind: "openai-compatible".to_owned(),
+            models: vec![],
+        };
+        let debug = format!("{entry:?}");
+        assert!(!debug.contains("p4ssw0rd"), "{debug}");
+        assert!(!debug.contains("url-secret-111"), "{debug}");
+        assert!(debug.contains("api.example.com/v1"), "{debug}");
+        // Serialisation still round-trips the real URL (storage, not logs).
+        let text = serde_json::to_string(&entry).unwrap();
+        assert!(text.contains("p4ssw0rd"), "{text}");
+    }
+
+    #[test]
+    fn toml_parse_error_does_not_echo_secret_on_the_bad_line() {
+        // The toml crate renders the offending source line in its error;
+        // when that line is a secret assignment, the value must be
+        // scrubbed before the error reaches a log/UI.
+        let bad = "[[providers]]\nid = \"x\"\napi_key = \"toml-secret-999\" trailing-junk\n";
+        let err = parse_providers_toml(bad).expect_err("malformed toml must fail");
+        let shown = err.to_string();
+        assert!(!shown.contains("toml-secret-999"), "{shown}");
+        assert!(!format!("{err:?}").contains("toml-secret-999"), "{err:?}");
     }
 }

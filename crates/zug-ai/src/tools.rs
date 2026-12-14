@@ -63,9 +63,15 @@ impl ToolOutcome {
     }
 
     /// A failure the model should see (and may retry).
+    ///
+    /// Error text goes to the model and into transcripts/logs, so it
+    /// passes through the secret redactor — a tool/transport failure
+    /// must not bounce a credential back into the conversation.
+    /// Successful tool output (`ok`) is *not* scrubbed: fetched page
+    /// text and search snippets are the product, not an error path.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
-            content: content.into(),
+            content: crate::error::redact_secrets(&content.into()),
             is_error: true,
         }
     }
@@ -743,6 +749,28 @@ mod tests {
             .unwrap();
         let tool = WebSearchTool::new(provider, transport.clone(), std::sync::Arc::new(secrets));
         (tool, transport, MemorySecretStore::new())
+    }
+
+    #[test]
+    fn tool_error_redacts_secrets_but_ok_output_passes_through() {
+        // Error text reaches the model/transcript: credentials echoed by
+        // a failing transport must be scrubbed at this chokepoint.
+        let failed = ToolOutcome::error("search failed: Bearer tool-secret-111");
+        assert!(failed.is_error);
+        assert!(
+            !failed.content.contains("tool-secret-111"),
+            "{}",
+            failed.content
+        );
+        assert!(
+            failed.content.contains("search failed"),
+            "{}",
+            failed.content
+        );
+        // Successful output is product text (fetched pages, snippets): a
+        // page that merely mentions a key-shaped string is not scrubbed.
+        let ok = ToolOutcome::ok("the docs mention sk-example in prose");
+        assert_eq!(ok.content, "the docs mention sk-example in prose");
     }
 
     #[test]

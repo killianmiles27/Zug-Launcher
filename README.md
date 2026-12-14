@@ -1,62 +1,42 @@
-<div align="center">
-
-<img src="assets/zug-app-icon.svg" width="96" alt="Zug Launcher" />
-
 # Zug Launcher
 
-A calm, native launcher for Windows 11. One window, one hotkey, everything
-at your fingertips — written in Rust on GPUI, with a dark-blue liquid-glass
-look, instant fuzzy search, and AI that runs on your own API keys (BYOK).
+Press **Alt+Space**, type part of an app name, and hit **Enter**. Zug is a keyboard launcher for Windows 11 that also searches files, switches windows, does quick calculations and runs commands like **Toggle HDR**.
 
-</div>
+[Download for Windows x64](https://github.com/killianmiles27/Zug-Launcher/releases/latest) · [User guide](docs/guide.md) · [Privacy and local data](docs/privacy.md) · [Release notes](CHANGELOG.md)
 
-## Features
-
-- **Instant fuzzy search** across apps, files, windows, and commands
-- **Quick AI** — press `Tab` to ask your own AI provider inline (BYOK)
-- **Window management** — move, resize, and snap windows without the mouse
-- **Clipboard history**, **snippets**, **file search**, **calculator**,
-  and quick **system actions**
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/launcher-light.png">
+  <img src="docs/images/launcher-dark.png" width="750" alt="Zug showing file search, app search and other commands with keyboard shortcuts">
+</picture>
 
 ## Install
 
-1. Download **`Zug-Setup-v0.3.0-win64.exe`** from GitHub Releases.
-2. Double-click it. No administrator rights are needed — Zug installs per
-   user, the same way VS Code and Raycast do.
-3. Optional: choose **"Start Zug automatically when Windows starts?"**
-   (you can change this anytime in Zug Settings).
-4. Zug lives in the Windows System Tray. Press **`Alt+Space`** anywhere to
-   launch it.
+Choose one download from the [latest release](https://github.com/killianmiles27/Zug-Launcher/releases/latest).
 
-## Keyboard shortcuts
+| Download | How to use it |
+| --- | --- |
+| `Zug-Setup-…-win64.exe` | Run the installer for your Windows account. Choose whether Zug should start at login. |
+| `Zug-…-win64-portable.zip` | Extract the whole archive into a writable folder and run `zug.exe`. Settings and history still use your Windows profile. |
 
-| Key               | Action                          |
-| ----------------- | ------------------------------- |
-| `Alt+Space`       | Launch Zug                    |
-| `Tab`             | Quick AI                        |
-| `Ctrl+K`          | Action panel                    |
-| `Ctrl+,`          | Settings                        |
-| `Esc`             | Back / close                    |
+The builds are unsigned. [Verify the SHA-256 checksum](docs/guide.md#verify-a-download) before running a download. The separate `zug.exe` is for the updater.
 
-## Build from source
+## Try it
 
-Requires Rust (stable) on Windows 11.
+- Type `12 * 8` and press **Enter** to copy the answer.
+- Search for **Switch Windows** to jump to an open window.
+- Select a result and press **Ctrl+K** to see its other actions.
+- Press **Ctrl+,** to open Settings. **Esc** goes back or hides the launcher.
 
-```powershell
-cargo build --release -p zug-app
-```
+**Clipboard history is off by default as of v0.5.0**, including after an upgrade. To save copied items, enable **Settings → General → Save clipboard history**, then quit and reopen Zug. Turning it off leaves saved items on disk.
 
-The binary is produced at `target\release\zug.exe`.
+Quick AI is optional. **Tab** opens it from search. Requests go to the provider you configure and may incur charges. You can use the launcher without an AI account.
 
-To produce the release installer and portable zip, run:
+## Help and development
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/build-release.ps1
-```
+If the shortcut is already taken, open Zug from the system tray and [change the hotkey](docs/guide.md#the-shortcut-does-nothing). Use **Check for Updates** in the tray menu for new versions.
 
-Artifacts are written to `dist\` (`Zug-Setup-v0.3.0-win64.exe`,
-`Zug-v0.3.0-win64-portable.zip`, and `SHA256SUMS.txt`).
+[Report a bug](https://github.com/killianmiles27/Zug-Launcher/issues/new) with your Zug version, Windows version and steps to reproduce. Remove personal data from screenshots and logs first.
 
-## License
+Zug uses Rust and GPUI. [Build and test locally](docs/development.md) or browse the [engineering specs](docs/spec/overview.md).
 
-MIT. See `LICENSE` if present in the release archive.
+[MIT license](LICENSE) · [Font credits](assets/fonts/README.md)

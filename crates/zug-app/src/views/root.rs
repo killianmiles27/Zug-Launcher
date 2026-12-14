@@ -12,17 +12,24 @@
 //!   row is a borderless soft `palette.accent_soft` pill (Raycast parity,
 //!   `docs/reference/raycast-hq/01-root-search-dark.png`), hover is the
 //!   separate `palette.row_hover` wash, and the title weight is constant
-//!   (no width jitter when the selection moves). Every row keeps its
-//!   right-aligned type tag (`Application`, `Command`, `Files`) exactly
-//!   like Raycast — it is the row's type column, not a section echo.
+//!   (no width jitter when the selection moves). Rows stay quiet: a
+//!   subtitle that only restates the title ([`visible_subtitle`]) and a
+//!   right-aligned type tag whose words already appear in the title
+//!   ([`visible_tag`]) are suppressed, useful context and every file
+//!   path are retained, and the title/subtitle share the width that is
+//!   actually left (`row_text_layout`), ellipsizing instead of clipping.
 //! * **Empty state** — no section header is invented for an empty list.
 //!   A calm Archivo line (`tokens.type_.family`, never the serif slot)
 //!   says what failed and what to try instead, and the footer's
-//!   `Open`/`Actions` affordances dim because there is nothing to open.
-//! * **Footer** — `palette.rail` under a 1 px `palette.divider`, Saturn mark
-//!   plus the toast with a semantic dot on the left, crisp JetBrains Mono
-//!   keycaps (`Enter`, `Ctrl`, `K`) on the right. Raw internal ids never
-//!   leak into the toast ([`toast_tone`] humanises them).
+//!   primary/`Actions` affordances dim because there is nothing to open.
+//! * **Footer** — `palette.rail` under a 1 px `palette.divider`. The left
+//!   side carries the result count ([`footer_count_label`]) as subtle
+//!   status text, or a real toast with its semantic dot when there is
+//!   news; the search bar already carries the Saturn mark, so the footer
+//!   never repeats it. Crisp JetBrains Mono keycaps (`Enter`, `Ctrl`,
+//!   `K`) sit on the right, and the primary verb names the selected
+//!   action ([`primary_action_label`]). Raw internal ids never leak
+//!   into the toast ([`toast_tone`] humanises them).
 //! * **Compact mode** — only the compact card paints
 //!   (`palette.compact_bg`, `radii.modal`, 1 px `palette.border`); the
 //!   expanded canvas behind it belongs to `glass::glass_root`, never here.
@@ -123,6 +130,7 @@ pub fn root_shell_motion(
             toast_text,
             selected_row,
             snapshot.actions_open,
+            &footer_count_label(snapshot),
             desktop_state.clone(),
         ));
     if snapshot.actions_open {
@@ -809,16 +817,28 @@ fn reveal_selection(
     }
 }
 
+/// The empty state's two lines: what missed, and the way forward.
+///
+fn empty_results_copy(query: &str) -> (String, String) {
+    if query.trim().is_empty() {
+        (
+            "Nothing to show yet".to_owned(),
+            "Type to search apps, files and commands.".to_owned(),
+        )
+    } else {
+        let shown = fit_text(query.trim(), Tokens::get().layout.window_width / 2.0, 20.0);
+        (
+            format!("No results for \u{201C}{shown}\u{201D}"),
+            "Try fewer words or check the spelling.".to_owned(),
+        )
+    }
+}
+
 /// Calm Archivo empty state: what missed, and the two ways forward.
 fn empty_results(query: &str) -> impl IntoElement {
     let palette = active_palette();
     let tokens = Tokens::get();
-    let title = if query.trim().is_empty() {
-        "Nothing to show yet".to_owned()
-    } else {
-        let shown = fit_text(query.trim(), tokens.layout.window_width / 2.0, 20.0);
-        format!("No results for \u{201C}{shown}\u{201D}")
-    };
+    let (title, hint) = empty_results_copy(query);
     div()
         .flex()
         .flex_col()
@@ -845,7 +865,7 @@ fn empty_results(query: &str) -> impl IntoElement {
                 .text_size(px(tokens.type_.row_subtitle.size))
                 .font_weight(FontWeight(400.0))
                 .text_color(gpui_color(palette.muted))
-                .child("Try a shorter term, or press Tab to ask Quick AI"),
+                .child(hint),
         )
 }
 
@@ -867,37 +887,10 @@ pub fn section_header(title: &str) -> impl IntoElement {
         .child(title.to_owned())
 }
 
-/// The human label for a row's internal kind tag.
-///
-/// Search rows carry lower-case kind ids (`files`, `apps`, `ai`); the type
-/// column is user-facing, so it shows `Files`, `Applications`, `Quick AI` —
-/// never a raw slug.
-pub fn tag_label(tag: &str) -> String {
-    let friendly = match tag {
-        "files" | "file" => "Files",
-        "apps" | "application" => "Applications",
-        "ai" => "Quick AI",
-        "display" => "Display",
-        "audio" => "Audio",
-        "clipboard" => "Clipboard",
-        "settings" => "Settings",
-        "folder" => "Folders",
-        "emoji" => "Emoji",
-        "browser" => "Browser",
-        "extension" => "Extensions",
-        "developer" => "Developer",
-        "keyboard" => "Keyboard",
-        _ => "",
-    };
-    if !friendly.is_empty() {
-        return friendly.to_owned();
-    }
-    let mut chars = tag.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
-    }
-}
+pub use zug_lab::row_text::{
+    footer_count_label, primary_action_label, row_file_path, tag_label, visible_subtitle,
+    visible_tag,
+};
 
 /// Approximate advance width of one glyph in ems (Archivo, average).
 ///
@@ -909,7 +902,9 @@ pub fn tag_label(tag: &str) -> String {
 const ELLIPSIS_EM: f32 = 0.6;
 
 fn em_width(ch: char) -> f32 {
-    if ch.is_ascii_uppercase() {
+    if matches!(ch, 'W' | 'M' | 'w' | 'm' | '@') || !ch.is_ascii() {
+        1.0
+    } else if ch.is_ascii_uppercase() {
         0.62
     } else if ch.is_ascii_lowercase() {
         0.52
@@ -954,10 +949,10 @@ pub fn fit_text(text: &str, ceiling_px: f32, font_size: f32) -> String {
 /// `Application` under `Applications`, `Windows Settings` under
 /// `Windows Settings`).
 ///
-/// Kept as the pure predicate the shell used to strip tags with. The root
-/// list no longer strips anything: Raycast paints a right-aligned type tag
-/// on every row (`docs/reference/raycast-hq/01-root-search-dark.png`), and
-/// that type column is exactly what the redundant-tag rule removed.
+/// Kept as the pure predicate behind [`visible_tag`], which decides what
+/// the row paints: a tag that adds the row's type stays right-aligned
+/// like Raycast (`docs/reference/raycast-hq/01-root-search-dark.png`),
+/// while a tag duplicating the title's own words goes quiet.
 pub fn redundant_tag(tag: &str, section: &str) -> bool {
     let tag = tag.trim().to_lowercase();
     let section = section.trim().to_lowercase();
@@ -1002,34 +997,6 @@ fn with_desktop_click(
             window.refresh();
         })
     }
-}
-
-/// Filesystem path behind a `File`/`Folder` row, when the row carries one.
-///
-/// Root File rows keep the full path in their `root-file:<path>` id and in
-/// the subtitle (`desktop_shell::publish_root_files`); File Search rows keep
-/// it in the subtitle. A subtitle without a path separator is a label
-/// (`Documents`), not a path, and any other row kind never asks for a file
-/// icon at all.
-pub fn row_file_path(row: &Row) -> Option<&str> {
-    if let Some(path) = row
-        .id
-        .strip_prefix("root-file:")
-        .filter(|path| !path.trim().is_empty())
-    {
-        return Some(path);
-    }
-    if !is_file_tag(&row.tag) {
-        return None;
-    }
-    let path = row.subtitle.trim();
-    (path.contains('\\') || path.contains('/')).then_some(path)
-}
-
-/// Whether `tag` names a filesystem row (`File`, `Folder`, or the lower-case
-/// search-kind slugs).
-fn is_file_tag(tag: &str) -> bool {
-    matches!(tag, "File" | "files" | "Folder" | "folders")
 }
 
 /// Real Windows file-type icon for a `File`/`Folder` row (cached per
@@ -1183,6 +1150,115 @@ fn selection_pill_layer(offset: f32, height: f32) -> Div {
         .bg(gpui_color(palette.accent_soft))
 }
 
+/// Estimated advance width of `text` at `font_size`, on the same
+/// generous per-glyph estimates [`fit_text`] uses.
+fn estimated_text_width(text: &str, font_size: f32) -> f32 {
+    if font_size <= 0.0 {
+        0.0
+    } else {
+        text.chars().map(em_width).sum::<f32>() * font_size
+    }
+}
+
+/// [`fit_text`] with a 0.75 em safety margin over `ceiling_px`, so a
+/// string whose estimated width exactly fills the ceiling is not
+/// clipped by [`fit_text`]'s own ellipsis reserve.
+fn fit_with_margin(text: &str, ceiling_px: f32, font_size: f32) -> String {
+    fit_text(text, ceiling_px + font_size * 0.75, font_size)
+}
+
+/// What one row paints in its text columns, already fitted to the width
+/// the row really has: the title, the (quiet) subtitle, the (quiet) tag,
+/// the alias badge, and the ceilings they were fitted to.
+///
+/// The tag and alias badge reserve only the width they actually need,
+/// so the title/subtitle share everything that is left instead of the
+/// old fixed half-window title cap. The title keeps priority up to a
+/// long-title share of the line; the subtitle gets the remainder and
+/// ellipsizes inside it ([`fit_with_margin`]) rather than being clipped
+/// mid-word by the row.
+#[derive(Clone, Debug, PartialEq)]
+struct RowTextLayout {
+    title: String,
+    subtitle: Option<String>,
+    tag: Option<String>,
+    alias: Option<String>,
+    /// Estimated width reserved for the tag (`0.0` when suppressed).
+    tag_width_px: f32,
+    /// Width available to title + subtitle + their gap.
+    text_width_px: f32,
+    title_ceiling_px: f32,
+    /// `0.0` when there is no visible subtitle.
+    subtitle_ceiling_px: f32,
+}
+
+fn row_text_layout(row: &Row, alias: Option<String>) -> RowTextLayout {
+    let tokens = Tokens::get();
+    let layout = &tokens.layout;
+    let title_style = &tokens.type_.row_title;
+    let subtitle_style = &tokens.type_.row_subtitle;
+    let tag_style = &tokens.type_.type_tag;
+    let tag = visible_tag(row);
+    let tag_width_px = tag
+        .as_deref()
+        .map_or(0.0, |tag| estimated_text_width(tag, tag_style.size));
+    // The row's `spacing[2]` gap precedes a painted tag; a suppressed tag
+    // reserves nothing at all.
+    let tag_reserve = if tag.is_some() {
+        tag_width_px + layout.spacing[2]
+    } else {
+        0.0
+    };
+    let alias_reserve = alias.as_deref().map_or(0.0, |alias| {
+        estimated_text_width(alias, tag_style.size) + layout.spacing[1] * 2.0 + layout.spacing[1]
+    });
+    // List inset + row padding + icon slot + the icon→text gap come off
+    // first; everything after that belongs to the text columns.
+    let text_width_px = (layout.window_width
+        - layout.spacing[1] * 2.0
+        - layout.spacing[2] * 2.0
+        - layout.row_icon
+        - layout.spacing[2]
+        - tag_reserve
+        - alias_reserve)
+        .max(0.0);
+    let gap = layout.spacing[1];
+    let subtitle_text = visible_subtitle(row);
+    let (title_ceiling_px, subtitle_ceiling_px) = match subtitle_text {
+        None => (text_width_px, 0.0),
+        Some(subtitle) => {
+            let title_natural = estimated_text_width(&row.title, title_style.size);
+            let subtitle_natural = estimated_text_width(subtitle, subtitle_style.size);
+            // A long title may take at most ~70% of the line when a
+            // subtitle is present; the subtitle keeps at least the
+            // smaller of its natural width and a 30% share. A short
+            // title cedes everything after it to the subtitle.
+            let min_subtitle_room = subtitle_natural
+                .min((text_width_px * 0.30).max(layout.spacing[2] * 2.0))
+                .min(text_width_px);
+            let max_title = (text_width_px - gap - min_subtitle_room).max(0.0);
+            let title_ceiling = title_natural.min(max_title);
+            let fitted_title_width = estimated_text_width(
+                &fit_with_margin(&row.title, title_ceiling, title_style.size),
+                title_style.size,
+            );
+            let subtitle_ceiling = (text_width_px - fitted_title_width - gap).max(0.0);
+            (title_ceiling, subtitle_ceiling)
+        }
+    };
+    RowTextLayout {
+        title: fit_with_margin(&row.title, title_ceiling_px, title_style.size),
+        subtitle: subtitle_text
+            .map(|subtitle| fit_with_margin(subtitle, subtitle_ceiling_px, subtitle_style.size)),
+        tag,
+        alias,
+        tag_width_px,
+        text_width_px,
+        title_ceiling_px,
+        subtitle_ceiling_px,
+    }
+}
+
 /// One 40 px result row: single horizontal line (DESK-03, Raycast
 /// parity) — icon, `Title` + inline `Subtitle`, right-aligned type tag.
 ///
@@ -1242,23 +1318,19 @@ fn result_row(row: &Row, selected: bool, query: &str, paint: RowPaint) -> Div {
         icons::row_icon_tile(row)
     };
     // The type column is user-facing (`files` → `Files`, `apps` →
-    // `Applications`). Every row keeps it, right-aligned, like Raycast: the
-    // tag is the row's type, not an echo of the section header.
-    let tag = tag_label(&row.tag);
+    // `Applications`), right-aligned like Raycast — but quiet: a tag
+    // whose words the title already says is suppressed
+    // ([`visible_tag`]), and a kept tag takes only its own natural width
+    // (`flex_shrink_0`, no `flex_1` claim on the rest of the row), so
+    // the middle column keeps every pixel the tag does not need.
+    let text_layout = row_text_layout(row, search::alias_badge(&row.id, query));
+    let tag = text_layout.tag.clone();
     let mut row_div = row_div
         .child(icon)
-        .child(result_middle(row, selected, query));
-    if !tag.is_empty() {
-        // `flex_1` + `justify_end` pins the tag to the row's right edge, so
-        // the type column is a true column across every section.
+        .child(result_middle(&text_layout, selected));
+    if let Some(tag) = tag {
         row_div = row_div.child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .flex_1()
-                .min_w(px(0.0))
                 .flex_shrink_0()
                 .text_size(px(tag_style.size))
                 .font_weight(FontWeight(tag_style.weight as f32))
@@ -1278,10 +1350,14 @@ fn result_row(row: &Row, selected: bool, query: &str, paint: RowPaint) -> Div {
 /// ONE line, plus the alias badge when the whole query is an exact
 /// alias of this row (SRCH-06).
 ///
-/// The title weight is the token's 600 in **both** states: selection must
-/// not change the glyph widths (that read as jitter when arrowing down the
-/// list).
-fn result_middle(row: &Row, selected: bool, query: &str) -> Div {
+/// Paints the pre-fitted [`RowTextLayout`]: the title and subtitle are
+/// already ellipsized to their ceilings, the subtitle flexes (`flex_1`
+/// + `min_w(0)`) inside the width the title left it instead of pushing
+///   past the tag, and a suppressed subtitle paints nothing — the title
+///   simply gets the whole line. The title weight is the token's 600 in
+///   **both** states: selection must not change the glyph widths (that
+///   read as jitter when arrowing down the list).
+fn result_middle(text: &RowTextLayout, selected: bool) -> Div {
     let palette = active_palette();
     let tokens = Tokens::get();
     let layout = &tokens.layout;
@@ -1303,27 +1379,30 @@ fn result_middle(row: &Row, selected: bool, query: &str) -> Div {
         .overflow_hidden()
         .child(
             div()
+                .flex_shrink_0()
                 .min_w(px(0.0))
-                .max_w(px(layout.window_width / 2.0))
+                .max_w(px(text.title_ceiling_px + title_style.size * 0.75))
                 .text_size(px(title_style.size))
                 .font_weight(FontWeight(title_weight))
                 .text_color(gpui_color(palette.ink))
                 .truncate()
-                .child(row.title.clone()),
+                .child(text.title.clone()),
         );
-    let redundant_app = row.tag == "Application" && row.subtitle == "Application";
-    if !redundant_app {
+    if let Some(subtitle) = &text.subtitle {
         line = line.child(
             div()
-                .flex_shrink_0()
+                .flex_1()
+                .min_w(px(0.0))
+                .max_w(px(text.subtitle_ceiling_px + subtitle_style.size * 0.75))
                 .text_size(px(subtitle_style.size))
                 .font_weight(FontWeight(subtitle_style.weight as f32))
                 .text_color(gpui_color(subtitle_colour))
                 .truncate()
-                .child(row.subtitle.clone()),
+                .child(subtitle.clone()),
         );
     }
-    if let Some(alias) = search::alias_badge(&row.id, query) {
+    if let Some(alias) = &text.alias {
+        let alias = alias.clone();
         line = line.child(
             div()
                 .flex_shrink_0()
@@ -1422,24 +1501,6 @@ fn humanize_toast(text: &str) -> String {
     text.to_owned()
 }
 
-/// Primary action label for the footer, from the selected row.
-///
-/// Pure so the label table is unit-testable headlessly.
-pub fn primary_action_label(row: Option<&Row>) -> &'static str {
-    match row {
-        Some(row) if row.tag == "Calculator" => "Copy Answer",
-        Some(row) if row.id.starts_with("settings:") || row.tag == "Windows Settings" => {
-            "Open Settings"
-        }
-        Some(row) if row.id == "quick-ai" => "Ask AI",
-        Some(row) if row.tag == "Application" => "Open Application",
-        Some(row) if row.id.starts_with("quicklink:") => "Open Quicklink",
-        Some(row) if row.id.starts_with("window-") => "Move Window",
-        Some(_) => "Open Command",
-        None => "Open",
-    }
-}
-
 /// One 20 px semantic dot (`radii.pill`) for a footer toast.
 fn toast_dot(tone: ToastTone, palette: &ResolvedPalette) -> impl IntoElement {
     div()
@@ -1460,24 +1521,31 @@ fn footer_label(text: &'static str, weight: f32, color: zug_ui::Rgba) -> impl In
         .child(text)
 }
 
-/// The 40 px footer: `palette.rail` under a 1 px `palette.divider`, Saturn
-/// mark + toast on the left, crisp keycaps on the right.
+/// The 40 px footer: `palette.rail` under a 1 px `palette.divider`, a
+/// quiet status count or toast on the left, crisp keycaps on the right.
 ///
-/// Left is the mark alone when there is no news (`"Ready"` and friends are
-/// noise, never rendered); a real toast gets a semantic dot (green success,
-/// red error, accent info) and its humanised text. Right is the primary
-/// label + `[Enter]` (readable mono text, not a 6 px return glyph), a
-/// `1×12` hairline, then `Actions` + `[Ctrl]` `[K]`. While the action panel
-/// is open (`actions_open`), the right side reads `Run [Enter] | Close [Esc]`
-/// instead: Enter belongs to the focused panel row and `Actions` must not
-/// advertise opening a panel that is already open. With no rows, the whole
-/// right side dims: there is nothing to open and nothing to act on.
+/// The search bar already carries the Saturn mark, so the left side
+/// never repeats it. When there is no news (`"Ready"` and friends are
+/// noise, never rendered) the left shows the subtle result count
+/// ([`footer_count_label`], passed in by the shell that owns the
+/// snapshot); a real toast replaces the count with a semantic dot
+/// (green success, red error, accent info) and its humanised text.
+/// Right is the primary label + `[Enter]` (readable mono text, not a
+/// 6 px return glyph), a `1×12` hairline, then `Actions` + `[Ctrl]`
+/// `[K]`. While the action panel is open (`actions_open`), the right
+/// side reads `Run [Enter] | Close [Esc]` instead: Enter belongs to
+/// the focused panel row and `Actions` must not advertise opening a
+/// panel that is already open. With no rows, the whole right side
+/// dims: there is nothing to open and nothing to act on.
+///
+/// This snapshot-free entry point paints no count (it has no row
+/// total to count); the shell uses [`footer_interactive`] directly.
 pub fn footer(
     toast_text: &str,
     selected_row: Option<&Row>,
     actions_open: bool,
 ) -> impl IntoElement {
-    footer_interactive(toast_text, selected_row, actions_open, None)
+    footer_interactive(toast_text, selected_row, actions_open, "", None)
 }
 
 /// [`footer`] with the desktop state, so the primary hint and the `Actions
@@ -1490,6 +1558,7 @@ fn footer_interactive(
     toast_text: &str,
     selected_row: Option<&Row>,
     actions_open: bool,
+    count_label: &str,
     desktop_state: Option<Arc<LabAppState>>,
 ) -> Div {
     let palette = active_palette();
@@ -1510,9 +1579,10 @@ fn footer_interactive(
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .gap(px(layout.spacing[1]))
-        .child(zug_glyph(16.0));
+        .gap(px(layout.spacing[1]));
     if let Some((tone, message)) = toast_tone(toast_text) {
+        // News wins over the count: a toast is transient and semantic,
+        // the count is the idle filler when there is nothing to report.
         left = left.child(toast_dot(tone, &palette)).child(
             div()
                 .max_w(px(320.0))
@@ -1521,6 +1591,17 @@ fn footer_interactive(
                 .text_color(gpui_color(palette.ink))
                 .truncate()
                 .child(message),
+        );
+    } else if !count_label.is_empty() {
+        let count_style = &tokens.type_.type_tag;
+        left = left.child(
+            div()
+                .max_w(px(320.0))
+                .text_size(px(count_style.size))
+                .font_weight(FontWeight(count_style.weight as f32))
+                .text_color(gpui_color(palette.muted))
+                .truncate()
+                .child(count_label.to_owned()),
         );
     }
     let mut right = div()
@@ -1531,7 +1612,7 @@ fn footer_interactive(
         .gap(px(layout.spacing[1]));
     right = if actions_open {
         // The panel owns Enter (`Run`) and Esc (`Close`) while it is open;
-        // advertising `Open Command` / `Actions` here would claim Enter
+        // advertising the primary verb / `Actions` here would claim Enter
         // twice and offer to open a panel that is already open.
         right
             .child(footer_group(
@@ -1660,6 +1741,13 @@ mod tests {
         }
     }
 
+    fn named_row(id: &str, title: &str, subtitle: &str, tag: &str) -> Row {
+        let mut row = test_row(id, tag);
+        row.title = title.to_owned();
+        row.subtitle = subtitle.to_owned();
+        row
+    }
+
     fn test_snapshot(rows: Vec<Row>) -> StateSnapshot {
         StateSnapshot {
             visible: true,
@@ -1727,17 +1815,30 @@ mod tests {
         let desktop = Arc::new(LabAppState::new());
         let row = test_row("toggle-hdr", "Command");
         // Lab/standalone: inert groups.
-        let _ = footer_interactive("Ready", None, false, None);
+        let _ = footer_interactive("Ready", None, false, "1 command", None);
         // Desktop: clickable primary + Actions, and the panel-open pair.
         let _ = footer_interactive(
             "Launched: Toggle HDR",
             Some(&row),
             false,
+            "1 command",
             Some(Arc::clone(&desktop)),
         );
-        let _ = footer_interactive("Actions open", Some(&row), true, Some(Arc::clone(&desktop)));
+        let _ = footer_interactive(
+            "Actions open",
+            Some(&row),
+            true,
+            "1 command",
+            Some(Arc::clone(&desktop)),
+        );
         // Nothing selected: no handler is attached even with a desktop state.
-        let _ = footer_interactive("Error: access denied", None, false, Some(desktop));
+        let _ = footer_interactive(
+            "Error: access denied",
+            None,
+            false,
+            "0 results",
+            Some(desktop),
+        );
 
         let snapshot = test_snapshot(vec![test_row("toggle-hdr", "Command")]);
         let _ = root_shell(&snapshot, "Ready", None);
@@ -1987,15 +2088,16 @@ mod tests {
         // A lower-case kind slug is title-cased, never leaked verbatim.
         assert_eq!(tag_label("whatever"), "Whatever");
         // `apps` displays as `Applications` — the predicate still reports
-        // the echo even though the list now keeps the tag on every row.
+        // the echo; `visible_tag` decides what the row paints.
         assert!(redundant_tag(&tag_label("apps"), "Applications"));
     }
 
     #[test]
-    fn redundant_tags_are_detected_but_never_stripped_from_the_list() {
-        // The predicate still answers "does this tag echo its section?",
-        // but the root list paints the tag on every row (Raycast parity:
-        // `Application` / `Command` are the right-aligned type column).
+    fn redundant_tags_are_detected_and_title_echoes_stay_quiet() {
+        // The predicate still answers "does this tag echo its section?".
+        // Painting is stricter than the predicate: a tag whose own words
+        // already appear in the row title is suppressed (`visible_tag`),
+        // while a tag that adds the row's type stays.
         assert!(redundant_tag("Application", "Applications"));
         assert!(redundant_tag("Command", "Commands"));
         assert!(redundant_tag("Windows Settings", "Windows Settings"));
@@ -2004,10 +2106,11 @@ mod tests {
         assert!(!redundant_tag("Calculator", "Commands"));
         assert!(!redundant_tag("", "Commands"));
         assert!(!redundant_tag("Command", ""));
-        // Every row keeps a type tag, so `tag_label` must never return an
-        // empty string for a row that has a tag at all.
+        // A non-empty tag always has a label, and `Title` does not say
+        // `Application`, so this row keeps its type tag.
         let row = test_row("glaze", "Application");
         assert_eq!(tag_label(&row.tag), "Application");
+        assert_eq!(visible_tag(&row).as_deref(), Some("Application"));
         let _ = result_row(
             &row,
             true,
@@ -2020,6 +2123,242 @@ mod tests {
             "",
             RowPaint::for_row(1, 2, false, false, None, None),
         );
+    }
+
+    #[test]
+    fn quiet_rows_suppress_restating_subtitles_and_title_echo_tags() {
+        // Subtitles that only restate the title go quiet (the catalog's
+        // known phrases, plus the generic content-word rule).
+        for row in [
+            named_row(
+                "search-files",
+                "Search Files",
+                "Find files by name",
+                "files",
+            ),
+            named_row(
+                "search-apps",
+                "Search Applications",
+                "Launch an app",
+                "apps",
+            ),
+            named_row("toggle-hdr", "Toggle HDR", "Switch HDR on/off", "display"),
+            named_row("open-settings", "Open Settings", "Zug settings", "settings"),
+            named_row("arc", "Arc", "Application", "Application"),
+            named_row("search-files", "Search Files", "Search files", "Command"),
+            named_row("anything", "Anything", "", "Command"),
+            named_row("anything", "Anything", "   ", "Command"),
+        ] {
+            assert_eq!(visible_subtitle(&row), None, "{}", row.title);
+        }
+        // Useful context survives: any word the title does not say keeps
+        // the whole subtitle.
+        for (row, expected) in [
+            (
+                named_row(
+                    "clipboard-history",
+                    "Clipboard History",
+                    "Search copied items",
+                    "clipboard",
+                ),
+                "Search copied items",
+            ),
+            (
+                named_row(
+                    "toggle-game-mode",
+                    "Toggle Game Mode",
+                    "Pause hotkeys in games",
+                    "Command",
+                ),
+                "Pause hotkeys in games",
+            ),
+            (
+                named_row("quick-ai", "Quick AI", "Ask AI about selection", "ai"),
+                "Ask AI about selection",
+            ),
+            (
+                named_row("arc", "Arc", "The Browser Company", "Application"),
+                "The Browser Company",
+            ),
+            (
+                named_row(
+                    "quicklink:docs",
+                    "Docs",
+                    "https://example.com/docs",
+                    "Command",
+                ),
+                "https://example.com/docs",
+            ),
+        ] {
+            assert_eq!(visible_subtitle(&row), Some(expected), "{}", row.title);
+        }
+        // File paths are never dropped, whichever field carries them.
+        let root_file = named_row(
+            "root-file:C:\\Users\\dev\\notes.txt",
+            "notes.txt",
+            "C:\\Users\\dev\\notes.txt",
+            "File",
+        );
+        assert_eq!(
+            visible_subtitle(&root_file),
+            Some("C:\\Users\\dev\\notes.txt")
+        );
+        let hit = named_row(
+            "files:9",
+            "invoice.pdf",
+            "C:\\Users\\dev\\invoice.pdf",
+            "File",
+        );
+        assert_eq!(visible_subtitle(&hit), Some("C:\\Users\\dev\\invoice.pdf"));
+        // Tags duplicating title words are suppressed; tags that add the
+        // row's type are kept.
+        for row in [
+            named_row("search-files", "Search Files", "", "files"),
+            named_row("search-apps", "Search Applications", "", "apps"),
+            named_row("open-settings", "Open Settings", "", "settings"),
+            named_row("clipboard-history", "Clipboard History", "", "clipboard"),
+            named_row("quick-ai", "Quick AI", "", "ai"),
+        ] {
+            assert_eq!(visible_tag(&row), None, "{}", row.title);
+        }
+        assert_eq!(
+            visible_tag(&named_row("arc", "Arc", "", "Application")).as_deref(),
+            Some("Application")
+        );
+        assert_eq!(
+            visible_tag(&named_row("toggle-hdr", "Toggle HDR", "", "display")).as_deref(),
+            Some("Display")
+        );
+        assert_eq!(
+            visible_tag(&named_row("files:1", "notes.txt", "", "File")).as_deref(),
+            Some("File")
+        );
+    }
+
+    #[test]
+    fn wide_file_names_and_paths_keep_room_for_the_tag() {
+        for unit in ["WMwm", "\u{6587}\u{4ef6}"] {
+            let name = unit.repeat(100);
+            let path = format!("C:\\work\\{name}.txt");
+            let row = named_row("hit", &name, &path, "File");
+            let line = row_text_layout(&row, None);
+            assert!(line.title.ends_with('\u{2026}'));
+            assert!(line.subtitle.unwrap().ends_with('\u{2026}'));
+            assert_eq!(line.tag.as_deref(), Some("File"));
+            assert!(em_width(unit.chars().next().unwrap()) >= 1.0);
+        }
+    }
+
+    #[test]
+    fn row_text_gets_the_remaining_width_and_ellipsizes_long_subtitles() {
+        let tokens = Tokens::get();
+        let title_size = tokens.type_.row_title.size;
+        let subtitle_size = tokens.type_.row_subtitle.size;
+        // A short title cedes the rest of the line to the subtitle, which
+        // ellipsizes inside its ceiling instead of clipping mid-word.
+        let long_subtitle = "Streaming music and podcasts for focused work ".repeat(6);
+        let row = named_row("arc", "Arc", long_subtitle.trim(), "Application");
+        let layout = row_text_layout(&row, None);
+        assert_eq!(layout.title, "Arc");
+        assert_eq!(layout.tag.as_deref(), Some("Application"));
+        assert!(layout.tag_width_px > 0.0, "kept tag reserves its width");
+        let painted = layout.subtitle.expect("useful subtitle is kept");
+        assert!(painted.ends_with('\u{2026}'), "{}", painted);
+        assert!(
+            estimated_text_width(&painted, subtitle_size)
+                <= layout.subtitle_ceiling_px + subtitle_size,
+            "subtitle fits its ceiling: {}",
+            painted
+        );
+        let total = estimated_text_width(&layout.title, title_size)
+            + tokens.layout.spacing[1]
+            + estimated_text_width(&painted, subtitle_size);
+        assert!(
+            total <= layout.text_width_px + title_size + subtitle_size,
+            "{total} within {}",
+            layout.text_width_px
+        );
+        // A suppressed tag reserves nothing, so the text gets more room.
+        let kept = row_text_layout(&named_row("arc", "Arc", "", "Application"), None);
+        let suppressed = row_text_layout(
+            &named_row("search-apps", "Search Applications", "", "Application"),
+            None,
+        );
+        assert_eq!(suppressed.tag, None);
+        assert_eq!(suppressed.tag_width_px, 0.0);
+        assert!(
+            suppressed.text_width_px > kept.text_width_px,
+            "{} > {}",
+            suppressed.text_width_px,
+            kept.text_width_px
+        );
+        // With no subtitle the title may use the whole remaining width —
+        // well past the old fixed half-window cap — and ellipsizes there.
+        let long_title = "Toggle HDR ".repeat(30);
+        let row = named_row("toggle-hdr", long_title.trim(), "", "display");
+        let layout = row_text_layout(&row, None);
+        assert_eq!(layout.subtitle, None);
+        assert!(
+            layout.title_ceiling_px > tokens.layout.window_width / 2.0,
+            "ceiling {}",
+            layout.title_ceiling_px
+        );
+        assert!(layout.title.ends_with('\u{2026}'), "{}", layout.title);
+    }
+
+    #[test]
+    fn footer_count_counts_results_commands_and_items() {
+        let rows = |n: usize| {
+            (0..n)
+                .map(|index| test_row(&format!("row-{index}"), "Command"))
+                .collect::<Vec<_>>()
+        };
+        // Queries count results, singular included.
+        let mut snapshot = test_snapshot(rows(1));
+        snapshot.query = "hdr".to_owned();
+        assert_eq!(footer_count_label(&snapshot), "1 result");
+        snapshot.rows = rows(3);
+        snapshot.query = "a".to_owned();
+        assert_eq!(footer_count_label(&snapshot), "3 results");
+        snapshot.rows.clear();
+        assert_eq!(footer_count_label(&snapshot), "0 results");
+        // Idle over a single Commands section counts commands.
+        snapshot.query.clear();
+        snapshot.rows = rows(6);
+        assert_eq!(footer_count_label(&snapshot), "6 commands");
+        snapshot.rows = rows(1);
+        assert_eq!(footer_count_label(&snapshot), "1 command");
+        // Idle over mixed sections counts items.
+        snapshot.sections = vec![
+            Section {
+                id: "commands".to_owned(),
+                title: "Commands".to_owned(),
+            },
+            Section {
+                id: "applications".to_owned(),
+                title: "Applications".to_owned(),
+            },
+        ];
+        snapshot.rows = rows(4);
+        assert_eq!(footer_count_label(&snapshot), "4 items");
+        snapshot.rows = rows(1);
+        assert_eq!(footer_count_label(&snapshot), "1 item");
+    }
+
+    #[test]
+    fn empty_results_copy_offers_search_guidance() {
+        let (title, hint) = empty_results_copy("");
+        assert_eq!(title, "Nothing to show yet");
+        assert!(hint.contains("Type to search"), "{hint}");
+
+        let (title, hint) = empty_results_copy("hdr");
+        assert_eq!(title, "No results for \u{201C}hdr\u{201D}");
+        assert!(hint.contains("fewer words"), "{hint}");
+
+        // A long query is ellipsized inside the quoted title.
+        let (title, _) = empty_results_copy(&"query ".repeat(40));
+        assert!(title.contains('\u{2026}'), "{title}");
+        assert!(title.ends_with('\u{201D}'), "{title}");
     }
 
     #[test]
@@ -2085,7 +2424,23 @@ mod tests {
         );
         assert_eq!(
             primary_action_label(Some(&test_row("toggle-hdr", "Command"))),
-            "Open Command"
+            "Toggle HDR"
+        );
+        assert_eq!(
+            primary_action_label(Some(&test_row("search-files", "Command"))),
+            "Search Files"
+        );
+        assert_eq!(
+            primary_action_label(Some(&test_row("open-settings", "Command"))),
+            "Open Settings"
+        );
+        assert_eq!(
+            primary_action_label(Some(&test_row("mystery-cmd", "Command"))),
+            "Run Command"
+        );
+        assert_eq!(
+            primary_action_label(Some(&test_row("files:1", "File"))),
+            "Open"
         );
     }
 

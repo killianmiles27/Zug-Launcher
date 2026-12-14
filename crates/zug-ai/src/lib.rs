@@ -28,9 +28,11 @@
 //!   approval gate, retry, and the sandboxed code-runner abstraction
 //!   ([`agent`]).
 //!
-//! [`AiError`] messages never include API key material; auth headers are
+//! [`AiError`] messages never include API key material (constructors,
+//! `Display`, and `Debug` all pass through the secret redactor in
+//! [`error`]); auth headers, URL credentials, and request bodies are
 //! redacted in `Debug` output; dry-run / applied log details carry only
-//! target names, request labels, and blob lengths.
+//! target names, request labels, blob lengths, and query/code lengths.
 
 pub mod adapter;
 pub mod agent;

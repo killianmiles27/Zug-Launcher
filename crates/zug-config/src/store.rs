@@ -225,6 +225,8 @@ impl ConfigStore {
                 scopes.push(EditValue::from(value.as_str()));
             }
             doc["app_search_scopes"] = EditValue::Array(scopes).into();
+            doc["clipboard_history_enabled"] =
+                EditValue::from(cfg.clipboard_history_enabled).into();
         })
     }
 

@@ -257,7 +257,7 @@ impl DesktopHooks {
     /// inactive). Toggle calls are safe at any time: they are no-ops
     /// that leave the hook off while lab/dry-run, because every
     /// underlying installer refuses on its own guard.
-    pub fn start() -> Self {
+    pub fn start(clipboard_history_enabled: bool) -> Self {
         let mut hooks = Self {
             clipboard_store: None,
             clipboard_listener: None,
@@ -276,7 +276,7 @@ impl DesktopHooks {
             hotkey_conflicts: Vec::new(),
             notify: TriggerNotify::new(),
         };
-        if zug_platform::dry_run_enabled() {
+        if !clipboard_history_enabled || zug_platform::dry_run_enabled() {
             return hooks;
         }
         hooks.open_clipboard_store();
@@ -346,6 +346,9 @@ impl DesktopHooks {
     /// launcher's own notification (and stays harmless if GPUI's window
     /// proc ignores the message).
     pub fn set_clipboard_window(&mut self, hwnd: isize) {
+        if self.clipboard_store.is_none() {
+            return;
+        }
         if let Some(previous) = self.clipboard_listener.take() {
             let _ = previous.stop();
         }
@@ -650,6 +653,44 @@ impl DesktopHooks {
         }
     }
 
+    /// Stops clipboard capture only: unregisters the clipboard
+    /// listener, asks the capture window to close, wakes the capture
+    /// thread and joins it with the same 500 ms bound [`Self::close`]
+    /// uses, then drops the store handle.
+    ///
+    /// Every other hook (Start Menu, Win+V, Hyper, snippets, command
+    /// hotkeys) is left running. Used when `clipboard_history_enabled`
+    /// is turned off at runtime so opting out stops recording
+    /// immediately instead of at the next restart. Idempotent: calling
+    /// it when capture is already stopped is a no-op. Re-enabling is
+    /// restart-only — [`Self::start`] is the only opener — so this
+    /// never reopens the store.
+    pub fn stop_clipboard_capture(&mut self) {
+        if let Some(listener) = self.clipboard_listener.take() {
+            let _ = listener.stop();
+        }
+        if let Some(flag) = self.capture_shutdown.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // `WM_CLOSE` is handled on the capture thread: it unregisters the
+        // listener, destroys the window and posts `WM_QUIT`. The thread id
+        // fallback covers a window that never got created.
+        if let Some(window) = self.capture_window.take() {
+            window.request_close();
+        }
+        if let Some(signal) = self.capture_signal.take() {
+            signal.notify();
+        }
+        if let Some(thread) = self.capture_thread.take() {
+            if !join_with_deadline(thread, Duration::from_millis(SHUTDOWN_JOIN_MS)) {
+                tracing::warn!(
+                    "clipboard capture did not stop within {SHUTDOWN_JOIN_MS} ms; detaching"
+                );
+            }
+        }
+        self.clipboard_store = None;
+    }
+
     /// Uninstalls every hook and stops clipboard capture (also on
     /// drop).
     ///
@@ -677,29 +718,7 @@ impl DesktopHooks {
             hook.close();
         }
         self.hotkey_bindings.clear();
-        if let Some(listener) = self.clipboard_listener.take() {
-            let _ = listener.stop();
-        }
-        if let Some(flag) = self.capture_shutdown.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        // `WM_CLOSE` is handled on the capture thread: it unregisters the
-        // listener, destroys the window and posts `WM_QUIT`. The thread id
-        // fallback covers a window that never got created.
-        if let Some(window) = self.capture_window.take() {
-            window.request_close();
-        }
-        if let Some(signal) = self.capture_signal.take() {
-            signal.notify();
-        }
-        if let Some(thread) = self.capture_thread.take() {
-            if !join_with_deadline(thread, Duration::from_millis(SHUTDOWN_JOIN_MS)) {
-                tracing::warn!(
-                    "clipboard capture did not stop within {SHUTDOWN_JOIN_MS} ms; detaching"
-                );
-            }
-        }
-        self.clipboard_store = None;
+        self.stop_clipboard_capture();
     }
 }
 
@@ -806,9 +825,9 @@ pub fn command_hotkeys_from_config(snapshot: &ConfigSnapshot) -> Vec<CommandHotk
             parse_command_hotkeys_toml("", enabled)
         }
         Err(err) => {
+            // No path: the config file sits under the user's profile.
             tracing::warn!(
-                "could not read {} for [command_hotkeys]: {err}; keeping defaults",
-                path.display()
+                "could not read the config for [command_hotkeys]: {err}; keeping defaults"
             );
             parse_command_hotkeys_toml("", enabled)
         }
@@ -1166,7 +1185,11 @@ fn command_hotkeys_table(toml_text: &str) -> Option<Vec<(String, String)>> {
         }
         match split_assignment(line) {
             Some((key, value)) => entries.push((key, value)),
-            None => tracing::warn!("config.toml [command_hotkeys]: ignoring `{line}`"),
+            // Never echo the raw line: it is unparsed user config.
+            None => tracing::warn!(
+                "config.toml [command_hotkeys]: ignoring an unparsable line ({} chars)",
+                line.len()
+            ),
         }
     }
     found.then_some(entries)
@@ -2778,7 +2801,7 @@ mod tests {
         let _guard = crate::lab::lab_test_guard();
         let prior_flag = force_dry_run();
 
-        let mut hooks = DesktopHooks::start();
+        let mut hooks = DesktopHooks::start(true);
         // P1: clones of the token are one counted signal, so the copy the app
         // loop awaits is woken by whatever hook thread signals it.
         let loop_copy = hooks.notify();
@@ -2801,11 +2824,19 @@ mod tests {
     }
 
     #[test]
+    fn disabled_history_starts_without_a_store_or_capture_thread() {
+        let hooks = DesktopHooks::start(false);
+        assert!(hooks.clipboard_store().is_none());
+        assert!(hooks.capture_thread.is_none());
+        assert!(hooks.clipboard_listener.is_none());
+    }
+
+    #[test]
     fn lab_start_installs_nothing_and_toggles_stay_off() {
         let _guard = crate::lab::lab_test_guard();
         let prior_flag = force_dry_run();
 
-        let mut hooks = DesktopHooks::start();
+        let mut hooks = DesktopHooks::start(true);
         assert!(hooks.clipboard_store().is_none());
         let status = hooks.status();
         assert_eq!(status, DesktopHooksStatus::default());
@@ -2952,7 +2983,7 @@ mod tests {
     fn apply_reports_conflicts_in_status_and_registers_none_in_lab() {
         let _guard = crate::lab::lab_test_guard();
         let prior_flag = force_dry_run();
-        let mut hooks = DesktopHooks::start();
+        let mut hooks = DesktopHooks::start(true);
         let ctrl_c = HotkeyDef {
             ctrl: true,
             alt: false,
@@ -2989,11 +3020,57 @@ mod tests {
     }
 
     #[test]
+    fn stopping_clipboard_capture_is_clipboard_only_and_idempotent_in_dry_run() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior_flag = force_dry_run();
+        // Review finding 2: turning `clipboard_history_enabled` off on a
+        // config reload must stop recording without tearing down the
+        // other hooks. Dry-run `start` opens no real store/thread, so
+        // simulate the live capture plumbing with inert stand-ins.
+        let mut hooks = DesktopHooks::start(true);
+        hooks.clipboard_store = Some(Arc::new(Mutex::new(
+            ClipboardStore::in_memory().expect("store"),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        hooks.capture_shutdown = Some(Arc::clone(&shutdown));
+        hooks.capture_signal = Some(CaptureSignal::new());
+        hooks.capture_thread = Some(std::thread::spawn(|| {}));
+        // Sentinel for non-clipboard state that only `close()` clears.
+        hooks.hotkey_bindings = vec![CommandHotkey::tap(
+            "toggle-hdr",
+            HotkeyDef::launcher_default(),
+        )];
+        assert!(hooks.status().clipboard_active);
+
+        hooks.stop_clipboard_capture();
+
+        assert!(shutdown.load(Ordering::Relaxed), "capture thread signalled");
+        assert!(hooks.clipboard_store().is_none());
+        assert!(hooks.capture_thread.is_none());
+        assert!(hooks.capture_shutdown.is_none());
+        assert!(hooks.capture_signal.is_none());
+        assert!(!hooks.status().clipboard_active);
+        assert_eq!(
+            hooks.hotkey_bindings.len(),
+            1,
+            "clipboard-only teardown leaves the other hooks' state alone"
+        );
+
+        // A repeated reload while still disabled is a no-op, and full
+        // `close()` still clears what the clipboard-only stop left.
+        hooks.stop_clipboard_capture();
+        assert_eq!(hooks.hotkey_bindings.len(), 1);
+        hooks.close();
+        assert!(hooks.hotkey_bindings.is_empty());
+        restore_dry_run(prior_flag);
+    }
+
+    #[test]
     fn close_is_bounded_when_the_capture_thread_is_stuck() {
         let _guard = crate::lab::lab_test_guard();
         let prior_flag = force_dry_run();
 
-        let mut hooks = DesktopHooks::start();
+        let mut hooks = DesktopHooks::start(true);
         let (release, parked) = std::sync::mpsc::channel::<()>();
         hooks.capture_thread = Some(std::thread::spawn(move || {
             let _ = parked.recv();
@@ -3021,7 +3098,7 @@ mod tests {
     fn status_summary_reports_all_fields() {
         let _guard = crate::lab::lab_test_guard();
         let prior_flag = force_dry_run();
-        let hooks = DesktopHooks::start();
+        let hooks = DesktopHooks::start(true);
         let status = hooks.status();
         assert!(!status.start_menu_active);
         assert!(!status.winv_active);

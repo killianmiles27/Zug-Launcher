@@ -788,8 +788,8 @@ pub fn clipboard_shell_interactive(
     let body = if rows.is_empty() {
         let (title, guidance) = if query.is_empty() {
             (
-                "Clipboard is empty",
-                "Copy text in any app and it appears here. Enter pastes the selected item.",
+                "No clips to show",
+                "Turn on Save clipboard history in Settings, restart Zug, then copy some text.",
             )
         } else {
             (

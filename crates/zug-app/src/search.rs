@@ -251,7 +251,8 @@ fn persist_favorites(manager: &FavoriteManager) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(err) = std::fs::write(&path, encode_favorites(manager.ids())) {
-        tracing::warn!("favorites were not saved to {}: {err}", path.display());
+        // No path: it sits under the user's profile and names the account.
+        tracing::warn!("favorites were not saved: {err}");
     }
 }
 

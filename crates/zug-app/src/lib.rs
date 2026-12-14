@@ -1996,10 +1996,10 @@ impl LauncherView {
             .expect("desktop exec lock poisoned")
             .clipboard_sink
             .clone();
-        let is_dry_run = zug_platform::skip_if_dry_run(
-            "clipboard-write",
-            format!("text={text:?} chars={}", text.len()),
-        );
+        // The dry-run detail lands in the lab transcript and the debug
+        // report: record only the length, never the copied text.
+        let is_dry_run =
+            zug_platform::skip_if_dry_run("clipboard-write", format!("chars={}", text.len()));
         let copied = if let Some(sink) = sink {
             sink.lock()
                 .expect("clipboard sink lock poisoned")
@@ -5653,10 +5653,9 @@ fn delete_note_file(file_name: &str) -> desktop_exec::ExecOutcome {
     let Some(folder) = notes_folder() else {
         return desktop_exec::ExecOutcome::Failed("notes folder is unavailable".to_owned());
     };
-    if zug_platform::skip_if_dry_run(
-        "delete-note",
-        format!("file={file_name:?} dir={}", folder.display()),
-    ) {
+    // No file name or folder path in the evidence log: both are user
+    // content / account-identifying, and the toast still names the file.
+    if zug_platform::skip_if_dry_run("delete-note", format!("chars={}", file_name.len())) {
         return desktop_exec::ExecOutcome::Executed {
             toast: format!("Dry run: Deleted {file_name}"),
             hide_launcher: false,
@@ -5679,7 +5678,7 @@ fn delete_snippet_record(id: &str) -> desktop_exec::ExecOutcome {
     let path = std::path::PathBuf::from(local)
         .join("Zug")
         .join("snippets.db");
-    if zug_platform::skip_if_dry_run("delete-snippet", format!("id={id:?} db={}", path.display())) {
+    if zug_platform::skip_if_dry_run("delete-snippet", format!("id_chars={}", id.len())) {
         return desktop_exec::ExecOutcome::Executed {
             toast: format!("Dry run: Deleted snippet {id}"),
             hide_launcher: false,
@@ -6816,7 +6815,19 @@ mod tests {
         );
         assert_eq!(
             primary_action_label(Some(&row("toggle-hdr", "Command"))),
-            "Open Command"
+            "Toggle HDR"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("search-files", "Command"))),
+            "Search Files"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("open-settings", "Command"))),
+            "Open Settings"
+        );
+        assert_eq!(
+            primary_action_label(Some(&row("mystery-cmd", "Command"))),
+            "Run Command"
         );
         assert_eq!(
             primary_action_label(Some(&row("settings:general", "Windows Settings"))),

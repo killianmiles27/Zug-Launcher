@@ -172,7 +172,11 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 }
 
 /// One chat completion / message request.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// `Debug` is log-safe (manual impl below): it summarises the prompt
+/// (`messages` / `system`) by counts and byte lengths instead of
+/// printing message text or attached image data verbatim.
+#[derive(Clone, PartialEq)]
 pub struct ChatRequest {
     /// Model id (or Azure deployment name).
     pub model: String,
@@ -190,6 +194,31 @@ pub struct ChatRequest {
     pub system: Option<String>,
     /// Session hint (ignored by all adapters today; reserved).
     pub conversation_id: Option<String>,
+}
+
+impl std::fmt::Debug for ChatRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let content_bytes: usize = self.messages.iter().map(|m| m.content.len()).sum();
+        let image_count: usize = self.messages.iter().map(|m| m.images.len()).sum();
+        let messages = format!(
+            "••• ({} messages, {content_bytes} bytes, {image_count} images)",
+            self.messages.len()
+        );
+        let system = self
+            .system
+            .as_ref()
+            .map(|s| format!("••• ({} bytes)", s.len()));
+        let conversation_id = self.conversation_id.as_ref().map(|_| "•••");
+        f.debug_struct("ChatRequest")
+            .field("model", &self.model)
+            .field("messages", &messages)
+            .field("temperature", &self.temperature)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("stream", &self.stream)
+            .field("system", &system)
+            .field("conversation_id", &conversation_id)
+            .finish()
+    }
 }
 
 impl ChatRequest {
@@ -244,8 +273,10 @@ pub struct StreamDelta {
     pub done: bool,
 }
 
-/// A fully-built HTTP request. `Debug` redacts auth headers so a
-/// `BuiltRequest` can be logged / asserted on safely.
+/// A fully-built HTTP request. `Debug` is log-safe: auth headers, URL
+/// credentials, and the body (which carries the user's prompt) are
+/// redacted/summarised, so a `BuiltRequest` can be logged / asserted on
+/// safely.
 #[derive(Clone)]
 pub struct BuiltRequest {
     /// HTTP method (`"POST"` for chat, `"GET"` for model lists).
@@ -258,12 +289,12 @@ pub struct BuiltRequest {
     pub body: serde_json::Value,
 }
 
-/// Whether a header carries the API key.
+/// Whether a header carries the API key. Delegates to the secretish-name
+/// heuristic so provider-specific spellings (`X-Subscription-Token` for
+/// Brave search, `Cookie`, …) are covered too, not just the chat auth
+/// styles.
 pub fn is_auth_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "x-api-key" | "x-goog-api-key" | "api-key"
-    )
+    crate::error::is_secretish_key_name(name)
 }
 
 impl std::fmt::Debug for BuiltRequest {
@@ -279,11 +310,15 @@ impl std::fmt::Debug for BuiltRequest {
                 }
             })
             .collect();
+        // The URL goes through `request_label` (host + path only, no
+        // query/fragment/userinfo) and the body is summarised by size:
+        // the body carries the user's prompt, so neither may be printed.
+        let body_len = serde_json::to_string(&self.body).map_or(0, |text| text.len());
         f.debug_struct("BuiltRequest")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("url", &request_label(&self.url))
             .field("headers", &headers)
-            .field("body", &self.body)
+            .field("body", &format!("••• ({body_len} bytes)"))
             .finish()
     }
 }
@@ -314,7 +349,9 @@ pub fn join_url(base: &str, path: &str) -> String {
 }
 
 /// Human-safe request label for dry-run / applied details: scheme + host +
-/// path only (no query, no headers, no body) so no prompt or key can leak.
+/// path only (no query, no headers, no body, no URL userinfo) so no prompt
+/// or key can leak. The label is additionally passed through the secret
+/// redactor so a credential embedded in the path cannot slip through.
 pub fn request_label(url: &str) -> String {
     // URLs in this crate are `scheme://host/path`; drop the query/fragment
     // first and then keep `host` + the path *below* it — the old version
@@ -325,9 +362,11 @@ pub fn request_label(url: &str) -> String {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(before_query);
-    let host = rest.split('/').next().unwrap_or("");
-    let path = rest.strip_prefix(host).unwrap_or("");
-    format!("{host}{path}")
+    let authority = rest.split('/').next().unwrap_or("");
+    let path = rest.strip_prefix(authority).unwrap_or("");
+    // Strip URL userinfo (`user:pass@host`) from the authority.
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    crate::error::redact_secrets(&format!("{host}{path}"))
 }
 
 /// The wire adapter contract: pure build + parse, no I/O.
@@ -1475,6 +1514,40 @@ mod tests {
     }
 
     #[test]
+    fn chat_request_debug_summarises_prompt_system_and_images() {
+        // Regression (P3-6): the derived Debug printed messages/system
+        // (the user's prompt) verbatim if a ChatRequest was ever logged.
+        let mut req = ChatRequest::single("gpt-4o-mini", "SECRET-PROMPT-TEXT");
+        req.system = Some("SECRET-SYSTEM-TEXT".to_owned());
+        req.conversation_id = Some("SECRET-CONVERSATION-ID".to_owned());
+        req.reasoning_effort = Some("high".to_owned());
+        req.temperature = Some(0.5);
+        req.messages.push(Message::user_with_images(
+            "SECRET-IMAGE-PROMPT",
+            vec![ImagePart {
+                mime: "image/png".to_owned(),
+                base64: "SECRET-IMAGE-BASE64".to_owned(),
+            }],
+        ));
+        let debug = format!("{req:?}");
+        for secret in [
+            "SECRET-PROMPT-TEXT",
+            "SECRET-SYSTEM-TEXT",
+            "SECRET-CONVERSATION-ID",
+            "SECRET-IMAGE-PROMPT",
+            "SECRET-IMAGE-BASE64",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+        // Non-sensitive shape stays visible for debugging.
+        assert!(debug.contains("gpt-4o-mini"), "{debug}");
+        assert!(debug.contains("2 messages"), "{debug}");
+        assert!(debug.contains("1 images"), "{debug}");
+        assert!(debug.contains("high"), "{debug}");
+        assert!(debug.contains("•••"), "{debug}");
+    }
+
+    #[test]
     fn anthropic_build_uses_x_api_key_and_system_field() {
         let adapter = AnthropicAdapter;
         let mut req = ChatRequest::single("claude-sonnet-4", "hi");
@@ -1742,6 +1815,56 @@ mod tests {
         );
         // A label never carries a fragment either.
         assert!(!request_label("https://example.test/v1/chat#sk-live").contains("sk-live"));
+        // URL userinfo (user:pass@host) is stripped with the query.
+        let labelled = request_label("https://user:p4ssw0rd@api.example.com/v1/chat?key=x");
+        assert_eq!(labelled, "api.example.com/v1/chat");
+        assert!(!labelled.contains("p4ssw0rd"));
+        assert!(!labelled.contains("user"));
+    }
+
+    #[test]
+    fn auth_header_detection_covers_provider_spellings() {
+        for name in [
+            "Authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "api-key",
+            "X-Subscription-Token",
+            "Cookie",
+        ] {
+            assert!(is_auth_header(name), "{name} must count as auth");
+        }
+        for name in ["Content-Type", "User-Agent", "Accept", "X-Api-Version"] {
+            assert!(!is_auth_header(name), "{name} must not count as auth");
+        }
+    }
+
+    #[test]
+    fn built_request_debug_redacts_url_body_and_every_auth_header() {
+        let built = BuiltRequest {
+            method: "POST",
+            url: "https://api.example.com/v1/chat?key=url-secret-111".to_owned(),
+            headers: vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer header-secret-222".to_owned(),
+                ),
+                (
+                    "X-Subscription-Token".to_owned(),
+                    "brave-secret-333".to_owned(),
+                ),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            body: serde_json::json!({"messages": [{"content": "my private prompt"}]}),
+        };
+        let debug = format!("{built:?}");
+        assert!(!debug.contains("url-secret-111"), "{debug}");
+        assert!(!debug.contains("header-secret-222"), "{debug}");
+        assert!(!debug.contains("brave-secret-333"), "{debug}");
+        assert!(!debug.contains("my private prompt"), "{debug}");
+        // The safe, useful parts survive.
+        assert!(debug.contains("api.example.com/v1/chat"), "{debug}");
+        assert!(debug.contains("application/json"), "{debug}");
     }
 
     fn image_request() -> ChatRequest {

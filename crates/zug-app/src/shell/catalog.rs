@@ -86,10 +86,9 @@ fn open_desktop_store() -> Option<Store> {
     match Store::open_on_disk(&path) {
         Ok(store) => Some(store),
         Err(err) => {
-            tracing::warn!(
-                "search store unavailable at {}: {err}; using in-memory",
-                path.display()
-            );
+            // No path: the store lives under the user's profile, and
+            // `err` alone says enough to debug a missing database.
+            tracing::warn!("search store unavailable: {err}; using in-memory");
             None
         }
     }

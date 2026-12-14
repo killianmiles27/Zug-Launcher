@@ -407,7 +407,10 @@ pub fn copy_text_to_clipboard(text: &str, label: &str, ctx: &DesktopExecContext)
             .unwrap_or_else(|err| err.into_inner())
             .push(text.to_owned());
     }
-    if zug_platform::skip_if_dry_run("SetClipboardText", format!("copy {label}")) {
+    // The label can be clipboard content, a note title or an extension
+    // title: the evidence log gets only the text length (the toast
+    // still shows the label to the user who just copied it).
+    if zug_platform::skip_if_dry_run("SetClipboardText", format!("copy chars={}", text.len())) {
         return ExecOutcome::Executed {
             toast: format!("Copied {label}"),
             hide_launcher: true,
@@ -1167,11 +1170,11 @@ fn execute_calculator(query: &str, ctx: &mut DesktopExecContext) -> ExecOutcome 
                 // so lab asserts see the copy in dry-run too.
                 let _ = zug_platform::skip_if_dry_run(
                     "clipboard-write",
-                    format!("text={answer:?} chars={}", answer.len()),
+                    format!("chars={}", answer.len()),
                 );
             } else if !zug_platform::skip_if_dry_run(
                 "clipboard-write",
-                format!("text={answer:?} chars={}", answer.len()),
+                format!("chars={}", answer.len()),
             ) {
                 // Live path only: skip_if_dry_run recorded the intent
                 // and returned true in dry-run, so reaching here means
@@ -2030,14 +2033,12 @@ pub fn trigger_cloud_sync_with(store: &zug_config::ConfigStore) -> ExecOutcome {
         return ExecOutcome::Failed("Set a sync folder first (Settings › Cloud Sync)".to_owned());
     }
     let sync_dir = std::path::PathBuf::from(folder);
+    // Neither directory is logged: `local` names the Windows account
+    // and `sync` is a folder the user picked. The file count is the
+    // evidence a lab assert needs (the toast still names the folder).
     if zug_platform::skip_if_dry_run(
         "sync_dirs",
-        format!(
-            "local={:?} sync={:?} files={}",
-            store.dir(),
-            sync_dir,
-            zug_config::ConfigFile::all().len()
-        ),
+        format!("files={}", zug_config::ConfigFile::all().len()),
     ) {
         return ExecOutcome::Executed {
             toast: format!("Dry run: Synced config to {folder}"),
@@ -2655,6 +2656,28 @@ mod tests {
     }
 
     #[test]
+    fn copy_evidence_never_carries_text_or_label() {
+        let _guard = crate::lab::lab_test_guard();
+        let prior = force_dry_run();
+        let ctx = test_ctx(test_catalog());
+        // The label is user content too (a note title, a snippet name,
+        // or the clipboard glyph itself): none of it may reach the log.
+        let outcome = copy_text_to_clipboard("canary clipboard secret", "canary label", &ctx);
+        assert!(
+            matches!(outcome, ExecOutcome::Executed { .. }),
+            "{outcome:?}"
+        );
+        let entries = dry_run_log();
+        let write = entries
+            .iter()
+            .find(|entry| entry.api == "SetClipboardText")
+            .expect("copy intent recorded");
+        assert!(write.detail.contains("chars=23"), "{}", write.detail);
+        assert!(!write.detail.contains("canary"), "{}", write.detail);
+        restore_dry_run(prior);
+    }
+
+    #[test]
     fn calculator_copies_to_sink_and_records_dry_run_intent() {
         let _guard = crate::lab::lab_test_guard();
         let prior = force_dry_run();
@@ -2676,7 +2699,15 @@ mod tests {
         assert_eq!(*sink, vec!["4".to_owned()]);
         assert!(dry_run_log()
             .iter()
-            .any(|e| e.api == "clipboard-write" && e.detail.contains("text=\"4\"")));
+            .any(|e| e.api == "clipboard-write" && e.detail.contains("chars=1")));
+        assert!(
+            dry_run_log()
+                .iter()
+                .filter(|e| e.api == "clipboard-write")
+                .all(|e| !e.detail.contains("text=")),
+            "copied text must never reach the evidence log: {:?}",
+            dry_run_log()
+        );
         restore_dry_run(prior);
     }
 
@@ -4078,7 +4109,15 @@ mod tests {
         assert!(!sync_dir.exists());
         assert!(dry_run_log()
             .iter()
-            .any(|effect| effect.api == "sync_dirs" && effect.detail.contains("synced")));
+            .any(|effect| effect.api == "sync_dirs" && effect.detail.contains("files=")));
+        assert!(
+            dry_run_log()
+                .iter()
+                .filter(|effect| effect.api == "sync_dirs")
+                .all(|effect| !effect.detail.contains("synced")
+                    && !effect.detail.contains(dir.to_string_lossy().as_ref())),
+            "sync directories must never reach the evidence log"
+        );
         restore_dry_run(prior);
     }
 

@@ -147,10 +147,28 @@ pub trait SecretStore: Send + Sync {
 /// In-memory [`SecretStore`] for tests and lab: no OS calls, no disk.
 ///
 /// This is the only store scenarios must use; it proves the trait contract
-/// without touching the real vault.
-#[derive(Debug, Default)]
+/// without touching the real vault. `Debug` prints only the credential
+/// targets (provider ids) — never the key bytes, which a derived impl
+/// would render as a reversible decimal byte list.
+#[derive(Default)]
 pub struct MemorySecretStore {
     entries: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl std::fmt::Debug for MemorySecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut targets: Vec<String> = self
+            .entries
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        targets.sort();
+        f.debug_struct("MemorySecretStore")
+            .field("targets", &targets)
+            .finish()
+    }
 }
 
 impl MemorySecretStore {
@@ -467,6 +485,30 @@ mod tests {
         // Store Debug never prints key bytes.
         let debug = format!("{store:?}");
         assert!(!debug.contains("k2"));
+    }
+
+    #[test]
+    fn memory_store_debug_never_renders_key_bytes() {
+        // Regression: the derived Debug printed the stored `Vec<u8>` as
+        // a decimal byte list (`[115, 107, 45, …]`), which trivially
+        // decodes back to the key. Only targets may render.
+        let store = MemorySecretStore::new();
+        store
+            .set("openai", &SecretBuf::from_text("sk-debug-probe-1"))
+            .unwrap();
+        store
+            .set("anthropic", &SecretBuf::from_text("sk-ant-probe-22"))
+            .unwrap();
+        let debug = format!("{store:?}");
+        assert!(!debug.contains("sk-debug-probe-1"), "{debug}");
+        assert!(!debug.contains("sk-ant-probe-22"), "{debug}");
+        assert!(
+            !debug.contains("[115"),
+            "byte-list rendering leaked: {debug}"
+        );
+        // Targets are provider ids only — safe and still useful.
+        assert!(debug.contains("ZugLauncher/ai/openai"), "{debug}");
+        assert!(debug.contains("ZugLauncher/ai/anthropic"), "{debug}");
     }
 
     #[test]

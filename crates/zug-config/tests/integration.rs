@@ -118,6 +118,58 @@ fn programmatic_save_preserves_comments_and_unknown_keys() {
 }
 
 #[test]
+fn clipboard_history_toggle_loads_missing_as_off_and_saves_round_trip() {
+    let dir = temp_dir("clipboard-history");
+    // Existing config predating the key: comments + unknown key, no toggle.
+    write_file(
+        &dir,
+        "config.toml",
+        "# My header comment\n\nhotkey = \"Alt+Space\"\nunknown_future_key = 42\n",
+    );
+    let store = ConfigStore::new(&dir);
+    assert!(
+        !store.snapshot().app.clipboard_history_enabled,
+        "missing key must load as off"
+    );
+    // Saving defaults writes the explicit top-level false, preserving the rest.
+    let snap = store.save_app(&zug_config::AppConfig::default()).unwrap();
+    assert!(!snap.app.clipboard_history_enabled);
+    let text = read_file(&dir, "config.toml");
+    assert!(text.contains("clipboard_history_enabled = false"), "{text}");
+    assert!(text.contains("# My header comment"), "{text}");
+    assert!(text.contains("unknown_future_key = 42"), "{text}");
+    // Opt in through the General settings binding, save, reopen fresh.
+    let entry =
+        zug_config::entry_by_id("save-clipboard-history").expect("save-clipboard-history entry");
+    assert_eq!(entry.page, zug_config::SettingsPage::General);
+    assert_eq!(entry.title, "Save clipboard history");
+    let mut model = zug_config::SettingsModel::new(store.snapshot().app);
+    assert!(model.apply_bool(entry, true));
+    let snap = store.save_app(&model.config).unwrap();
+    assert!(snap.app.clipboard_history_enabled);
+    let text = read_file(&dir, "config.toml");
+    assert!(text.contains("clipboard_history_enabled = true"), "{text}");
+    assert!(
+        ConfigStore::new(&dir)
+            .snapshot()
+            .app
+            .clipboard_history_enabled,
+        "a fresh store reads the saved opt-in back"
+    );
+    // Opt back out.
+    assert!(model.apply_bool(entry, false));
+    let snap = store.save_app(&model.config).unwrap();
+    assert!(!snap.app.clipboard_history_enabled);
+    assert!(read_file(&dir, "config.toml").contains("clipboard_history_enabled = false"));
+    assert!(
+        !ConfigStore::new(&dir)
+            .snapshot()
+            .app
+            .clipboard_history_enabled
+    );
+}
+
+#[test]
 fn snippet_save_preserves_header_comment() {
     let dir = temp_dir("snip-preserve");
     write_file(
