@@ -138,7 +138,7 @@ jobs:
           $notes = ''
           if (Test-Path (Join-Path $PWD 'CHANGELOG.md')) {
             $changelog = Get-Content -Path (Join-Path $PWD 'CHANGELOG.md') -Raw
-            $pattern = "(?ms)^##\s*\[?$([regex]::Escape($env:TAG))\]?.*?$(?=^##\s|\z)"
+            $pattern = '(?ms)^##\s*\[?' + [regex]::Escape($env:TAG) + '\]?(?=\s|$).*?(?=^##\s|\z)'
             $match = [regex]::Match($changelog, $pattern)
             if ($match.Success) { $notes = $match.Value.Trim() }
           }
