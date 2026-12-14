@@ -3587,7 +3587,7 @@ mod tests {
     #[test]
     fn state_search_filters_across_pages_and_selects_pages() {
         let (state, dir) = state_in("search");
-        assert_eq!(state.visible_entries().len(), 11, "General page by default");
+        assert_eq!(state.visible_entries().len(), 12, "General page by default");
         state.set_query("hotkey");
         let hits = state.visible_entries();
         assert!(hits.iter().any(|entry| entry.id == "hotkey"));

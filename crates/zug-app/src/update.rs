@@ -230,7 +230,10 @@ impl RollbackGuard {
         let crashed = self.detect_crash_on_disk_checked()?;
         if zug_platform::skip_if_dry_run(
             "write",
-            format!("RollbackGuard marker={:?} mode=starting", self.marker_path),
+            format!(
+                "RollbackGuard marker={} mode=starting",
+                path_file_name(&self.marker_path)
+            ),
         ) {
             return Ok(false);
         }
@@ -255,7 +258,10 @@ impl RollbackGuard {
     pub fn mark_healthy(&self) {
         if zug_platform::skip_if_dry_run(
             "write",
-            format!("RollbackGuard marker={:?} mode=healthy", self.marker_path),
+            format!(
+                "RollbackGuard marker={} mode=healthy",
+                path_file_name(&self.marker_path)
+            ),
         ) {
             return;
         }
@@ -273,8 +279,8 @@ impl RollbackGuard {
         if zug_platform::skip_if_dry_run(
             "read",
             format!(
-                "RollbackGuard marker={:?} mode=crash-at-start-check",
-                self.marker_path
+                "RollbackGuard marker={} mode=crash-at-start-check",
+                path_file_name(&self.marker_path)
             ),
         ) {
             return Ok(false);
@@ -286,19 +292,17 @@ impl RollbackGuard {
         match std::fs::read_to_string(&self.marker_path) {
             Ok(contents) => Ok(contents.trim() == "starting"),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(format!("read marker {:?}: {err}", self.marker_path)),
+            Err(err) => Err(format!("read marker: {err}")),
         }
     }
 
     fn write_marker_on_disk(&self, mode: &str) -> Result<(), String> {
         if let Some(parent) = self.marker_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("create marker dir {:?}: {err}", parent))?;
+            std::fs::create_dir_all(parent).map_err(|err| format!("create marker dir: {err}"))?;
         }
         let tmp = self.marker_path.with_extension("marker.tmp");
-        std::fs::write(&tmp, mode).map_err(|err| format!("write marker {:?}: {err}", tmp))?;
-        std::fs::rename(&tmp, &self.marker_path)
-            .map_err(|err| format!("rename marker {:?}: {err}", self.marker_path))?;
+        std::fs::write(&tmp, mode).map_err(|err| format!("write marker: {err}"))?;
+        std::fs::rename(&tmp, &self.marker_path).map_err(|err| format!("rename marker: {err}"))?;
         Ok(())
     }
 }
@@ -327,7 +331,9 @@ pub struct VelopackTransport {
 impl std::fmt::Debug for VelopackTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VelopackTransport")
-            .field("repo_url", &self.repo_url)
+            // Host only: Debug output must not carry a credentialed or
+            // private-repository source URL either.
+            .field("repo_host", &url_host_for_log(&self.repo_url))
             .field("policy", &self.policy)
             .field("dry_run_only", &self.dry_run_only)
             .field("has_pending", &self.has_pending())
@@ -380,7 +386,10 @@ impl VelopackTransport {
         // source can be rewritten in transit (the GitHub path validates with
         // [`valid_download_url`] for the same reason).
         if url.is_empty() || !url.starts_with("https://") {
-            return Err(format!("invalid update source URL: {url:?}"));
+            return Err(format!(
+                "invalid update source URL (host={})",
+                url_host_for_log(url)
+            ));
         }
         let source =
             velopack::sources::GithubSource::new(url, None, channel.includes_prereleases());
@@ -402,8 +411,8 @@ impl UpdateTransport for VelopackTransport {
         if zug_platform::skip_if_dry_run(
             "velopack check",
             format!(
-                "source={:?} channel={} (no live network in dry-run)",
-                self.repo_url,
+                "source_host={} channel={} (no live network in dry-run)",
+                url_host_for_log(&self.repo_url),
                 channel.as_str()
             ),
         ) || self.dry_run_only
@@ -435,7 +444,10 @@ impl UpdateTransport for VelopackTransport {
     fn download(&mut self) -> Result<(), String> {
         if zug_platform::skip_if_dry_run(
             "velopack download",
-            format!("source={:?} (no live download in dry-run)", self.repo_url),
+            format!(
+                "source_host={} (no live download in dry-run)",
+                url_host_for_log(&self.repo_url)
+            ),
         ) || self.dry_run_only
         {
             return Ok(());
@@ -835,9 +847,7 @@ fn update_repo() -> Result<String, String> {
         (Some(owner), Some(name), None) if valid_part(owner) && valid_part(name)
     );
     if !valid {
-        return Err(format!(
-            "invalid update repository {repo:?} (expected owner/name)"
-        ));
+        return Err("invalid update repository (expected owner/name)".to_owned());
     }
     Ok(repo)
 }
@@ -903,21 +913,51 @@ fn curl_command(timeout_secs: u64) -> std::process::Command {
     command
 }
 
+/// The log-safe subject for a path in an evidence detail or error:
+/// just the final component (`zug.exe`, `crash-at-start.marker`). A
+/// full path names the Windows account and the install folder in every
+/// transcript/report the string lands in.
+fn path_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "[path]".to_owned())
+}
+
+/// The log-safe form of a URL: its host only. Path and query can carry
+/// a repository name, a token, or signed parameters, and userinfo
+/// (`user:pass@host`) must never survive into a log or error string.
+fn url_host_for_log(url: &str) -> String {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    if host.is_empty() {
+        "[invalid-url]".to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
 /// The operator-facing reason a `curl` call failed (never echoes the body).
 fn curl_failure(what: &str, url: &str, output: &std::process::Output, timeout_secs: u64) -> String {
+    let host = url_host_for_log(url);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // curl's own first line can echo the full URL back; mask it too.
     let detail = stderr
         .lines()
         .next()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .unwrap_or("no diagnostic output");
+        .unwrap_or("no diagnostic output")
+        .replace(url, &host);
     match output.status.code() {
-        Some(6) => format!("{what} {url} failed: the host could not be resolved"),
-        Some(22) => format!("{what} {url} failed: HTTP error status (no release published yet?)"),
-        Some(28) => format!("{what} {url} failed: timed out after {timeout_secs}s"),
-        Some(code) => format!("{what} {url} failed (curl exit {code}): {detail}"),
-        None => format!("{what} {url} failed: curl was terminated"),
+        Some(6) => format!("{what} {host} failed: the host could not be resolved"),
+        Some(22) => {
+            format!("{what} {host} failed: HTTP error status (no release published yet?)")
+        }
+        Some(28) => format!("{what} {host} failed: timed out after {timeout_secs}s"),
+        Some(code) => format!("{what} {host} failed (curl exit {code}): {detail}"),
+        None => format!("{what} {host} failed: curl was terminated"),
     }
 }
 
@@ -928,12 +968,21 @@ fn http_get_text(url: &str, timeout_secs: u64) -> Result<String, String> {
         .arg("Accept: application/vnd.github+json")
         .arg(url)
         .output()
-        .map_err(|err| format!("GET {url} failed: curl is unavailable ({err})"))?;
+        .map_err(|err| {
+            format!(
+                "GET {} failed: curl is unavailable ({err})",
+                url_host_for_log(url)
+            )
+        })?;
     if !output.status.success() {
         return Err(curl_failure("GET", url, &output, timeout_secs));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| format!("GET {url} returned a body that is not UTF-8"))
+    String::from_utf8(output.stdout).map_err(|_| {
+        format!(
+            "GET {} returned a body that is not UTF-8",
+            url_host_for_log(url)
+        )
+    })
 }
 
 /// Streams `url` into `dest` (non-dry-run only).
@@ -943,15 +992,28 @@ fn http_download_file(url: &str, dest: &Path, timeout_secs: u64) -> Result<(), S
         .arg(dest)
         .arg(url)
         .output()
-        .map_err(|err| format!("download {url} failed: curl is unavailable ({err})"))?;
+        .map_err(|err| {
+            format!(
+                "download {} failed: curl is unavailable ({err})",
+                url_host_for_log(url)
+            )
+        })?;
     if !output.status.success() {
         return Err(curl_failure("download", url, &output, timeout_secs));
     }
     let size = std::fs::metadata(dest)
-        .map_err(|err| format!("downloaded asset {:?} is missing: {err}", dest))?
+        .map_err(|err| {
+            format!(
+                "downloaded asset {} is missing: {err}",
+                path_file_name(dest)
+            )
+        })?
         .len();
     if size == 0 {
-        return Err(format!("downloaded asset {:?} is empty", dest));
+        return Err(format!(
+            "downloaded asset {} is empty",
+            path_file_name(dest)
+        ));
     }
     Ok(())
 }
@@ -967,7 +1029,10 @@ pub fn check_github_release() -> Result<GithubUpdateInfo, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     if zug_platform::skip_if_dry_run(
         "HttpGet",
-        format!("url={api_url} (GitHub latest release, dry-run: no request sent)"),
+        format!(
+            "host={} (GitHub latest release, dry-run: no request sent)",
+            url_host_for_log(&api_url)
+        ),
     ) {
         return Ok(GithubUpdateInfo::dry_run_current());
     }
@@ -1089,12 +1154,12 @@ pub fn prepare_update(info: &GithubUpdateInfo) -> Result<PreparedUpdate, String>
         .ok_or_else(|| format!("update asset {asset_name:?} is not a Windows package"))?;
     let dir = std::env::temp_dir().join(UPDATE_TEMP_DIR);
     let path = dir.join(asset_name);
+    // No URL or destination path in the evidence: the asset name says
+    // what would be fetched without carrying a signed/hosted URL or
+    // the `%TEMP%` profile path into transcripts and reports.
     if zug_platform::skip_if_dry_run(
         "HttpDownload",
-        format!(
-            "url={download_url} dest={} (dry-run: nothing downloaded)",
-            path.display()
-        ),
+        format!("asset={asset_name} (dry-run: nothing downloaded)"),
     ) {
         return Ok(PreparedUpdate {
             path,
@@ -1108,8 +1173,7 @@ pub fn prepare_update(info: &GithubUpdateInfo) -> Result<PreparedUpdate, String>
     return Err("in-app self-update is Windows-only".to_owned());
     #[cfg(windows)]
     {
-        std::fs::create_dir_all(&dir)
-            .map_err(|err| format!("create update dir {:?}: {err}", dir))?;
+        std::fs::create_dir_all(&dir).map_err(|err| format!("create update dir: {err}"))?;
         // Leave no half-written asset behind if a retry overlaps the last one.
         std::fs::remove_file(&path).ok();
         http_download_file(download_url, &path, UPDATE_ASSET_TIMEOUT_SECS)?;
@@ -1200,7 +1264,7 @@ pub fn launch_update_helper(prepared: &PreparedUpdate) -> Result<(), String> {
     if !prepared.dry_run && !prepared.checksum_verified {
         return Err(format!(
             "refusing to install the unverified update asset {} (no SHA-256 match)",
-            prepared.path.display()
+            path_file_name(&prepared.path)
         ));
     }
     let current_exe =
@@ -1211,8 +1275,8 @@ pub fn launch_update_helper(prepared: &PreparedUpdate) -> Result<(), String> {
         format!(
             "kind={:?} asset={} exe={} (dry-run: no swap helper spawned)",
             prepared.kind,
-            prepared.path.display(),
-            current_exe.display()
+            path_file_name(&prepared.path),
+            path_file_name(&current_exe)
         ),
     ) {
         return Ok(());
@@ -1280,22 +1344,22 @@ fn restore_backup_for_exe(current_exe: &Path) -> Result<String, String> {
     let backup = update_backup_path(current_exe);
     if !backup.is_file() {
         return Err(format!(
-            "no rollback backup at {} (nothing was ever swapped)",
-            backup.display()
+            "no rollback backup {} (nothing was ever swapped)",
+            path_file_name(&backup)
         ));
     }
     if zug_platform::skip_if_dry_run(
         "RollbackRestore",
         format!(
             "backup={} exe={} (dry-run: no file swapped)",
-            backup.display(),
-            current_exe.display()
+            path_file_name(&backup),
+            path_file_name(current_exe)
         ),
     ) {
         return Ok(format!(
             "dry-run: would restore {} over {}",
-            backup.display(),
-            current_exe.display()
+            path_file_name(&backup),
+            path_file_name(current_exe)
         ));
     }
     let stamp = std::process::id();
@@ -1315,8 +1379,8 @@ fn restore_backup_for_exe(current_exe: &Path) -> Result<String, String> {
             std::fs::remove_file(&crashed).ok();
             Ok(format!(
                 "restored {} over {}",
-                backup.display(),
-                current_exe.display()
+                path_file_name(&backup),
+                path_file_name(current_exe)
             ))
         }
         Err(err) => {
@@ -1577,14 +1641,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub fn sha256_file(path: &Path) -> Result<String, String> {
     use std::io::Read as _;
 
-    let mut file =
-        std::fs::File::open(path).map_err(|err| format!("open {:?} for SHA-256: {err}", path))?;
+    let mut file = std::fs::File::open(path).map_err(|err| format!("open for SHA-256: {err}"))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         let read = file
             .read(&mut buffer)
-            .map_err(|err| format!("read {:?} for SHA-256: {err}", path))?;
+            .map_err(|err| format!("read for SHA-256: {err}"))?;
         if read == 0 {
             break;
         }
@@ -2095,6 +2158,24 @@ mod tests {
     }
 
     #[test]
+    fn log_safe_subjects_strip_paths_and_url_secrets() {
+        assert_eq!(
+            path_file_name(Path::new(r"C:\Users\alice\Zug\zug.exe")),
+            "zug.exe"
+        );
+        assert_eq!(
+            url_host_for_log("https://github.com/owner/repo"),
+            "github.com"
+        );
+        assert_eq!(
+            url_host_for_log("https://user:hunter2@github.com/owner/repo?token=x#frag"),
+            "github.com"
+        );
+        assert_eq!(url_host_for_log(""), "[invalid-url]");
+        assert_eq!(url_host_for_log("not a url"), "not a url");
+    }
+
+    #[test]
     fn rollback_guard_is_dry_run_gated() {
         let _guard = crate::lab::lab_test_guard();
         let prior_env = std::env::var_os(zug_platform::LAB_ENV).is_some();
@@ -2113,6 +2194,16 @@ mod tests {
         guard.mark_healthy();
         assert!(!marker.exists());
         assert!(!guard.detect_crash_at_start());
+        // The evidence log names the marker file, never its full path
+        // (which would leak the account/profile directory).
+        let marker_text = marker.to_string_lossy();
+        assert!(
+            zug_platform::log()
+                .entries()
+                .iter()
+                .all(|entry| !entry.detail.contains(marker_text.as_ref())),
+            "marker path leaked into the evidence log"
+        );
         zug_platform::set_lab_mode(prior_flag);
     }
 
@@ -2609,24 +2700,34 @@ mod tests {
             vec!["HttpGet", "HttpDownload", "UpdateInstall"],
             "{entries:?}"
         );
-        assert!(
-            entries[0].detail.contains("api.github.com/repos/"),
-            "{entries:?}"
-        );
+        // Evidence details carry hosts and basenames only: no repo URL
+        // path, no download URL, no absolute asset/exe path.
+        assert!(entries[0].detail.contains("api.github.com"), "{entries:?}");
         assert!(
             entries[0]
                 .detail
-                .ends_with("/releases/latest (GitHub latest release, dry-run: no request sent)"),
+                .ends_with("(GitHub latest release, dry-run: no request sent)"),
             "{entries:?}"
         );
+        assert!(!entries[0].detail.contains("killianmiles27"), "{entries:?}");
         assert!(
             entries[1].detail.contains("dry-run: nothing downloaded"),
             "{entries:?}"
+        );
+        assert!(
+            !entries[1].detail.contains("github.com"),
+            "download URL leaked: {entries:?}"
         );
         // Nothing may execute, but the swap helper's intent is recorded.
         assert!(
             entries[2].detail.contains("no swap helper spawned"),
             "{entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.detail.contains(":\\") && !entry.detail.contains(":/")),
+            "absolute path leaked: {entries:?}"
         );
         drop(entries);
         zug_platform::clear_dry_run_hooks();

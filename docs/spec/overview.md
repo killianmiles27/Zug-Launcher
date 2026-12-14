@@ -1,11 +1,13 @@
-# Zug Launcher — product overview
+# Engineering specifications
 
-- **Name:** Zug Launcher (binary zug.exe, CLI zugctl, deeplinks zug://, config %APPDATA%\Zug). Logo: the Zugspitze peak.
-- **Goal:** Personal-use Raycast clone for Windows: same feel and layout, dark blue/black liquid-glass look, lighter and faster, BYOK AI with no subscription, better fuzzy search, stronger extension system.
-- **Launcher hotkey:** Alt+Space (Tab from root search → Quick AI)
-- **Core rule:** Native Rust everywhere on the hot path (hotkey → window → search → render). No WebView, no Node in the core. Anything slow lives in a child process.
-- **Spec date:** 2026-11-16 · researched against Raycast for Windows v2.x (Oct 2026)
-- **Priority key:** P0 MVP · P1 parity core · P2 parity extras · P3 stretch
-- **Phase key:** 1 Shell + search · 2 Daily drivers (files, clipboard, snippets, windows, system) · 3 AI · 4 Extensions · 5 Polish & extras
+The [feature index](INDEX.md) tracks implementation work by ID. Individual specs describe design goals, test cases and historical decisions. A completed entry can include simulated Windows behavior or a lab-only check. For current user-facing instructions, start with the [user guide](../guide.md) and [privacy notes](../privacy.md).
 
-Sources: see `sources.md`.
+| Area | Reference |
+| --- | --- |
+| Search | [Ranking rules](fuzzy-search.md) and [test cases](../../tests/ranking.toml) |
+| Interface | [Design tokens](design-tokens.toml) and [shortcut design](shortcuts.md) |
+| Platform | [Windows integration](win32-apis.md) and [stack](stack.md) |
+| Integrations | [AI providers](ai-byok.md) and [extensions](extensions-api.md) |
+| Testing | [Local workflow](../development.md), [lab design](test-harness.md) and [performance budgets](perf-budgets.toml) |
+
+Use `cargo xtask spec show CORE-08` to inspect one feature. The generated index and per-feature verification notes are engineering records. Release changes are summarized in the [changelog](../../CHANGELOG.md).

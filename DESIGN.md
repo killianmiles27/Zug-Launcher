@@ -96,7 +96,7 @@ enforces it; `zug-ui` tests pin it. Selection is `accent_soft` with a full `1 px
 | Row title | `Archivo` | `14 px` | `600` | Constant weight on selection (zero width jitter) |
 | Row subtitle | `Archivo` | `12.5 px` | `400` | `muted` ink, clearly separated from the title |
 | Section header | `Archivo` | `11.5 px` | `600` | `muted`, sentence case (never ALL-CAPS) |
-| Type tag | `Archivo` | `12 px` | `400` | Hidden when identical to its section header |
+| Type tag | `Archivo` | `12 px` | `400` | Omit categories already clear from the title |
 | Keycaps / paths / code / expressions | `JetBrains Mono` | `11–12.5 px` | `500` | `Enter`, `Ctrl`, `K`, `Tab`, file paths, results |
 
 No editorial serif in launcher chrome: `family_serif` resolves to `Archivo`.
@@ -104,6 +104,12 @@ No editorial serif in launcher chrome: `family_serif` resolves to `Archivo`.
 ---
 
 ## 4. Shape, Radii & Layout
+
+### Search results
+
+Keep the icon and title aligned at the same positions on every row. Let the title carry a command on its own when the subtitle just restates the action. Keep useful details such as a file path or a description of what gets searched. Reserve the right column for a category that adds information. For example, **Toggle HDR** keeps **Display**, while **Search Files** already tells the reader the category.
+
+The footer shows the number of visible results and the selected action. A toast takes precedence over the count. Keep the **Enter** and **Ctrl+K** hints aligned as selection changes.
 
 - **Blur:** `24 px` Win11 DWM Acrylic/Mica (`[glass].blur_px`). The canvas is
   translucent, so the backdrop is real; nothing in the app fakes refraction or

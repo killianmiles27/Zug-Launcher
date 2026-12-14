@@ -366,16 +366,20 @@ fn url_encode_component(input: &str) -> String {
 /// Zero-key live web search over DuckDuckGo's HTML endpoint.
 ///
 /// Dry-run gated via [`zug_platform::skip_if_dry_run`] (`"web_search_live"` +
-/// the query): under lab / dry-run returns an empty vec without any network
-/// access. Outside dry-run, GETs the endpoint with a 4-second timeout and a
-/// browser User-Agent, and returns up to `max_results` citations (0 means
-/// [`DEFAULT_MAX_RESULTS`]). Never panics on network failure — every error
-/// path returns an empty vec.
+/// the query length only — the query text is the user's words and must
+/// never land in the dry-run/applied log): under lab / dry-run returns an
+/// empty vec without any network access. Outside dry-run, GETs the endpoint
+/// with a 4-second timeout and a browser User-Agent, and returns up to
+/// `max_results` citations (0 means [`DEFAULT_MAX_RESULTS`]). Never panics
+/// on network failure — every error path returns an empty vec.
 pub fn search_web_live(query: &str, max_results: usize) -> Vec<WebCitation> {
     if query.trim().is_empty() {
         return Vec::new();
     }
-    if zug_platform::skip_if_dry_run("web_search_live", query.trim()) {
+    if zug_platform::skip_if_dry_run(
+        "web_search_live",
+        format!("query_len={}", query.trim().len()),
+    ) {
         return Vec::new();
     }
     let cap = if max_results == 0 {
@@ -610,6 +614,11 @@ mod tests {
         assert!(
             log.iter().any(|entry| entry.api == "web_search_live"),
             "dry-run must record the search intent: {log:?}"
+        );
+        // The user's query text itself must never land in the log detail.
+        assert!(
+            !log.iter().any(|entry| entry.detail.contains("bitcoin")),
+            "dry-run detail must not contain the query: {log:?}"
         );
     }
 

@@ -7,7 +7,7 @@
 #   Zug-Setup-<tag>-win64.exe          single-click installer (zug-setup.exe
 #                                      with the payload zip embedded)
 #   Zug-<tag>-win64-portable.zip       zug.exe, zug-indexer.exe, zug.ico, README.md
-#   SHA256SUMS.txt                     SHA-256 of both artifacts
+#   SHA256SUMS.txt                     SHA-256 of all three downloads
 #
 # Pushed tag v0.2.0 -> "Zug v0.2.0". The same workflow runs on demand
 # (workflow_dispatch) - it then builds the artifact set and uploads it as a
@@ -57,13 +57,20 @@ jobs:
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
             throw "release tags must be vMAJOR.MINOR.PATCH (got '$tag'); the in-app updater ignores pre-releases"
           }
+          $workspace = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json)
+          $app = $workspace.packages | Where-Object name -eq 'zug-app'
+          if ($tag -ne "v$($app.version)") { throw "Release tag does not match zug-app version" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$($tag.TrimStart('v'))" >> $env:GITHUB_OUTPUT
 
-      - name: Build zug.exe + zug-indexer.exe (release)
-        run: |
-          cargo build --release -p zug-app
-          cargo build --release -p zug-index --bin zug-indexer
+      - name: Build the file indexer
+        run: cargo build --locked --release -p zug-index --bin zug-indexer
+
+      - name: Build the GPUI framework
+        run: cargo build --locked --release -p gpui
+
+      - name: Build the launcher
+        run: cargo build --locked --release -p zug-app
 
       - name: Package the release artifacts
         shell: pwsh
@@ -83,10 +90,10 @@ jobs:
           # 1. The payload zug-setup.exe embeds (same three files as
           #    scripts/build-release.ps1), then the installer built around it.
           Remove-Item -Force $payloadZip -ErrorAction SilentlyContinue
-          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath) -DestinationPath $payloadZip -Force
+          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath, "LICENSE", "assets/fonts/OFL-*.txt") -DestinationPath $payloadZip -Force
           $env:ZUG_SETUP_PAYLOAD = (Resolve-Path $payloadZip).Path
-          cargo build --release -p zug-setup
-          if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p zug-setup failed" }
+          cargo build --locked --release -p zug-setup
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --locked --release -p zug-setup failed" }
 
           $setupExe = Join-Path $distDir "Zug-Setup-$env:TAG-win64.exe"
           $portableZip = Join-Path $distDir "Zug-$env:TAG-win64-portable.zip"
@@ -94,11 +101,11 @@ jobs:
           # 2. Installer + portable archive (zug.exe + zug-indexer.exe + icon + README).
           Copy-Item (Join-Path $releaseDir 'zug-setup.exe') $setupExe -Force
           Remove-Item -Force $portableZip -ErrorAction SilentlyContinue
-          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath, $readmePath) -DestinationPath $portableZip -Force
+          Compress-Archive -Path @($zugExe, $indexerExe, $iconPath, $readmePath, "LICENSE", "assets/fonts/OFL-*.txt") -DestinationPath $portableZip -Force
 
           # 3. Checksums, plus the bare zug.exe so the updater's raw-exe
           #    fallback has something to swap in.
-          $checksumLines = @($setupExe, $portableZip) | ForEach-Object {
+          $checksumLines = @($setupExe, $portableZip, $zugExe) | ForEach-Object {
             $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()
             "{0}  {1}" -f $hash, (Split-Path $_ -Leaf)
           }
@@ -141,7 +148,7 @@ jobs:
               '',
               "- Zug-Setup-$env:TAG-win64.exe - per-user installer, no UAC.",
               "- Zug-$env:TAG-win64-portable.zip - unpack and run zug.exe.",
-              '- SHA256SUMS.txt - SHA-256 of both artifacts.',
+              '- SHA256SUMS.txt - SHA-256 of all three downloads.',
               '- zug.exe - the bare launcher binary.',
               '',
               'Existing installs update through **Check for Updates** (GitHub Releases updater).'

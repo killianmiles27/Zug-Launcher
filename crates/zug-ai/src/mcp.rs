@@ -33,7 +33,11 @@ use std::sync::Mutex;
 use crate::{tools::Tool, tools::ToolOutcome, transport::HttpTransport, AiError};
 
 /// One MCP server entry in `mcp.json`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is log-safe: auth/secret header values, secret-looking env
+/// values, `--flag value` argument values, and URL credentials are
+/// redacted (a derived Debug printed all of them verbatim).
+#[derive(Clone, PartialEq, Eq)]
 pub struct McpServerConfig {
     /// Server name (the key in `mcpServers`).
     pub name: String,
@@ -47,6 +51,71 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     /// HTTP/SSE: extra headers (auth lives only here, never logged).
     pub headers: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: BTreeMap<String, String> = self
+            .env
+            .iter()
+            .map(|(key, value)| {
+                let value = if crate::error::is_secretish_key_name(key) {
+                    "•••".to_owned()
+                } else {
+                    crate::error::redact_secrets(value)
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if crate::adapter::is_auth_header(name) {
+                    "•••".to_owned()
+                } else {
+                    crate::error::redact_secrets(value)
+                };
+                (name.clone(), value)
+            })
+            .collect();
+        f.debug_struct("McpServerConfig")
+            .field("name", &self.name)
+            .field(
+                "command",
+                &self.command.as_deref().map(crate::error::redact_secrets),
+            )
+            .field("args", &redacted_mcp_args(&self.args))
+            .field("env", &env)
+            .field(
+                "url",
+                &self.url.as_deref().map(crate::error::redact_secrets),
+            )
+            .field("headers", &headers)
+            .finish()
+    }
+}
+
+/// Args with secret values scrubbed: inline `--flag=value` forms are
+/// handled by [`crate::error::redact_secrets`]; a bare secretish long
+/// flag (`--api-key`) redacts the following argument too.
+fn redacted_mcp_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("•••".to_owned());
+            redact_next = false;
+            continue;
+        }
+        out.push(crate::error::redact_secrets(arg));
+        if let Some(flag) = arg.strip_prefix("--") {
+            if !flag.contains('=') && crate::error::is_secretish_key_name(flag) {
+                redact_next = true;
+            }
+        }
+    }
+    out
 }
 
 /// The parsed `mcp.json` document.
@@ -321,10 +390,14 @@ impl StdioMcpTransport {
     /// skipped (and the intent has been recorded).
     pub fn dry_run_gate(&self) -> bool {
         let command = self.config.command.as_deref().unwrap_or("<none>");
-        let detail = format!(
+        // Command + (scrubbed) args only, never env values — and the
+        // whole detail passes the secret redactor so a `--token …`
+        // arg cannot reach the dry-run log.
+        let detail = crate::error::redact_secrets(&format!(
             "server={} command={command:?} args={:?}",
-            self.config.name, self.config.args
-        );
+            self.config.name,
+            redacted_mcp_args(&self.config.args)
+        ));
         zug_platform::skip_if_dry_run("SpawnMcpServer", detail)
     }
 }
@@ -390,10 +463,28 @@ impl<T: McpTransport> McpClient<T> {
             id,
         })?;
         if let Some(error) = &response.error {
-            return Err(AiError::network(format!(
-                "MCP server {:?} returned a JSON-RPC error: {error}",
-                self.server
-            )));
+            // Surface only the server's message (clipped + redacted):
+            // echoing the whole error payload could bounce request
+            // parameters — including secrets — back into logs/UI.
+            let detail = error
+                .get("message")
+                .and_then(|message| message.as_str())
+                .map(|message| {
+                    let one_line = message.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let clipped: String = one_line.chars().take(180).collect();
+                    crate::error::redact_secrets(&clipped)
+                })
+                .or_else(|| error.get("code").map(|code| format!("code={code}")));
+            return Err(match detail {
+                Some(detail) => AiError::network(format!(
+                    "MCP server {:?} returned a JSON-RPC error: {detail}",
+                    self.server
+                )),
+                None => AiError::network(format!(
+                    "MCP server {:?} returned a JSON-RPC error",
+                    self.server
+                )),
+            });
         }
         response.result.ok_or_else(|| {
             AiError::parse(format!("MCP server {:?} returned no result", self.server))
@@ -632,6 +723,87 @@ mod tests {
             .list_tools()
             .expect_err("server error must fail the call");
         assert!(err.to_string().contains("method not found"), "{err}");
+    }
+
+    #[test]
+    fn client_error_redacts_secrets_echoed_by_the_server() {
+        // A server (or a gateway in front of it) may echo credentials;
+        // only the scrubbed message may surface.
+        let client = McpClient::new(
+            "fs",
+            FakeMcpTransport::queued(vec![JsonRpcResponse::err(
+                1,
+                -32000,
+                "rejected key sk-server-echoed-secret for caller",
+            )]),
+        );
+        let err = client
+            .list_tools()
+            .expect_err("server error must fail the call");
+        let shown = err.to_string();
+        assert!(!shown.contains("sk-server-echoed-secret"), "{shown}");
+        assert!(shown.contains("rejected key"), "{shown}");
+    }
+
+    #[test]
+    fn server_config_debug_redacts_headers_env_args_and_url() {
+        let mut env = BTreeMap::new();
+        env.insert("MY_API_KEY".to_owned(), "env-secret-111".to_owned());
+        env.insert("NODE_ENV".to_owned(), "production".to_owned());
+        let config = McpServerConfig {
+            name: "remote".to_owned(),
+            command: Some("npx".to_owned()),
+            args: vec![
+                "--api-key".to_owned(),
+                "arg-secret-222".to_owned(),
+                "-y".to_owned(),
+            ],
+            env,
+            url: Some("https://mcp.example.com/sse?token=url-secret-333".to_owned()),
+            headers: vec![(
+                "Authorization".to_owned(),
+                "Bearer hdr-secret-444".to_owned(),
+            )],
+        };
+        let debug = format!("{config:?}");
+        for needle in [
+            "env-secret-111",
+            "arg-secret-222",
+            "url-secret-333",
+            "hdr-secret-444",
+        ] {
+            assert!(!debug.contains(needle), "{debug}");
+        }
+        // Non-secret configuration stays visible for debugging.
+        assert!(debug.contains("production"), "{debug}");
+        assert!(debug.contains("mcp.example.com/sse"), "{debug}");
+    }
+
+    #[test]
+    fn stdio_gate_log_redacts_secret_args() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let prior = std::env::var_os("ZUG_DRY_RUN");
+        let _ = zug_platform::log().take();
+        std::env::set_var("ZUG_DRY_RUN", "1");
+        let config = McpServerConfig {
+            name: "fs".to_owned(),
+            command: Some("srv".to_owned()),
+            args: vec!["--token".to_owned(), "gate-secret-555".to_owned()],
+            env: Default::default(),
+            url: None,
+            headers: Vec::new(),
+        };
+        assert!(StdioMcpTransport::new(config).dry_run_gate());
+        let log = zug_platform::log().take();
+        match prior {
+            Some(value) => std::env::set_var("ZUG_DRY_RUN", value),
+            None => std::env::remove_var("ZUG_DRY_RUN"),
+        }
+        assert!(
+            !log.iter()
+                .any(|entry| entry.detail.contains("gate-secret-555")),
+            "dry-run detail must not contain the token arg: {log:?}"
+        );
     }
 
     #[test]

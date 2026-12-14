@@ -336,6 +336,8 @@ pub enum ConfigKey {
     AppHotkeyAction,
     /// `app_search_scopes`
     AppSearchScopes,
+    /// `clipboard_history_enabled`
+    ClipboardHistoryEnabled,
 }
 
 /// The shape of a setting's value, driving its control and validation.
@@ -388,6 +390,7 @@ impl ConfigKey {
             Self::AutoQuitApps => "auto_quit_apps",
             Self::AppHotkeyAction => "app_hotkey_action",
             Self::AppSearchScopes => "app_search_scopes",
+            Self::ClipboardHistoryEnabled => "clipboard_history_enabled",
         }
     }
 
@@ -416,6 +419,7 @@ impl ConfigKey {
             | Self::FollowSystemAppearance
             | Self::IncludeFilesInRoot
             | Self::IncludeFileContentInRoot
+            | Self::ClipboardHistoryEnabled
             | Self::AutoQuitApps => SettingKind::Bool,
             Self::SearchSensitivity | Self::InterfaceScale => SettingKind::Percent,
             Self::WindowGap => SettingKind::Pixels,
@@ -456,6 +460,7 @@ impl ConfigKey {
             Self::AutoQuitApps => SettingValue::Bool(cfg.auto_quit_apps),
             Self::AppHotkeyAction => SettingValue::Text(cfg.app_hotkey_action.clone()),
             Self::AppSearchScopes => SettingValue::List(cfg.app_search_scopes.clone()),
+            Self::ClipboardHistoryEnabled => SettingValue::Bool(cfg.clipboard_history_enabled),
         }
     }
 
@@ -505,6 +510,9 @@ impl ConfigKey {
             }
             (Self::AppSearchScopes, SettingValue::List(list)) => {
                 cfg.app_search_scopes = list.clone()
+            }
+            (Self::ClipboardHistoryEnabled, SettingValue::Bool(on)) => {
+                cfg.clipboard_history_enabled = *on
             }
             _ => return false,
         }
@@ -678,6 +686,21 @@ pub const SETTING_ENTRIES: &[SettingEntry] = &[
         description: "Theme used in light appearance",
         keywords: &["light theme", "light mode", "appearance", "theme"],
         key: ConfigKey::LightTheme,
+    },
+    SettingEntry {
+        id: "save-clipboard-history",
+        page: SettingsPage::General,
+        title: "Save clipboard history",
+        description:
+            "Off by default. Restart Zug to begin saving copies. Turning this off keeps past clips.",
+        keywords: &[
+            "save clipboard history",
+            "clipboard history",
+            "clipboard",
+            "privacy",
+            "restart required",
+        ],
+        key: ConfigKey::ClipboardHistoryEnabled,
     },
     // Launcher
     SettingEntry {
@@ -1245,7 +1268,7 @@ mod tests {
         // Pages holding entries: General, Launcher, Shortcuts, Keyboard,
         // Cloud Sync, Advanced, AI, Applications.
         assert_eq!(pages_with_matches("").len(), 8);
-        assert_eq!(entries_for_page(SettingsPage::General).len(), 11);
+        assert_eq!(entries_for_page(SettingsPage::General).len(), 12);
         assert_eq!(entries_for_page(SettingsPage::About).len(), 0);
         assert!(pages_with_matches("hotkey").contains(&SettingsPage::Launcher));
         assert!(search_entries("zzz-no-such-setting").is_empty());
@@ -1255,7 +1278,7 @@ mod tests {
     fn model_shows_page_entries_until_a_query_spans_pages() {
         let mut model = SettingsModel::new(AppConfig::default());
         assert_eq!(model.page, SettingsPage::General);
-        assert_eq!(model.visible_entries().len(), 11);
+        assert_eq!(model.visible_entries().len(), 12);
         model.set_query("hotkey");
         assert!(model
             .visible_entries()
@@ -1292,6 +1315,38 @@ mod tests {
         let toggle = entry_by_id("launch-at-login").unwrap();
         assert!(model.apply_bool(toggle, true));
         assert_eq!(model.value_text(toggle), "On");
+    }
+
+    #[test]
+    fn save_clipboard_history_is_a_general_bool_defaulting_off() {
+        let entry =
+            entry_by_id("save-clipboard-history").expect("General save-clipboard-history entry");
+        assert_eq!(entry.page, SettingsPage::General);
+        assert_eq!(entry.title, "Save clipboard history");
+        assert!(
+            entry.description.to_ascii_lowercase().contains("restart"),
+            "description must carry the restart-required hint: {}",
+            entry.description
+        );
+        assert_eq!(entry.key, ConfigKey::ClipboardHistoryEnabled);
+        assert_eq!(entry.key.as_str(), "clipboard_history_enabled");
+        assert_eq!(entry.key.kind(), SettingKind::Bool);
+        assert!(entries_for_page(SettingsPage::General).contains(&entry));
+        assert!(search_entries("save clipboard history").contains(&entry));
+
+        let mut model = SettingsModel::new(AppConfig::default());
+        assert!(!model.config.clipboard_history_enabled);
+        assert_eq!(model.value_text(entry), "Off");
+        assert!(model.apply_bool(entry, true));
+        assert!(model.config.clipboard_history_enabled);
+        assert_eq!(model.value_text(entry), "On");
+        assert!(
+            !model.apply_text(entry, "On"),
+            "a bool entry rejects text values"
+        );
+        assert!(model.config.clipboard_history_enabled);
+        assert!(model.apply_bool(entry, false));
+        assert!(!model.config.clipboard_history_enabled);
     }
 
     #[test]

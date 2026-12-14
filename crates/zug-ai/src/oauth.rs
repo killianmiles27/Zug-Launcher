@@ -46,10 +46,23 @@ pub const CHATGPT_REFRESH_CREDENTIAL_ID: &str = "openai-codex-refresh";
 pub const REFRESH_LEEWAY_SECS: u64 = 60;
 
 /// PKCE verifier + S256 challenge pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The verifier is a credential-equivalent (whoever holds it can redeem
+/// the authorization code), so `Debug` redacts it; the challenge is a
+/// public value (sent to the authorization server) and stays visible.
+#[derive(Clone, PartialEq, Eq)]
 pub struct PkcePair {
     pub verifier: String,
     pub challenge: String,
+}
+
+impl std::fmt::Debug for PkcePair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkcePair")
+            .field("verifier", &"•••")
+            .field("challenge", &self.challenge)
+            .finish()
+    }
 }
 
 /// Parsed OAuth token returned by browser login or local CLI import.
@@ -444,10 +457,14 @@ pub fn refresh_chatgpt_token(refresh_token: &str) -> Result<OAuthToken, AiError>
 fn open_browser_url(url: &str) -> Result<(), AiError> {
     // Dry-run/lab records the intent and never reaches the shell — the same
     // guarantee every other native call in this flow relies on.
+    // Dry-run detail is log/lab evidence: label the URL by host+path only
+    // (adapter::request_label), never the query — the authorize URL's
+    // query carries the PKCE `code_challenge` and `state`.
     if zug_platform::skip_if_dry_run(
         "ShellExecuteW",
         format!(
-            "hwnd=NULL operation=open file={url:?} parameters=NULL directory=NULL show=SW_SHOWNORMAL"
+            "hwnd=NULL operation=open file={} parameters=NULL directory=NULL show=SW_SHOWNORMAL",
+            crate::adapter::request_label(url)
         ),
     ) {
         return Ok(());
@@ -729,6 +746,19 @@ mod tests {
     }
 
     #[test]
+    fn pkce_debug_redacts_the_verifier_but_shows_the_challenge() {
+        // Regression: the derived Debug printed the verifier verbatim,
+        // and the verifier alone redeems the authorization code.
+        let pkce = PkcePair {
+            verifier: "verifier-secret-value-123".to_owned(),
+            challenge: "public-challenge-value".to_owned(),
+        };
+        let debug = format!("{pkce:?}");
+        assert!(!debug.contains("verifier-secret-value-123"), "{debug}");
+        assert!(debug.contains("public-challenge-value"), "{debug}");
+    }
+
+    #[test]
     fn open_browser_url_is_dry_run_gated_and_never_spawns_cmd() {
         let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
         let prior = std::env::var_os("ZUG_DRY_RUN");
@@ -742,7 +772,11 @@ mod tests {
         assert!(
             entries.iter().any(|e| e.api == "ShellExecuteW"
                 && e.detail.contains("operation=open")
-                && e.detail.contains("code_challenge=y")),
+                // Host+path label only (P3-5): no query params leak into
+                // the dry-run log/lab evidence.
+                && e.detail.contains("auth.openai.com/oauth/authorize")
+                && !e.detail.contains("code_challenge")
+                && !e.detail.contains("state=x")),
             "{entries:?}"
         );
         match prior {

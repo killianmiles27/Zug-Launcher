@@ -317,9 +317,12 @@ impl IndexerClient {
                 self.retry_at = Some(self.clock.now() + cooldown);
                 self.mark_unavailable();
                 self.status.last_latency_ms = latency_ms;
+                // Never log the query itself: it is whatever the user
+                // typed into Search Files, which belongs to them. Its
+                // length is enough to correlate retry behaviour.
                 tracing::debug!(
                     error = %err,
-                    query,
+                    query_chars = query.len(),
                     cooldown_ms = millis(cooldown),
                     "zug-indexer unavailable; searching the in-process snapshot"
                 );

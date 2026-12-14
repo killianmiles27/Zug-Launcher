@@ -6,3 +6,21 @@ qa/
 dist/
 
 .herdr-evidence/
+.herdr-scratch/
+/AGENTS.md
+/OVERHAUL.md
+/EVALUATION_VS_RAYCAST.md
+/docs/progress/
+/docs/reference/
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.log
+/docs/spec/raycast-pain-points.md
+/docs/spec/roadmap.md
+/docs/spec/sources.md

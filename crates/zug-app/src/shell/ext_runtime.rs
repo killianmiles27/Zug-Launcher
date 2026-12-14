@@ -387,7 +387,7 @@ impl ExtensionsCatalog {
             let fresh = seen.insert(extension.manifest.id.clone());
             if !fresh {
                 let id = &extension.manifest.id;
-                let source = &extension.source;
+                let source = warning_subject(Path::new(&extension.source));
                 warnings.push(format!("{source}: duplicate extension id {id:?}, skipped"));
             }
             fresh
@@ -800,7 +800,7 @@ impl ExtensionsHost {
         if self.mode.is_dry_run() {
             zug_platform::skip_if_dry_run(
                 "extension-run",
-                format!("id={item_id} module={}", command.module.display()),
+                format!("id={item_id} module={}", warning_subject(&command.module)),
             );
             let view = dry_run_view(extension, command, query);
             return ExtensionCommandOutcome::OpenView(ExtensionViewState::from_view(
@@ -1222,17 +1222,13 @@ fn dry_run_view(
     } else {
         capabilities.join(", ")
     };
-    let query = if query.trim().is_empty() {
-        "(empty)"
-    } else {
-        query.trim()
-    };
+    let query_len = query.chars().count();
     let markdown = format!(
         "No extension host is attached in this run, so **{}** was not executed.\n\n\
-         Dry run: `{}` for the query `{query}`.\n\n\
+         Dry run: `{}` with {query_len} query characters.\n\n\
          Declared capabilities: {capability_line}",
         command.title,
-        command.module.display()
+        warning_subject(&command.module)
     );
     ExtensionView::Detail(DetailView {
         title: command.title.clone(),
@@ -1252,7 +1248,7 @@ fn dry_run_view(
             },
             DetailMetadata {
                 label: "Source".to_owned(),
-                value: extension.source.clone(),
+                value: warning_subject(Path::new(&extension.source)),
             },
         ],
     })
@@ -1489,7 +1485,7 @@ fn load_extension(dir: &Path, warnings: &mut Vec<String>) -> Option<ExtensionEnt
     let manifest = match load_manifest(dir) {
         Ok(manifest) => manifest,
         Err(reason) => {
-            warnings.push(format!("{}: {reason}", dir.display()));
+            warnings.push(format!("{}: {reason}", warning_subject(dir)));
             return None;
         }
     };
@@ -1611,7 +1607,7 @@ fn discover_scripts(dir: &Path, warnings: &mut Vec<String>) -> Vec<ScriptCommand
         if fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > MAX_SCRIPT_BYTES {
             warnings.push(format!(
                 "{}: skipped, larger than {} KiB",
-                path.display(),
+                warning_subject(&path),
                 MAX_SCRIPT_BYTES / 1024
             ));
             continue;
@@ -1620,7 +1616,7 @@ fn discover_scripts(dir: &Path, warnings: &mut Vec<String>) -> Vec<ScriptCommand
             Ok(source) => source,
             Err(err) => {
                 if script_commands::interpreter_for(&file_name).is_some() {
-                    warnings.push(format!("{}: unreadable: {err}", path.display()));
+                    warnings.push(format!("{}: unreadable: {err}", warning_subject(&path)));
                 }
                 continue;
             }
@@ -1643,12 +1639,22 @@ fn discover_scripts(dir: &Path, warnings: &mut Vec<String>) -> Vec<ScriptCommand
                 // A file that looks like a script but has no usable headers is
                 // a real problem; anything else in the folder is just noise.
                 if script_commands::interpreter_for(&file_name).is_some() {
-                    warnings.push(format!("{}: {err}", path.display()));
+                    warnings.push(format!("{}: {err}", warning_subject(&path)));
                 }
             }
         }
     }
     scripts
+}
+
+/// The log-safe subject for a discovery warning or evidence detail:
+/// just the final path component. An extension/script directory lives
+/// under the user's profile, so a full path would name the account in
+/// every transcript and report that carries the warning.
+fn warning_subject(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "[folder]".to_owned())
 }
 
 fn is_module_file(path: &Path) -> bool {
@@ -1674,7 +1680,7 @@ fn read_dir_sorted(dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
         Ok(read) => read,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
         Err(err) => {
-            warnings.push(format!("{}: {err}", dir.display()));
+            warnings.push(format!("{}: {err}", warning_subject(dir)));
             return Vec::new();
         }
     };

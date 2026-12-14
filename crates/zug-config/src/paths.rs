@@ -181,7 +181,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Commented starter templates for first-run files.
 pub mod templates {
     /// `config.toml` starter.
-    pub const CONFIG: &str = "# Zug Launcher - main settings.\n# Edit freely; changes hot-reload without a restart.\n# Settings UI writes this same file.\n\n# Launcher hotkey (CORE-01). Examples: \"Alt+Space\", \"Ctrl+Space\".\nhotkey = \"Alt+Space\"\n\n# UI theme: \"system\", \"dark\", or \"light\".\ntheme = \"system\"\n\n# Disable window open/selection motion (also forced off in lab mode).\nreduce_motion = false\n\n# Show the \"Quick AI  Tab\" hint in the search bar.\nshow_quick_ai_hint = true\n\n# Start Zug at Windows logon.\nlaunch_at_login = false\n\n# Window inset in px (CORE-22 \"gap\" setting), 0..=64.\nwindow_gap_px = 8\n\n# Search sensitivity as a whole percent, 1..=100 (CORE-22).\nsearch_sensitivity_pct = 60\n\n# Interface scale as a whole percent, 50..=200 (CORE-22).\ninterface_scale_pct = 100\n\n# Compact (bar-only) window mode.\ncompact_mode = false\n\n# Sync config files to a folder (DATA-02 owns the sync itself).\ncloud_sync_enabled = false\nsync_folder = \"\"\n\n# Quick AI chord shown in the search bar hint.\nquick_ai_hotkey = \"Tab\"\n\n# Actions menu chord.\nactions_hotkey = \"Ctrl+K\"\n\n# Full keyboard navigation of the result list.\nkeyboard_navigation = true\n";
+    pub const CONFIG: &str = "# Zug Launcher - main settings.\n# Edit freely; changes hot-reload without a restart.\n# Settings UI writes this same file.\n\n# Launcher hotkey (CORE-01). Examples: \"Alt+Space\", \"Ctrl+Space\".\nhotkey = \"Alt+Space\"\n\n# UI theme: \"system\", \"dark\", or \"light\".\ntheme = \"system\"\n\n# Disable window open/selection motion (also forced off in lab mode).\nreduce_motion = false\n\n# Show the \"Quick AI  Tab\" hint in the search bar.\nshow_quick_ai_hint = true\n\n# Start Zug at Windows logon.\nlaunch_at_login = false\n\n# Window inset in px (CORE-22 \"gap\" setting), 0..=64.\nwindow_gap_px = 8\n\n# Search sensitivity as a whole percent, 1..=100 (CORE-22).\nsearch_sensitivity_pct = 60\n\n# Interface scale as a whole percent, 50..=200 (CORE-22).\ninterface_scale_pct = 100\n\n# Compact (bar-only) window mode.\ncompact_mode = false\n\n# Sync config files to a folder (DATA-02 owns the sync itself).\ncloud_sync_enabled = false\nsync_folder = \"\"\n\n# Quick AI chord shown in the search bar hint.\nquick_ai_hotkey = \"Tab\"\n\n# Actions menu chord.\nactions_hotkey = \"Ctrl+K\"\n\n# Full keyboard navigation of the result list.\nkeyboard_navigation = true\n\n# Save copied items into clipboard history. Off by default for privacy;\n# restart Zug for changes to take effect.\nclipboard_history_enabled = false\n";
 
     /// `snippets.toml` starter.
     pub const SNIPPETS: &str = "# Zug Launcher - snippets (text expander).\n# One [[snippets]] entry per snippet. Changes hot-reload.\n\n[[snippets]]\nkeyword = \"hello\"\ntext = \"Hello, world!\"\ndescription = \"Greeting example\"\n";
@@ -214,6 +214,26 @@ mod tests {
         assert_eq!(ConfigFile::Quicklinks.filename(), "quicklinks.toml");
         assert_eq!(ConfigFile::Providers.filename(), "providers.toml");
         assert_eq!(ConfigFile::all().len(), 4);
+    }
+
+    #[test]
+    fn config_template_has_clipboard_history_off_with_restart_hint() {
+        use crate::types::AppConfig;
+        let app: AppConfig = toml::from_str(templates::CONFIG).expect("starter template parses");
+        assert!(
+            !app.clipboard_history_enabled,
+            "template defaults privacy off"
+        );
+        assert!(
+            templates::CONFIG.contains("clipboard_history_enabled = false"),
+            "template carries the top-level key"
+        );
+        assert!(
+            templates::CONFIG
+                .to_ascii_lowercase()
+                .contains("restart zug"),
+            "template carries the restart hint"
+        );
     }
 
     #[test]

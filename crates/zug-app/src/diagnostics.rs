@@ -225,11 +225,18 @@ pub fn global_log() -> &'static Mutex<LogTail> {
 }
 
 /// Records one line into the process-wide diagnostics log tail.
+///
+/// The line is redacted *on the way in* ([`redact`]), not only on the way
+/// out, so the retained tail can never hold a secret, a search query,
+/// clipboard text, or an absolute file path — whatever a future caller
+/// hands us.
 pub fn record_diagnostic(line: impl Into<String>) {
+    let owned = line.into();
+    let cleaned = redact(&owned);
     global_log()
         .lock()
         .expect("diagnostics log lock poisoned")
-        .record(line);
+        .record(cleaned);
 }
 
 /// The newest `n` lines of the process-wide diagnostics log tail.
@@ -260,26 +267,55 @@ const SECRET_MARKERS: [&str; 13] = [
     "cookie",
 ];
 
-/// Masks secrets in `line` so the debug report can never leak them.
+/// Exact (lowercase) keys whose *values* are user content, never log
+/// material: a search `query`, copied `text`, a calculator `answer`,
+/// forwarded `args`, clipboard content, a prompt. Their values are
+/// masked even though they are not credentials.
+const SENSITIVE_KEYS: [&str; 9] = [
+    "prompt",
+    "query",
+    "text",
+    "answer",
+    "input",
+    "args",
+    "arg",
+    "clipboard",
+    "content",
+];
+
+/// Masks secrets and user content in `line` so the debug report (and the
+/// rolling `zug.log`, which routes through here) can never leak them.
 ///
 /// Rules (all deterministic, no regex):
+/// * absolute Windows paths (`C:\…`, `D:/…`, UNC `\\server\…`) →
+///   `[path]`, and a leading home-directory prefix (`%USERPROFILE%`,
+///   `%LOCALAPPDATA%`, …) → `<home>` so a username never survives;
 /// * `Bearer <value>` → `Bearer [redacted]`;
 /// * any whitespace-delimited token of the form `key=value` (or
 ///   `key: value` with `key` ending in `:`) whose key contains a
 ///   secret marker → `key=[redacted]`, where `key` keeps its original
-///   case and separator;
+///   case and separator; a quoted value (`text="two words"`) is masked
+///   whole, spaces included (a backslash-escaped quote does not close
+///   it). A bare sensitive `key:` value is free-form user content, so
+///   it is masked to the next recognised key or the end of the line;
 /// * `sk-…`/`sk_…` OpenAI-style tokens are masked wherever they appear.
 ///
-/// Non-secret content is preserved verbatim. Stored log lines are
-/// redacted on the way out (see [`build_debug_report`]), so a line
-/// recorded *with* a secret never reaches the report either.
+/// Non-sensitive content is preserved verbatim. Stored log lines are
+/// redacted on the way in (see [`record_diagnostic`]) and again on the
+/// way out (see [`build_debug_report`]), so a line recorded *with* a
+/// secret never reaches the report either.
 pub fn redact(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut rest = line;
+    // Paths first: a username inside a profile path is personal data,
+    // and masking the path also covers `key=C:\…` forms below.
+    let homed = mask_home_prefixes(line);
+    let pathed = mask_windows_paths(&homed);
+    let mut out = String::with_capacity(pathed.len());
+    let mut rest = pathed.as_str();
     // Bearer tokens first (value runs to the next whitespace).
     while let Some((before, after)) = split_before_case_insensitive(rest, "bearer ") {
-        out.push_str(before);
+        out.push_str(&redact_key_values(before));
         out.push_str("Bearer [redacted]");
+        let after = after.trim_start();
         let token_end = after.find(char::is_whitespace).unwrap_or(after.len());
         rest = &after[token_end..];
     }
@@ -296,20 +332,231 @@ fn split_before_case_insensitive<'a>(s: &'a str, needle: &str) -> Option<(&'a st
     Some((&s[..pos], &s[end..]))
 }
 
+/// Replaces every occurrence of the user's home-directory prefixes
+/// (`%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, in either
+/// slash direction, ASCII-case-insensitively) with `<home>`, so a log
+/// line can keep the useful tail of a path (`<home>\Zug\search.db`)
+/// without ever naming the account.
+fn mask_home_prefixes(line: &str) -> String {
+    let mut out = line.to_owned();
+    for var in ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP"] {
+        let Some(home) = std::env::var_os(var).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let home = home.to_string_lossy();
+        for needle in [home.as_ref(), &home.replace('\\', "/")] {
+            out = replace_ascii_case_insensitive(&out, needle, "<home>");
+        }
+    }
+    out
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_owned();
+    }
+    // `to_ascii_lowercase` preserves byte lengths, so offsets found in
+    // the lowered copy are valid in the original.
+    let lowered_haystack = haystack.to_ascii_lowercase();
+    let lowered_needle = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut rest = haystack;
+    let mut rest_lowered = lowered_haystack.as_str();
+    while let Some(pos) = rest_lowered.find(&lowered_needle) {
+        out.push_str(&rest[..pos]);
+        out.push_str(replacement);
+        let advance = pos + needle.len();
+        rest = &rest[advance..];
+        rest_lowered = &rest_lowered[advance..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Masks absolute Windows paths (`X:\…`, `X:/…`, `\\server\share\…`)
+/// wherever they start at a token boundary. A drive letter only counts
+/// at a boundary, so `https://…` URLs and times are never mistaken for
+/// paths. The span runs to the next whitespace or delimiter.
+fn mask_windows_paths(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut copied_until = 0usize;
+    let mut index = 0usize;
+    let mut previous: Option<char> = None;
+    let char_at = |offset: usize| line[offset..].chars().next();
+    while index < line.len() {
+        let Some(current) = char_at(index) else { break };
+        let at_boundary = previous.is_none_or(|prev| {
+            prev.is_whitespace()
+                || matches!(prev, '(' | '"' | '\'' | '=' | '[' | '{' | ':' | ';' | ',')
+        });
+        let is_drive = current.is_ascii_alphabetic()
+            && line[index + current.len_utf8()..].starts_with(':')
+            && matches!(
+                char_at(index + current.len_utf8() + 1),
+                Some('\\') | Some('/')
+            );
+        let is_unc = line[index..].starts_with("\\\\")
+            && matches!(char_at(index + 2), Some(next) if !next.is_whitespace());
+        if at_boundary && (is_drive || is_unc) {
+            // Skip the drive colon / leading `\\` so the delimiter
+            // break below does not stop after the first component;
+            // any later `:` (the `path: error` separator) still ends it.
+            let mut end = index + 2;
+            while end < line.len() {
+                let Some(ch) = char_at(end) else { break };
+                if ch.is_whitespace() {
+                    // A spaced path (`C:\Users\Name Smith\file`) continues
+                    // past the whitespace when a following fragment
+                    // contains a path separator; see the helper.
+                    match path_continues_after_spaces(line, end) {
+                        Some(continued_end) => {
+                            end = continued_end;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                if matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | ':') {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            out.push_str(&line[copied_until..index]);
+            out.push_str("[path]");
+            copied_until = end;
+            index = end;
+            previous = line[..end].chars().last();
+            continue;
+        }
+        previous = Some(current);
+        index += current.len_utf8();
+    }
+    out.push_str(&line[copied_until..]);
+    out
+}
+
+/// If the blank(s) at `at` sit inside a spaced Windows path, returns
+/// the end offset of the continuation. A path component may itself
+/// contain spaces (`C:\Users\Name Smith\file`), so whitespace only
+/// ends the path when no following fragment contains a path
+/// separator. Plain name fragments before that separator-bearing
+/// fragment are skipped (`Name Smith Jr\file`); at most eight
+/// fragments are examined, keeping the lookahead local to the path
+/// so following prose is preserved. Only blanks are skipped, never
+/// a newline. Returns `None` when the path ends at `at`.
+fn path_continues_after_spaces(line: &str, at: usize) -> Option<usize> {
+    let mut probe = at;
+    for _ in 0..8 {
+        while probe < line.len() {
+            let ch = line[probe..].chars().next()?;
+            if !matches!(ch, ' ' | '\t') {
+                break;
+            }
+            probe += ch.len_utf8();
+        }
+        let token_start = probe;
+        while probe < line.len() {
+            let ch = line[probe..].chars().next()?;
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | ':') {
+                break;
+            }
+            probe += ch.len_utf8();
+        }
+        if probe == token_start {
+            return None;
+        }
+        let token = &line[token_start..probe];
+        if token.contains('\\') || token.contains('/') {
+            return Some(probe);
+        }
+        let name_like = token
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+        if !name_like {
+            return None;
+        }
+    }
+    None
+}
+
+/// Finds the byte index of the first `quote` in `s` that is not
+/// backslash-escaped: in a Debug-formatted value `"say \"hi\" there"`
+/// the escaped quotes are content, not the closing delimiter.
+fn find_unescaped(s: &str, quote: char) -> Option<usize> {
+    let mut indices = s.char_indices();
+    while let Some((index, ch)) = indices.next() {
+        if ch == '\\' {
+            // Skip the escaped character (a quote, a backslash, ...).
+            indices.next();
+            continue;
+        }
+        if ch == quote {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// The quote character a masked value opens with (`"`/`'`), if any.
+fn opening_quote(value: &str) -> Option<char> {
+    value.chars().next().filter(|ch| matches!(ch, '"' | '\''))
+}
+
 fn redact_key_values(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut mask_next = false;
+    let mut mask_next_sensitive = false;
+    let mut masking_sensitive_value = false;
+    // Inside a quoted sensitive value that spans whitespace
+    // (`text="two words"`): tokens are dropped until the closing quote.
+    let mut masking_quote: Option<char> = None;
     for token in line.split_inclusive(char::is_whitespace) {
         let trimmed_end = token.trim_end_matches(char::is_whitespace).len();
         let (word, tail) = token.split_at(trimmed_end);
+        if let Some(quote) = masking_quote {
+            if find_unescaped(word, quote).is_some() {
+                masking_quote = None;
+                // A colon-separated field has already emitted its separator.
+                if !out.ends_with(char::is_whitespace) || tail.contains('\n') {
+                    out.push_str(tail);
+                }
+            }
+            continue;
+        }
+        if masking_sensitive_value {
+            if token_starts_known_key(word) {
+                // A recognised field follows: stop masking and let
+                // the branches below process this token normally.
+                masking_sensitive_value = false;
+            } else {
+                if tail.contains('\n') {
+                    masking_sensitive_value = false;
+                    out.push_str(tail);
+                }
+                continue;
+            }
+        }
         if mask_next {
+            if word.is_empty() {
+                continue;
+            }
             mask_next = false;
+            let sensitive = mask_next_sensitive;
+            mask_next_sensitive = false;
             // The bare value after `key: ` is consumed entirely. The
             // previous token's trailing whitespace already separates it
             // from what follows, so nothing more is emitted.
-            if !word.contains(['=', ':']) && !word.is_empty() {
-                continue;
+            if let Some(quote) = opening_quote(word) {
+                if find_unescaped(&word[quote.len_utf8()..], quote).is_none() {
+                    masking_quote = Some(quote);
+                }
+            } else if sensitive {
+                // A bare sensitive value (`query: two words`) is
+                // free-form user content: keep masking following
+                // tokens until the next recognised key or end of line.
+                masking_sensitive_value = true;
             }
+            continue;
         }
         // Bare `key:` with a space after: the following token is the
         // value, so mask it too (“token: abc” → “token: [redacted]”).
@@ -320,6 +567,7 @@ fn redact_key_values(line: &str) -> String {
                 out.push_str("[redacted]");
                 out.push_str(tail);
                 mask_next = true;
+                mask_next_sensitive = key_is_sensitive(key);
                 continue;
             }
         }
@@ -329,20 +577,58 @@ fn redact_key_values(line: &str) -> String {
             if key_is_secret(key) {
                 out.push_str(&word[..=pos]);
                 out.push_str("[redacted]");
+                // A quoted value may span whitespace: keep masking
+                // until its closing quote instead of leaking the rest.
+                let value = &word[pos + 1..];
+                if let Some(quote) = opening_quote(value) {
+                    let rest = &value[quote.len_utf8()..];
+                    if find_unescaped(rest, quote).is_none() {
+                        masking_quote = Some(quote);
+                        continue;
+                    }
+                }
                 out.push_str(tail);
                 continue;
             }
         }
         out.push_str(token);
     }
+    if masking_sensitive_value {
+        // The value ran to the end of the line: drop the separator
+        // space emitted after `key:` (masked tokens emitted nothing).
+        let trimmed = out.trim_end_matches(char::is_whitespace).len();
+        out.truncate(trimmed);
+    }
     out
 }
 
-fn key_is_secret(key: &str) -> bool {
+fn normalized_key(key: &str) -> String {
     let lower = key.to_ascii_lowercase();
     // Strip JSON punctuation so `"api_key":` also matches.
     let lower = lower.trim_matches(|c: char| c == '"' || c == '\'' || c == '{' || c == ',');
+    lower.to_owned()
+}
+
+fn key_is_secret(key: &str) -> bool {
+    let lower = normalized_key(key);
+    if SENSITIVE_KEYS.contains(&lower.as_str()) {
+        return true;
+    }
     SECRET_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn key_is_sensitive(key: &str) -> bool {
+    SENSITIVE_KEYS.contains(&normalized_key(key).as_str())
+}
+
+/// Whether `word` starts a recognised `key=value` / `key:` field
+/// (a secret-marker or sensitive key): the point at which masking
+/// a bare sensitive colon value stops.
+fn token_starts_known_key(word: &str) -> bool {
+    match word.find(['=', ':']) {
+        Some(pos) => key_is_secret(&word[..pos]),
+        None => false,
+    }
 }
 
 fn mask_token_shapes(s: &str) -> String {
@@ -492,13 +778,25 @@ mod tests {
         assert_eq!(redact("password=\"hunter2\" ok"), "password=[redacted] ok");
         assert_eq!(
             redact("Authorization: Bearer supersecrettoken99 end"),
-            "Authorization: Bearer [redacted] end"
+            "Authorization:[redacted] Bearer [redacted] end"
         );
         assert_eq!(redact("hotkey=Alt+Space ok"), "hotkey=Alt+Space ok");
         assert_eq!(
             redact("access_token=xyz other=1"),
             "access_token=[redacted] other=1"
         );
+    }
+
+    #[test]
+    fn mixed_credentials_and_whitespace_never_expose_values() {
+        for line in [
+            "password=canary Bearer abc",
+            "token:    canary",
+            "prompt:   \"https://canary.example/path with spaces\"",
+            "Bearer    canary",
+        ] {
+            assert!(!redact(line).contains("canary"));
+        }
     }
 
     #[test]
@@ -511,6 +809,126 @@ mod tests {
             redact("the key sk-abcdefgh12345678 here"),
             "the key sk-[redacted] here"
         );
+    }
+
+    #[test]
+    fn redact_masks_query_and_clipboard_text_values() {
+        // The exact shapes the runtime used to log: a tracing `query=`
+        // field and a dry-run `text=` clipboard detail, quoted, with
+        // spaces inside the value.
+        assert_eq!(
+            redact("query=\"two secret words\" cooldown_ms=5"),
+            "query=[redacted] cooldown_ms=5"
+        );
+        assert_eq!(
+            redact("clipboard-write text=\"my copied secret\" chars=16"),
+            "clipboard-write text=[redacted] chars=16"
+        );
+        // Bare sensitive `key:` values are free-form user content:
+        // mask to end of line (or the next recognised key), not just
+        // the first token.
+        assert_eq!(
+            redact("answer: the private result tail"),
+            "answer:[redacted]"
+        );
+        assert_eq!(redact("query: two secret words"), "query:[redacted]");
+        assert_eq!(redact("text: my copied words"), "text:[redacted]");
+        assert_eq!(
+            redact("query: two secret words token: abc end"),
+            "query:[redacted] token:[redacted] end"
+        );
+        // A quoted value after `key: ` is consumed whole too (the
+        // bare-`key:` convention keeps the colon glued to the mask).
+        assert!(redact("input: \"spread over words\" rest")
+            .replace("  ", " ")
+            .contains("input:[redacted] rest"));
+    }
+
+    #[test]
+    fn redact_honours_escaped_quotes_in_masked_values() {
+        // `\"` inside a Debug-formatted value does not close it:
+        // masking continues to the real closing quote.
+        let cleaned = redact(r#"text="say \"hi\" there" chars=16"#);
+        assert_eq!(cleaned, "text=[redacted] chars=16");
+        assert!(!cleaned.contains("there"));
+        assert_eq!(redact(r"text='say \'hi\' there' ok"), "text=[redacted] ok");
+        assert_eq!(
+            redact(r#"input: "say \"hi\" there" rest"#),
+            "input:[redacted] rest"
+        );
+        assert_eq!(
+            redact(r#"password="hunter\"2" ok"#),
+            "password=[redacted] ok"
+        );
+    }
+
+    #[test]
+    fn redact_masks_paths_with_spaces() {
+        assert_eq!(redact(r"C:\Users\Name Smith\file.txt here"), "[path] here");
+        assert_eq!(
+            redact(r"opened C:\Users\Name Smith Jr\file.txt: denied"),
+            "opened [path]: denied"
+        );
+        assert_eq!(redact(r"db=C:\My Docs\a.db id=3"), "db=[path] id=3");
+        assert_eq!(
+            redact(r"share \\server\share name\file.txt here"),
+            "share [path] here"
+        );
+    }
+
+    #[test]
+    fn redact_masks_absolute_windows_paths_but_keeps_urls() {
+        assert_eq!(
+            redact(r"favorites were not saved to C:\Users\alice\Zug\fav.json: denied"),
+            "favorites were not saved to [path]: denied"
+        );
+        assert_eq!(
+            redact(r"db=C:\Users\alice\Zug\snippets.db id=3"),
+            "db=[path] id=3"
+        );
+        assert_eq!(
+            redact(r"dest=D:/Sync/Zug/file.toml done"),
+            "dest=[path] done"
+        );
+        assert_eq!(
+            redact(r"share \\server\share\file.txt here"),
+            "share [path] here"
+        );
+        // URLs and registry paths are not drive paths and survive.
+        assert_eq!(
+            redact("see https://github.com/owner/repo now"),
+            "see https://github.com/owner/repo now"
+        );
+        assert_eq!(
+            redact(r"HKCU\Software\Zug value=Zug"),
+            r"HKCU\Software\Zug value=Zug"
+        );
+    }
+
+    #[test]
+    fn redact_masks_the_current_home_prefix() {
+        let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) else {
+            return; // nothing to mask on this machine
+        };
+        let home = home.to_string_lossy();
+        let line = format!(r"store at {home}\Zug\search.db unavailable");
+        let cleaned = redact(&line);
+        assert!(!cleaned.contains(home.as_ref()), "{cleaned}");
+        assert!(cleaned.contains("<home>"), "{cleaned}");
+        assert!(cleaned.contains(r"\Zug\search.db"), "{cleaned}");
+    }
+
+    #[test]
+    fn recorded_diagnostics_never_retain_queries_or_paths() {
+        record_diagnostic("query=\"canary-query-123\" text=\"canary-clip-456\"");
+        record_diagnostic(r"failed at C:\Users\canaryuser\Zug\zug.log");
+        let tail = diagnostic_tail(10).join("\n");
+        assert!(!tail.contains("canary-query-123"), "{tail}");
+        assert!(!tail.contains("canary-clip-456"), "{tail}");
+        assert!(!tail.contains("canaryuser"), "{tail}");
+        let report = copy_debug_report();
+        assert!(!report.contains("canary-query-123"), "report leaked");
+        assert!(!report.contains("canaryuser"), "report leaked a path");
     }
 
     #[test]

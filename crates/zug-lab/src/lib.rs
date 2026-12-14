@@ -28,6 +28,7 @@ pub mod layout;
 pub mod log;
 pub mod perf;
 pub mod pipe;
+pub mod row_text;
 pub mod rpc;
 pub mod scenario;
 pub mod state;

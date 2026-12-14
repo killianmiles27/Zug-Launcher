@@ -40,7 +40,9 @@ pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, headers: &[(String, String)]) -> Result<String, AiError>;
 }
 
-/// One request the mock received. `Debug` redacts auth headers.
+/// One request the mock received. `Debug` is log-safe: auth headers,
+/// URL credentials, and the body (which carries the user's prompt) are
+/// redacted/summarised. The fields themselves stay raw for assertions.
 #[derive(Clone)]
 pub struct RecordedRequest {
     /// HTTP method.
@@ -66,11 +68,12 @@ impl std::fmt::Debug for RecordedRequest {
                 }
             })
             .collect();
+        let body_len = serde_json::to_string(&self.body).map_or(0, |text| text.len());
         f.debug_struct("RecordedRequest")
             .field("method", &self.method)
-            .field("url", &self.url)
+            .field("url", &request_label(&self.url))
             .field("headers", &headers)
-            .field("body", &self.body)
+            .field("body", &format!("••• ({body_len} bytes)"))
             .finish()
     }
 }
@@ -709,7 +712,8 @@ where
 /// the previous fallback returned the first 180 characters of *any* body,
 /// so a gateway's HTML or `<pre>` dump (request line, headers, prompt) could
 /// reach the UI and the applied log. A non-JSON body is described by size
-/// only.
+/// only. Even a JSON message is passed through the secret redactor:
+/// providers sometimes echo the rejected key back in their error text.
 fn extract_safe_error_detail(body: &str) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -738,7 +742,7 @@ fn extract_safe_error_detail(body: &str) -> Option<String> {
     if clipped.is_empty() {
         None
     } else {
-        Some(clipped)
+        Some(crate::error::redact_secrets(&clipped))
     }
 }
 
@@ -1018,5 +1022,39 @@ mod tests {
             ))
         );
         assert_eq!(extract_safe_error_detail("   "), None);
+    }
+
+    #[test]
+    fn error_detail_redacts_keys_echoed_by_the_provider() {
+        // Providers sometimes echo the rejected credential in their
+        // JSON error message; it must not reach the UI/log verbatim.
+        let body = r#"{"error":{"message":"Invalid API key sk-echoed-secret-999 provided"}}"#;
+        let detail = extract_safe_error_detail(body).expect("json message surfaces");
+        assert!(!detail.contains("sk-echoed-secret-999"), "{detail}");
+        assert!(detail.contains("Invalid API key"), "{detail}");
+        let bearer = r#"{"error":{"message":"bad credential Bearer bearer-echoed-111"}}"#;
+        let detail = extract_safe_error_detail(bearer).expect("json message surfaces");
+        assert!(!detail.contains("bearer-echoed-111"), "{detail}");
+    }
+
+    #[test]
+    fn recorded_request_debug_redacts_url_body_and_auth_headers() {
+        let recorded = RecordedRequest {
+            method: "POST".to_owned(),
+            url: "https://api.example.com/v1?key=url-secret-222".to_owned(),
+            headers: vec![
+                (
+                    "X-Subscription-Token".to_owned(),
+                    "brave-secret-333".to_owned(),
+                ),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            body: serde_json::json!({"query": "private search prompt"}),
+        };
+        let debug = format!("{recorded:?}");
+        assert!(!debug.contains("url-secret-222"), "{debug}");
+        assert!(!debug.contains("brave-secret-333"), "{debug}");
+        assert!(!debug.contains("private search prompt"), "{debug}");
+        assert!(debug.contains("api.example.com/v1"), "{debug}");
     }
 }
